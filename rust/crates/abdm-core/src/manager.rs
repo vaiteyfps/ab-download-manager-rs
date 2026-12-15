@@ -1,0 +1,911 @@
+//! The download manager: owns all downloads and queues, runs jobs, persists state.
+
+use crate::filename::{sanitize_file_name, unique_name, validate_folder};
+use crate::http::{self, RequestSpec};
+use crate::job::{transfer, JobShared, TransferContext};
+use crate::model::*;
+use crate::speed::SpeedLimiter;
+use crate::split::initial_parts;
+use crate::storage::Storage;
+use crate::{Error, Result};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+const TICK: Duration = Duration::from_millis(500);
+const SPEED_WINDOW: Duration = Duration::from_secs(4);
+const PERSIST_EVERY_TICKS: u32 = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagerEvent {
+    /// A download was added or changed (status, progress, name...).
+    Changed(DownloadId),
+    Removed(DownloadId),
+    QueuesChanged,
+    SettingsChanged,
+}
+
+struct Running {
+    cancel: CancellationToken,
+    shared: Arc<JobShared>,
+    limiter: Arc<SpeedLimiter>,
+    handle: Option<JoinHandle<()>>,
+    samples: VecDeque<(Instant, u64)>,
+}
+
+struct Inner {
+    settings: Settings,
+    items: BTreeMap<DownloadId, DownloadItem>,
+    queues: BTreeMap<QueueId, Queue>,
+    running: HashMap<DownloadId, Running>,
+    /// Progress of downloads that are not running (for display).
+    saved_parts: HashMap<DownloadId, Vec<Part>>,
+    next_id: DownloadId,
+}
+
+pub struct DownloadManager {
+    storage: Storage,
+    client: reqwest::Client,
+    global_limiter: Arc<SpeedLimiter>,
+    inner: Mutex<Inner>,
+    /// Serializes writes of downloads.json/queues.json so a stale snapshot never wins.
+    save_lock: Mutex<()>,
+    events: broadcast::Sender<ManagerEvent>,
+}
+
+impl DownloadManager {
+    /// Load state from `data_dir` and start the background ticker. Must run inside Tokio.
+    pub fn open(data_dir: impl Into<PathBuf>) -> Result<Arc<Self>> {
+        let storage = Storage::open(data_dir)?;
+        let settings = storage.load_settings()?.sanitized();
+        let mut items: BTreeMap<_, _> = storage.load_downloads()?.into_iter().map(|i| (i.id, i)).collect();
+        for item in items.values_mut() {
+            // Anything that was running when the app stopped is now paused.
+            if item.status == DownloadStatus::Downloading {
+                item.status = DownloadStatus::Paused;
+            }
+        }
+        let mut queues: BTreeMap<_, _> = storage.load_queues()?.into_iter().map(|q| (q.id, q)).collect();
+        queues.entry(MAIN_QUEUE_ID).or_insert_with(|| Queue {
+            id: MAIN_QUEUE_ID,
+            name: "Main".into(),
+            max_concurrent: 2,
+            items: Vec::new(),
+            active: false,
+        });
+        for q in queues.values_mut() {
+            q.active = false;
+            q.items.retain(|id| items.contains_key(id));
+        }
+        for item in items.values_mut() {
+            if !queues.contains_key(&item.queue_id) {
+                item.queue_id = MAIN_QUEUE_ID;
+            }
+            let q = queues.get_mut(&item.queue_id).expect("queue exists");
+            if !q.items.contains(&item.id) {
+                q.items.push(item.id);
+            }
+        }
+        let next_id = items.keys().next_back().map_or(1, |k| k + 1);
+        let saved_parts = items
+            .values()
+            .filter(|i| i.status != DownloadStatus::Completed)
+            .filter_map(|i| storage.load_parts(i.id).ok().flatten().map(|p| (i.id, p)))
+            .collect();
+        let (events, _) = broadcast::channel(4096);
+        let manager = Arc::new(Self {
+            storage,
+            client: http::build_client()?,
+            global_limiter: Arc::new(SpeedLimiter::new(settings.global_speed_limit)),
+            inner: Mutex::new(Inner { settings, items, queues, running: HashMap::new(), saved_parts, next_id }),
+            save_lock: Mutex::new(()),
+            events,
+        });
+        manager.save_settings()?;
+        manager.save_lists()?;
+        tokio::spawn(ticker(Arc::downgrade(&manager)));
+        Ok(manager)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn emit(&self, e: ManagerEvent) {
+        let _ = self.events.send(e);
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<ManagerEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        self.storage.root()
+    }
+
+    fn save_lists(&self) -> Result<()> {
+        let _g = self.save_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let (items, queues) = {
+            let inner = self.lock();
+            (inner.items.values().cloned().collect::<Vec<_>>(), inner.queues.values().cloned().collect::<Vec<_>>())
+        };
+        self.storage.save_downloads(&items)?;
+        self.storage.save_queues(&queues)
+    }
+
+    fn save_lists_logged(&self) {
+        if let Err(e) = self.save_lists() {
+            tracing::error!("failed to save download list: {e}");
+        }
+    }
+
+    fn save_settings(&self) -> Result<()> {
+        let _g = self.save_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let s = self.lock().settings.clone();
+        self.storage.save_settings(&s)
+    }
+
+    // ---------------------------------------------------------------- settings
+
+    pub fn settings(&self) -> Settings {
+        self.lock().settings.clone()
+    }
+
+    pub fn update_settings(&self, settings: Settings) -> Result<Settings> {
+        let settings = settings.sanitized();
+        validate_folder(&settings.default_folder)?;
+        self.global_limiter.set_rate(settings.global_speed_limit);
+        self.lock().settings = settings.clone();
+        self.save_settings()?;
+        self.emit(ManagerEvent::SettingsChanged);
+        Ok(settings)
+    }
+
+    // ---------------------------------------------------------------- queries
+
+    pub fn list(&self) -> Vec<DownloadSnapshot> {
+        let inner = self.lock();
+        inner.items.values().map(|i| snapshot(&inner, i)).collect()
+    }
+
+    pub fn get(&self, id: DownloadId) -> Option<DownloadSnapshot> {
+        let inner = self.lock();
+        inner.items.get(&id).map(|i| snapshot(&inner, i))
+    }
+
+    pub fn item(&self, id: DownloadId) -> Option<DownloadItem> {
+        self.lock().items.get(&id).cloned()
+    }
+
+    pub async fn probe(&self, req: &NewDownload) -> Result<ProbeInfo> {
+        let ua = req.user_agent.clone().or_else(|| self.lock().settings.default_user_agent.clone());
+        let spec = RequestSpec::new(
+            &req.link,
+            &req.headers,
+            req.username.as_deref(),
+            req.password.as_deref(),
+            ua.as_deref(),
+            req.download_page.as_deref(),
+        )?;
+        tokio::time::timeout(Duration::from_secs(30), http::probe(&self.client, &spec))
+            .await
+            .map_err(|_| Error::Io(std::io::ErrorKind::TimedOut.into()))?
+    }
+
+    // ---------------------------------------------------------------- add / control
+
+    pub fn add(self: &Arc<Self>, req: NewDownload) -> Result<DownloadId> {
+        // Validates scheme, header names/values and the referer before anything is stored.
+        RequestSpec::new(&req.link, &req.headers, req.username.as_deref(), req.password.as_deref(), req.user_agent.as_deref(), None)?;
+        if let Some(c) = &req.checksum {
+            parse_checksum(c)?;
+        }
+        let link = http::validate_link(&req.link)?.to_string();
+        let id = {
+            let mut inner = self.lock();
+            let folder = match &req.folder {
+                Some(f) => validate_folder(f)?,
+                None => inner.settings.default_folder.clone(),
+            };
+            let queue_id = req.queue_id.unwrap_or(MAIN_QUEUE_ID);
+            if !inner.queues.contains_key(&queue_id) {
+                return Err(Error::QueueNotFound(queue_id));
+            }
+            let name_is_fixed = req.name.as_deref().is_some_and(|n| !n.trim().is_empty());
+            let raw_name = req
+                .name
+                .clone()
+                .filter(|n| !n.trim().is_empty())
+                .or_else(|| crate::filename::from_url(&link))
+                .unwrap_or_default();
+            let name = sanitize_file_name(&raw_name);
+            let name = unique_name(&folder, &name, &|n| name_taken(&inner, &folder, n, None));
+            let id = inner.next_id;
+            inner.next_id += 1;
+            let item = DownloadItem {
+                id,
+                link,
+                headers: req.headers.clone(),
+                username: req.username.clone().filter(|u| !u.is_empty()),
+                password: req.password.clone().filter(|p| !p.is_empty()),
+                download_page: req.download_page.clone().filter(|p| http::validate_link(p).is_ok()),
+                user_agent: req.user_agent.clone(),
+                folder,
+                name,
+                name_is_fixed,
+                content_length: req.content_length,
+                resume_support: None,
+                server_etag: None,
+                server_last_modified: None,
+                date_added: now_millis(),
+                start_time: None,
+                complete_time: None,
+                status: DownloadStatus::Added,
+                error: None,
+                connections: req.connections.map(|c| c.clamp(1, MAX_CONNECTIONS)),
+                speed_limit: req.speed_limit,
+                checksum: req.checksum.clone(),
+                queue_id,
+            };
+            inner.items.insert(id, item);
+            inner.queues.get_mut(&queue_id).expect("checked").items.push(id);
+            id
+        };
+        self.save_lists()?;
+        self.emit(ManagerEvent::Changed(id));
+        if req.start {
+            self.start(id)?;
+        }
+        Ok(id)
+    }
+
+    pub fn start(self: &Arc<Self>, id: DownloadId) -> Result<()> {
+        {
+            let mut inner = self.lock();
+            if inner.running.contains_key(&id) {
+                return Ok(());
+            }
+            let item = inner.items.get_mut(&id).ok_or(Error::NotFound(id))?;
+            if item.status == DownloadStatus::Completed && item.final_path().exists() {
+                return Ok(());
+            }
+            item.status = DownloadStatus::Downloading;
+            item.error = None;
+            item.complete_time = None;
+            item.start_time.get_or_insert_with(now_millis);
+            let limiter = Arc::new(SpeedLimiter::new(item.speed_limit));
+            let cancel = CancellationToken::new();
+            inner.running.insert(
+                id,
+                Running { cancel, shared: Arc::default(), limiter, handle: None, samples: VecDeque::new() },
+            );
+            let me = self.clone();
+            let handle = tokio::spawn(async move { me.run(id).await });
+            if let Some(r) = inner.running.get_mut(&id) {
+                r.handle = Some(handle);
+            }
+        }
+        self.save_lists_logged();
+        self.emit(ManagerEvent::Changed(id));
+        Ok(())
+    }
+
+    pub fn pause(&self, id: DownloadId) -> Result<()> {
+        let mut inner = self.lock();
+        if let Some(r) = inner.running.get(&id) {
+            r.cancel.cancel();
+            return Ok(());
+        }
+        let item = inner.items.get_mut(&id).ok_or(Error::NotFound(id))?;
+        if item.status == DownloadStatus::Added {
+            item.status = DownloadStatus::Paused;
+            drop(inner);
+            self.save_lists_logged();
+            self.emit(ManagerEvent::Changed(id));
+        }
+        Ok(())
+    }
+
+    /// Pause (if needed) and wait for the job to stop.
+    async fn stop_and_wait(&self, id: DownloadId) {
+        let handle = {
+            let mut inner = self.lock();
+            match inner.running.get_mut(&id) {
+                Some(r) => {
+                    r.cancel.cancel();
+                    r.handle.take()
+                }
+                None => None,
+            }
+        };
+        if let Some(h) = handle {
+            let _ = tokio::time::timeout(Duration::from_secs(15), h).await;
+        }
+    }
+
+    /// Remove a download. With `delete_file`, its partial or finished file is deleted too.
+    pub async fn remove(&self, id: DownloadId, delete_file: bool) -> Result<()> {
+        if !self.lock().items.contains_key(&id) {
+            return Err(Error::NotFound(id));
+        }
+        self.stop_and_wait(id).await;
+        let item = {
+            let mut inner = self.lock();
+            inner.running.remove(&id);
+            inner.saved_parts.remove(&id);
+            for q in inner.queues.values_mut() {
+                q.items.retain(|x| *x != id);
+            }
+            inner.items.remove(&id).ok_or(Error::NotFound(id))?
+        };
+        let _ = self.storage.delete_parts(id);
+        remove_if_exists(&item.temp_path());
+        if delete_file && item.status == DownloadStatus::Completed {
+            remove_if_exists(&item.final_path());
+        }
+        self.save_lists()?;
+        self.emit(ManagerEvent::Removed(id));
+        Ok(())
+    }
+
+    pub fn set_speed_limit(&self, id: DownloadId, bytes_per_sec: u64) -> Result<()> {
+        {
+            let mut inner = self.lock();
+            let item = inner.items.get_mut(&id).ok_or(Error::NotFound(id))?;
+            item.speed_limit = bytes_per_sec;
+            if let Some(r) = inner.running.get(&id) {
+                r.limiter.set_rate(bytes_per_sec);
+            }
+        }
+        self.save_lists_logged();
+        self.emit(ManagerEvent::Changed(id));
+        Ok(())
+    }
+
+    /// Change the connection count; applies the next time the download starts.
+    pub fn set_connections(&self, id: DownloadId, connections: u32) -> Result<()> {
+        {
+            let mut inner = self.lock();
+            let item = inner.items.get_mut(&id).ok_or(Error::NotFound(id))?;
+            item.connections = Some(connections.clamp(1, MAX_CONNECTIONS));
+        }
+        self.save_lists_logged();
+        self.emit(ManagerEvent::Changed(id));
+        Ok(())
+    }
+
+    pub fn pause_all(&self) {
+        for r in self.lock().running.values() {
+            r.cancel.cancel();
+        }
+    }
+
+    /// Pause everything, wait for jobs to save their state, and stop.
+    pub async fn shutdown(&self) {
+        let ids: Vec<_> = self.lock().running.keys().copied().collect();
+        for id in ids {
+            self.stop_and_wait(id).await;
+        }
+        self.save_lists_logged();
+    }
+
+    // ---------------------------------------------------------------- queues
+
+    pub fn queues(&self) -> Vec<Queue> {
+        self.lock().queues.values().cloned().collect()
+    }
+
+    pub fn create_queue(&self, name: &str, max_concurrent: u32) -> Result<QueueId> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 100 {
+            return Err(Error::InvalidArgument("queue name must be 1-100 characters".into()));
+        }
+        let id = {
+            let mut inner = self.lock();
+            let id = inner.queues.keys().next_back().map_or(1, |k| k + 1);
+            inner.queues.insert(
+                id,
+                Queue { id, name: name.into(), max_concurrent: max_concurrent.clamp(1, 32), items: vec![], active: false },
+            );
+            id
+        };
+        self.save_lists()?;
+        self.emit(ManagerEvent::QueuesChanged);
+        Ok(id)
+    }
+
+    pub fn update_queue(&self, id: QueueId, name: &str, max_concurrent: u32) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 100 {
+            return Err(Error::InvalidArgument("queue name must be 1-100 characters".into()));
+        }
+        {
+            let mut inner = self.lock();
+            let q = inner.queues.get_mut(&id).ok_or(Error::QueueNotFound(id))?;
+            q.name = name.into();
+            q.max_concurrent = max_concurrent.clamp(1, 32);
+        }
+        self.save_lists()?;
+        self.emit(ManagerEvent::QueuesChanged);
+        Ok(())
+    }
+
+    /// Delete a queue; its downloads move to the main queue.
+    pub fn delete_queue(&self, id: QueueId) -> Result<()> {
+        if id == MAIN_QUEUE_ID {
+            return Err(Error::InvalidArgument("the main queue cannot be deleted".into()));
+        }
+        let moved = {
+            let mut inner = self.lock();
+            let q = inner.queues.remove(&id).ok_or(Error::QueueNotFound(id))?;
+            for item_id in &q.items {
+                if let Some(i) = inner.items.get_mut(item_id) {
+                    i.queue_id = MAIN_QUEUE_ID;
+                }
+            }
+            inner.queues.get_mut(&MAIN_QUEUE_ID).expect("main").items.extend(q.items.iter().copied());
+            q.items
+        };
+        self.save_lists()?;
+        self.emit(ManagerEvent::QueuesChanged);
+        for i in moved {
+            self.emit(ManagerEvent::Changed(i));
+        }
+        Ok(())
+    }
+
+    pub fn move_to_queue(&self, id: DownloadId, queue: QueueId) -> Result<()> {
+        {
+            let mut inner = self.lock();
+            if !inner.queues.contains_key(&queue) {
+                return Err(Error::QueueNotFound(queue));
+            }
+            let item = inner.items.get_mut(&id).ok_or(Error::NotFound(id))?;
+            item.queue_id = queue;
+            for q in inner.queues.values_mut() {
+                q.items.retain(|x| *x != id);
+            }
+            inner.queues.get_mut(&queue).expect("checked").items.push(id);
+        }
+        self.save_lists()?;
+        self.emit(ManagerEvent::QueuesChanged);
+        self.emit(ManagerEvent::Changed(id));
+        Ok(())
+    }
+
+    pub fn start_queue(self: &Arc<Self>, id: QueueId) -> Result<()> {
+        self.lock().queues.get_mut(&id).ok_or(Error::QueueNotFound(id))?.active = true;
+        self.emit(ManagerEvent::QueuesChanged);
+        self.queue_tick(id);
+        Ok(())
+    }
+
+    pub fn stop_queue(&self, id: QueueId) -> Result<()> {
+        {
+            let mut inner = self.lock();
+            let q = inner.queues.get_mut(&id).ok_or(Error::QueueNotFound(id))?;
+            q.active = false;
+            let ids = q.items.clone();
+            for i in ids {
+                if let Some(r) = inner.running.get(&i) {
+                    r.cancel.cancel();
+                }
+            }
+        }
+        self.emit(ManagerEvent::QueuesChanged);
+        Ok(())
+    }
+
+    /// Start waiting downloads of an active queue up to its concurrency limit.
+    fn queue_tick(self: &Arc<Self>, id: QueueId) {
+        let to_start: Vec<DownloadId> = {
+            let mut inner = self.lock();
+            let Some(q) = inner.queues.get(&id) else { return };
+            if !q.active {
+                return;
+            }
+            let running = q.items.iter().filter(|i| inner.running.contains_key(i)).count();
+            let free = (q.max_concurrent as usize).saturating_sub(running);
+            let waiting: Vec<_> = q
+                .items
+                .iter()
+                .copied()
+                .filter(|i| {
+                    !inner.running.contains_key(i)
+                        && inner.items.get(i).is_some_and(|it| matches!(it.status, DownloadStatus::Added | DownloadStatus::Paused))
+                })
+                .collect();
+            if running == 0 && waiting.is_empty() {
+                inner.queues.get_mut(&id).expect("exists").active = false;
+                drop(inner);
+                self.emit(ManagerEvent::QueuesChanged);
+                return;
+            }
+            waiting.into_iter().take(free).collect()
+        };
+        for i in to_start {
+            if let Err(e) = self.start(i) {
+                tracing::warn!("queue {id}: could not start download {i}: {e}");
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- job
+
+    async fn run(self: Arc<Self>, id: DownloadId) {
+        let result = self.clone().execute(id).await;
+        let queue_id = {
+            let mut inner = self.lock();
+            let running = inner.running.remove(&id);
+            if !inner.items.contains_key(&id) {
+                return;
+            }
+            match (&result, &running) {
+                (Ok(()), _) => {
+                    inner.saved_parts.remove(&id);
+                }
+                (Err(_), Some(r)) => {
+                    let parts = r.shared.parts();
+                    if !parts.is_empty() {
+                        inner.saved_parts.insert(id, parts);
+                    }
+                }
+                _ => {}
+            }
+            let Some(item) = inner.items.get_mut(&id) else { return };
+            match &result {
+                Ok(()) => {
+                    item.status = DownloadStatus::Completed;
+                    item.complete_time = Some(now_millis());
+                    item.error = None;
+                }
+                Err(Error::Cancelled) => item.status = DownloadStatus::Paused,
+                Err(e) => {
+                    tracing::warn!("download {id} failed: {e}");
+                    item.status = DownloadStatus::Error;
+                    item.error = Some(e.to_string());
+                }
+            }
+            if result.is_ok() {
+                let _ = self.storage.delete_parts(id);
+            } else if let Some(r) = running {
+                let parts = r.shared.parts();
+                if !parts.is_empty() {
+                    if let Err(e) = self.storage.save_parts(id, &parts) {
+                        tracing::error!("failed to save progress of {id}: {e}");
+                    }
+                }
+            }
+            item.queue_id
+        };
+        self.save_lists_logged();
+        self.emit(ManagerEvent::Changed(id));
+        self.queue_tick(queue_id);
+    }
+
+    async fn execute(self: Arc<Self>, id: DownloadId) -> Result<()> {
+        let (item, settings, cancel, shared, limiter) = {
+            let inner = self.lock();
+            let item = inner.items.get(&id).cloned().ok_or(Error::NotFound(id))?;
+            let r = inner.running.get(&id).ok_or(Error::Cancelled)?;
+            (item, inner.settings.clone(), r.cancel.clone(), r.shared.clone(), r.limiter.clone())
+        };
+        let ua = item.user_agent.clone().or(settings.default_user_agent.clone());
+        let spec = RequestSpec::new(
+            &item.link,
+            &item.headers,
+            item.username.as_deref(),
+            item.password.as_deref(),
+            ua.as_deref(),
+            item.download_page.as_deref(),
+        )?;
+
+        let info = tokio::select! {
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            r = http::probe(&self.client, &spec) => r?,
+        };
+
+        let stored = self.storage.load_parts(id)?;
+        let mut temp = item.temp_path();
+        let has_progress = temp.exists() && stored.as_ref().is_some_and(|p| p.iter().any(|x| x.current > x.from));
+        if has_progress {
+            let length_changed = item.content_length.is_some() && item.content_length != info.content_length;
+            let etag_changed = matches!((&item.server_etag, &info.etag), (Some(a), Some(b)) if a != b);
+            if length_changed || etag_changed {
+                return Err(Error::FileChanged);
+            }
+        }
+
+        // Record what the server told us; adopt its file name if the user did not pick one.
+        let item = {
+            let mut inner = self.lock();
+            let taken_check = |inner: &Inner, folder: &Path, n: &str| name_taken(inner, folder, n, Some(id));
+            let new_name = (!item.name_is_fixed && !has_progress && !temp.exists()).then(|| {
+                unique_name(&item.folder, &info.suggested_name, &|n| taken_check(&inner, &item.folder, n))
+            });
+            let it = inner.items.get_mut(&id).ok_or(Error::NotFound(id))?;
+            it.content_length = info.content_length;
+            it.resume_support = Some(info.resume_support);
+            it.server_etag = info.etag.clone();
+            it.server_last_modified = info.last_modified.clone();
+            if let Some(n) = new_name {
+                it.name = n;
+            }
+            it.clone()
+        };
+        self.save_lists_logged();
+        self.emit(ManagerEvent::Changed(id));
+        temp = item.temp_path();
+
+        std::fs::create_dir_all(&item.folder)?;
+        let connections = item.connections.unwrap_or(settings.default_connections).clamp(1, MAX_CONNECTIONS);
+        let resumable = info.resume_support;
+        let parts = match stored {
+            Some(p) if resumable && temp.exists() && parts_are_valid(&p, info.content_length) => p,
+            _ => {
+                let f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&temp)?;
+                if let (true, Some(len)) = (settings.preallocate, info.content_length) {
+                    f.set_len(len)?;
+                }
+                initial_parts(info.content_length, resumable, connections, settings.min_part_size)
+            }
+        };
+        shared.set_parts(parts);
+        if let Err(e) = self.storage.save_parts(id, &shared.parts()) {
+            tracing::warn!("could not save parts for {id}: {e}");
+        }
+
+        let ctx = Arc::new(TransferContext {
+            client: self.client.clone(),
+            spec,
+            temp_path: temp.clone(),
+            global_limiter: self.global_limiter.clone(),
+            item_limiter: limiter,
+            cancel: cancel.clone(),
+            connections,
+            min_part_size: settings.min_part_size,
+            max_retries: settings.max_retries,
+            dynamic_parts: settings.dynamic_part_creation,
+            resumable,
+        });
+        transfer(ctx, shared.clone()).await?;
+
+        // Verify and move into place.
+        let written: u64 = shared.parts().iter().map(Part::downloaded).sum();
+        if let Some(len) = info.content_length {
+            if written != len {
+                return Err(Error::SizeMismatch { expected: len, got: written });
+            }
+        } else {
+            // Unknown length and no preallocation: trim to exactly what was received.
+            std::fs::OpenOptions::new().write(true).open(&temp)?.set_len(written)?;
+        }
+        if let Some(c) = &item.checksum {
+            verify_checksum(&temp, c).await?;
+        }
+        let final_name = {
+            let inner = self.lock();
+            let mut name = item.name.clone();
+            if item.folder.join(&name).exists() {
+                name = unique_name(&item.folder, &name, &|n| name_taken(&inner, &item.folder, n, Some(id)));
+            }
+            name
+        };
+        let final_path = item.folder.join(&final_name);
+        std::fs::rename(&temp, &final_path)?;
+        if final_name != item.name {
+            if let Some(it) = self.lock().items.get_mut(&id) {
+                it.name = final_name;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn name_taken(inner: &Inner, folder: &Path, name: &str, except: Option<DownloadId>) -> bool {
+    inner.items.values().any(|i| Some(i.id) != except && i.folder == folder && i.name.eq_ignore_ascii_case(name))
+}
+
+fn remove_if_exists(p: &Path) {
+    if let Err(e) = std::fs::remove_file(p) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!("could not delete {}: {e}", p.display());
+        }
+    }
+}
+
+/// Stored parts must exactly tile `0..len` with sane cursors, or we start over.
+fn parts_are_valid(parts: &[Part], len: Option<u64>) -> bool {
+    let Some(len) = len else { return false };
+    let mut sorted = parts.to_vec();
+    sorted.sort_by_key(|p| p.from);
+    let mut expected = 0u64;
+    for p in &sorted {
+        let Some(to) = p.to else { return false };
+        if p.from != expected || to < p.from || p.current < p.from || p.current > to + 1 {
+            return false;
+        }
+        expected = to + 1;
+    }
+    expected == len && !sorted.is_empty()
+}
+
+fn snapshot(inner: &Inner, item: &DownloadItem) -> DownloadSnapshot {
+    let running = inner.running.get(&item.id);
+    let (downloaded, speed, active, parts) = match running {
+        Some(r) => {
+            let parts = r.shared.parts();
+            let speed = match (r.samples.front(), r.samples.back()) {
+                (Some(a), Some(b)) if b.0 > a.0 => ((b.1.saturating_sub(a.1)) as f64 / (b.0 - a.0).as_secs_f64()) as u64,
+                _ => 0,
+            };
+            (
+                parts.iter().map(Part::downloaded).sum(),
+                speed,
+                r.shared.active_connections.load(std::sync::atomic::Ordering::Relaxed),
+                parts,
+            )
+        }
+        None if item.status == DownloadStatus::Completed => (item.content_length.unwrap_or(0), 0, 0, Vec::new()),
+        None => {
+            let parts = inner.saved_parts.get(&item.id).cloned().unwrap_or_default();
+            (parts.iter().map(Part::downloaded).sum(), 0, 0, parts)
+        }
+    };
+    let eta_seconds = match (item.content_length, speed) {
+        (Some(len), s) if s > 0 => Some(len.saturating_sub(downloaded) / s),
+        _ => None,
+    };
+    let fractions = match item.content_length {
+        Some(len) if len > 0 => parts
+            .iter()
+            .filter_map(|p| {
+                let to = p.to?;
+                Some((p.from as f32 / len as f32, (to + 1) as f32 / len as f32, p.current as f32 / len as f32))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    DownloadSnapshot {
+        id: item.id,
+        name: item.name.clone(),
+        folder: item.folder.clone(),
+        link: item.link.clone(),
+        status: item.status,
+        error: item.error.clone(),
+        content_length: item.content_length,
+        downloaded,
+        speed,
+        eta_seconds,
+        resume_support: item.resume_support,
+        connections: item.connections.unwrap_or(inner.settings.default_connections),
+        active_connections: active,
+        speed_limit: item.speed_limit,
+        queue_id: item.queue_id,
+        date_added: item.date_added,
+        complete_time: item.complete_time,
+        parts: fractions,
+    }
+}
+
+async fn ticker(weak: Weak<DownloadManager>) {
+    let mut interval = tokio::time::interval(TICK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut n: u32 = 0;
+    loop {
+        interval.tick().await;
+        let Some(m) = weak.upgrade() else { return };
+        n = n.wrapping_add(1);
+        let persist = n % PERSIST_EVERY_TICKS == 0;
+        let mut to_save = Vec::new();
+        let ids: Vec<DownloadId> = {
+            let mut inner = m.lock();
+            let now = Instant::now();
+            for (id, r) in inner.running.iter_mut() {
+                r.samples.push_back((now, r.shared.downloaded()));
+                while r.samples.front().is_some_and(|(t, _)| now.duration_since(*t) > SPEED_WINDOW) {
+                    r.samples.pop_front();
+                }
+                if persist {
+                    let parts = r.shared.parts();
+                    if !parts.is_empty() {
+                        to_save.push((*id, parts));
+                    }
+                }
+            }
+            inner.running.keys().copied().collect()
+        };
+        for (id, parts) in to_save {
+            if let Err(e) = m.storage.save_parts(id, &parts) {
+                tracing::warn!("could not save progress of {id}: {e}");
+            }
+        }
+        for id in ids {
+            m.emit(ManagerEvent::Changed(id));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- checksums
+
+enum Algo {
+    Sha256,
+    Sha512,
+}
+
+fn parse_checksum(s: &str) -> Result<(Algo, String)> {
+    let (algo, hex) = s.trim().split_once(':').ok_or_else(|| Error::BadChecksum(s.into()))?;
+    let hex = hex.trim().to_ascii_lowercase();
+    let (algo, len) = match algo.trim().to_ascii_lowercase().as_str() {
+        "sha256" | "sha-256" => (Algo::Sha256, 64),
+        "sha512" | "sha-512" => (Algo::Sha512, 128),
+        _ => return Err(Error::BadChecksum(s.into())),
+    };
+    if hex.len() != len || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::BadChecksum(s.into()));
+    }
+    Ok((algo, hex))
+}
+
+async fn verify_checksum(path: &Path, spec: &str) -> Result<()> {
+    use sha2::Digest;
+    use std::io::Read;
+    let (algo, expected) = parse_checksum(spec)?;
+    let path = path.to_path_buf();
+    let got = tokio::task::spawn_blocking(move || -> Result<String> {
+        let mut f = std::fs::File::open(&path)?;
+        let mut buf = vec![0u8; 1 << 20];
+        macro_rules! digest {
+            ($h:expr) => {{
+                let mut h = $h;
+                loop {
+                    let n = f.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    h.update(&buf[..n]);
+                }
+                hex::encode(h.finalize())
+            }};
+        }
+        Ok(match algo {
+            Algo::Sha256 => digest!(sha2::Sha256::new()),
+            Algo::Sha512 => digest!(sha2::Sha512::new()),
+        })
+    })
+    .await
+    .map_err(|e| Error::Storage(e.to_string()))??;
+    if got != expected {
+        return Err(Error::ChecksumMismatch { expected, got });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_parts() {
+        let ok = vec![Part { from: 0, to: Some(9), current: 5 }, Part { from: 10, to: Some(19), current: 20 }];
+        assert!(parts_are_valid(&ok, Some(20)));
+        assert!(!parts_are_valid(&ok, Some(21)));
+        let gap = vec![Part::new(0, Some(9)), Part::new(11, Some(19))];
+        assert!(!parts_are_valid(&gap, Some(20)));
+        let bad_cursor = vec![Part { from: 0, to: Some(9), current: 11 }];
+        assert!(!parts_are_valid(&bad_cursor, Some(10)));
+        assert!(!parts_are_valid(&[Part::new(0, None)], None));
+    }
+
+    #[test]
+    fn checksum_formats() {
+        assert!(parse_checksum(&format!("sha256:{}", "a".repeat(64))).is_ok());
+        assert!(parse_checksum(&format!("SHA-512:{}", "B".repeat(128))).is_ok());
+        assert!(parse_checksum("md5:abc").is_err());
+        assert!(parse_checksum(&format!("sha256:{}", "z".repeat(64))).is_err());
+    }
+}
