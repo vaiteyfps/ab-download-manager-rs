@@ -78,6 +78,7 @@ impl DownloadManager {
             max_concurrent: 2,
             items: Vec::new(),
             active: false,
+            schedule: Schedule::default(),
         });
         for q in queues.values_mut() {
             q.active = false;
@@ -203,9 +204,33 @@ impl DownloadManager {
             ua.as_deref(),
             req.download_page.as_deref(),
         )?;
-        tokio::time::timeout(Duration::from_secs(30), http::probe(&self.client(), &spec))
-            .await
-            .map_err(|_| Error::Io(std::io::ErrorKind::TimedOut.into()))?
+        let client = self.client();
+        let work = async {
+            let wants_hls = req.kind == Some(DownloadKind::Hls) || (req.kind.is_none() && crate::hls::looks_like_hls(&req.link));
+            let mut info = if wants_hls { None } else { Some(http::probe(&client, &spec).await?) };
+            // Servers often label playlists only by content type.
+            let is_hls = wants_hls
+                || (req.kind.is_none()
+                    && info.as_ref().and_then(|i| i.content_type.as_deref()).is_some_and(|t| t.to_ascii_lowercase().contains("mpegurl")));
+            if is_hls {
+                let hls = crate::hls::inspect(&client, &spec).await?;
+                let stem = crate::filename::from_url(&req.link)
+                    .map(|n| n.rsplit_once('.').map_or(n.clone(), |(s, _)| s.to_string()))
+                    .unwrap_or_else(|| "video".into());
+                info = Some(ProbeInfo {
+                    final_url: spec.url.to_string(),
+                    suggested_name: sanitize_file_name(&format!("{stem}.{}", hls.container)),
+                    content_length: None,
+                    resume_support: true,
+                    etag: None,
+                    last_modified: None,
+                    content_type: Some("application/vnd.apple.mpegurl".into()),
+                    hls: Some(hls),
+                });
+            }
+            info.ok_or_else(|| Error::Hls("no response".into()))
+        };
+        tokio::time::timeout(Duration::from_secs(30), work).await.map_err(|_| Error::Io(std::io::ErrorKind::TimedOut.into()))?
     }
 
     // ---------------------------------------------------------------- add / control
@@ -217,6 +242,15 @@ impl DownloadManager {
             parse_checksum(c)?;
         }
         let link = http::validate_link(&req.link)?.to_string();
+        let kind = req.kind.unwrap_or(if crate::hls::looks_like_hls(&link) { DownloadKind::Hls } else { DownloadKind::Http });
+        let hls_variant = match (&req.hls_variant, kind) {
+            (Some(v), DownloadKind::Hls) if !v.is_empty() => Some(http::validate_link(v)?.to_string()),
+            _ => None,
+        };
+        if kind == DownloadKind::Hls && req.checksum.is_some() {
+            return Err(Error::InvalidArgument("checksums are not supported for video streams".into()));
+        }
+        let link = http::validate_link(&req.link)?.to_string();
         let id = {
             let mut inner = self.lock();
             let auto_folder = req.folder.is_none();
@@ -225,12 +259,8 @@ impl DownloadManager {
                 return Err(Error::QueueNotFound(queue_id));
             }
             let name_is_fixed = req.name.as_deref().is_some_and(|n| !n.trim().is_empty());
-            let raw_name = req
-                .name
-                .clone()
-                .filter(|n| !n.trim().is_empty())
-                .or_else(|| crate::filename::from_url(&link))
-                .unwrap_or_default();
+            let raw_name =
+                req.name.clone().filter(|n| !n.trim().is_empty()).or_else(|| crate::filename::from_url(&link)).unwrap_or_default();
             let name = sanitize_file_name(&raw_name);
             let folder = match &req.folder {
                 Some(f) => validate_folder(f)?,
@@ -251,6 +281,9 @@ impl DownloadManager {
                 name,
                 name_is_fixed,
                 auto_folder,
+                kind,
+                hls_variant,
+                hls_progress: None,
                 content_length: req.content_length,
                 resume_support: None,
                 server_etag: None,
@@ -293,10 +326,7 @@ impl DownloadManager {
             item.start_time.get_or_insert_with(now_millis);
             let limiter = Arc::new(SpeedLimiter::new(item.speed_limit));
             let cancel = CancellationToken::new();
-            inner.running.insert(
-                id,
-                Running { cancel, shared: Arc::default(), limiter, handle: None, samples: VecDeque::new() },
-            );
+            inner.running.insert(id, Running { cancel, shared: Arc::default(), limiter, handle: None, samples: VecDeque::new() });
             let me = self.clone();
             let handle = self.rt.spawn(async move { me.run(id).await });
             if let Some(r) = inner.running.get_mut(&id) {
@@ -358,6 +388,7 @@ impl DownloadManager {
         };
         let _ = self.storage.delete_parts(id);
         remove_if_exists(&item.temp_path());
+        let _ = std::fs::remove_dir_all(hls_work_dir(&item));
         if delete_file && item.status == DownloadStatus::Completed {
             remove_if_exists(&item.final_path());
         }
@@ -423,7 +454,14 @@ impl DownloadManager {
             let id = inner.queues.keys().next_back().map_or(1, |k| k + 1);
             inner.queues.insert(
                 id,
-                Queue { id, name: name.into(), max_concurrent: max_concurrent.clamp(1, 32), items: vec![], active: false },
+                Queue {
+                    id,
+                    name: name.into(),
+                    max_concurrent: max_concurrent.clamp(1, 32),
+                    items: vec![],
+                    active: false,
+                    schedule: Schedule::default(),
+                },
             );
             id
         };
@@ -446,6 +484,36 @@ impl DownloadManager {
         self.save_lists()?;
         self.emit(ManagerEvent::QueuesChanged);
         Ok(())
+    }
+
+    /// Set when a queue starts / stops by itself.
+    pub fn set_queue_schedule(&self, id: QueueId, schedule: Schedule) -> Result<()> {
+        {
+            let mut inner = self.lock();
+            let q = inner.queues.get_mut(&id).ok_or(Error::QueueNotFound(id))?;
+            q.schedule = schedule.sanitized();
+        }
+        self.save_lists()?;
+        self.emit(ManagerEvent::QueuesChanged);
+        Ok(())
+    }
+
+    /// Apply queue schedules for one local minute (the ticker calls this once per minute).
+    pub fn apply_schedule(self: &Arc<Self>, weekday: u8, minute: u32) {
+        let (start, stop): (Vec<_>, Vec<_>) = {
+            let inner = self.lock();
+            let start = inner.queues.values().filter(|q| !q.active && q.schedule.starts_at(weekday, minute)).map(|q| q.id).collect();
+            let stop = inner.queues.values().filter(|q| q.active && q.schedule.stops_at(weekday, minute)).map(|q| q.id).collect();
+            (start, stop)
+        };
+        for id in stop {
+            tracing::info!("schedule: stopping queue {id}");
+            let _ = self.stop_queue(id);
+        }
+        for id in start {
+            tracing::info!("schedule: starting queue {id}");
+            let _ = self.start_queue(id);
+        }
     }
 
     /// Delete a queue; its downloads move to the main queue.
@@ -518,7 +586,9 @@ impl DownloadManager {
     fn queue_tick(self: &Arc<Self>, id: QueueId) {
         let to_start: Vec<DownloadId> = {
             let mut inner = self.lock();
-            let Some(q) = inner.queues.get(&id) else { return };
+            let Some(q) = inner.queues.get(&id) else {
+                return;
+            };
             if !q.active {
                 return;
             }
@@ -570,7 +640,9 @@ impl DownloadManager {
                 }
                 _ => {}
             }
-            let Some(item) = inner.items.get_mut(&id) else { return };
+            let Some(item) = inner.items.get_mut(&id) else {
+                return;
+            };
             match &result {
                 Ok(()) => {
                     item.status = DownloadStatus::Completed;
@@ -617,6 +689,9 @@ impl DownloadManager {
             ua.as_deref(),
             item.download_page.as_deref(),
         )?;
+        if item.kind == DownloadKind::Hls {
+            return self.execute_hls(id, item, settings, cancel, shared, limiter, spec).await;
+        }
 
         let client = self.client();
         let info = tokio::select! {
@@ -646,8 +721,8 @@ impl DownloadManager {
                 settings.auto_folder_for(name)
             });
             let folder = new_folder.clone().unwrap_or_else(|| item.folder.clone());
-            let new_name = (!item.name_is_fixed && fresh)
-                .then(|| unique_name(&folder, &info.suggested_name, &|n| taken_check(&inner, &folder, n)));
+            let new_name =
+                (!item.name_is_fixed && fresh).then(|| unique_name(&folder, &info.suggested_name, &|n| taken_check(&inner, &folder, n)));
             let it = inner.items.get_mut(&id).ok_or(Error::NotFound(id))?;
             it.content_length = info.content_length;
             it.resume_support = Some(info.resume_support);
@@ -806,6 +881,133 @@ fn mark_of_the_web(path: &Path, url: &str, referrer: Option<&str>) {
     }
 }
 
+impl DownloadManager {
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_hls(
+        self: Arc<Self>,
+        id: DownloadId,
+        item: DownloadItem,
+        settings: Settings,
+        cancel: CancellationToken,
+        shared: Arc<JobShared>,
+        limiter: Arc<SpeedLimiter>,
+        spec: RequestSpec,
+    ) -> Result<()> {
+        let client = self.client();
+        let tracks = tokio::select! {
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            r = crate::hls::plan(&client, &spec, item.hls_variant.as_deref()) => r?,
+        };
+        let container = tracks[0].playlist.container();
+        let work_dir = hls_work_dir(&item);
+        let fresh = !work_dir.exists();
+
+        // Name: "<stem>.ts" / "<stem>.mp4" (a playlist name is never kept).
+        let item = {
+            let mut inner = self.lock();
+            let current_ext = Path::new(&item.name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+            let wrong_ext = !matches!(current_ext.as_deref(), Some("ts" | "mp4" | "m4v" | "mkv"));
+            let new_folder = (fresh && item.auto_folder).then(|| settings.auto_folder_for(&format!("x.{container}")));
+            let folder = new_folder.clone().unwrap_or_else(|| item.folder.clone());
+            let new_name = (fresh && wrong_ext).then(|| {
+                let stem = item.name.rsplit_once('.').map_or(item.name.as_str(), |(s, _)| s);
+                let candidate = sanitize_file_name(&format!("{stem}.{container}"));
+                unique_name(&folder, &candidate, &|n| name_taken(&inner, &folder, n, Some(id)))
+            });
+            let it = inner.items.get_mut(&id).ok_or(Error::NotFound(id))?;
+            it.resume_support = Some(true);
+            if let Some(f) = new_folder {
+                it.folder = f;
+            }
+            if let Some(n) = new_name {
+                it.name = n;
+            }
+            it.clone()
+        };
+        self.save_lists_logged();
+        self.emit(ManagerEvent::Changed(id));
+        std::fs::create_dir_all(&item.folder)?;
+        // `hls_work_dir` depends only on folder + id, so moving folders above is safe.
+        let work_dir = hls_work_dir(&item);
+
+        let tracks = Arc::new(tracks);
+        let ctx = Arc::new(crate::hls::HlsContext {
+            client,
+            spec,
+            work_dir: work_dir.clone(),
+            global_limiter: self.global_limiter.clone(),
+            item_limiter: limiter,
+            cancel: cancel.clone(),
+            connections: item.connections.unwrap_or(settings.default_connections).clamp(1, MAX_CONNECTIONS),
+            max_retries: settings.max_retries,
+            min_free_space: settings.min_free_space,
+            shared: shared.clone(),
+        });
+        let result = crate::hls::download(ctx, tracks.clone()).await;
+        self.record_hls_progress(id, &shared);
+        result?;
+
+        // Join each track into its own file and move it into place.
+        let stored: u64 = std::fs::read_dir(&work_dir)?.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum();
+        ensure_space(&item.folder, stored, settings.min_free_space)?;
+        let mut total = 0u64;
+        let mut main_name = item.name.clone();
+        for (ti, track) in tracks.iter().enumerate() {
+            let stem = item.name.rsplit_once('.').map_or(item.name.as_str(), |(s, _)| s);
+            let wanted = if track.suffix.is_empty() {
+                item.name.clone()
+            } else {
+                sanitize_file_name(&format!("{stem}{}.{}", track.suffix, track.playlist.container()))
+            };
+            let temp = item.folder.join(format!("{wanted}.abdm-part"));
+            remove_if_exists(&temp);
+            total += crate::hls::join(&work_dir, ti, track, &temp).await?;
+            if settings.mark_of_the_web {
+                mark_of_the_web(&temp, track.media_url.as_ref(), item.download_page.as_deref());
+            }
+            let mut name = wanted.clone();
+            let mut attempts = 0;
+            loop {
+                match move_no_clobber(&temp, &item.folder.join(&name)) {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 20 => {
+                        attempts += 1;
+                        let inner = self.lock();
+                        name = unique_name(&item.folder, &wanted, &|n| name_taken(&inner, &item.folder, n, Some(id)));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if ti == 0 {
+                main_name = name;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&work_dir);
+        if let Some(it) = self.lock().items.get_mut(&id) {
+            it.name = main_name;
+            it.content_length = Some(total);
+            it.password = None;
+            it.headers.retain(|k, _| !http::is_secret_header(k));
+        }
+        Ok(())
+    }
+
+    fn record_hls_progress(&self, id: DownloadId, shared: &JobShared) {
+        let done = shared.hls.done.load(std::sync::atomic::Ordering::Relaxed);
+        let total = shared.hls.total.load(std::sync::atomic::Ordering::Relaxed);
+        let bytes = shared.hls.bytes.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(it) = self.lock().items.get_mut(&id) {
+            it.hls_progress = (total > 0).then_some((done, total, bytes));
+            it.content_length = None;
+        }
+    }
+}
+
+/// Where the segments of an HLS download are kept until they are joined.
+fn hls_work_dir(item: &DownloadItem) -> PathBuf {
+    item.folder.join(format!(".abdm-hls-{}", item.id))
+}
+
 fn name_taken(inner: &Inner, folder: &Path, name: &str, except: Option<DownloadId>) -> bool {
     inner.items.values().any(|i| Some(i.id) != except && i.folder == folder && i.name.eq_ignore_ascii_case(name))
 }
@@ -836,28 +1038,38 @@ fn parts_are_valid(parts: &[Part], len: Option<u64>) -> bool {
 
 fn snapshot(inner: &Inner, item: &DownloadItem) -> DownloadSnapshot {
     let running = inner.running.get(&item.id);
+    let mut segments = item.hls_progress.map(|(d, t, _)| (d, t));
     let (downloaded, speed, active, parts) = match running {
         Some(r) => {
             let parts = r.shared.parts();
+            if item.kind == DownloadKind::Hls {
+                let total = r.shared.hls.total.load(std::sync::atomic::Ordering::Relaxed);
+                if total > 0 {
+                    segments = Some((r.shared.hls.done.load(std::sync::atomic::Ordering::Relaxed), total));
+                }
+            }
             let speed = match (r.samples.front(), r.samples.back()) {
                 (Some(a), Some(b)) if b.0 > a.0 => ((b.1.saturating_sub(a.1)) as f64 / (b.0 - a.0).as_secs_f64()) as u64,
                 _ => 0,
             };
-            (
-                parts.iter().map(Part::downloaded).sum(),
-                speed,
-                r.shared.active_connections.load(std::sync::atomic::Ordering::Relaxed),
-                parts,
-            )
+            (r.shared.downloaded(), speed, r.shared.active_connections.load(std::sync::atomic::Ordering::Relaxed), parts)
         }
         None if item.status == DownloadStatus::Completed => (item.content_length.unwrap_or(0), 0, 0, Vec::new()),
         None => {
             let parts = inner.saved_parts.get(&item.id).cloned().unwrap_or_default();
-            (parts.iter().map(Part::downloaded).sum(), 0, 0, parts)
+            (parts.iter().map(Part::downloaded).sum::<u64>() + item.hls_progress.map_or(0, |p| p.2), 0, 0, parts)
         }
     };
     let eta_seconds = match (item.content_length, speed) {
         (Some(len), s) if s > 0 => Some(len.saturating_sub(downloaded) / s),
+        // HLS: estimate the total from the average size of the finished pieces.
+        (None, s) if s > 0 => match segments {
+            Some((done, total)) if done > 0 && done < total => {
+                let estimate = downloaded / done as u64 * total as u64;
+                Some(estimate.saturating_sub(downloaded) / s)
+            }
+            _ => None,
+        },
         _ => None,
     };
     let fractions = match item.content_length {
@@ -878,6 +1090,8 @@ fn snapshot(inner: &Inner, item: &DownloadItem) -> DownloadSnapshot {
         status: item.status,
         error: item.error.clone(),
         content_length: item.content_length,
+        kind: item.kind,
+        segments: if item.status == DownloadStatus::Completed { None } else { segments },
         downloaded,
         speed,
         eta_seconds,
@@ -896,9 +1110,23 @@ async fn ticker(weak: Weak<DownloadManager>) {
     let mut interval = tokio::time::interval(TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut n: u32 = 0;
+    let mut last_minute = crate::sys::local_now();
     loop {
         interval.tick().await;
         let Some(m) = weak.upgrade() else { return };
+        // Queue schedules: run every local minute that passed since the last check (a
+        // short sleep / busy system can skip a tick), but not hours after a long sleep.
+        let now_minute = crate::sys::local_now();
+        if now_minute != last_minute {
+            let steps = now_minute.minutes_since(&last_minute);
+            if (1..=5).contains(&steps) {
+                for back in (0..steps).rev() {
+                    let t = now_minute.minus_minutes(back);
+                    m.apply_schedule(t.weekday, t.minute);
+                }
+            }
+            last_minute = now_minute;
+        }
         n = n.wrapping_add(1);
         let persist = n.is_multiple_of(PERSIST_EVERY_TICKS);
         let mut to_save = Vec::new();

@@ -28,18 +28,12 @@ pub fn split_to_ranges(size: u64, min_part_size: u64, max_parts: u64) -> Vec<(u6
 }
 
 /// Initial parts for a download.
-pub fn initial_parts(
-    content_length: Option<u64>,
-    resumable: bool,
-    connections: u32,
-    min_part_size: u64,
-) -> Vec<Part> {
+pub fn initial_parts(content_length: Option<u64>, resumable: bool, connections: u32, min_part_size: u64) -> Vec<Part> {
     match content_length {
         Some(0) => Vec::new(),
-        Some(len) if resumable => split_to_ranges(len, min_part_size, connections as u64)
-            .into_iter()
-            .map(|(a, b)| Part::new(a, Some(b)))
-            .collect(),
+        Some(len) if resumable => {
+            split_to_ranges(len, min_part_size, connections as u64).into_iter().map(|(a, b)| Part::new(a, Some(b))).collect()
+        }
         Some(len) => vec![Part::new(0, Some(len - 1))],
         None => vec![Part::new(0, None)],
     }

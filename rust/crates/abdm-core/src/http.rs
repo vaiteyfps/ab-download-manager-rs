@@ -10,9 +10,20 @@ pub const DEFAULT_USER_AGENT: &str = concat!("ABDownloadManager-rs/", env!("CARG
 
 /// Headers callers may not set: the engine manages them, or they would break framing.
 const FORBIDDEN_HEADERS: &[&str] = &[
-    "host", "range", "content-length", "transfer-encoding", "connection", "keep-alive",
-    "upgrade", "te", "trailer", "accept-encoding", "proxy-authorization", "proxy-connection",
-    "if-range", "expect",
+    "host",
+    "range",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "te",
+    "trailer",
+    "accept-encoding",
+    "proxy-authorization",
+    "proxy-connection",
+    "if-range",
+    "expect",
 ];
 
 pub fn build_client(proxy: &ProxySettings) -> Result<reqwest::Client> {
@@ -125,22 +136,12 @@ impl RequestSpec {
         }
         // Ranges must refer to the raw bytes, never to a compressed representation.
         headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-        Ok(Self {
-            url,
-            headers,
-            username: username.filter(|u| !u.is_empty()).map(str::to_owned),
-            password: password.map(str::to_owned),
-        })
+        Ok(Self { url, headers, username: username.filter(|u| !u.is_empty()).map(str::to_owned), password: password.map(str::to_owned) })
     }
 
     /// Ranged GET that only succeeds with 206 if the file is still the same version
     /// (`If-Range` with the strong ETag, else Last-Modified). A changed file yields 200.
-    pub fn get_if_range(
-        &self,
-        client: &reqwest::Client,
-        range: (u64, Option<u64>),
-        validator: Option<&str>,
-    ) -> reqwest::RequestBuilder {
+    pub fn get_if_range(&self, client: &reqwest::Client, range: (u64, Option<u64>), validator: Option<&str>) -> reqwest::RequestBuilder {
         let req = self.get(client, Some(range));
         match validator.and_then(|v| HeaderValue::from_str(v).ok()) {
             Some(v) => req.header(header::IF_RANGE, v),
@@ -196,7 +197,10 @@ pub fn parse_content_range(v: &str) -> Option<ContentRange> {
 /// Headers that carry credentials: encrypted on disk and dropped once a download finishes.
 pub fn is_secret_header(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    matches!(n.as_str(), "cookie" | "authorization" | "proxy-authorization") || n.contains("token") || n.contains("api-key") || n.contains("secret")
+    matches!(n.as_str(), "cookie" | "authorization" | "proxy-authorization")
+        || n.contains("token")
+        || n.contains("api-key")
+        || n.contains("secret")
 }
 
 /// The value to send in `If-Range`: a strong ETag, else Last-Modified (weak ETags are not allowed there).
@@ -243,11 +247,7 @@ pub async fn probe(client: &reqwest::Client, spec: &RequestSpec) -> Result<Probe
         200..=299 => (header_str(&headers, header::CONTENT_LENGTH).and_then(|v| v.parse().ok()), false),
         _ => return Err(Error::HttpStatus(status)),
     };
-    let suggested_name = filename::choose_name(
-        header_str(&headers, header::CONTENT_DISPOSITION).as_deref(),
-        &final_url,
-        spec.url.as_str(),
-    );
+    let suggested_name = filename::choose_name(header_str(&headers, header::CONTENT_DISPOSITION).as_deref(), &final_url, spec.url.as_str());
     Ok(ProbeInfo {
         final_url,
         suggested_name,
@@ -256,6 +256,7 @@ pub async fn probe(client: &reqwest::Client, spec: &RequestSpec) -> Result<Probe
         etag: header_str(&headers, header::ETAG),
         last_modified: header_str(&headers, header::LAST_MODIFIED),
         content_type: header_str(&headers, header::CONTENT_TYPE),
+        hls: None,
     })
 }
 

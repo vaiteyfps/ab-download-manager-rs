@@ -97,6 +97,7 @@
       <h2>New download</h2>
       <label>Link<input id="n-link" type="url" required placeholder="https://example.com/file.zip" autocomplete="off" spellcheck="false"></label>
       <div id="n-info" class="info-line muted">Paste a link to check it.</div>
+      <label id="n-quality-row" class="hidden">Quality<select id="n-quality"></select></label>
       <label>File name<input id="n-name" type="text" placeholder="(from server)" spellcheck="false"></label>
       <label>Save to
         <span class="row"><input id="n-folder" type="text" spellcheck="false"><button type="button" id="n-browse">Browse…</button></span>
@@ -162,6 +163,15 @@
       <h2 id="q-title">New queue</h2>
       <label>Name<input id="q-name" type="text" maxlength="100"></label>
       <label>Downloads at the same time<input id="q-max" type="number" min="1" max="32" value="2"></label>
+      <fieldset class="schedule">
+        <legend>Schedule</legend>
+        <label class="check"><input id="q-start-on" type="checkbox"> Start at <input id="q-start" type="time" value="02:30"></label>
+        <label class="check"><input id="q-stop-on" type="checkbox"> Stop at <input id="q-stop" type="time" value="07:30"></label>
+        <div class="days" id="q-days">
+          <label><input type="checkbox" value="0" checked>Mon</label><label><input type="checkbox" value="1" checked>Tue</label><label><input type="checkbox" value="2" checked>Wed</label><label><input type="checkbox" value="3" checked>Thu</label><label><input type="checkbox" value="4" checked>Fri</label><label><input type="checkbox" value="5" checked>Sat</label><label><input type="checkbox" value="6" checked>Sun</label>
+        </div>
+        <div class="muted small">Uses this PC's local time. The app must be running (it can stay in the tray).</div>
+      </fieldset>
       <div id="q-error" class="error-text"></div>
       <div class="actions">
         <button type="button" id="q-delete" class="danger hidden">Delete queue</button>

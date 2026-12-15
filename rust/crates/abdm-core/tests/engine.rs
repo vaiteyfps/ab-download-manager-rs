@@ -338,7 +338,7 @@ async fn file_changing_on_server_mid_download_is_detected() {
     let id = m.add(d).unwrap();
     tokio::time::sleep(Duration::from_millis(600)).await;
     srv.version.fetch_add(1, Ordering::SeqCst); // the publisher replaced the file
-    // Force new requests: pause and resume (resume re-probes, sees the new ETag).
+                                                // Force new requests: pause and resume (resume re-probes, sees the new ETag).
     m.pause(id).unwrap();
     wait_for(&m, id, DownloadStatus::Paused).await;
     m.start(id).unwrap();

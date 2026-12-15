@@ -1,11 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use abdm_core::{
-    DownloadId, DownloadManager, DownloadSnapshot, ManagerEvent, NewDownload, ProbeInfo, Queue, QueueId, Settings,
+    DownloadId, DownloadKind, DownloadManager, DownloadSnapshot, ManagerEvent, NewDownload, ProbeInfo, Queue, QueueId, Schedule, Settings,
 };
-use abdm_integration::{
-    AddDownloadsRequest, ApiQueue, BoxFuture, IntegrationHandler, NewDownloadTask, ServerConfig, ServerHandle,
-};
+use abdm_integration::{AddDownloadsRequest, ApiQueue, BoxFuture, IntegrationHandler, NewDownloadTask, ServerConfig, ServerHandle};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -18,8 +16,8 @@ use std::collections::HashMap;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
-use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 type CmdResult<T> = Result<T, String>;
@@ -127,6 +125,11 @@ fn update_queue(st: State<'_, AppState>, id: QueueId, name: String, max_concurre
 }
 
 #[tauri::command]
+fn set_queue_schedule(st: State<'_, AppState>, id: QueueId, schedule: Schedule) -> CmdResult<()> {
+    st.manager.set_queue_schedule(id, schedule).map_err(err)
+}
+
+#[tauri::command]
 fn delete_queue(st: State<'_, AppState>, id: QueueId) -> CmdResult<()> {
     st.manager.delete_queue(id).map_err(err)
 }
@@ -198,6 +201,18 @@ struct IncomingItem {
     headers: std::collections::BTreeMap<String, String>,
     download_page: Option<String>,
     suggested_name: Option<String>,
+    /// "http" or "hls"
+    kind: String,
+}
+
+fn kind_of(s: &str) -> Option<DownloadKind> {
+    if s.eq_ignore_ascii_case("http") {
+        Some(DownloadKind::Http)
+    } else if s.eq_ignore_ascii_case("hls") {
+        Some(DownloadKind::Hls)
+    } else {
+        None
+    }
 }
 
 impl IntegrationHandler for Handler {
@@ -207,7 +222,7 @@ impl IntegrationHandler for Handler {
                 .items
                 .into_iter()
                 .filter(|i| {
-                    let ok = i.kind.eq_ignore_ascii_case("http");
+                    let ok = kind_of(&i.kind).is_some();
                     if !ok {
                         tracing::warn!("skipping unsupported {} link from browser", i.kind);
                     }
@@ -218,10 +233,11 @@ impl IntegrationHandler for Handler {
                     headers: i.headers.unwrap_or_default(),
                     download_page: i.download_page,
                     suggested_name: i.suggested_name,
+                    kind: i.kind.to_ascii_lowercase(),
                 })
                 .collect();
             if items.is_empty() {
-                return Err("no supported links (HLS streams are not supported yet)".into());
+                return Err("no supported links".into());
             }
             if req.options.silent_add {
                 for i in items {
@@ -232,6 +248,7 @@ impl IntegrationHandler for Handler {
                             download_page: i.download_page,
                             name: i.suggested_name,
                             start: req.options.silent_start,
+                            kind: kind_of(&i.kind),
                             ..Default::default()
                         })
                         .map_err(err)?;
@@ -250,9 +267,9 @@ impl IntegrationHandler for Handler {
 
     fn add_download(&self, task: NewDownloadTask) -> BoxFuture<'_, Result<u64, String>> {
         Box::pin(async move {
-            if !task.download_source.kind.eq_ignore_ascii_case("http") {
-                return Err("only http downloads are supported".into());
-            }
+            let Some(kind) = kind_of(&task.download_source.kind) else {
+                return Err("unsupported download type".into());
+            };
             let start_queue = task.start_queue && task.queue_id.is_some();
             let id = self
                 .manager
@@ -264,6 +281,7 @@ impl IntegrationHandler for Handler {
                     name: task.name.or(task.download_source.suggested_name),
                     queue_id: task.queue_id,
                     start: task.start_download && !start_queue,
+                    kind: Some(kind),
                     ..Default::default()
                 })
                 .map_err(err)?;
@@ -319,7 +337,12 @@ fn sync_native_host(manager: &DownloadManager) {
 }
 
 /// Desktop notification when a download that was running finishes or fails.
-fn notify_transitions(app: &AppHandle, manager: &DownloadManager, last: &mut HashMap<DownloadId, DownloadStatus>, snaps: &[DownloadSnapshot]) {
+fn notify_transitions(
+    app: &AppHandle,
+    manager: &DownloadManager,
+    last: &mut HashMap<DownloadId, DownloadStatus>,
+    snaps: &[DownloadSnapshot],
+) {
     let prefs = manager.settings().app;
     for s in snaps {
         let prev = last.insert(s.id, s.status);
@@ -375,8 +398,7 @@ fn forward_events(app: AppHandle, manager: Arc<DownloadManager>) {
         let mut removed = BTreeSet::new();
         let mut queues = false;
         let mut settings = false;
-        let mut last_status: HashMap<DownloadId, DownloadStatus> =
-            manager.list().into_iter().map(|s| (s.id, s.status)).collect();
+        let mut last_status: HashMap<DownloadId, DownloadStatus> = manager.list().into_iter().map(|s| (s.id, s.status)).collect();
         let mut tick = tokio::time::interval(Duration::from_millis(300));
         loop {
             tokio::select! {
@@ -486,6 +508,7 @@ fn main() {
             list_queues,
             create_queue,
             update_queue,
+            set_queue_schedule,
             delete_queue,
             start_queue,
             stop_queue,

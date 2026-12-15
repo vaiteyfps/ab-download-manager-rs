@@ -73,6 +73,14 @@ pub struct DownloadItem {
     /// the server-provided name into the right category folder.
     #[serde(default)]
     pub auto_folder: bool,
+    #[serde(default)]
+    pub kind: DownloadKind,
+    /// HLS: the variant (quality) playlist the user chose; `None` = best available.
+    #[serde(default)]
+    pub hls_variant: Option<String>,
+    /// HLS: (pieces done, pieces total, bytes stored), kept for display while not running.
+    #[serde(default)]
+    pub hls_progress: Option<(u32, u32, u64)>,
 
     #[serde(default)]
     pub content_length: Option<u64>,
@@ -123,6 +131,8 @@ pub struct Queue {
     pub items: Vec<DownloadId>,
     #[serde(default)]
     pub active: bool,
+    #[serde(default)]
+    pub schedule: Schedule,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,9 +186,7 @@ impl Settings {
     /// Clamp every value into its allowed range.
     pub fn sanitized(mut self) -> Self {
         self.default_connections = self.default_connections.clamp(1, MAX_CONNECTIONS);
-        self.min_part_size = self
-            .min_part_size
-            .clamp(MIN_ALLOWED_MIN_PART_SIZE, MAX_ALLOWED_MIN_PART_SIZE);
+        self.min_part_size = self.min_part_size.clamp(MIN_ALLOWED_MIN_PART_SIZE, MAX_ALLOWED_MIN_PART_SIZE);
         self.max_retries = self.max_retries.min(100);
         if self.integration.port < 1024 {
             self.integration.port = IntegrationSettings::default().port;
@@ -210,6 +218,62 @@ impl Settings {
             Some(c) if self.category_subfolders => self.default_folder.join(&c.name),
             _ => self.default_folder.clone(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DownloadKind {
+    #[default]
+    Http,
+    /// HLS video stream (`.m3u8`).
+    Hls,
+}
+
+/// When a queue starts and stops by itself (local time). Like the original app, both
+/// times are optional and apply on the selected days.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Schedule {
+    pub start_enabled: bool,
+    /// Minutes after midnight.
+    pub start_minute: u32,
+    pub stop_enabled: bool,
+    pub stop_minute: u32,
+    /// Days the schedule applies on; 0 = Monday ... 6 = Sunday.
+    pub days: Vec<u8>,
+}
+
+impl Default for Schedule {
+    fn default() -> Self {
+        Self { start_enabled: false, start_minute: 2 * 60 + 30, stop_enabled: false, stop_minute: 7 * 60 + 30, days: (0..7).collect() }
+    }
+}
+
+impl Schedule {
+    pub fn sanitized(mut self) -> Self {
+        self.start_minute %= 1440;
+        self.stop_minute %= 1440;
+        self.days.retain(|d| *d < 7);
+        self.days.sort_unstable();
+        self.days.dedup();
+        if self.days.is_empty() {
+            self.days = (0..7).collect();
+        }
+        self
+    }
+    /// Should the queue start at `minute` on `weekday`?
+    pub fn starts_at(&self, weekday: u8, minute: u32) -> bool {
+        self.start_enabled && self.start_minute == minute && self.days.contains(&weekday)
+    }
+    /// Should the queue stop at `minute` on `weekday`? A stop time earlier than the start
+    /// time belongs to the night after a selected day, so it also applies the day after.
+    pub fn stops_at(&self, weekday: u8, minute: u32) -> bool {
+        if !self.stop_enabled || self.stop_minute != minute {
+            return false;
+        }
+        let yesterday = (weekday + 6) % 7;
+        let overnight = self.start_enabled && self.stop_minute < self.start_minute;
+        self.days.contains(&weekday) || (overnight && self.days.contains(&yesterday))
     }
 }
 
@@ -311,6 +375,10 @@ pub struct NewDownload {
     pub queue_id: Option<QueueId>,
     /// Size reported by a previous probe; saves a request when starting.
     pub content_length: Option<u64>,
+    /// `None` = detect (`.m3u8` links are HLS).
+    pub kind: Option<DownloadKind>,
+    /// HLS quality: one of `ProbeInfo::hls.variants[].uri`.
+    pub hls_variant: Option<String>,
     pub start: bool,
 }
 
@@ -324,6 +392,9 @@ pub struct ProbeInfo {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub content_type: Option<String>,
+    /// Set when the link is an HLS stream.
+    #[serde(default)]
+    pub hls: Option<crate::hls::HlsInfo>,
 }
 
 /// A view of a download for UIs.
@@ -347,13 +418,13 @@ pub struct DownloadSnapshot {
     pub queue_id: QueueId,
     pub date_added: i64,
     pub complete_time: Option<i64>,
+    pub kind: DownloadKind,
+    /// HLS: (pieces done, pieces total).
+    pub segments: Option<(u32, u32)>,
     /// Per-part progress, as (start, end, downloaded) fractions of the file, for progress bars.
     pub parts: Vec<(f32, f32, f32)>,
 }
 
 pub fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }

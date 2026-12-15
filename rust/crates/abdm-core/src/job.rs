@@ -46,6 +46,7 @@ impl Slot {
 pub(crate) struct JobShared {
     slots: Mutex<Vec<Slot>>,
     pub active_connections: AtomicU32,
+    pub hls: crate::hls::HlsProgress,
 }
 
 impl JobShared {
@@ -53,10 +54,7 @@ impl JobShared {
         self.slots.lock().unwrap_or_else(|p| p.into_inner())
     }
     pub fn set_parts(&self, parts: Vec<Part>) {
-        *self.lock() = parts
-            .into_iter()
-            .map(|p| Slot { fetched: p.current, part: p, assigned: false, ended_empty: false })
-            .collect();
+        *self.lock() = parts.into_iter().map(|p| Slot { fetched: p.current, part: p, assigned: false, ended_empty: false }).collect();
     }
     pub fn parts(&self) -> Vec<Part> {
         let mut v: Vec<Part> = self.lock().iter().map(|s| s.part).collect();
@@ -64,7 +62,7 @@ impl JobShared {
         v
     }
     pub fn downloaded(&self) -> u64 {
-        self.lock().iter().map(|s| s.part.downloaded()).sum()
+        self.lock().iter().map(|s| s.part.downloaded()).sum::<u64>() + self.hls.bytes.load(Ordering::Relaxed)
     }
 }
 
@@ -125,7 +123,9 @@ async fn worker(ctx: &TransferContext, shared: &JobShared, stop: &CancellationTo
         if stop.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let Some(idx) = claim(ctx, shared) else { return Ok(()) };
+        let Some(idx) = claim(ctx, shared) else {
+            return Ok(());
+        };
         let res = download_with_retries(ctx, shared, stop, idx).await;
         shared.lock()[idx].assigned = false;
         res?;

@@ -101,9 +101,7 @@ mod reg {
             }
             _ => {}
         }
-        let r = RegKey::predef(HKEY_CURRENT_USER)
-            .create_subkey(format!(r"{parent}\{name}"))
-            .and_then(|(k, _)| k.set_value("", &ours));
+        let r = RegKey::predef(HKEY_CURRENT_USER).create_subkey(format!(r"{parent}\{name}")).and_then(|(k, _)| k.set_value("", &ours));
         if let Err(e) = r {
             tracing::warn!(r"could not register HKCU\{parent}\{name}: {e}");
         }
@@ -118,9 +116,8 @@ mod reg {
     }
 
     pub fn set_run(value: &str, enabled: bool) -> Result<(), String> {
-        let (run, _) = RegKey::predef(HKEY_CURRENT_USER)
-            .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
-            .map_err(|e| e.to_string())?;
+        let (run, _) =
+            RegKey::predef(HKEY_CURRENT_USER).create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run").map_err(|e| e.to_string())?;
         if enabled {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             run.set_value(value, &format!("\"{}\" --background", exe.display())).map_err(|e| e.to_string())

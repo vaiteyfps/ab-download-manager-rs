@@ -50,7 +50,10 @@ function fmtEta(s) {
 const fmtDate = (ms) => new Date(ms).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
 const statusText = { Added: "Added", Paused: "Paused", Downloading: "Downloading", Completed: "Completed", Error: "Failed" };
 const extOf = (name) => { const i = name.lastIndexOf("."); return i > 0 && name.length - i <= 6 ? name.slice(i + 1) : "file"; };
-const progressOf = (d) => (d.content_length ? Math.min(1, d.downloaded / d.content_length) : d.status === "Completed" ? 1 : 0);
+const progressOf = (d) =>
+  d.status === "Completed" ? 1
+  : d.segments && d.segments[1] ? Math.min(1, d.segments[0] / d.segments[1])
+  : d.content_length ? Math.min(1, d.downloaded / d.content_length) : 0;
 
 let toastTimer;
 function toast(msg, isError = false) {
@@ -143,7 +146,7 @@ function updateRow(tr, d) {
   const bar = prog.querySelector(".bar");
   bar.firstChild.style.width = `${(p * 100).toFixed(1)}%`;
   bar.className = "bar" + (d.status === "Completed" ? " done" : d.status === "Error" ? " err" : d.status === "Paused" ? " paused" : "");
-  prog.querySelector(".pct").textContent = d.content_length || d.status === "Completed" ? `${Math.floor(p * 100)}%` : "";
+  prog.querySelector(".pct").textContent = d.content_length || d.segments || d.status === "Completed" ? `${Math.floor(p * 100)}%` : "";
   speed.textContent = d.status === "Downloading" ? fmtSpeed(d.speed) : "";
   eta.textContent = d.status === "Downloading" ? fmtEta(d.eta_seconds) : "";
   status.textContent = statusText[d.status] ?? d.status;
@@ -214,7 +217,11 @@ function renderCounts() {
     const edit = el("button", "mini q-edit", "✎");
     edit.title = "Edit queue";
     edit.addEventListener("click", (e) => { e.stopPropagation(); openQueueDialog(q); });
+    const sch = q.schedule;
+    const badge = sch && (sch.start_enabled || sch.stop_enabled) ? el("span", "sched-badge", "⏰") : null;
+    if (badge) badge.title = scheduleText(sch);
     li.append(dot, el("span", "ellipsis", q.name), el("span", "count", String(all.filter((d) => d.queue_id === q.id).length || "")), edit);
+    if (badge) li.insertBefore(badge, li.children[2]);
     li.addEventListener("click", () => { state.queueFilter = q.id; state.categoryFilter = null; state.filter = "all"; render(); });
     ul.append(li);
   }
@@ -268,8 +275,10 @@ function renderDetails() {
   const path = `${d.folder}${d.folder.endsWith("\\") || d.folder.endsWith("/") ? "" : navigator.userAgent.includes("Windows") ? "\\" : "/"}${d.name}`;
   $("d-path").textContent = path;
   $("d-path").title = path;
-  $("d-resume").textContent = d.resume_support == null ? "Unknown until started" : d.resume_support ? "Yes" : "No (restarts from the beginning)";
+  if (d.kind === "Hls") $("d-resume").textContent = "Yes (video stream, finished pieces are kept)";
+  else $("d-resume").textContent = d.resume_support == null ? "Unknown until started" : d.resume_support ? "Yes" : "No (restarts from the beginning)";
   $("d-active").textContent = d.status === "Downloading" ? `${d.active_connections} active` : "";
+  if (d.segments) $("d-active").textContent += `${$("d-active").textContent ? " · " : ""}${d.segments[0]} / ${d.segments[1]} video pieces`;
   $("d-error").textContent = d.error ?? "";
   $("d-open").disabled = d.status !== "Completed";
   const bar = $("d-parts");
@@ -446,7 +455,8 @@ let probeSeq = 0;
 let probeTimer;
 let lastProbe = null;
 
-function openNewDialog({ link = "", name = "", headers = {}, page = "" }) {
+function openNewDialog({ link = "", name = "", headers = {}, page = "", kind = "" }) {
+  $("form-new").dataset.kind = kind || "";
   const s = state.settings;
   $("n-link").value = link;
   $("n-name").value = name;
@@ -461,6 +471,8 @@ function openNewDialog({ link = "", name = "", headers = {}, page = "" }) {
   $("n-error").textContent = "";
   $("n-info").textContent = "Paste a link to check it.";
   $("form-new").dataset.headers = JSON.stringify(headers);
+  $("n-quality-row").classList.add("hidden");
+  $("n-quality").replaceChildren();
   fillQueueSelect($("n-queue"), state.queueFilter ?? 0);
   lastProbe = null;
   $("dlg-new").showModal();
@@ -482,8 +494,26 @@ function newRequest(start) {
     checksum: $("n-checksum").value.trim() || null,
     queue_id: Number($("n-queue").value),
     content_length: lastProbe?.content_length ?? null,
+    kind: lastProbe?.hls || $("form-new").dataset.kind === "hls" ? "Hls" : null,
+    hls_variant: lastProbe?.hls && $("n-quality").value ? $("n-quality").value : null,
     start,
   };
+}
+
+function showQuality(hls) {
+  const sel = $("n-quality");
+  sel.replaceChildren();
+  const variants = hls?.variants ?? [];
+  $("n-quality-row").classList.toggle("hidden", variants.length < 2);
+  if (variants.length < 2) return;
+  const auto = el("option", null, "Best available");
+  auto.value = "";
+  sel.append(auto);
+  for (const v of variants) {
+    const o = el("option", null, v.label);
+    o.value = v.uri;
+    sel.append(o);
+  }
 }
 
 async function runProbe() {
@@ -491,17 +521,26 @@ async function runProbe() {
   if (!/^https?:\/\//i.test(link)) { $("n-info").textContent = link ? "Only http:// and https:// links are supported." : "Paste a link to check it."; return; }
   const seq = ++probeSeq;
   $("n-info").textContent = "Checking link…";
+  lastProbe = null;
   try {
     const info = await invoke("probe", { req: newRequest(false) });
     if (seq !== probeSeq) return;
     lastProbe = info;
     if (!$("n-name").dataset.user) $("n-name").value = info.suggested_name;
+    showQuality(info.hls);
+    if (info.hls) {
+      const h = info.hls;
+      const dur = h.duration_secs != null ? fmtEta(Math.round(h.duration_secs)) : "unknown length";
+      $("n-info").textContent = `Video stream (HLS) · ${dur} · ${h.container.toUpperCase()}${h.encrypted ? " · AES-128 encrypted" : ""}`;
+      return;
+    }
     const size = info.content_length != null ? fmtBytes(info.content_length) : "unknown size";
     $("n-info").textContent = `${size} · ${info.resume_support ? "resumable, multi-connection" : "not resumable (single connection)"}${info.content_type ? " · " + info.content_type : ""}`;
   } catch (e) {
     if (seq !== probeSeq) return;
     lastProbe = null;
     $("n-info").textContent = `Could not check link: ${e}`;
+    showQuality(null);
   }
 }
 
@@ -528,7 +567,7 @@ $("n-start").addEventListener("click", () => submitNew(true));
 function openBatchDialog(items) {
   if (items.length === 1) {
     const i = items[0];
-    openNewDialog({ link: i.link, name: i.suggested_name ?? "", headers: i.headers ?? {}, page: i.download_page ?? "" });
+    openNewDialog({ link: i.link, name: i.suggested_name ?? "", headers: i.headers ?? {}, page: i.download_page ?? "", kind: i.kind });
     return;
   }
   state.incoming = items;
@@ -565,6 +604,7 @@ async function submitBatch(start) {
           link: it.link, headers: it.headers ?? {}, download_page: it.download_page ?? null,
           name: it.suggested_name ?? null, folder: chosenFolder($("b-folder").value),
           queue_id: Number($("b-queue").value), start, speed_limit: 0,
+          kind: it.kind === "hls" ? "Hls" : null,
         },
       });
     } catch (e) { errors.push(`${it.link}: ${e}`); }
@@ -598,12 +638,28 @@ $("del-ok").addEventListener("click", async () => {
 
 // ------------------------------------------------------------------ queues
 
+const minuteToTime = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+const timeToMinute = (t) => { const [h, m] = String(t || "0:0").split(":").map(Number); return ((h || 0) * 60 + (m || 0)) % 1440; };
+const dayNames = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+function scheduleText(s) {
+  const days = s.days.length === 7 ? "every day" : s.days.map((d) => dayNames[d]).join(", ");
+  const parts = [];
+  if (s.start_enabled) parts.push(`starts ${minuteToTime(s.start_minute)}`);
+  if (s.stop_enabled) parts.push(`stops ${minuteToTime(s.stop_minute)}`);
+  return `Scheduled: ${parts.join(", ")} (${days})`;
+}
 let editingQueue = null;
 function openQueueDialog(q) {
   editingQueue = q;
   $("q-title").textContent = q ? "Edit queue" : "New queue";
   $("q-name").value = q?.name ?? "";
   $("q-max").value = q?.max_concurrent ?? 2;
+  const sch = q?.schedule ?? { start_enabled: false, start_minute: 150, stop_enabled: false, stop_minute: 450, days: [0, 1, 2, 3, 4, 5, 6] };
+  $("q-start-on").checked = sch.start_enabled;
+  $("q-stop-on").checked = sch.stop_enabled;
+  $("q-start").value = minuteToTime(sch.start_minute);
+  $("q-stop").value = minuteToTime(sch.stop_minute);
+  $("q-days").querySelectorAll("input").forEach((c) => { c.checked = sch.days.includes(Number(c.value)); });
   $("q-delete").classList.toggle("hidden", !q || q.id === 0);
   $("q-error").textContent = "";
   $("dlg-queue").showModal();
@@ -613,8 +669,16 @@ $("q-ok").addEventListener("click", async () => {
   const name = $("q-name").value.trim();
   const maxConcurrent = Math.max(1, Math.min(32, Number($("q-max").value) || 1));
   try {
-    if (editingQueue) await invoke("update_queue", { id: editingQueue.id, name, maxConcurrent });
-    else await invoke("create_queue", { name, maxConcurrent });
+    const days = [...$("q-days").querySelectorAll("input:checked")].map((c) => Number(c.value));
+    if (!days.length) throw "Pick at least one day for the schedule.";
+    const schedule = {
+      start_enabled: $("q-start-on").checked, start_minute: timeToMinute($("q-start").value),
+      stop_enabled: $("q-stop-on").checked, stop_minute: timeToMinute($("q-stop").value), days,
+    };
+    let id = editingQueue?.id;
+    if (editingQueue) await invoke("update_queue", { id, name, maxConcurrent });
+    else id = await invoke("create_queue", { name, maxConcurrent });
+    await invoke("set_queue_schedule", { id, schedule });
     $("dlg-queue").close();
     refreshAll();
   } catch (e) { $("q-error").textContent = String(e); }

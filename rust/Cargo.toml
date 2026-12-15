@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/abdm-core", "crates/abdm-integration", "app/src-tauri", "app/native-host"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -25,7 +25,9 @@ sha2 = "0.10"
 hex = "0.4"
 rand = "0.8"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
 winreg = "0.56"
 tempfile = "3"
 

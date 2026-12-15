@@ -18,7 +18,9 @@ pub fn from_content_disposition(value: &str) -> Option<String> {
     let mut plain: Option<String> = None;
     let mut extended: Option<String> = None;
     for param in split_params(value) {
-        let Some((key, val)) = param.split_once('=') else { continue };
+        let Some((key, val)) = param.split_once('=') else {
+            continue;
+        };
         let key = key.trim().to_ascii_lowercase();
         let val = val.trim();
         match key.as_str() {
@@ -43,10 +45,7 @@ pub fn from_content_disposition(value: &str) -> Option<String> {
                 let decoded = decode_rfc2047(&unquoted);
                 // Many servers percent-encode plain `filename=` too.
                 let decoded = if decoded.contains('%') {
-                    percent_decode_str(&decoded)
-                        .decode_utf8()
-                        .map(|c| c.into_owned())
-                        .unwrap_or(decoded)
+                    percent_decode_str(&decoded).decode_utf8().map(|c| c.into_owned()).unwrap_or(decoded)
                 } else {
                     decoded
                 };
@@ -271,9 +270,7 @@ pub fn choose_name(content_disposition: Option<&str>, final_url: &str, original_
 /// Return `name` or `name (1).ext`, `name (2).ext`, ... so that neither the final file nor
 /// its temp file exists in `folder` and `taken` does not already contain it.
 pub fn unique_name(folder: &Path, name: &str, taken: &dyn Fn(&str) -> bool) -> String {
-    let exists = |n: &str| {
-        taken(n) || folder.join(n).exists() || folder.join(format!("{n}.abdm-part")).exists()
-    };
+    let exists = |n: &str| taken(n) || folder.join(n).exists() || folder.join(format!("{n}.abdm-part")).exists();
     if !exists(name) {
         return name.to_string();
     }
@@ -293,10 +290,7 @@ pub fn unique_name(folder: &Path, name: &str, taken: &dyn Fn(&str) -> bool) -> S
 /// Ensure `folder` is absolute and contains no `..` components.
 pub fn validate_folder(folder: &Path) -> crate::Result<PathBuf> {
     if !folder.is_absolute() {
-        return Err(crate::Error::InvalidArgument(format!(
-            "download folder must be an absolute path: {}",
-            folder.display()
-        )));
+        return Err(crate::Error::InvalidArgument(format!("download folder must be an absolute path: {}", folder.display())));
     }
     if folder.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
         return Err(crate::Error::InvalidArgument("download folder must not contain '..'".into()));
@@ -316,10 +310,7 @@ mod tests {
             from_content_disposition("attachment; filename=\"fallback.txt\"; filename*=UTF-8''%E2%82%AC%20rates.txt").as_deref(),
             Some("€ rates.txt")
         );
-        assert_eq!(
-            from_content_disposition("attachment; filename*=iso-8859-1'en'%A3%20rates.txt").as_deref(),
-            Some("£ rates.txt")
-        );
+        assert_eq!(from_content_disposition("attachment; filename*=iso-8859-1'en'%A3%20rates.txt").as_deref(), Some("£ rates.txt"));
         assert_eq!(from_content_disposition("attachment; filename=\"semi;colon.txt\"").as_deref(), Some("semi;colon.txt"));
         assert_eq!(from_content_disposition("attachment; filename=\"=?UTF-8?B?w6TDtsO8LnR4dA==?=\"").as_deref(), Some("äöü.txt"));
         assert_eq!(from_content_disposition("inline").as_deref(), None);

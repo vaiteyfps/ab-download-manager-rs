@@ -167,10 +167,9 @@ fn verify_app(cfg: &AppConfig) -> Result<bool, String> {
         .map(|(_, v)| v.trim().to_string());
     match proof {
         Some(p) if constant_time_eq(p.as_bytes(), expected.as_bytes()) => Ok(true),
-        _ => Err(format!(
-            "another program is using port {} and could not prove it is AB Download Manager; nothing was sent to it",
-            cfg.port
-        )),
+        _ => {
+            Err(format!("another program is using port {} and could not prove it is AB Download Manager; nothing was sent to it", cfg.port))
+        }
     }
 }
 
@@ -212,11 +211,7 @@ impl AppConfig {
             Ok(b) => serde_json::from_slice::<abdm_core::Settings>(&b).map_err(|e| format!("settings: {e}"))?,
             Err(_) => abdm_core::Settings::default(), // first run: the app will create them
         };
-        Ok(Self {
-            enabled: s.integration.enabled,
-            port: s.integration.port,
-            api_key: abdm_core::sys::unprotect(&s.integration.api_key),
-        })
+        Ok(Self { enabled: s.integration.enabled, port: s.integration.port, api_key: abdm_core::sys::unprotect(&s.integration.api_key) })
     }
 }
 
@@ -261,10 +256,7 @@ fn start_app() -> Result<(), String> {
         return Err(format!("AB Download Manager not found at {}", app.display()));
     }
     let mut cmd = std::process::Command::new(&app);
-    cmd.arg("--background")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+    cmd.arg("--background").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

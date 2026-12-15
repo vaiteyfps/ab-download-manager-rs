@@ -38,6 +38,8 @@ pub enum Error {
     DiskFull { needed: u64, available: u64 },
     #[error("invalid proxy: {0}")]
     InvalidProxy(String),
+    #[error("{0}")]
+    Hls(String),
     #[error("cancelled")]
     Cancelled,
 }

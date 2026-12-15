@@ -11,6 +11,7 @@
 
 pub mod error;
 pub mod filename;
+pub mod hls;
 pub mod http;
 mod job;
 pub mod manager;

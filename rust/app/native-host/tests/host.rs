@@ -145,7 +145,9 @@ fn port_squatter_gets_nothing() {
             let mut got = Vec::new();
             let mut buf = [0u8; 65536];
             while let Ok(n) = c.read(&mut buf) {
-                if n == 0 { break; }
+                if n == 0 {
+                    break;
+                }
                 got.extend_from_slice(&buf[..n]);
             }
             seen2.lock().unwrap().push_str(&String::from_utf8_lossy(&got));

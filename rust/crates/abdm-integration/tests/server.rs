@@ -70,10 +70,11 @@ async fn real_extension_click_to_download_request() {
     assert_eq!(r.text().await.unwrap(), "OK");
     let ping = c.post(format!("http://localhost:{port}/ping")).header("Origin", "moz-extension://abc").body("null").send().await.unwrap();
     assert_eq!(ping.status(), 200);
-    let added = fake.added.lock().unwrap();
-    assert_eq!(added[0].items[0].headers.as_ref().unwrap()["Cookie"], "sid=1");
-    assert_eq!(added[0].items[0].download_page.as_deref(), Some("https://example.com/download"));
-    drop(added);
+    {
+        let added = fake.added.lock().unwrap();
+        assert_eq!(added[0].items[0].headers.as_ref().unwrap()["Cookie"], "sid=1");
+        assert_eq!(added[0].items[0].download_page.as_deref(), Some("https://example.com/download"));
+    }
     let _ = base;
     h.stop().await;
 }

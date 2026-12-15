@@ -77,6 +77,11 @@ Compared to the original:
 * Disk-space guard: a download that would leave less than the configured free space (64 MB by
   default) fails before writing; streams of unknown size are checked while they download.
 * Proxy settings are validated (http/https/socks5/socks5h only, no credentials in the URL).
+* **HLS streams**: playlists are size-limited and must be real HLS; every segment/key/map URL must
+  be http(s) (no `file://` or other schemes); segment and variant counts are bounded; AES keys
+  must be exactly 16 bytes; cookies and credentials are only sent to the playlist's own host,
+  never to CDNs or other hosts named inside it. DRM (SAMPLE-AES, Widevine/FairPlay key
+  formats) and live streams are refused with a clear message.
 * State files are written atomically (temp file + fsync + rename).
 * Desktop UI: strict CSP (no inline script/style), no `innerHTML` with data, frozen
   prototypes, minimal Tauri capabilities; opening files/folders goes through commands that
@@ -90,5 +95,15 @@ context menu, drag-and-drop links), proxy (Windows settings / none / manual HTTP
 category sub-folders, system tray with close-to-tray, notifications, start with Windows,
 per-user installer.
 
-Not yet ported: HLS/stream downloads, `abdm://` deep links, scheduler times, auto-update,
-translations, Android.
+**Video streams (HLS, `.m3u8`)**: master playlists (pick the quality in the New download dialog,
+or "Best available"), MPEG-TS and fragmented MP4 (`#EXT-X-MAP`), byte ranges, AES-128
+encryption, separate audio renditions (saved as "name (audio).ext"), multi-connection segment
+downloads, pause/resume that keeps finished segments, ETA from average segment size. Links
+from the browser extension's stream detection are accepted too.
+
+**Queue scheduler**: each queue can start and/or stop at a set local time on chosen days
+(Edit queue). A stop time earlier than the start time is treated as the next morning, so
+"23:00 to 06:30 on Friday" stops on Saturday morning. The app must be running (the tray is fine;
+"Start with Windows" keeps it running).
+
+Not yet ported: `abdm://` deep links, auto-update, translations, Android.

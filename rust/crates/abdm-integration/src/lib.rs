@@ -195,7 +195,9 @@ async fn guard(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Res
     }
     let from_extension = match h.get(header::ORIGIN) {
         Some(origin) => {
-            let Ok(origin) = origin.to_str() else { return reject(StatusCode::FORBIDDEN, "forbidden origin") };
+            let Ok(origin) = origin.to_str() else {
+                return reject(StatusCode::FORBIDDEN, "forbidden origin");
+            };
             if !origin_is_extension(origin) {
                 return reject(StatusCode::FORBIDDEN, "web pages may not use this API");
             }
@@ -205,8 +207,7 @@ async fn guard(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Res
     };
     // Browsers mark requests a page makes (images, scripts, GETs without Origin) as
     // cross-site/same-site; extensions and local programs never look like that.
-    if !from_extension
-        && matches!(h.get("sec-fetch-site").and_then(|v| v.to_str().ok()), Some("cross-site" | "same-site" | "same-origin"))
+    if !from_extension && matches!(h.get("sec-fetch-site").and_then(|v| v.to_str().ok()), Some("cross-site" | "same-site" | "same-origin"))
     {
         return reject(StatusCode::FORBIDDEN, "web pages may not use this API");
     }
@@ -268,7 +269,9 @@ pub fn key_proof(key: &str, challenge: &str) -> String {
 }
 
 fn host_is_loopback(h: &HeaderMap, port: u16) -> bool {
-    let Some(host) = h.get(header::HOST).and_then(|v| v.to_str().ok()) else { return false };
+    let Some(host) = h.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
     let host = host.to_ascii_lowercase();
     let (name, p) = match host.rsplit_once(':') {
         Some((n, p)) if !n.ends_with(':') && !p.contains(']') => (n.to_string(), p.parse::<u16>().ok()),
@@ -281,10 +284,7 @@ fn host_is_loopback(h: &HeaderMap, port: u16) -> bool {
 
 fn origin_is_extension(origin: &str) -> bool {
     let scheme = origin.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
-    matches!(
-        scheme.as_deref(),
-        Some("chrome-extension" | "moz-extension" | "safari-web-extension" | "ms-browser-extension" | "extension")
-    )
+    matches!(scheme.as_deref(), Some("chrome-extension" | "moz-extension" | "safari-web-extension" | "ms-browser-extension" | "extension"))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
