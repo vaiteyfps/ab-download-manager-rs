@@ -9,6 +9,7 @@
 </head>
 <body>
   <div class="app">
+    <div id="update-banner" class="update-banner hidden"><span id="update-text"></span><span class="grow"></span><button type="button" id="update-later">Later</button><button type="button" id="update-install" class="primary">Install and restart</button></div>
     <header class="toolbar">
       <div class="brand"><span class="logo">AB</span><span>Download Manager</span></div>
       <button id="btn-new" class="primary" title="New download (Ctrl+N)">＋ New</button>
@@ -198,6 +199,16 @@
         <label class="check"><input id="s-autostart" type="checkbox"> Start with Windows (in the notification area)</label>
         <label class="check"><input id="s-notify-done" type="checkbox"> Notify me when a download finishes</label>
         <label class="check"><input id="s-notify-err" type="checkbox"> Notify me when a download fails</label>
+        <label class="check"><input id="s-deeplinks" type="checkbox"> Open <code>abdm://</code> links (always asks before adding anything)</label>
+        <h3>Updates</h3>
+        <div class="row update-row"><span id="s-version" class="muted"></span><span class="grow"></span><button type="button" id="s-check-update">Check now</button><button type="button" id="s-install-update" class="primary hidden">Install update</button></div>
+        <div id="s-update-status" class="info-line muted"></div>
+        <label class="check"><input id="s-update-auto" type="checkbox"> Check for updates automatically</label>
+        <div class="row">
+          <label>Update repository (GitHub owner/name)<input id="s-update-repo" type="text" spellcheck="false" maxlength="201"></label>
+          <label>GitHub token (only for a private repository)<input id="s-update-token" type="password" autocomplete="off" spellcheck="false" placeholder="read-only fine-grained token"></label>
+        </div>
+        <p class="muted small">Updates are installed only if they are signed with the publisher's key built into this app and match the signed size and SHA-256. Your downloads are paused and resume after the update.</p>
       </div>
       <div id="t-downloads" class="tab-page hidden">
         <label>Default folder

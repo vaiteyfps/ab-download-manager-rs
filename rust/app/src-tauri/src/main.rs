@@ -9,7 +9,9 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+mod deeplink;
 mod system;
+mod updater;
 
 use abdm_core::DownloadStatus;
 use std::collections::HashMap;
@@ -26,6 +28,10 @@ struct AppState {
     manager: Arc<DownloadManager>,
     server: tokio::sync::Mutex<Option<ServerHandle>>,
     integration_status: Mutex<String>,
+    updates: Arc<updater::UpdateState>,
+    /// Set once the web view has loaded; links that arrive earlier wait in `pending`.
+    ui_ready: std::sync::atomic::AtomicBool,
+    pending: Mutex<Vec<Vec<IncomingItem>>>,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -158,11 +164,15 @@ fn get_settings(st: State<'_, AppState>) -> Settings {
 
 #[tauri::command]
 async fn save_settings(app: AppHandle, st: State<'_, AppState>, settings: Settings) -> CmdResult<Settings> {
+    abdm_core::update::validate_repo(settings.updates.repo.trim().trim_matches('/')).map_err(err)?;
     let before = st.manager.settings().integration;
     let before_app = st.manager.settings().app;
     let saved = st.manager.update_settings(settings).map_err(err)?;
     if before_app.start_with_windows != saved.app.start_with_windows {
         system::set_autostart(saved.app.start_with_windows).map_err(|e| format!("start with Windows: {e}"))?;
+    }
+    if before_app.deep_links != saved.app.deep_links {
+        sync_deep_link(saved.app.deep_links);
     }
     if before.enabled != saved.integration.enabled {
         sync_native_host(&st.manager);
@@ -181,6 +191,29 @@ async fn save_settings(app: AppHandle, st: State<'_, AppState>, settings: Settin
 #[tauri::command]
 fn generate_api_key() -> String {
     abdm_integration::generate_api_key()
+}
+
+/// Called by the web view once it is listening; returns links that arrived before.
+#[tauri::command]
+fn frontend_ready(st: State<'_, AppState>) -> Vec<Vec<IncomingItem>> {
+    st.ui_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+    st.pending.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default()
+}
+
+#[tauri::command]
+fn update_status(st: State<'_, AppState>) -> updater::UpdateStatus {
+    st.updates.status()
+}
+
+#[tauri::command]
+async fn check_for_updates(app: AppHandle, st: State<'_, AppState>) -> CmdResult<updater::UpdateStatus> {
+    updater::check(&app, &st.manager, &st.updates).await?;
+    Ok(st.updates.status())
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle, st: State<'_, AppState>) -> CmdResult<()> {
+    updater::install(&app, &st.manager, &st.updates).await
 }
 
 #[tauri::command]
@@ -256,8 +289,7 @@ impl IntegrationHandler for Handler {
                 return Ok(());
             }
             // Let the user review the links: the UI shows a confirmation dialog.
-            show_main(&self.app);
-            self.app.emit("integration-add", items).map_err(err)
+            deliver_incoming(&self.app, items)
         })
     }
 
@@ -318,6 +350,48 @@ async fn restart_integration(app: &AppHandle, st: &AppState) {
         *s = status.clone();
     }
     let _ = app.emit("integration-status", status);
+}
+
+/// Show links in the confirmation dialog (queued until the web view is ready).
+fn deliver_incoming(app: &AppHandle, items: Vec<IncomingItem>) -> Result<(), String> {
+    show_main(app);
+    let st = app.state::<AppState>();
+    if st.ui_ready.load(std::sync::atomic::Ordering::SeqCst) {
+        app.emit("integration-add", items).map_err(err)
+    } else {
+        st.pending.lock().map_err(err)?.push(items);
+        Ok(())
+    }
+}
+
+fn handle_deep_link(app: &AppHandle, link: String) {
+    let st = app.state::<AppState>();
+    if !st.manager.settings().app.deep_links {
+        tracing::warn!("ignoring an abdm:// link: deep links are turned off in Settings");
+        return;
+    }
+    let req = match deeplink::parse(&link) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("invalid abdm:// link: {e}");
+            show_main(app);
+            let _ = app.notification().builder().title("Could not open link").body(format!("The abdm:// link is not valid: {e}")).show();
+            return;
+        }
+    };
+    let handler = Handler { app: app.clone(), manager: st.manager.clone() };
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = handler.add_by_gui(req).await {
+            tracing::warn!("abdm:// link: {e}");
+        }
+    });
+}
+
+fn sync_deep_link(enabled: bool) {
+    match system::sync_deep_link(enabled) {
+        Ok(s) => tracing::info!("abdm:// links: {s}"),
+        Err(e) => tracing::warn!("abdm:// links: {e}"),
+    }
 }
 
 fn show_main(app: &AppHandle) {
@@ -444,8 +518,10 @@ fn main() {
     tauri::Builder::default()
         // A second launch focuses the running window instead of opening the same data twice.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            // The browser host starts us with --background: it only needs the API running.
-            if !args.iter().any(|a| a == "--background") {
+            if let Some(link) = deeplink::from_args(&args) {
+                handle_deep_link(app, link);
+            } else if !args.iter().any(|a| a == "--background") {
+                // The browser host starts us with --background: it only needs the API running.
                 show_main(app);
             }
         }))
@@ -465,16 +541,27 @@ fn main() {
                 manager: manager.clone(),
                 server: tokio::sync::Mutex::new(None),
                 integration_status: Mutex::new(String::new()),
+                updates: Arc::new(updater::UpdateState::default()),
+                ui_ready: std::sync::atomic::AtomicBool::new(false),
+                pending: Mutex::new(Vec::new()),
             });
             sync_native_host(&manager);
+            sync_deep_link(manager.settings().app.deep_links);
             if manager.settings().app.start_with_windows {
                 // Keep the Run entry pointing at this copy of the app (e.g. after an update).
                 let _ = system::set_autostart(true);
             }
             forward_events(app.handle().clone(), manager);
             build_tray(app)?;
-            if !std::env::args().any(|a| a == "--background") {
+            let args: Vec<String> = std::env::args().collect();
+            if let Some(link) = deeplink::from_args(&args) {
+                handle_deep_link(app.handle(), link);
+            } else if !args.iter().any(|a| a == "--background") {
                 show_main(app.handle());
+            }
+            {
+                let st = app.state::<AppState>();
+                updater::spawn_background(app.handle().clone(), st.manager.clone(), st.updates.clone());
             }
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -517,6 +604,10 @@ fn main() {
             save_settings,
             generate_api_key,
             integration_status,
+            frontend_ready,
+            update_status,
+            check_for_updates,
+            install_update,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build the app")

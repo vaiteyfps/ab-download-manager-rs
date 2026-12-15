@@ -722,6 +722,11 @@ async function openSettings() {
   $("s-autostart").checked = s.app.start_with_windows;
   $("s-notify-done").checked = s.app.notify_on_complete;
   $("s-notify-err").checked = s.app.notify_on_error;
+  $("s-deeplinks").checked = s.app.deep_links;
+  $("s-update-auto").checked = s.updates.auto_check;
+  $("s-update-repo").value = s.updates.repo;
+  $("s-update-token").value = s.updates.token;
+  invoke("update_status").then(showUpdateStatus).catch(() => {});
   $("s-minfree").value = Math.round(s.min_free_space / 1048576);
   $("s-catdirs").checked = s.category_subfolders;
   renderCategoryEditor(s.categories);
@@ -768,7 +773,8 @@ $("s-save").addEventListener("click", async () => {
   s.max_retries = Math.max(0, Number($("s-retries").value) || 0);
   s.default_user_agent = $("s-ua").value.trim() || null;
   s.proxy = { mode: $("s-proxy-mode").value, url: $("s-proxy-url").value.trim(), username: $("s-proxy-user").value, password: $("s-proxy-pass").value };
-  s.app = { close_to_tray: $("s-tray").checked, start_with_windows: $("s-autostart").checked, notify_on_complete: $("s-notify-done").checked, notify_on_error: $("s-notify-err").checked };
+  s.app = { close_to_tray: $("s-tray").checked, start_with_windows: $("s-autostart").checked, notify_on_complete: $("s-notify-done").checked, notify_on_error: $("s-notify-err").checked, deep_links: $("s-deeplinks").checked };
+  s.updates = { auto_check: $("s-update-auto").checked, repo: $("s-update-repo").value.trim(), token: $("s-update-token").value.trim() };
   s.min_free_space = Math.max(0, Number($("s-minfree").value) || 0) * 1048576;
   s.category_subfolders = $("s-catdirs").checked;
   s.categories = [...document.querySelectorAll("#s-cats .cat-row")].map((r) => ({
@@ -805,9 +811,64 @@ listen("downloads-removed", (e) => { for (const id of e.payload) state.downloads
 listen("queues-changed", (e) => { state.queues = e.payload; scheduleRender(); });
 listen("settings-changed", async () => { state.settings = await invoke("get_settings"); scheduleRender(); });
 listen("integration-status", (e) => { $("sb-integration").textContent = e.payload; });
-listen("integration-add", (e) => {
+function showIncoming(items) {
+  if (!items?.length) return;
   if (document.querySelector("dialog[open]")) document.querySelectorAll("dialog[open]").forEach((d) => d.close());
-  openBatchDialog(e.payload);
+  openBatchDialog(items);
+}
+const incomingReady = listen("integration-add", (e) => showIncoming(e.payload));
+
+// ------------------------------------------------------------------ updates
+
+let updateDismissed = null;
+function showUpdateStatus(st) {
+  $("s-version").textContent = `Version ${st.current}`;
+  $("s-update-status").textContent = st.message || "";
+  const avail = st.available;
+  $("s-install-update").classList.toggle("hidden", !avail);
+  $("s-install-update").disabled = st.installing;
+  if (avail) {
+    $("s-install-update").textContent = `Install ${avail.version}`;
+    $("update-text").dataset.version = avail.version;
+  }
+  showUpdateBanner(avail);
+}
+function showUpdateBanner(info) {
+  const show = info && updateDismissed !== info.version;
+  $("update-banner").classList.toggle("hidden", !show);
+  if (!show) return;
+  $("update-text").textContent = `Version ${info.version} is available (${fmtBytes(info.size)}).`;
+  $("update-text").title = info.notes || "";
+}
+async function installUpdate() {
+  if (!confirm("Pause downloads, install the update and restart the app?")) return;
+  for (const b of [$("update-install"), $("s-install-update")]) b.disabled = true;
+  $("update-text").textContent = "Downloading update…";
+  try {
+    await invoke("install_update");
+  } catch (e) {
+    toast(`Update failed: ${e}`, true);
+    $("update-text").textContent = `Update failed: ${e}`;
+    for (const b of [$("update-install"), $("s-install-update")]) b.disabled = false;
+  }
+}
+$("update-install").addEventListener("click", installUpdate);
+$("s-install-update").addEventListener("click", installUpdate);
+$("update-later").addEventListener("click", () => {
+  updateDismissed = ($("update-text").dataset.version) || updateDismissed;
+  $("update-banner").classList.add("hidden");
+});
+$("s-check-update").addEventListener("click", async () => {
+  $("s-check-update").disabled = true;
+  $("s-update-status").textContent = "Checking…";
+  try { showUpdateStatus(await invoke("check_for_updates")); }
+  catch (e) { $("s-update-status").textContent = `Update check failed: ${e}`; }
+  finally { $("s-check-update").disabled = false; }
+});
+listen("update-available", (e) => { $("update-text").dataset.version = e.payload.version; showUpdateBanner(e.payload); });
+listen("update-progress", (e) => {
+  const [got, total] = e.payload;
+  $("update-text").textContent = `Downloading update… ${Math.floor((got / Math.max(1, total)) * 100)}%`;
 });
 
 // Block the web view's own context menu and file drops (no navigation away from the app).
@@ -820,4 +881,11 @@ window.addEventListener("drop", (e) => {
   if (link) openNewDialog({ link: link.trim() });
 });
 
-refreshAll().catch((e) => toast(`Failed to load: ${e}`, true));
+refreshAll()
+  .catch((e) => toast(`Failed to load: ${e}`, true))
+  // Links that arrived while the window was loading (abdm:// links, the browser extension).
+  .then(() => incomingReady)
+  .then(() => invoke("frontend_ready"))
+  .then((batches) => showIncoming((batches || []).flat()))
+  .catch(() => {});
+invoke("update_status").then((st) => { if (st.available) { $("update-text").dataset.version = st.available.version; showUpdateBanner(st.available); } }).catch(() => {});

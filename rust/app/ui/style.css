@@ -247,3 +247,9 @@ fieldset.schedule .days { display: flex; flex-wrap: wrap; gap: 8px; }
 fieldset.schedule .days label { display: flex; align-items: center; gap: 3px; }
 .small { font-size: 11px; }
 .sched-badge { margin-left: 4px; font-size: 10px; opacity: .7; }
+
+/* update banner */
+.update-banner { display: flex; align-items: center; gap: 8px; padding: 6px 12px; background: var(--accent-soft, #2b6cb022); border-bottom: 1px solid var(--border, #3333); }
+.update-banner.hidden { display: none; }
+.update-row { align-items: center; }
+#t-general h3 { margin: 14px 0 4px; font-size: 13px; }

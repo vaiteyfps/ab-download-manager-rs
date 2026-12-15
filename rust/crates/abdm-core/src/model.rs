@@ -158,6 +158,26 @@ pub struct Settings {
     /// Stop the transfer when free disk space would drop below this many bytes.
     pub min_free_space: u64,
     pub app: AppBehavior,
+    pub updates: UpdateSettings,
+}
+
+/// Where the app looks for new versions (GitHub releases, signed by the publisher).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateSettings {
+    pub auto_check: bool,
+    /// `owner/name` of the GitHub repository whose releases carry updates.
+    pub repo: String,
+    /// Read-only GitHub token, needed only while the repository is private.
+    pub token: String,
+}
+
+pub const DEFAULT_UPDATE_REPO: &str = "vaiteyfps/ab-download-manager-rs";
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self { auto_check: true, repo: DEFAULT_UPDATE_REPO.into(), token: String::new() }
+    }
 }
 
 impl Default for Settings {
@@ -178,6 +198,7 @@ impl Default for Settings {
             categories: default_categories(),
             min_free_space: 64 * 1024 * 1024,
             app: AppBehavior::default(),
+            updates: UpdateSettings::default(),
         }
     }
 }
@@ -192,6 +213,11 @@ impl Settings {
             self.integration.port = IntegrationSettings::default().port;
         }
         self.proxy.url = self.proxy.url.trim().to_string();
+        self.updates.repo = self.updates.repo.trim().trim_matches('/').to_string();
+        self.updates.token = self.updates.token.trim().to_string();
+        if self.updates.repo.is_empty() {
+            self.updates.repo = DEFAULT_UPDATE_REPO.into();
+        }
         self.categories.retain(|c| !c.name.trim().is_empty());
         for c in &mut self.categories {
             c.name = crate::filename::sanitize_file_name(c.name.trim());
@@ -326,11 +352,13 @@ pub struct AppBehavior {
     pub notify_on_complete: bool,
     pub notify_on_error: bool,
     pub start_with_windows: bool,
+    /// Handle `abdm://` links (always confirmed in a dialog).
+    pub deep_links: bool,
 }
 
 impl Default for AppBehavior {
     fn default() -> Self {
-        Self { close_to_tray: true, notify_on_complete: true, notify_on_error: true, start_with_windows: false }
+        Self { close_to_tray: true, notify_on_complete: true, notify_on_error: true, start_with_windows: false, deep_links: true }
     }
 }
 

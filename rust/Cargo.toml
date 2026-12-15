@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/abdm-core", "crates/abdm-integration", "app/src-tauri", "app/native-host"]
+members = ["crates/abdm-core", "crates/abdm-integration", "app/src-tauri", "app/native-host", "tools/abdm-release"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -24,6 +24,9 @@ percent-encoding = "2"
 sha2 = "0.10"
 hex = "0.4"
 rand = "0.8"
+ed25519-dalek = "3"
+base64 = "0.22"
+semver = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
 aes = "0.8"

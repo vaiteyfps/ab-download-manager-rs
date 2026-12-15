@@ -34,12 +34,14 @@ impl Storage {
         let mut s: Settings = read_json(&self.root.join("settings.json"))?.unwrap_or_default();
         s.integration.api_key = sys::unprotect(&s.integration.api_key);
         s.proxy.password = sys::unprotect(&s.proxy.password);
+        s.updates.token = sys::unprotect(&s.updates.token);
         Ok(s)
     }
     pub fn save_settings(&self, s: &Settings) -> Result<()> {
         let mut s = s.clone();
         s.integration.api_key = sys::protect(&s.integration.api_key);
         s.proxy.password = sys::protect(&s.proxy.password);
+        s.updates.token = sys::protect(&s.updates.token);
         write_json(&self.root.join("settings.json"), &s)
     }
 

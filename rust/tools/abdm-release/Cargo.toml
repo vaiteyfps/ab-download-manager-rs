@@ -1,0 +1,14 @@
+[package]
+name = "abdm-release"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Publisher tool: creates the update signing key and signs release manifests"
+
+[dependencies]
+abdm-core.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+hex.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["rt"] }

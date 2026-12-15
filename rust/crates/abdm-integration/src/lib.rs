@@ -313,18 +313,27 @@ async fn queues(State(st): State<Arc<AppState>>) -> Response {
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
-async fn add(State(st): State<Arc<AppState>>, body: String) -> Response {
-    let req = match serde_json::from_str::<AddBody>(&body) {
+/// Parse and validate an "add downloads" request (the `/add` body, also used by `abdm://add`).
+pub fn parse_add_request(body: &str) -> Result<AddDownloadsRequest, &'static str> {
+    let req = match serde_json::from_str::<AddBody>(body) {
         Ok(AddBody::Full(r)) => r,
         Ok(AddBody::Legacy(items)) => AddDownloadsRequest { items, options: AddOptions::default(), request_id: None },
-        Err(_) => return reject(StatusCode::BAD_REQUEST, "invalid request body"),
+        Err(_) => return Err("invalid request body"),
     };
     if req.items.is_empty() || req.items.len() > MAX_ITEMS {
-        return reject(StatusCode::BAD_REQUEST, "invalid number of items");
+        return Err("invalid number of items");
     }
     if req.items.iter().any(|s| validate_source(s).is_err()) {
-        return reject(StatusCode::BAD_REQUEST, "invalid item");
+        return Err("invalid item");
     }
+    Ok(req)
+}
+
+async fn add(State(st): State<Arc<AppState>>, body: String) -> Response {
+    let req = match parse_add_request(&body) {
+        Ok(r) => r,
+        Err(e) => return reject(StatusCode::BAD_REQUEST, e),
+    };
     if let Some(rid) = req.request_id.as_ref().filter(|r| !r.is_empty() && r.len() <= 128) {
         let mut seen = st.seen_requests.lock().unwrap_or_else(|p| p.into_inner());
         if seen.contains(rid) {

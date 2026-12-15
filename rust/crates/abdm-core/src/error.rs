@@ -40,6 +40,8 @@ pub enum Error {
     InvalidProxy(String),
     #[error("{0}")]
     Hls(String),
+    #[error("update: {0}")]
+    Update(String),
     #[error("cancelled")]
     Cancelled,
 }

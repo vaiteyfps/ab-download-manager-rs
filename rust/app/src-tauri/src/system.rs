@@ -74,6 +74,19 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| e.to_string())
 }
 
+/// Register (or remove) the `abdm://` link handler for this copy of the app. Another
+/// program's registration is left alone, unless its program no longer exists.
+pub fn sync_deep_link(enabled: bool) -> Result<&'static str, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let command = format!("\"{}\" \"%1\"", exe.display());
+    if enabled {
+        reg::set_protocol(crate::deeplink::SCHEME, &command, &exe.to_string_lossy())
+    } else {
+        reg::remove_protocol_if_ours(crate::deeplink::SCHEME, &command);
+        Ok("unregistered")
+    }
+}
+
 /// Start the app (hidden, in the notification area) when the user signs in.
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
     reg::set_run(RUN_VALUE, enabled)
@@ -115,6 +128,56 @@ mod reg {
         }
     }
 
+    fn protocol_command(scheme: &str) -> Option<String> {
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(format!(r"Software\Classes\{scheme}\shell\open\command"))
+            .ok()?
+            .get_value::<String, _>("")
+            .ok()
+    }
+
+    /// The program a protocol command line starts (`"C:\x\app.exe" "%1"` -> `C:\x\app.exe`).
+    fn command_program(cmd: &str) -> String {
+        let cmd = cmd.trim();
+        match cmd.strip_prefix('"') {
+            Some(rest) => rest.split('"').next().unwrap_or("").to_string(),
+            None => cmd.split_whitespace().next().unwrap_or("").to_string(),
+        }
+    }
+
+    pub fn set_protocol(scheme: &str, command: &str, exe: &str) -> Result<&'static str, String> {
+        if let Some(existing) = protocol_command(scheme) {
+            if existing == command {
+                return Ok("registered");
+            }
+            let program = command_program(&existing);
+            let is_our_app = Path::new(&program).file_name().is_some_and(|n| n.eq_ignore_ascii_case("abdm-app.exe"));
+            if Path::new(&program).is_file() && !is_our_app {
+                return Ok("owned by another program; not changed");
+            }
+        }
+        let root = RegKey::predef(HKEY_CURRENT_USER);
+        let set = || -> std::io::Result<()> {
+            let (k, _) = root.create_subkey(format!(r"Software\Classes\{scheme}"))?;
+            k.set_value("", &"URL:AB Download Manager RS")?;
+            k.set_value("URL Protocol", &"")?;
+            let (icon, _) = k.create_subkey("DefaultIcon")?;
+            icon.set_value("", &format!("\"{exe}\",0"))?;
+            let (cmd, _) = k.create_subkey(r"shell\open\command")?;
+            cmd.set_value("", &command)
+        };
+        set().map_err(|e| e.to_string())?;
+        Ok("registered")
+    }
+
+    pub fn remove_protocol_if_ours(scheme: &str, command: &str) {
+        if protocol_command(scheme).as_deref() == Some(command) {
+            if let Ok(k) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(r"Software\Classes", KEY_READ | KEY_WRITE) {
+                let _ = k.delete_subkey_all(scheme);
+            }
+        }
+    }
+
     pub fn set_run(value: &str, enabled: bool) -> Result<(), String> {
         let (run, _) =
             RegKey::predef(HKEY_CURRENT_USER).create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run").map_err(|e| e.to_string())?;
@@ -135,6 +198,10 @@ mod reg {
     use std::path::Path;
     pub fn set_if_free(_: &str, _: &str, _: &Path) {}
     pub fn remove_if_ours(_: &str, _: &str, _: &Path) {}
+    pub fn set_protocol(_: &str, _: &str, _: &str) -> Result<&'static str, String> {
+        Ok("not supported on this platform")
+    }
+    pub fn remove_protocol_if_ours(_: &str, _: &str) {}
     pub fn set_run(_: &str, _: bool) -> Result<(), String> {
         Ok(())
     }

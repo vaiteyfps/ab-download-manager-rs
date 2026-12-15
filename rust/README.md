@@ -82,6 +82,17 @@ Compared to the original:
   must be exactly 16 bytes; cookies and credentials are only sent to the playlist's own host,
   never to CDNs or other hosts named inside it. DRM (SAMPLE-AES, Widevine/FairPlay key
   formats) and live streams are refused with a clear message.
+* **Signed updates**: the original installs whatever its GitHub release offers, with no
+  checks. Here a release must carry a `latest.json` signed with the publisher's Ed25519 key
+  (compiled into the app; the private key never leaves the publisher's PC and is stored
+  DPAPI-encrypted there). The app checks the signature, app id, target and that the version is
+  newer (no downgrades), downloads only the named installer, verifies its size and SHA-256
+  while downloading and again right before running it. A taken-over GitHub account, CDN or
+  network cannot push an update. The optional GitHub token is DPAPI-encrypted and never sent to
+  GitHub's download servers.
+* **`abdm://` links** can come from any web page, so they always open the confirmation
+  dialog (requests to add silently are ignored), cookies/credentials in them are dropped, and
+  only the first command-line argument is read (a crafted link cannot add options).
 * State files are written atomically (temp file + fsync + rename).
 * Desktop UI: strict CSP (no inline script/style), no `innerHTML` with data, frozen
   prototypes, minimal Tauri capabilities; opening files/folders goes through commands that
@@ -106,4 +117,29 @@ from the browser extension's stream detection are accepted too.
 "23:00 to 06:30 on Friday" stops on Saturday morning. The app must be running (the tray is fine;
 "Start with Windows" keeps it running).
 
-Not yet ported: `abdm://` deep links, auto-update, translations, Android.
+**`abdm://` links** (same format as the original): `abdm://add?data=<JSON>` or
+`abdm://add?b64=true&data=<base64 JSON>`, where the JSON is the extension's add request
+(`{"items":[{"link":"https://..."}]}` or a bare list of items). Registered per user on start
+(Settings → General can turn it off); a registration owned by another installed program is
+left alone.
+
+**Auto-update**: checks the GitHub releases of the configured repository (default
+`vaiteyfps/ab-download-manager-rs`) a minute after start and every 12 hours, shows a banner and
+a notification, and on "Install and restart" pauses downloads, runs the verified installer in
+passive mode and restarts. While the repository is private, the app needs a read-only
+fine-grained GitHub token (Contents: read, this repository only) in Settings → General.
+
+### Publishing an update
+
+```powershell
+# once: create the signing key (DPAPI-encrypted in %USERPROFILE%.abdm-rs-release)
+cargo run -p abdm-release -- keygen   # put the printed public key in app/src-tauri/src/updater.rs
+# each release: bump "version" in app/src-tauri/tauri.conf.json and Cargo.toml, commit, push, then
+powershell -ExecutionPolicy Bypass -File build-installer.ps1 -Notes "What changed" -Publish
+```
+
+The signing key only decrypts for the Windows account that created it, so it cannot be copied
+to another PC as it is. If that account is lost, installed copies can only be updated by
+installing a new build by hand.
+
+Not yet ported: translations, Android.

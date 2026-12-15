@@ -1,5 +1,5 @@
 ; Uninstall cleanup: remove the browser native-messaging registrations and the
-; "start with Windows" entry the app created, but only registrations that point at
+; "start with Windows" entry and abdm:// handler the app created, but only registrations that point at
 ; this app's own manifests (never another program's).
 
 !macro ABDM_REMOVE_HOST KEY FILE
@@ -18,4 +18,8 @@
   !insertmacro ABDM_REMOVE_HOST "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.abdownloadmanager" "$R1"
   !insertmacro ABDM_REMOVE_HOST "Software\Mozilla\NativeMessagingHosts\com.abdownloadmanager" "$R2"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "AB Download Manager RS"
+  ; abdm:// links, only when they still start this copy of the app
+  ReadRegStr $R0 HKCU "Software\Classes\abdm\shell\open\command" ""
+  StrCmp $R0 '"$INSTDIR\abdm-app.exe" "%1"' 0 +2
+    DeleteRegKey HKCU "Software\Classes\abdm"
 !macroend
