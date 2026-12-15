@@ -87,6 +87,22 @@ pub fn sync_deep_link(enabled: bool) -> Result<&'static str, String> {
     }
 }
 
+/// Open `magnet:` links with this app (only when no other program handles them), and offer
+/// it in Explorer's "Open with" list for `.torrent` files without becoming their default.
+pub fn sync_magnet(enabled: bool) -> Result<&'static str, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let command = format!("\"{}\" \"%1\"", exe.display());
+    reg::set_open_with("torrent", TORRENT_PROGID, &command, &exe.to_string_lossy());
+    if enabled {
+        reg::set_protocol("magnet", &command, &exe.to_string_lossy())
+    } else {
+        reg::remove_protocol_if_ours("magnet", &command);
+        Ok("unregistered")
+    }
+}
+
+const TORRENT_PROGID: &str = "ABDMRS.torrent";
+
 /// Start the app (hidden, in the notification area) when the user signs in.
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
     reg::set_run(RUN_VALUE, enabled)
@@ -178,6 +194,24 @@ mod reg {
         }
     }
 
+    /// Add the app to "Open with" for `.<ext>` files (never changes the default program).
+    pub fn set_open_with(ext: &str, progid: &str, command: &str, exe: &str) {
+        let root = RegKey::predef(HKEY_CURRENT_USER);
+        let set = || -> std::io::Result<()> {
+            let (p, _) = root.create_subkey(format!(r"Software\Classes\{progid}"))?;
+            p.set_value("", &"Torrent file")?;
+            let (icon, _) = p.create_subkey("DefaultIcon")?;
+            icon.set_value("", &format!("\"{exe}\",0"))?;
+            let (cmd, _) = p.create_subkey(r"shell\open\command")?;
+            cmd.set_value("", &command)?;
+            let (owp, _) = root.create_subkey(format!(r"Software\Classes\.{ext}\OpenWithProgids"))?;
+            owp.set_value(progid, &"")
+        };
+        if let Err(e) = set() {
+            tracing::debug!("open-with registration for .{ext}: {e}");
+        }
+    }
+
     pub fn set_run(value: &str, enabled: bool) -> Result<(), String> {
         let (run, _) =
             RegKey::predef(HKEY_CURRENT_USER).create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run").map_err(|e| e.to_string())?;
@@ -202,6 +236,7 @@ mod reg {
         Ok("not supported on this platform")
     }
     pub fn remove_protocol_if_ours(_: &str, _: &str) {}
+    pub fn set_open_with(_: &str, _: &str, _: &str, _: &str) {}
     pub fn set_run(_: &str, _: bool) -> Result<(), String> {
         Ok(())
     }

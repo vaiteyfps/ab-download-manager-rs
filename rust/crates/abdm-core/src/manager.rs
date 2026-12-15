@@ -8,6 +8,8 @@ use crate::scan::{ScanResult, Scanner};
 use crate::speed::SpeedLimiter;
 use crate::split::initial_parts;
 use crate::storage::Storage;
+#[cfg(feature = "torrent")]
+use crate::torrent::TorrentEngine;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -17,6 +19,20 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+#[cfg(feature = "torrent")]
+mod torrent_jobs;
+
+/// A torrent read for the "add" dialog: its info, the `.torrent` bytes and the magnet link.
+type InspectedTorrent = (crate::torrent::TorrentInfo, Vec<u8>, Option<String>);
+
+/// A finished torrent that is still being shared.
+struct Seeding {
+    #[cfg_attr(not(feature = "torrent"), allow(dead_code))]
+    torrent_id: usize,
+    peers: u32,
+    upload_speed: u64,
+}
 
 const TICK: Duration = Duration::from_millis(500);
 const SPEED_WINDOW: Duration = Duration::from_secs(4);
@@ -49,6 +65,8 @@ struct Inner {
     running: HashMap<DownloadId, Running>,
     /// Progress of downloads that are not running (for display).
     saved_parts: HashMap<DownloadId, Vec<Part>>,
+    /// Finished torrents still being shared.
+    seeding: HashMap<DownloadId, Seeding>,
     next_id: DownloadId,
 }
 
@@ -70,12 +88,20 @@ pub struct DownloadManager {
     completed_since_idle: AtomicBool,
     /// A background save of download progress is running.
     persisting: AtomicBool,
+    /// BitTorrent session (started on first use).
+    #[cfg(feature = "torrent")]
+    torrents: TorrentEngine,
+    /// Torrents read for the "add" dialog: (info, .torrent bytes, magnet link).
+    #[cfg_attr(not(feature = "torrent"), allow(dead_code))]
+    inspected: Mutex<VecDeque<InspectedTorrent>>,
 }
 
 impl DownloadManager {
     /// Load state from `data_dir` and start the background ticker. Must run inside Tokio.
     pub fn open(data_dir: impl Into<PathBuf>) -> Result<Arc<Self>> {
         let storage = Storage::open(data_dir)?;
+        #[cfg(feature = "torrent")]
+        let torrent_root = storage.root().to_path_buf();
         let settings = storage.load_settings()?.sanitized();
         let mut items: BTreeMap<_, _> = storage.load_downloads()?.into_iter().map(|i| (i.id, i)).collect();
         for item in items.values_mut() {
@@ -117,7 +143,7 @@ impl DownloadManager {
             storage,
             client: std::sync::RwLock::new(http::build_client(&settings.proxy)?),
             global_limiter: Arc::new(SpeedLimiter::new(settings.global_speed_limit)),
-            inner: Mutex::new(Inner { settings, items, queues, running: HashMap::new(), saved_parts, next_id }),
+            inner: Mutex::new(Inner { settings, items, queues, running: HashMap::new(), saved_parts, seeding: HashMap::new(), next_id }),
             save_lock: Mutex::new(()),
             events,
             rt: tokio::runtime::Handle::current(),
@@ -125,6 +151,9 @@ impl DownloadManager {
             scan_slots: tokio::sync::Semaphore::new(2),
             completed_since_idle: AtomicBool::new(false),
             persisting: AtomicBool::new(false),
+            #[cfg(feature = "torrent")]
+            torrents: TorrentEngine::new(torrent_root),
+            inspected: Mutex::new(VecDeque::new()),
         });
         manager.save_settings()?;
         manager.save_lists()?;
@@ -200,6 +229,7 @@ impl DownloadManager {
             *self.client.write().unwrap_or_else(|p| p.into_inner()) = client;
         }
         self.global_limiter.set_rate(settings.global_speed_limit);
+        self.update_torrent_limits(&settings);
         self.lock().settings = settings.clone();
         self.save_settings()?;
         self.emit(ManagerEvent::SettingsChanged);
@@ -264,6 +294,9 @@ impl DownloadManager {
     // ---------------------------------------------------------------- add / control
 
     pub fn add(self: &Arc<Self>, req: NewDownload) -> Result<DownloadId> {
+        if req.kind == Some(DownloadKind::Torrent) || req.torrent.is_some() {
+            return self.add_torrent(req);
+        }
         // Validates scheme, header names/values and the referer before anything is stored.
         RequestSpec::new(&req.link, &req.headers, req.username.as_deref(), req.password.as_deref(), req.user_agent.as_deref(), None)?;
         if let Some(c) = &req.checksum {
@@ -326,6 +359,7 @@ impl DownloadManager {
                 checksum: req.checksum.clone(),
                 queue_id,
                 scan: None,
+                torrent: None,
             };
             inner.items.insert(id, item);
             inner.queues.get_mut(&queue_id).expect("checked").items.push(id);
@@ -406,6 +440,7 @@ impl DownloadManager {
         if !self.lock().items.contains_key(&id) {
             return Err(Error::NotFound(id));
         }
+        self.stop_seeding(id).await;
         self.stop_and_wait(id).await;
         let item = {
             let mut inner = self.lock();
@@ -419,7 +454,9 @@ impl DownloadManager {
         let _ = self.storage.delete_parts(id);
         remove_if_exists(&item.temp_path());
         let _ = std::fs::remove_dir_all(hls_work_dir(&item));
-        if delete_file && item.status == DownloadStatus::Completed {
+        if item.kind == DownloadKind::Torrent {
+            self.delete_torrent_files(&item, delete_file);
+        } else if delete_file && item.status == DownloadStatus::Completed {
             remove_if_exists(&item.final_path());
         }
         self.save_lists()?;
@@ -725,6 +762,9 @@ impl DownloadManager {
             let r = inner.running.get(&id).ok_or(Error::Cancelled)?;
             (item, inner.settings.clone(), r.cancel.clone(), r.shared.clone(), r.limiter.clone())
         };
+        if item.kind == DownloadKind::Torrent {
+            return self.execute_torrent(id, item, settings, cancel, shared).await;
+        }
         let ua = item.user_agent.clone().or(settings.default_user_agent.clone());
         let spec = RequestSpec::new(
             &item.link,
@@ -878,6 +918,27 @@ impl DownloadManager {
 /// Flush a file's data from the system cache to the disk.
 fn sync_file(path: &Path) -> std::io::Result<()> {
     std::fs::OpenOptions::new().write(true).open(path)?.sync_data()
+}
+
+/// Builds without the `torrent` feature (the browser helper, tools) refuse torrents.
+#[cfg(not(feature = "torrent"))]
+impl DownloadManager {
+    fn add_torrent(self: &Arc<Self>, _req: NewDownload) -> Result<DownloadId> {
+        Err(Error::Torrent("this build has no torrent support".into()))
+    }
+    async fn execute_torrent(
+        self: Arc<Self>,
+        _id: DownloadId,
+        _item: DownloadItem,
+        _settings: Settings,
+        _cancel: CancellationToken,
+        _shared: Arc<JobShared>,
+    ) -> Result<()> {
+        Err(Error::Torrent("this build has no torrent support".into()))
+    }
+    async fn stop_seeding(&self, _id: DownloadId) {}
+    fn delete_torrent_files(&self, _item: &DownloadItem, _delete_files: bool) {}
+    fn update_torrent_limits(&self, _settings: &Settings) {}
 }
 
 /// Fail early instead of filling the disk: `needed` more bytes plus a safety margin must fit.
@@ -1168,9 +1229,40 @@ fn snapshot(inner: &Inner, item: &DownloadItem) -> DownloadSnapshot {
         None if item.status == DownloadStatus::Completed => (item.content_length.unwrap_or(0), 0, 0, Vec::new()),
         None => {
             let parts = inner.saved_parts.get(&item.id).cloned().unwrap_or_default();
-            (parts.iter().map(Part::downloaded).sum::<u64>() + item.hls_progress.map_or(0, |p| p.2), 0, 0, parts)
+            (
+                parts.iter().map(Part::downloaded).sum::<u64>()
+                    + item.hls_progress.map_or(0, |p| p.2)
+                    + item.torrent.as_ref().map_or(0, |t| t.downloaded),
+                0,
+                0,
+                parts,
+            )
         }
     };
+    // Torrents report their own speed (piece checks on resume would look like a burst).
+    let (speed, active) = match (running, item.kind) {
+        (Some(r), DownloadKind::Torrent) => {
+            (r.shared.torrent.download_speed.load(Ordering::Relaxed), r.shared.torrent.peers.load(Ordering::Relaxed))
+        }
+        _ => (speed, active),
+    };
+    let torrent = item.torrent.as_ref().map(|t| {
+        let files = t.wanted().count();
+        match (running, inner.seeding.get(&item.id)) {
+            (Some(r), _) => TorrentLive {
+                peers: r.shared.torrent.peers.load(Ordering::Relaxed),
+                upload_speed: r.shared.torrent.upload_speed.load(Ordering::Relaxed),
+                uploaded: t.uploaded + r.shared.torrent.uploaded.load(Ordering::Relaxed),
+                checking: r.shared.torrent.checking.load(Ordering::Relaxed),
+                seeding: false,
+                files,
+            },
+            (None, Some(s)) => {
+                TorrentLive { peers: s.peers, upload_speed: s.upload_speed, uploaded: t.uploaded, checking: false, seeding: true, files }
+            }
+            (None, None) => TorrentLive { uploaded: t.uploaded, files, ..Default::default() },
+        }
+    });
     let eta_seconds = match (item.content_length, speed) {
         (Some(len), s) if s > 0 => Some(len.saturating_sub(downloaded) / s),
         // HLS: estimate the total from the average size of the finished pieces.
@@ -1216,6 +1308,7 @@ fn snapshot(inner: &Inner, item: &DownloadItem) -> DownloadSnapshot {
         parts: fractions,
         scan: item.scan.clone(),
         scanning: running.is_some_and(|r| r.shared.scanning.load(Ordering::Relaxed)),
+        torrent,
     }
 }
 

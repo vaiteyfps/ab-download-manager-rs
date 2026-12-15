@@ -22,6 +22,7 @@ pub fn is_deep_link(arg: &str) -> bool {
 /// The deep link in a command line, if any. It must be the first argument (Windows starts us
 /// as `abdm-app.exe "<link>"`); everything after it is ignored, so a crafted link cannot
 /// smuggle in extra options.
+#[cfg(test)]
 pub fn from_args<S: AsRef<str>>(args: &[S]) -> Option<String> {
     args.get(1).map(|a| a.as_ref()).filter(|a| is_deep_link(a)).map(str::to_string)
 }

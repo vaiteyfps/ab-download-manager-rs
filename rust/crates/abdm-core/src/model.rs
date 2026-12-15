@@ -113,6 +113,9 @@ pub struct DownloadItem {
     /// Result of the virus scan of the finished file.
     #[serde(default)]
     pub scan: Option<crate::scan::ScanResult>,
+    /// Set for BitTorrent downloads.
+    #[serde(default)]
+    pub torrent: Option<crate::torrent::TorrentItem>,
 }
 
 impl DownloadItem {
@@ -166,6 +169,7 @@ pub struct Settings {
     pub min_free_space: u64,
     pub app: AppBehavior,
     pub updates: UpdateSettings,
+    pub torrent: crate::torrent::TorrentSettings,
 }
 
 /// Where the app looks for new versions (GitHub releases, signed by the publisher).
@@ -208,6 +212,7 @@ impl Default for Settings {
             min_free_space: 64 * 1024 * 1024,
             app: AppBehavior::default(),
             updates: UpdateSettings::default(),
+            torrent: crate::torrent::TorrentSettings::default(),
         }
     }
 }
@@ -238,6 +243,7 @@ impl Settings {
                 .collect();
         }
         self.categories.truncate(64);
+        self.torrent = self.torrent.sanitized();
         self
     }
 
@@ -262,6 +268,8 @@ pub enum DownloadKind {
     Http,
     /// HLS video stream (`.m3u8`).
     Hls,
+    /// BitTorrent (`.torrent` file or `magnet:` link).
+    Torrent,
 }
 
 /// When a queue starts and stops by itself (local time). Like the original app, both
@@ -425,6 +433,10 @@ pub struct NewDownload {
     pub kind: Option<DownloadKind>,
     /// HLS quality: one of `ProbeInfo::hls.variants[].uri`.
     pub hls_variant: Option<String>,
+    /// Torrent: info hash returned by `DownloadManager::inspect_torrent`.
+    pub torrent: Option<String>,
+    /// Torrent: indices of the files to download (`None` = all).
+    pub torrent_files: Option<Vec<usize>>,
     pub start: bool,
 }
 
@@ -472,6 +484,20 @@ pub struct DownloadSnapshot {
     pub scan: Option<crate::scan::ScanResult>,
     /// The finished file is being scanned for viruses right now.
     pub scanning: bool,
+    pub torrent: Option<TorrentLive>,
+}
+
+/// Live torrent details for UIs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TorrentLive {
+    pub peers: u32,
+    pub upload_speed: u64,
+    pub uploaded: u64,
+    /// Verifying the pieces already on disk.
+    pub checking: bool,
+    /// Finished and still sharing with other peers.
+    pub seeding: bool,
+    pub files: usize,
 }
 
 pub fn now_millis() -> i64 {

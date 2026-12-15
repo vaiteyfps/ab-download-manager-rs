@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use abdm_core::torrent::{TorrentInfo, TorrentSource};
 use abdm_core::{
     DownloadId, DownloadKind, DownloadManager, DownloadSnapshot, ManagerEvent, NewDownload, ProbeInfo, Queue, QueueId, Schedule, Settings,
 };
@@ -196,12 +197,16 @@ async fn save_settings(app: AppHandle, st: State<'_, AppState>, settings: Settin
     abdm_core::update::validate_repo(settings.updates.repo.trim().trim_matches('/')).map_err(err)?;
     let before = st.manager.settings().integration;
     let before_app = st.manager.settings().app;
+    let before_torrent = st.manager.settings().torrent;
     let saved = st.manager.update_settings(settings).map_err(err)?;
     if before_app.start_with_windows != saved.app.start_with_windows {
         system::set_autostart(saved.app.start_with_windows).map_err(|e| format!("start with Windows: {e}"))?;
     }
     if before_app.deep_links != saved.app.deep_links {
         sync_deep_link(saved.app.deep_links);
+    }
+    if before_torrent.magnet_links != saved.torrent.magnet_links {
+        sync_magnet(saved.torrent.magnet_links);
     }
     if before.enabled != saved.integration.enabled {
         sync_native_host(&st.manager);
@@ -268,6 +273,95 @@ fn integration_status(st: State<'_, AppState>) -> String {
     st.integration_status.lock().map(|s| s.clone()).unwrap_or_default()
 }
 
+// ------------------------------------------------------------------ torrents
+
+#[tauri::command]
+async fn inspect_torrent(st: State<'_, AppState>, magnet: String) -> CmdResult<TorrentInfo> {
+    st.manager.inspect_torrent(TorrentSource::Magnet(magnet)).await.map_err(err)
+}
+
+/// A web link to a `.torrent` file: download it (size-limited) and read it.
+#[tauri::command]
+async fn inspect_torrent_url(st: State<'_, AppState>, url: String) -> CmdResult<TorrentInfo> {
+    st.manager.inspect_torrent_url(&url).await.map_err(err)
+}
+
+/// Choose a `.torrent` file in the system dialog (the path never comes from the web view).
+#[tauri::command]
+async fn pick_torrent_file(app: AppHandle, st: State<'_, AppState>) -> CmdResult<Option<TorrentInfo>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().add_filter("Torrent files", &["torrent"]).pick_file(move |f| {
+        let _ = tx.send(f.and_then(|p| p.into_path().ok()));
+    });
+    let Some(path) = rx.await.ok().flatten() else { return Ok(None) };
+    let bytes = read_torrent_file(&path)?;
+    st.manager.inspect_torrent(TorrentSource::File(bytes)).await.map(Some).map_err(err)
+}
+
+fn read_torrent_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(err)?;
+    if !meta.is_file() || meta.len() > abdm_core::torrent::MAX_TORRENT_FILE as u64 {
+        return Err("not a torrent file, or too large".into());
+    }
+    std::fs::read(path).map_err(err)
+}
+
+/// What the app was started with (or what a second launch passed on). Only `argv[1]` counts.
+enum Launch {
+    Abdm(String),
+    Magnet(String),
+    TorrentFile(PathBuf),
+}
+
+fn launch_arg<S: AsRef<str>>(args: &[S]) -> Option<Launch> {
+    let a = args.get(1)?.as_ref();
+    if deeplink::is_deep_link(a) {
+        return Some(Launch::Abdm(a.to_string()));
+    }
+    if abdm_core::torrent::is_magnet(a) {
+        return Some(Launch::Magnet(a.to_string()));
+    }
+    let p = PathBuf::from(a);
+    (p.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent")) && p.is_file()).then_some(Launch::TorrentFile(p))
+}
+
+/// Everything opens the confirmation dialog first; nothing is added silently.
+fn handle_launch(app: &AppHandle, launch: Launch) {
+    let torrent_item = |link: String, torrent: Option<TorrentInfo>| IncomingItem {
+        link,
+        headers: Default::default(),
+        download_page: None,
+        suggested_name: None,
+        kind: "torrent".into(),
+        torrent,
+    };
+    match launch {
+        Launch::Abdm(link) => handle_deep_link(app, link),
+        Launch::Magnet(m) => {
+            let _ = deliver_incoming(app, vec![torrent_item(m, None)]);
+        }
+        Launch::TorrentFile(p) => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let st = app.state::<AppState>();
+                let info = match read_torrent_file(&p) {
+                    Ok(b) => st.manager.inspect_torrent(TorrentSource::File(b)).await.map_err(err),
+                    Err(e) => Err(e),
+                };
+                match info {
+                    Ok(info) => {
+                        let _ = deliver_incoming(&app, vec![torrent_item(String::new(), Some(info))]);
+                    }
+                    Err(e) => {
+                        show_main(&app);
+                        let _ = app.notification().builder().title("Could not open the torrent").body(e).show();
+                    }
+                }
+            });
+        }
+    }
+}
+
 // ------------------------------------------------------------------ integration
 
 struct Handler {
@@ -281,8 +375,11 @@ struct IncomingItem {
     headers: std::collections::BTreeMap<String, String>,
     download_page: Option<String>,
     suggested_name: Option<String>,
-    /// "http" or "hls"
+    /// "http", "hls" or "torrent"
     kind: String,
+    /// A `.torrent` file that was already read (opened from Explorer).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    torrent: Option<abdm_core::torrent::TorrentInfo>,
 }
 
 fn kind_of(s: &str) -> Option<DownloadKind> {
@@ -302,24 +399,26 @@ impl IntegrationHandler for Handler {
                 .items
                 .into_iter()
                 .filter(|i| {
-                    let ok = kind_of(&i.kind).is_some();
+                    let ok = kind_of(&i.kind).is_some() || abdm_core::torrent::is_magnet(&i.link);
                     if !ok {
                         tracing::warn!("skipping unsupported {} link from browser", i.kind);
                     }
                     ok
                 })
                 .map(|i| IncomingItem {
+                    kind: if abdm_core::torrent::is_magnet(&i.link) { "torrent".into() } else { i.kind.to_ascii_lowercase() },
                     link: i.link,
                     headers: i.headers.unwrap_or_default(),
                     download_page: i.download_page,
                     suggested_name: i.suggested_name,
-                    kind: i.kind.to_ascii_lowercase(),
+                    torrent: None,
                 })
                 .collect();
             if items.is_empty() {
                 return Err("no supported links".into());
             }
-            if req.options.silent_add {
+            // Magnet links always open the dialog: the files are chosen there.
+            if req.options.silent_add && items.iter().all(|i| i.kind != "torrent") {
                 for i in items {
                     self.manager
                         .add(NewDownload {
@@ -432,6 +531,13 @@ fn handle_deep_link(app: &AppHandle, link: String) {
             tracing::warn!("abdm:// link: {e}");
         }
     });
+}
+
+fn sync_magnet(enabled: bool) {
+    match system::sync_magnet(enabled) {
+        Ok(s) => tracing::info!("magnet links: {s}"),
+        Err(e) => tracing::warn!("magnet links: {e}"),
+    }
 }
 
 fn sync_deep_link(enabled: bool) {
@@ -614,8 +720,8 @@ fn main() {
     tauri::Builder::default()
         // A second launch focuses the running window instead of opening the same data twice.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if let Some(link) = deeplink::from_args(&args) {
-                handle_deep_link(app, link);
+            if let Some(launch) = launch_arg(&args) {
+                handle_launch(app, launch);
             } else if !args.iter().any(|a| a == "--background") {
                 // The browser host starts us with --background: it only needs the API running.
                 show_main(app);
@@ -645,6 +751,7 @@ fn main() {
             });
             sync_native_host(&manager);
             sync_deep_link(manager.settings().app.deep_links);
+            sync_magnet(manager.settings().torrent.magnet_links);
             if manager.settings().app.start_with_windows {
                 // Keep the Run entry pointing at this copy of the app (e.g. after an update).
                 let _ = system::set_autostart(true);
@@ -652,8 +759,8 @@ fn main() {
             forward_events(app.handle().clone(), manager);
             build_tray(app)?;
             let args: Vec<String> = std::env::args().collect();
-            if let Some(link) = deeplink::from_args(&args) {
-                handle_deep_link(app.handle(), link);
+            if let Some(launch) = launch_arg(&args) {
+                handle_launch(app.handle(), launch);
             } else if !args.iter().any(|a| a == "--background") {
                 show_main(app.handle());
             }
@@ -709,6 +816,9 @@ fn main() {
             get_when_done,
             set_when_done,
             cancel_power_action,
+            inspect_torrent,
+            inspect_torrent_url,
+            pick_torrent_file,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build the app")
@@ -719,4 +829,27 @@ fn main() {
                 tauri::async_runtime::block_on(st.manager.shutdown());
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_argument_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("a.torrent");
+        std::fs::write(&t, b"d4:infodee").unwrap();
+        let t = t.to_string_lossy().into_owned();
+        assert!(matches!(launch_arg(&["app.exe", "abdm://add?data=x"]), Some(Launch::Abdm(_))));
+        assert!(matches!(
+            launch_arg(&["app.exe", "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"]),
+            Some(Launch::Magnet(_))
+        ));
+        assert!(matches!(launch_arg(&["app.exe", t.as_str()]), Some(Launch::TorrentFile(_))));
+        // Only the first argument counts, missing files and other files are ignored.
+        assert!(launch_arg(&["app.exe", "--background", "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"]).is_none());
+        assert!(launch_arg(&["app.exe", "C:\\nope\\missing.torrent"]).is_none());
+        assert!(launch_arg(&["app.exe", "C:\\Windows\\notepad.exe"]).is_none());
+    }
 }

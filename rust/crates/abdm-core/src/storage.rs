@@ -79,6 +79,38 @@ impl Storage {
     pub fn save_parts(&self, id: DownloadId, parts: &[Part]) -> Result<()> {
         write_json(&self.parts_path(id), &parts)
     }
+    fn torrent_path(&self, info_hash: &str) -> Result<PathBuf> {
+        if info_hash.len() != 40 || !info_hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err(Error::Storage(format!("invalid info hash {info_hash:?}")));
+        }
+        Ok(self.root.join("torrents").join(format!("{info_hash}.torrent")))
+    }
+    /// Keep a torrent's metadata (the `.torrent` file) for later starts.
+    pub fn save_torrent(&self, info_hash: &str, bytes: &[u8]) -> Result<()> {
+        let path = self.torrent_path(info_hash)?;
+        std::fs::create_dir_all(path.parent().expect("has parent"))?;
+        let tmp = path.with_extension("tmp");
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+    pub fn load_torrent(&self, info_hash: &str) -> Result<Option<Vec<u8>>> {
+        match std::fs::read(self.torrent_path(info_hash)?) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub fn delete_torrent(&self, info_hash: &str) {
+        if let Ok(p) = self.torrent_path(info_hash) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
     pub fn delete_parts(&self, id: DownloadId) -> Result<()> {
         // The backup too, or it would bring finished progress back.
         let _ = std::fs::remove_file(backup_path(&self.parts_path(id)));

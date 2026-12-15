@@ -22,4 +22,12 @@
   ReadRegStr $R0 HKCU "Software\Classes\abdm\shell\open\command" ""
   StrCmp $R0 '"$INSTDIR\abdm-app.exe" "%1"' 0 +2
     DeleteRegKey HKCU "Software\Classes\abdm"
+  ; magnet: links and the .torrent "Open with" entry, only when they start this copy of the app
+  ReadRegStr $R0 HKCU "Software\Classes\magnet\shell\open\command" ""
+  StrCmp $R0 '"$INSTDIR\abdm-app.exe" "%1"' 0 +2
+    DeleteRegKey HKCU "Software\Classes\magnet"
+  ReadRegStr $R0 HKCU "Software\Classes\ABDMRS.torrent\shell\open\command" ""
+  StrCmp $R0 '"$INSTDIR\abdm-app.exe" "%1"' 0 +3
+    DeleteRegKey HKCU "Software\Classes\ABDMRS.torrent"
+    DeleteRegValue HKCU "Software\Classes\.torrent\OpenWithProgids" "ABDMRS.torrent"
 !macroend

@@ -9,7 +9,7 @@ license.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-abdm-core.workspace = true
+abdm-core = { workspace = true, features = ["torrent"] }
 abdm-integration.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-notification = "2"
@@ -27,3 +27,6 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winreg.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -49,6 +49,18 @@ pub(crate) struct JobShared {
     pub hls: crate::hls::HlsProgress,
     /// The finished file is being virus-scanned.
     pub scanning: std::sync::atomic::AtomicBool,
+    pub torrent: TorrentProgress,
+}
+
+/// Progress of a torrent, updated from the BitTorrent session.
+#[derive(Debug, Default)]
+pub(crate) struct TorrentProgress {
+    pub bytes: std::sync::atomic::AtomicU64,
+    pub download_speed: std::sync::atomic::AtomicU64,
+    pub upload_speed: std::sync::atomic::AtomicU64,
+    pub uploaded: std::sync::atomic::AtomicU64,
+    pub peers: std::sync::atomic::AtomicU32,
+    pub checking: std::sync::atomic::AtomicBool,
 }
 
 impl JobShared {
@@ -64,7 +76,9 @@ impl JobShared {
         v
     }
     pub fn downloaded(&self) -> u64 {
-        self.lock().iter().map(|s| s.part.downloaded()).sum::<u64>() + self.hls.bytes.load(Ordering::Relaxed)
+        self.lock().iter().map(|s| s.part.downloaded()).sum::<u64>()
+            + self.hls.bytes.load(Ordering::Relaxed)
+            + self.torrent.bytes.load(Ordering::Relaxed)
     }
 }
 

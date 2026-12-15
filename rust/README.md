@@ -104,6 +104,14 @@ Compared to the original:
   saved (about every 2 seconds), so after a crash or power cut a download resumes from where it
   was instead of restarting, and never trusts bytes that did not reach the disk. Video pieces
   are flushed before they count as done.
+* **Torrents**: every file name in a torrent is checked component by component (no `..`, drive
+  letters, reserved names, separators or symlinks), and a torrent that names more than 100,000
+  files is refused, so it cannot write outside its own folder. Nothing is written into files or
+  folders that already existed before the download began. `.torrent` files from the web are
+  fetched with the same HTTP client and limited to 16 MiB; the torrent library uses rustls (no
+  OpenSSL). No UPnP port mapping and no local peer discovery broadcast; the listening port and
+  DHT can be turned off in Settings → Torrents. Finished torrents get Mark-of-the-Web and the
+  virus scan like other downloads.
 * Desktop UI: strict CSP (no inline script/style), no `innerHTML` with data, frozen
   prototypes, minimal Tauri capabilities; opening files/folders goes through commands that
   take a download id, never a path from the web view. Single-instance lock.
@@ -145,6 +153,15 @@ opens in the window first; Cancel or Esc stops it, and it is also dropped if a n
 starts meanwhile. Shutdown is the normal kind, so programs with unsaved work can still stop it.
 Settings → General can also play a sound when everything has finished. While downloads run the
 app keeps Windows from going to sleep on its own (Settings → Downloads).
+
+**Torrents and magnet links**: paste a `magnet:` link or a link to a `.torrent` file in New
+download, use ".torrent file…", drop a magnet link on the window, or click a magnet link in the
+browser (the app registers itself for `magnet:` only when no other program has, and appears in
+"Open with" for `.torrent` files). The dialog shows the files so you can pick which to download.
+Downloads resume after pause, restart or a crash by checking the pieces already on disk.
+Finished torrents keep sharing (seeding) until the upload ratio or time limit in Settings →
+Torrents; set the ratio to 0 to stop as soon as they finish. Built on librqbit (native Rust, no
+aria2 process), with DHT, trackers and peer exchange.
 
 **Search**: Ctrl+F jumps to the search box, which matches names, links and folders; Esc clears it.
 

@@ -137,7 +137,7 @@ function buildRow(d) {
 
 function updateRow(tr, d) {
   const [name, size, prog, speed, eta, status, date] = tr.children;
-  name.querySelector(".ext").textContent = extOf(d.name);
+  name.querySelector(".ext").textContent = d.kind === "Torrent" && (d.torrent?.files ?? 0) > 1 ? "torrent" : extOf(d.name);
   const n = name.querySelector(".ellipsis");
   n.textContent = d.name;
   n.title = d.name;
@@ -149,7 +149,10 @@ function updateRow(tr, d) {
   prog.querySelector(".pct").textContent = d.content_length || d.segments || d.status === "Completed" ? `${Math.floor(p * 100)}%` : "";
   speed.textContent = d.status === "Downloading" ? fmtSpeed(d.speed) : "";
   eta.textContent = d.status === "Downloading" ? fmtEta(d.eta_seconds) : "";
-  status.textContent = d.scanning ? "Scanning…" : statusText[d.status] ?? d.status;
+  status.textContent = d.scanning ? "Scanning…"
+    : d.torrent?.checking ? "Checking…"
+    : d.torrent?.seeding ? "Seeding"
+    : statusText[d.status] ?? d.status;
   status.className = `status-${d.status}`;
   status.title = d.error ?? "";
   date.textContent = fmtDate(d.date_added);
@@ -280,8 +283,19 @@ function renderDetails() {
   $("d-path").textContent = path;
   $("d-path").title = path;
   if (d.kind === "Hls") $("d-resume").textContent = "Yes (video stream, finished pieces are kept)";
+  else if (d.kind === "Torrent") $("d-resume").textContent = "Yes (pieces already on disk are checked and kept)";
   else $("d-resume").textContent = d.resume_support == null ? "Unknown until started" : d.resume_support ? "Yes" : "No (restarts from the beginning)";
   $("d-active").textContent = d.status === "Downloading" ? `${d.active_connections} active` : "";
+  if (d.torrent) {
+    const t = d.torrent;
+    const live = d.status === "Downloading" || t.seeding;
+    $("d-active").textContent = [
+      live ? `${t.peers} peers` : "",
+      live ? `↑ ${fmtSpeed(t.upload_speed) || "0 B/s"}` : "",
+      `uploaded ${fmtBytes(t.uploaded)}`,
+      t.seeding ? "sharing with others" : "",
+    ].filter(Boolean).join(" · ");
+  }
   if (d.segments) $("d-active").textContent += `${$("d-active").textContent ? " · " : ""}${d.segments[0]} / ${d.segments[1]} video pieces`;
   $("d-error").textContent = d.error ?? "";
   const scan = $("d-scan");
@@ -474,7 +488,89 @@ let probeSeq = 0;
 let probeTimer;
 let lastProbe = null;
 
-function openNewDialog({ link = "", name = "", headers = {}, page = "", kind = "" }) {
+// ---- torrents in the New download dialog
+
+let torrentInfo = null;
+const isMagnet = (s) => /^magnet:\?/i.test(s.trim());
+function isTorrentUrl(s) {
+  try { const u = new URL(s.trim()); return /^https?:$/.test(u.protocol) && /\.torrent$/i.test(u.pathname); } catch { return false; }
+}
+
+function selectedTorrentFiles() {
+  return [...$("n-files").querySelectorAll("input:checked")].map((c) => Number(c.value));
+}
+function updateTorrentSelection() {
+  if (!torrentInfo) return;
+  const sel = new Set(selectedTorrentFiles());
+  const files = torrentInfo.files.filter((f) => !f.padding);
+  const size = files.filter((f) => sel.has(f.index)).reduce((s, f) => s + f.length, 0);
+  $("n-torrent-sel").textContent = `${sel.size} of ${files.length} files selected · ${fmtBytes(size)}`;
+}
+
+function showTorrent(info) {
+  torrentInfo = info;
+  const files = info.files.filter((f) => !f.padding);
+  const single = files.length === 1 && !files[0].path.includes("/");
+  $("n-info").textContent = `Torrent · ${files.length} file${files.length === 1 ? "" : "s"} · ${fmtBytes(info.total_length)}`;
+  $("n-name").value = single ? files[0].path : info.name;
+  $("n-name").disabled = single;
+  $("n-name").dataset.user = "";
+  $("n-quality-row").classList.add("hidden");
+  $("n-conn-wrap").classList.add("hidden");
+  $("n-advanced").classList.add("hidden");
+  const ul = $("n-files");
+  ul.replaceChildren(...files.map((f) => {
+    const li = el("li");
+    const cb = el("input");
+    cb.type = "checkbox";
+    cb.checked = true;
+    cb.value = f.index;
+    cb.addEventListener("change", updateTorrentSelection);
+    const name = el("span", "ellipsis", f.path);
+    name.title = f.path;
+    li.append(cb, name, el("span", "size", fmtBytes(f.length)));
+    return li;
+  }));
+  $("n-torrent").classList.toggle("hidden", single);
+  updateTorrentSelection();
+}
+
+function clearTorrent() {
+  torrentInfo = null;
+  $("n-torrent").classList.add("hidden");
+  $("n-files").replaceChildren();
+  $("n-name").disabled = false;
+  $("n-conn-wrap").classList.remove("hidden");
+  $("n-advanced").classList.remove("hidden");
+}
+
+async function inspectTorrent(run, message) {
+  const seq = ++probeSeq;
+  $("n-info").textContent = message;
+  try {
+    const info = await run();
+    if (seq !== probeSeq) return;
+    showTorrent(info);
+  } catch (e) {
+    if (seq !== probeSeq) return;
+    $("n-info").textContent = `Could not open the torrent: ${e}`;
+  }
+}
+
+$("n-torrent-file").addEventListener("click", async () => {
+  try {
+    const info = await invoke("pick_torrent_file");
+    if (!info) return;
+    ++probeSeq;
+    $("n-link").value = "";
+    showTorrent(info);
+  } catch (e) { $("n-info").textContent = `Could not open the torrent: ${e}`; }
+});
+$("n-files-all").addEventListener("click", () => { $("n-files").querySelectorAll("input").forEach((c) => { c.checked = true; }); updateTorrentSelection(); });
+$("n-files-none").addEventListener("click", () => { $("n-files").querySelectorAll("input").forEach((c) => { c.checked = false; }); updateTorrentSelection(); });
+
+function openNewDialog({ link = "", name = "", headers = {}, page = "", kind = "", torrent = null }) {
+  clearTorrent();
   $("form-new").dataset.kind = kind || "";
   const s = state.settings;
   $("n-link").value = link;
@@ -495,10 +591,27 @@ function openNewDialog({ link = "", name = "", headers = {}, page = "", kind = "
   fillQueueSelect($("n-queue"), state.queueFilter ?? 0);
   lastProbe = null;
   $("dlg-new").showModal();
-  if (link) runProbe(); else $("n-link").focus();
+  if (torrent) showTorrent(torrent);
+  else if (link) runProbe();
+  else $("n-link").focus();
 }
 
 function newRequest(start) {
+  if (torrentInfo) {
+    const sel = selectedTorrentFiles();
+    const all = torrentInfo.files.filter((f) => !f.padding).length;
+    return {
+      link: $("n-link").value.trim(),
+      kind: "Torrent",
+      torrent: torrentInfo.info_hash,
+      torrent_files: $("n-torrent").classList.contains("hidden") || sel.length === all ? null : sel,
+      name: $("n-name").value.trim() || null,
+      folder: chosenFolder($("n-folder").value),
+      speed_limit: Math.max(0, Number($("n-limit").value) || 0) * 1024,
+      queue_id: Number($("n-queue").value),
+      start,
+    };
+  }
   return {
     link: $("n-link").value.trim(),
     headers: JSON.parse($("form-new").dataset.headers || "{}"),
@@ -537,7 +650,16 @@ function showQuality(hls) {
 
 async function runProbe() {
   const link = $("n-link").value.trim();
-  if (!/^https?:\/\//i.test(link)) { $("n-info").textContent = link ? "Only http:// and https:// links are supported." : "Paste a link to check it."; return; }
+  clearTorrent();
+  if (isMagnet(link)) {
+    inspectTorrent(() => invoke("inspect_torrent", { magnet: link }), "Getting the torrent's details from other peers… (this can take a minute)");
+    return;
+  }
+  if (isTorrentUrl(link)) {
+    inspectTorrent(() => invoke("inspect_torrent_url", { url: link }), "Reading the .torrent file…");
+    return;
+  }
+  if (!/^https?:\/\//i.test(link)) { $("n-info").textContent = link ? "Use an http://, https:// or magnet: link." : "Paste a link to check it."; return; }
   const seq = ++probeSeq;
   $("n-info").textContent = "Checking link…";
   lastProbe = null;
@@ -551,6 +673,11 @@ async function runProbe() {
       const h = info.hls;
       const dur = h.duration_secs != null ? fmtEta(Math.round(h.duration_secs)) : "unknown length";
       $("n-info").textContent = `Video stream (HLS) · ${dur} · ${h.container.toUpperCase()}${h.encrypted ? " · AES-128 encrypted" : ""}`;
+      return;
+    }
+    // A .torrent file served under another name: open it as a torrent.
+    if ((info.content_type || "").toLowerCase().includes("x-bittorrent")) {
+      inspectTorrent(() => invoke("inspect_torrent_url", { url: link }), "Reading the .torrent file…");
       return;
     }
     const size = info.content_length != null ? fmtBytes(info.content_length) : "unknown size";
@@ -584,6 +711,13 @@ $("n-start").addEventListener("click", () => submitNew(true));
 // ------------------------------------------------------------------ links from the browser
 
 function openBatchDialog(items) {
+  // Torrents need their files chosen: they open in the New download dialog one at a time.
+  const torrent = items.find((i) => i.kind === "torrent");
+  if (torrent) {
+    openNewDialog({ link: torrent.link, kind: "torrent", torrent: torrent.torrent ?? null });
+    if (items.length > 1) toast("Opened the first torrent; open the other links one at a time");
+    return;
+  }
   if (items.length === 1) {
     const i = items[0];
     openNewDialog({ link: i.link, name: i.suggested_name ?? "", headers: i.headers ?? {}, page: i.download_page ?? "", kind: i.kind });
@@ -750,6 +884,12 @@ async function openSettings() {
   $("s-update-token").value = s.updates.token;
   invoke("update_status").then(showUpdateStatus).catch(() => {});
   $("s-minfree").value = Math.round(s.min_free_space / 1048576);
+  $("s-t-magnet").checked = s.torrent.magnet_links;
+  $("s-t-up").value = Math.round(s.torrent.upload_limit / 1024);
+  $("s-t-port").value = s.torrent.listen_port;
+  $("s-t-ratio").value = s.torrent.seed_ratio;
+  $("s-t-minutes").value = s.torrent.seed_minutes;
+  $("s-t-dht").checked = s.torrent.dht;
   $("s-catdirs").checked = s.category_subfolders;
   renderCategoryEditor(s.categories);
   $("s-int-enabled").checked = s.integration.enabled;
@@ -800,6 +940,14 @@ $("s-save").addEventListener("click", async () => {
   s.app = { close_to_tray: $("s-tray").checked, start_with_windows: $("s-autostart").checked, notify_on_complete: $("s-notify-done").checked, notify_on_error: $("s-notify-err").checked, deep_links: $("s-deeplinks").checked, sound_when_done: $("s-sound-done").checked };
   s.updates = { auto_check: $("s-update-auto").checked, repo: $("s-update-repo").value.trim(), token: $("s-update-token").value.trim() };
   s.min_free_space = Math.max(0, Number($("s-minfree").value) || 0) * 1048576;
+  s.torrent = {
+    magnet_links: $("s-t-magnet").checked,
+    upload_limit: Math.max(0, Number($("s-t-up").value) || 0) * 1024,
+    listen_port: Math.max(0, Math.min(65535, Number($("s-t-port").value) || 0)),
+    seed_ratio: Math.max(0, Number($("s-t-ratio").value) || 0),
+    seed_minutes: Math.max(0, Math.floor(Number($("s-t-minutes").value) || 0)),
+    dht: $("s-t-dht").checked,
+  };
   s.category_subfolders = $("s-catdirs").checked;
   s.categories = [...document.querySelectorAll("#s-cats .cat-row")].map((r) => ({
     name: r.querySelector(".cat-name").value.trim(),
@@ -937,7 +1085,7 @@ window.addEventListener("dragover", (e) => e.preventDefault());
 window.addEventListener("drop", (e) => {
   e.preventDefault();
   const text = e.dataTransfer?.getData("text/uri-list") || e.dataTransfer?.getData("text/plain");
-  const link = text?.split(/\r?\n/).find((l) => /^https?:\/\//i.test(l.trim()));
+  const link = text?.split(/\r?\n/).find((l) => /^(https?:\/\/|magnet:\?)/i.test(l.trim()));
   if (link) openNewDialog({ link: link.trim() });
 });
 

@@ -45,6 +45,8 @@ pub enum Error {
     /// A virus scanner flagged the finished file (full message).
     #[error("{0}")]
     Threat(String),
+    #[error("{0}")]
+    Torrent(String),
     #[error("cancelled")]
     Cancelled,
 }

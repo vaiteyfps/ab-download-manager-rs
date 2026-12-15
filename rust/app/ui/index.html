@@ -111,19 +111,25 @@
   <dialog id="dlg-new">
     <form method="dialog" class="dialog-body" id="form-new">
       <h2>New download</h2>
-      <label>Link<input id="n-link" type="url" required placeholder="https://example.com/file.zip" autocomplete="off" spellcheck="false"></label>
+      <label>Link or magnet
+        <span class="row"><input id="n-link" type="text" required placeholder="https://example.com/file.zip or magnet:?xt=…" autocomplete="off" spellcheck="false"><button type="button" id="n-torrent-file" title="Open a .torrent file">.torrent file…</button></span>
+      </label>
       <div id="n-info" class="info-line muted">Paste a link to check it.</div>
+      <div id="n-torrent" class="hidden">
+        <div class="row torrent-head"><span id="n-torrent-sel" class="muted"></span><span class="grow"></span><button type="button" id="n-files-all" class="mini">All</button><button type="button" id="n-files-none" class="mini">None</button></div>
+        <ul id="n-files" class="file-list"></ul>
+      </div>
       <label id="n-quality-row" class="hidden">Quality<select id="n-quality"></select></label>
       <label>File name<input id="n-name" type="text" placeholder="(from server)" spellcheck="false"></label>
       <label>Save to
         <span class="row"><input id="n-folder" type="text" spellcheck="false"><button type="button" id="n-browse">Browse…</button></span>
       </label>
       <div class="row3">
-        <label>Connections<input id="n-connections" type="number" min="1" max="32"></label>
+        <label id="n-conn-wrap">Connections<input id="n-connections" type="number" min="1" max="32"></label>
         <label>Speed limit (KB/s)<input id="n-limit" type="number" min="0" value="0"></label>
         <label>Queue<select id="n-queue"></select></label>
       </div>
-      <details>
+      <details id="n-advanced">
         <summary>Advanced</summary>
         <label>Checksum (optional)<input id="n-checksum" type="text" placeholder="sha256:… or sha512:…" spellcheck="false"></label>
         <div class="row">
@@ -207,6 +213,7 @@
         <button type="button" class="tab" data-tab="t-downloads">Downloads</button>
         <button type="button" class="tab" data-tab="t-categories">Categories</button>
         <button type="button" class="tab" data-tab="t-network">Network</button>
+        <button type="button" class="tab" data-tab="t-torrents">Torrents</button>
         <button type="button" class="tab" data-tab="t-browser">Browser integration</button>
       </div>
       <div id="t-general" class="tab-page">
@@ -267,6 +274,19 @@
           <label>Proxy user name<input id="s-proxy-user" type="text" spellcheck="false" autocomplete="off"></label>
           <label>Proxy password<input id="s-proxy-pass" type="password" autocomplete="off"></label>
         </div>
+      </div>
+      <div id="t-torrents" class="tab-page hidden">
+        <label class="check"><input id="s-t-magnet" type="checkbox"> Open <code>magnet:</code> links with this app (only if no other program handles them)</label>
+        <div class="row">
+          <label>Upload limit (KB/s, 0 = unlimited)<input id="s-t-up" type="number" min="0"></label>
+          <label>Port for incoming connections (0 = off)<input id="s-t-port" type="number" min="0" max="65535"></label>
+        </div>
+        <div class="row">
+          <label>Keep sharing until upload ratio (0 = stop when done)<input id="s-t-ratio" type="number" min="0" max="100" step="0.1"></label>
+          <label>…or for at most (minutes, 0 = no limit)<input id="s-t-minutes" type="number" min="0"></label>
+        </div>
+        <label class="check"><input id="s-t-dht" type="checkbox"> Find peers through the DHT network (needed for most magnet links)</label>
+        <p class="muted small">Port and DHT changes apply after restarting the app. Torrent downloads follow the global speed limit. Every file name in a torrent is checked, and torrents that could write outside their folder are refused. Finished torrents are virus-scanned like other downloads.</p>
       </div>
       <div id="t-browser" class="tab-page hidden">
         <label class="check"><input id="s-int-enabled" type="checkbox"> Accept downloads from the browser extension</label>
