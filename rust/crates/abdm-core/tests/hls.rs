@@ -147,6 +147,8 @@ async fn start_server() -> (String, Arc<Srv>) {
 
 async fn manager(dir: &std::path::Path) -> Arc<DownloadManager> {
     let m = DownloadManager::open(dir.join("data")).unwrap();
+    // Tests must not depend on the antivirus of the machine they run on.
+    m.set_virus_scanner(None);
     let mut s = m.settings();
     s.default_folder = dir.to_path_buf();
     s.mark_of_the_web = false;

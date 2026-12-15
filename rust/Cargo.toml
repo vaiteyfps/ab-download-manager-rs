@@ -3,14 +3,14 @@ resolver = "2"
 members = ["crates/abdm-core", "crates/abdm-integration", "app/src-tauri", "app/native-host", "tools/abdm-release"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "Apache-2.0"
 
 [workspace.dependencies]
 abdm-core = { path = "crates/abdm-core" }
 abdm-integration = { path = "crates/abdm-integration" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time", "net", "signal", "process"] }
 tokio-util = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2", "charset", "socks", "system-proxy"] }
 futures-util = "0.3"
@@ -28,7 +28,7 @@ ed25519-dalek = "3"
 base64 = "0.22"
 semver = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_Debug"] }
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 winreg = "0.56"

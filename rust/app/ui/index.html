@@ -19,7 +19,7 @@
       <span class="sep"></span>
       <button id="btn-queue-toggle" title="Start or stop the selected queue">▶ Start queue</button>
       <span class="grow"></span>
-      <input id="search" type="search" placeholder="Search downloads" autocomplete="off">
+      <input id="search" type="search" placeholder="Search downloads (Ctrl+F)" title="Searches names, links and folders" autocomplete="off">
       <button id="btn-settings" title="Settings">⚙</button>
     </header>
 
@@ -56,8 +56,14 @@
         </table>
         <div id="empty" class="empty hidden">
           <div class="empty-icon">⬇</div>
-          <div>No downloads here yet.</div>
-          <div class="muted">Click <b>＋ New</b>, press Ctrl+N, or send a link from the browser extension.</div>
+          <div id="empty-default">
+            <div>No downloads here yet.</div>
+            <div class="muted">Click <b>＋ New</b>, press Ctrl+N, or send a link from the browser extension.</div>
+          </div>
+          <div id="empty-search" class="hidden">
+            <div id="empty-search-text"></div>
+            <div class="muted">Press Esc in the search box to clear it.</div>
+          </div>
         </div>
       </div>
 
@@ -79,6 +85,7 @@
           <span class="muted">Speed limit</span>
           <span><input id="d-limit" type="number" min="0" class="narrow"> KB/s <span class="muted">(0 = unlimited)</span></span>
           <span class="muted">Queue</span><span><select id="d-queue"></select></span>
+          <span class="muted">Virus scan</span><span id="d-scan"></span>
           <span class="muted">Error</span><span id="d-error" class="error-text"></span>
         </div>
       </section>
@@ -88,6 +95,14 @@
       <span id="sb-speed">↓ 0 B/s</span>
       <span id="sb-active" class="muted"></span>
       <span class="grow"></span>
+      <label class="when-done" title="Runs once, after the last download finishes. You get 60 seconds to cancel.">When all downloads finish
+        <select id="when-done">
+          <option value="nothing">Do nothing</option>
+          <option value="sleep">Sleep</option>
+          <option value="hibernate">Hibernate</option>
+          <option value="shutdown">Shut down</option>
+        </select>
+      </label>
       <span id="sb-integration" class="muted"></span>
     </footer>
   </div>
@@ -199,6 +214,7 @@
         <label class="check"><input id="s-autostart" type="checkbox"> Start with Windows (in the notification area)</label>
         <label class="check"><input id="s-notify-done" type="checkbox"> Notify me when a download finishes</label>
         <label class="check"><input id="s-notify-err" type="checkbox"> Notify me when a download fails</label>
+        <label class="check"><input id="s-sound-done" type="checkbox"> Play a sound when all downloads finish</label>
         <label class="check"><input id="s-deeplinks" type="checkbox"> Open <code>abdm://</code> links (always asks before adding anything)</label>
         <h3>Updates</h3>
         <div class="row update-row"><span id="s-version" class="muted"></span><span class="grow"></span><button type="button" id="s-check-update">Check now</button><button type="button" id="s-install-update" class="primary hidden">Install update</button></div>
@@ -221,6 +237,8 @@
         <label class="check"><input id="s-dynamic" type="checkbox"> Split parts dynamically so every connection stays busy</label>
         <label class="check"><input id="s-prealloc" type="checkbox"> Reserve disk space when a download starts</label>
         <label class="check"><input id="s-motw" type="checkbox"> Mark downloads as from the internet (Windows SmartScreen checks them before they run)</label>
+        <label class="check"><input id="s-scan" type="checkbox"> Scan finished downloads with Microsoft Defender (a file with a threat is not marked as finished)</label>
+        <label class="check"><input id="s-awake" type="checkbox"> Keep the PC from going to sleep while downloading</label>
         <label>Keep at least this much disk space free (MB)<input id="s-minfree" type="number" min="0" class="narrow"></label>
       </div>
       <div id="t-categories" class="tab-page hidden">
@@ -264,6 +282,17 @@
       <div class="actions">
         <button type="button" data-close>Cancel</button>
         <button type="button" id="s-save" class="primary">Save</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Power action countdown -->
+  <dialog id="dlg-power">
+    <div class="dialog-body">
+      <h2>All downloads finished</h2>
+      <p id="power-text"></p>
+      <div class="actions">
+        <button type="button" id="power-cancel" class="primary">Cancel</button>
       </div>
     </div>
   </dialog>

@@ -42,6 +42,9 @@ pub enum Error {
     Hls(String),
     #[error("update: {0}")]
     Update(String),
+    /// A virus scanner flagged the finished file (full message).
+    #[error("{0}")]
+    Threat(String),
     #[error("cancelled")]
     Cancelled,
 }

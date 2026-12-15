@@ -93,7 +93,17 @@ Compared to the original:
 * **`abdm://` links** can come from any web page, so they always open the confirmation
   dialog (requests to add silently are ignored), cookies/credentials in them are dropped, and
   only the first command-line argument is read (a crafted link cannot add options).
-* State files are written atomically (temp file + fsync + rename).
+* **Virus scan of finished files** with Microsoft Defender (`MpCmdRun.exe`, found only in
+  Defender's own protected folders, never via `PATH`; no window, no admin rights). A file with a
+  threat is not marked finished; the download fails with the threat's name, and Defender's own
+  policy decides about quarantine. If Defender is not available the download still finishes,
+  marked "not scanned" with the reason.
+* **Crash-safe**: state files are written atomically (temp file + fsync + rename) and the
+  previous version is kept as `.bak`; a damaged file is set aside and the backup used, so the app
+  always starts. Received bytes are flushed to disk before the progress that describes them is
+  saved (about every 2 seconds), so after a crash or power cut a download resumes from where it
+  was instead of restarting, and never trusts bytes that did not reach the disk. Video pieces
+  are flushed before they count as done.
 * Desktop UI: strict CSP (no inline script/style), no `innerHTML` with data, frozen
   prototypes, minimal Tauri capabilities; opening files/folders goes through commands that
   take a download id, never a path from the web view. Single-instance lock.
@@ -128,6 +138,15 @@ left alone.
 a notification, and on "Install and restart" pauses downloads, runs the verified installer in
 passive mode and restarts. While the repository is private, the app needs a read-only
 fine-grained GitHub token (Contents: read, this repository only) in Settings → General.
+
+**When all downloads finish**: the status bar can put the PC to sleep, hibernate or shut it
+down after the last download finishes (one-shot: it resets afterwards). A 60-second countdown
+opens in the window first; Cancel or Esc stops it, and it is also dropped if a new download
+starts meanwhile. Shutdown is the normal kind, so programs with unsaved work can still stop it.
+Settings → General can also play a sound when everything has finished. While downloads run the
+app keeps Windows from going to sleep on its own (Settings → Downloads).
+
+**Search**: Ctrl+F jumps to the search box, which matches names, links and folders; Esc clears it.
 
 ### Publishing an update
 

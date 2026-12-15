@@ -96,7 +96,7 @@ function matches(d) {
     case "completed": if (d.status !== "Completed") return false; break;
     case "error": if (d.status !== "Error") return false; break;
   }
-  if (state.search && !d.name.toLowerCase().includes(state.search) && !d.link.toLowerCase().includes(state.search)) return false;
+  if (state.search && ![d.name, d.link, d.folder].some((s) => s.toLowerCase().includes(state.search))) return false;
   return true;
 }
 
@@ -149,7 +149,7 @@ function updateRow(tr, d) {
   prog.querySelector(".pct").textContent = d.content_length || d.segments || d.status === "Completed" ? `${Math.floor(p * 100)}%` : "";
   speed.textContent = d.status === "Downloading" ? fmtSpeed(d.speed) : "";
   eta.textContent = d.status === "Downloading" ? fmtEta(d.eta_seconds) : "";
-  status.textContent = statusText[d.status] ?? d.status;
+  status.textContent = d.scanning ? "Scanning…" : statusText[d.status] ?? d.status;
   status.className = `status-${d.status}`;
   status.title = d.error ?? "";
   date.textContent = fmtDate(d.date_added);
@@ -176,6 +176,10 @@ function render() {
   while (prev && prev.nextSibling) prev.nextSibling.remove();
   if (!prev) tbody.replaceChildren();
   $("empty").classList.toggle("hidden", list.length > 0);
+  const searching = !!state.search && state.downloads.size > 0;
+  $("empty-default").classList.toggle("hidden", searching);
+  $("empty-search").classList.toggle("hidden", !searching);
+  $("empty-search-text").textContent = `No downloads match "${$("search").value.trim()}".`;
   for (const id of [...state.selected]) if (!state.downloads.has(id)) state.selected.delete(id);
   renderCounts();
   renderToolbar();
@@ -280,6 +284,13 @@ function renderDetails() {
   $("d-active").textContent = d.status === "Downloading" ? `${d.active_connections} active` : "";
   if (d.segments) $("d-active").textContent += `${$("d-active").textContent ? " · " : ""}${d.segments[0]} / ${d.segments[1]} video pieces`;
   $("d-error").textContent = d.error ?? "";
+  const scan = $("d-scan");
+  scan.className = "";
+  if (d.scanning) scan.textContent = "Scanning with Microsoft Defender…";
+  else if (!d.scan) scan.textContent = d.status === "Completed" ? "Not scanned" : "";
+  else if (d.scan.result === "clean") scan.textContent = "No threats found (Microsoft Defender)";
+  else if (d.scan.result === "threat") { scan.textContent = `Threat found: ${d.scan.detail}`; scan.className = "error-text"; }
+  else { scan.textContent = `Not scanned: ${d.scan.detail}`; scan.className = "muted"; }
   $("d-open").disabled = d.status !== "Completed";
   const bar = $("d-parts");
   bar.replaceChildren();
@@ -399,6 +410,13 @@ document.querySelectorAll("#filters li").forEach((li) =>
 );
 
 $("search").addEventListener("input", (e) => { state.search = e.target.value.trim().toLowerCase(); render(); });
+$("search").addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  e.target.value = "";
+  state.search = "";
+  e.target.blur();
+  render();
+});
 
 // ------------------------------------------------------------------ toolbar
 
@@ -418,6 +436,7 @@ $("btn-queue-toggle").addEventListener("click", async () => {
 
 document.addEventListener("keydown", (e) => {
   if (document.querySelector("dialog[open]")) return;
+  if (e.ctrlKey && e.key.toLowerCase() === "f") { e.preventDefault(); $("search").focus(); $("search").select(); return; }
   if (e.target.matches("input, select, textarea")) return;
   if (e.ctrlKey && e.key.toLowerCase() === "n") { e.preventDefault(); openNewDialog({}); }
   else if (e.ctrlKey && e.key.toLowerCase() === "a") {
@@ -710,6 +729,9 @@ async function openSettings() {
   $("s-dynamic").checked = s.dynamic_part_creation;
   $("s-prealloc").checked = s.preallocate;
   $("s-motw").checked = s.mark_of_the_web;
+  $("s-scan").checked = s.scan_downloads;
+  $("s-awake").checked = s.prevent_sleep;
+  $("s-sound-done").checked = s.app.sound_when_done;
   $("s-minpart").value = Math.round(s.min_part_size / 1024);
   $("s-retries").value = s.max_retries;
   $("s-ua").value = s.default_user_agent ?? "";
@@ -769,11 +791,13 @@ $("s-save").addEventListener("click", async () => {
   s.dynamic_part_creation = $("s-dynamic").checked;
   s.preallocate = $("s-prealloc").checked;
   s.mark_of_the_web = $("s-motw").checked;
+  s.scan_downloads = $("s-scan").checked;
+  s.prevent_sleep = $("s-awake").checked;
   s.min_part_size = Math.max(1, Number($("s-minpart").value) || 512) * 1024;
   s.max_retries = Math.max(0, Number($("s-retries").value) || 0);
   s.default_user_agent = $("s-ua").value.trim() || null;
   s.proxy = { mode: $("s-proxy-mode").value, url: $("s-proxy-url").value.trim(), username: $("s-proxy-user").value, password: $("s-proxy-pass").value };
-  s.app = { close_to_tray: $("s-tray").checked, start_with_windows: $("s-autostart").checked, notify_on_complete: $("s-notify-done").checked, notify_on_error: $("s-notify-err").checked, deep_links: $("s-deeplinks").checked };
+  s.app = { close_to_tray: $("s-tray").checked, start_with_windows: $("s-autostart").checked, notify_on_complete: $("s-notify-done").checked, notify_on_error: $("s-notify-err").checked, deep_links: $("s-deeplinks").checked, sound_when_done: $("s-sound-done").checked };
   s.updates = { auto_check: $("s-update-auto").checked, repo: $("s-update-repo").value.trim(), token: $("s-update-token").value.trim() };
   s.min_free_space = Math.max(0, Number($("s-minfree").value) || 0) * 1048576;
   s.category_subfolders = $("s-catdirs").checked;
@@ -870,6 +894,42 @@ listen("update-progress", (e) => {
   const [got, total] = e.payload;
   $("update-text").textContent = `Downloading update… ${Math.floor((got / Math.max(1, total)) * 100)}%`;
 });
+
+// ------------------------------------------------------------------ when all downloads finish
+
+$("when-done").addEventListener("change", (e) => call("set_when_done", { action: e.target.value }).catch(() => {}));
+listen("when-done-changed", (e) => { $("when-done").value = e.payload; });
+invoke("get_when_done").then((a) => { $("when-done").value = a; }).catch(() => {});
+
+const powerVerb = { sleep: "go to sleep", hibernate: "hibernate", shutdown: "shut down" };
+let powerTimer = null;
+function closePowerDialog() {
+  clearInterval(powerTimer);
+  powerTimer = null;
+  if ($("dlg-power").open) $("dlg-power").close();
+}
+function cancelPower() {
+  closePowerDialog();
+  invoke("cancel_power_action").catch(() => {});
+  toast("Cancelled");
+}
+listen("power-countdown", (e) => {
+  const [action, seconds] = e.payload;
+  const deadline = Date.now() + seconds * 1000;
+  const tick = () => {
+    const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    $("power-text").textContent = `The PC will ${powerVerb[action] ?? action} in ${left} seconds.`;
+  };
+  clearInterval(powerTimer);
+  tick();
+  powerTimer = setInterval(tick, 500);
+  if (!$("dlg-power").open) $("dlg-power").showModal();
+  $("power-cancel").focus();
+});
+listen("power-cancelled", closePowerDialog);
+$("power-cancel").addEventListener("click", cancelPower);
+// Esc closes the dialog: treat it as Cancel, never as "go ahead".
+$("dlg-power").addEventListener("cancel", (e) => { e.preventDefault(); cancelPower(); });
 
 // Block the web view's own context menu and file drops (no navigation away from the app).
 document.addEventListener("contextmenu", (e) => { if (!e.target.closest("#rows, input")) e.preventDefault(); });

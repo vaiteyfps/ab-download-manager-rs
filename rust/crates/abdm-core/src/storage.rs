@@ -2,7 +2,8 @@
 //!
 //! Every file is written to a temporary file in the same folder, flushed to disk and then
 //! renamed over the old one, so a crash or power loss leaves either the old or the new
-//! version, never a half-written file.
+//! version, never a half-written file. The previous version is kept as `<name>.bak`: if a file
+//! is ever unreadable it is set aside and the backup is used, so the app always starts.
 
 use crate::model::{DownloadId, DownloadItem, Part, Queue, Settings};
 use crate::{http, sys, Error, Result};
@@ -19,6 +20,8 @@ impl Storage {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         std::fs::create_dir_all(root.join("parts"))?;
+        remove_stale_temp_files(&root);
+        remove_stale_temp_files(&root.join("parts"));
         restrict_permissions(&root);
         Ok(Self { root })
     }
@@ -77,6 +80,8 @@ impl Storage {
         write_json(&self.parts_path(id), &parts)
     }
     pub fn delete_parts(&self, id: DownloadId) -> Result<()> {
+        // The backup too, or it would bring finished progress back.
+        let _ = std::fs::remove_file(backup_path(&self.parts_path(id)));
         match std::fs::remove_file(self.parts_path(id)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
@@ -95,11 +100,53 @@ fn map_secrets(item: &mut DownloadItem, f: fn(&str) -> String) {
     }
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".bak");
+    path.with_file_name(name)
+}
+
+fn read_one<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| Error::Storage(format!("{}: {e}", path.display()))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// Read `path`, falling back to its backup. A file that cannot be parsed is renamed to
+/// `<name>.corrupt-<time>` (kept for recovery by hand) instead of stopping the app.
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let primary = read_one(path);
+    if let Ok(Some(v)) = primary {
+        return Ok(Some(v));
+    }
+    if let Err(Error::Io(e)) = &primary {
+        // Not a damaged file (e.g. locked by another program): report it, change nothing.
+        return Err(Error::Storage(format!("{}: {e}", path.display())));
+    }
+    if let Err(e) = &primary {
+        tracing::error!("{e}; setting the damaged file aside");
+        let mut aside = path.file_name().unwrap_or_default().to_os_string();
+        aside.push(format!(".corrupt-{}", crate::model::now_millis()));
+        let _ = std::fs::rename(path, path.with_file_name(aside));
+    }
+    match read_one(&backup_path(path)) {
+        Ok(Some(v)) => {
+            tracing::warn!("{}: using the backup copy", path.display());
+            Ok(Some(v))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn remove_stale_temp_files(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') && name.ends_with(".tmp") {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
@@ -117,6 +164,10 @@ pub(crate) fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Resul
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
+    }
+    // Keep the current version as the backup, then move the new one in.
+    if path.exists() {
+        let _ = std::fs::rename(path, backup_path(path));
     }
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -155,10 +206,29 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_file_is_an_error_not_a_panic() {
+    fn damaged_file_falls_back_to_backup_and_never_blocks_startup() {
         let dir = tempfile::tempdir().unwrap();
         let s = Storage::open(dir.path()).unwrap();
+        let q =
+            |name: &str| Queue { id: 0, name: name.into(), max_concurrent: 1, items: vec![], active: false, schedule: Default::default() };
+        s.save_queues(&[q("first")]).unwrap();
+        s.save_queues(&[q("second")]).unwrap();
+        // Damaged: the previous version comes back and the bad file is kept aside.
+        std::fs::write(dir.path().join("queues.json"), b"{not json").unwrap();
+        assert_eq!(s.load_queues().unwrap()[0].name, "first");
+        let aside =
+            std::fs::read_dir(dir.path()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("queues.json.corrupt-"));
+        assert!(aside);
+        // Missing (crash between the two renames): the backup is used.
+        std::fs::remove_file(dir.path().join("queues.json")).ok();
+        assert_eq!(s.load_queues().unwrap()[0].name, "first");
+        // Damaged and no backup: start empty instead of failing.
         std::fs::write(dir.path().join("downloads.json"), b"{not json").unwrap();
-        assert!(s.load_downloads().is_err());
+        assert!(s.load_downloads().unwrap().is_empty());
+        // Finished downloads do not come back from a backup.
+        s.save_parts(7, &[Part::new(0, Some(9))]).unwrap();
+        s.save_parts(7, &[Part::new(0, Some(9))]).unwrap();
+        s.delete_parts(7).unwrap();
+        assert!(s.load_parts(7).unwrap().is_none());
     }
 }

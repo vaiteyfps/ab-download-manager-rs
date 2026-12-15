@@ -603,6 +603,8 @@ async fn fetch_work(
         let mut f = tokio::fs::File::create(&tmp).await?;
         f.write_all(&data).await?;
         f.flush().await?;
+        // On disk before the rename, so after a power cut a segment file is always complete.
+        f.sync_all().await?;
     }
     tokio::fs::rename(&tmp, path).await?;
     // Count the stored (decrypted) size so the total matches the files on disk.

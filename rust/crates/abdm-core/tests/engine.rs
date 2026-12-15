@@ -19,6 +19,8 @@ struct Srv {
     flaky_every: usize,
     /// Current file version, exposed as ETag `"v<n>"` when `?versioned` is set.
     version: AtomicUsize,
+    /// Body bytes sent for requests marked `?resumed`.
+    resumed_bytes: std::sync::atomic::AtomicU64,
 }
 
 fn test_data(len: usize) -> Vec<u8> {
@@ -73,6 +75,10 @@ async fn serve(State(s): State<Arc<Srv>>, Query(q): Query<HashMap<String, String
         b = b.header(header::CONTENT_LENGTH, end - start + 1);
     }
     let body = s.data[start as usize..=end as usize].to_vec();
+    // Only transfers (exact ranges); the link check asks for "0-" and hangs up after the headers.
+    if q.contains_key("resumed") && matches!(range, Some((_, Some(_)))) {
+        s.resumed_bytes.fetch_add(body.len() as u64, Ordering::SeqCst);
+    }
     let flaky = s.flaky_every > 0 && n % s.flaky_every == 0 && status == StatusCode::PARTIAL_CONTENT && body.len() > 64 * 1024;
     let stream = async_stream(body, slow, flaky);
     b.status(status).body(Body::from_stream(stream)).unwrap()
@@ -95,7 +101,8 @@ fn async_stream(body: Vec<u8>, slow: bool, flaky: bool) -> impl futures_util::St
 }
 
 async fn start_server(data: Vec<u8>, flaky_every: usize) -> (String, Arc<Srv>) {
-    let srv = Arc::new(Srv { data, requests: AtomicUsize::new(0), flaky_every, version: AtomicUsize::new(1) });
+    let srv =
+        Arc::new(Srv { data, requests: AtomicUsize::new(0), flaky_every, version: AtomicUsize::new(1), resumed_bytes: Default::default() });
     let app = Router::new().route("/files/{name}", get(serve)).with_state(srv.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -127,6 +134,8 @@ fn new(link: String, folder: &std::path::Path) -> NewDownload {
 
 async fn manager(dir: &std::path::Path) -> Arc<DownloadManager> {
     let m = DownloadManager::open(dir.join("data")).unwrap();
+    // Tests must not depend on the antivirus of the machine they run on.
+    m.set_virus_scanner(None);
     let mut s = m.settings();
     s.min_part_size = 64 * 1024;
     s.default_folder = dir.to_path_buf();
@@ -534,4 +543,142 @@ fn percent_encode(s: &str) -> String {
     s.bytes()
         .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
         .collect()
+}
+
+/// A stand-in for Microsoft Defender: `cmd.exe /c <script>` with the file appended.
+#[cfg(windows)]
+fn fake_scanner(script: &[&str]) -> abdm_core::scan::Scanner {
+    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
+    let mut args: Vec<std::ffi::OsString> = vec!["/d".into(), "/c".into()];
+    args.extend(script.iter().map(|s| s.into()));
+    abdm_core::scan::Scanner { program: system.join("System32\\cmd.exe"), args }
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn virus_scan_result_decides_completion() {
+    use abdm_core::scan::ScanResult;
+    let data = test_data(200_000);
+    let (base, _srv) = start_server(data.clone(), 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+
+    // Clean: completes, and the result is recorded.
+    m.set_virus_scanner(Some(fake_scanner(&["exit", "0"])));
+    let id = m.add(new(format!("{base}/files/clean.bin"), dir.path())).unwrap();
+    let s = wait_for(&m, id, DownloadStatus::Completed).await;
+    assert_eq!(s.scan, Some(ScanResult::Clean));
+    assert_eq!(std::fs::read(dir.path().join("clean.bin")).unwrap(), data);
+
+    // Threat: the download fails with the threat's name and the file is not offered as done.
+    m.set_virus_scanner(Some(fake_scanner(&["echo", "Threat", ":", "Test/Fake&exit", "2"])));
+    let id = m.add(new(format!("{base}/files/bad.bin"), dir.path())).unwrap();
+    let s = wait_for(&m, id, DownloadStatus::Error).await;
+    assert_eq!(s.scan, Some(ScanResult::Threat("Test/Fake".into())));
+    let msg = s.error.unwrap();
+    assert!(msg.contains("Test/Fake") && msg.contains("still in the folder"), "{msg}");
+
+    // Scanner broken (e.g. another antivirus is active): completes, marked as not scanned.
+    m.set_virus_scanner(Some(fake_scanner(&["exit", "5"])));
+    let id = m.add(new(format!("{base}/files/unscanned.bin"), dir.path())).unwrap();
+    let s = wait_for(&m, id, DownloadStatus::Completed).await;
+    assert!(matches!(s.scan, Some(ScanResult::NotScanned(_))));
+
+    // Scanning turned off: no result at all.
+    let mut st = m.settings();
+    st.scan_downloads = false;
+    m.update_settings(st).unwrap();
+    let id = m.add(new(format!("{base}/files/off.bin"), dir.path())).unwrap();
+    assert_eq!(wait_for(&m, id, DownloadStatus::Completed).await.scan, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_done_fires_once_when_everything_finished() {
+    let (base, _srv) = start_server(test_data(3_000_000), 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let mut rx = m.subscribe();
+    let a = m.add(new(format!("{base}/files/a.bin"), dir.path())).unwrap();
+    let b = m.add(new(format!("{base}/files/b.bin?slow=1"), dir.path())).unwrap();
+    wait_for(&m, a, DownloadStatus::Completed).await;
+    wait_for(&m, b, DownloadStatus::Completed).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut all_done = 0;
+    while let Ok(e) = rx.try_recv() {
+        all_done += usize::from(e == ManagerEvent::AllDone);
+    }
+    assert_eq!(all_done, 1);
+    assert!(m.is_idle());
+
+    // Pausing the last running download is not "done".
+    let mut slow_one = new(format!("{base}/files/c.bin?slow=1"), dir.path());
+    slow_one.connections = Some(1); // about a second to finish
+    let c = m.add(slow_one).unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    m.pause(c).unwrap();
+    wait_for(&m, c, DownloadStatus::Paused).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while let Ok(e) = rx.try_recv() {
+        assert_ne!(e, ManagerEvent::AllDone);
+    }
+}
+
+/// A crash at any moment keeps the download listed and resumes it where it was: the saved
+/// progress never claims more than what is in the partial file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crash_mid_download_resumes_instead_of_restarting() {
+    let data = test_data(3 * 1024 * 1024);
+    let total = data.len() as u64;
+    let (base, srv) = start_server(data.clone(), 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let mut d = new(format!("{base}/files/crash.bin?slow=1"), dir.path());
+    d.connections = Some(2);
+    let id = m.add(d).unwrap();
+
+    // Wait until progress has been saved at least once while the download is still running.
+    let parts_file = dir.path().join("data").join("parts").join(format!("{id}.json"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(tokio::time::Instant::now() < deadline, "progress was never saved");
+        assert_eq!(m.get(id).unwrap().status, DownloadStatus::Downloading, "finished before progress was saved");
+        // The first save (at the start) records no progress yet; wait for one that does.
+        let saved: u64 = std::fs::read(&parts_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Vec<abdm_core::Part>>(&b).ok())
+            .map_or(0, |p| p.iter().map(abdm_core::Part::downloaded).sum());
+        if saved > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // "Crash": copy what is on disk right now: the saved state first, the partial file last
+    // (it only ever gains bytes, like after a real crash).
+    let copy = tempfile::tempdir().unwrap();
+    let data2 = copy.path().join("data");
+    std::fs::create_dir_all(data2.join("parts")).unwrap();
+    std::fs::copy(&parts_file, data2.join("parts").join(format!("{id}.json"))).unwrap();
+    let mut list: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("data").join("downloads.json")).unwrap()).unwrap();
+    for item in list.as_array_mut().unwrap() {
+        item["folder"] = serde_json::json!(copy.path());
+        // Mark the resumed requests so the server can count what they fetch.
+        item["link"] = serde_json::json!(format!("{}&resumed=1", item["link"].as_str().unwrap()));
+    }
+    std::fs::write(data2.join("downloads.json"), serde_json::to_vec(&list).unwrap()).unwrap();
+    std::fs::copy(dir.path().join("crash.bin.abdm-part"), copy.path().join("crash.bin.abdm-part")).unwrap();
+
+    // Restart on the copy: the download is still there, paused, with its progress.
+    let m2 = DownloadManager::open(&data2).unwrap();
+    m2.set_virus_scanner(None);
+    let before = m2.get(id).expect("the download must survive a crash");
+    assert_eq!(before.status, DownloadStatus::Paused);
+    assert!(before.downloaded > 0 && before.downloaded < total, "progress kept: {}", before.downloaded);
+
+    m2.start(id).unwrap();
+    wait_for(&m2, id, DownloadStatus::Completed).await;
+    assert_eq!(std::fs::read(copy.path().join("crash.bin")).unwrap(), data);
+    let fetched = srv.resumed_bytes.load(Ordering::SeqCst);
+    assert!(fetched <= total - before.downloaded, "fetched {fetched} bytes again, only {} were missing", total - before.downloaded);
 }

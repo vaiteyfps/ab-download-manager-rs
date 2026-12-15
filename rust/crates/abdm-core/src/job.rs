@@ -47,6 +47,8 @@ pub(crate) struct JobShared {
     slots: Mutex<Vec<Slot>>,
     pub active_connections: AtomicU32,
     pub hls: crate::hls::HlsProgress,
+    /// The finished file is being virus-scanned.
+    pub scanning: std::sync::atomic::AtomicBool,
 }
 
 impl JobShared {

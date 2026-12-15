@@ -110,6 +110,9 @@ pub struct DownloadItem {
     pub checksum: Option<String>,
     #[serde(default)]
     pub queue_id: QueueId,
+    /// Result of the virus scan of the finished file.
+    #[serde(default)]
+    pub scan: Option<crate::scan::ScanResult>,
 }
 
 impl DownloadItem {
@@ -149,6 +152,10 @@ pub struct Settings {
     pub preallocate: bool,
     /// Tag finished files as "from the internet" so SmartScreen / Protected View check them.
     pub mark_of_the_web: bool,
+    /// Scan finished files with Microsoft Defender before they are reported as complete.
+    pub scan_downloads: bool,
+    /// Keep Windows from going to sleep on its own while downloads are running.
+    pub prevent_sleep: bool,
     pub default_user_agent: Option<String>,
     pub integration: IntegrationSettings,
     pub proxy: ProxySettings,
@@ -191,6 +198,8 @@ impl Default for Settings {
             dynamic_part_creation: true,
             preallocate: true,
             mark_of_the_web: true,
+            scan_downloads: true,
+            prevent_sleep: true,
             default_user_agent: None,
             integration: IntegrationSettings::default(),
             proxy: ProxySettings::default(),
@@ -354,11 +363,20 @@ pub struct AppBehavior {
     pub start_with_windows: bool,
     /// Handle `abdm://` links (always confirmed in a dialog).
     pub deep_links: bool,
+    /// Play the system notification sound when all downloads have finished.
+    pub sound_when_done: bool,
 }
 
 impl Default for AppBehavior {
     fn default() -> Self {
-        Self { close_to_tray: true, notify_on_complete: true, notify_on_error: true, start_with_windows: false, deep_links: true }
+        Self {
+            close_to_tray: true,
+            notify_on_complete: true,
+            notify_on_error: true,
+            start_with_windows: false,
+            deep_links: true,
+            sound_when_done: false,
+        }
     }
 }
 
@@ -451,6 +469,9 @@ pub struct DownloadSnapshot {
     pub segments: Option<(u32, u32)>,
     /// Per-part progress, as (start, end, downloaded) fractions of the file, for progress bars.
     pub parts: Vec<(f32, f32, f32)>,
+    pub scan: Option<crate::scan::ScanResult>,
+    /// The finished file is being scanned for viruses right now.
+    pub scanning: bool,
 }
 
 pub fn now_millis() -> i64 {

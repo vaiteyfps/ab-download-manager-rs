@@ -4,7 +4,7 @@ use abdm_core::{
     DownloadId, DownloadKind, DownloadManager, DownloadSnapshot, ManagerEvent, NewDownload, ProbeInfo, Queue, QueueId, Schedule, Settings,
 };
 use abdm_integration::{AddDownloadsRequest, ApiQueue, BoxFuture, IntegrationHandler, NewDownloadTask, ServerConfig, ServerHandle};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -32,7 +32,36 @@ struct AppState {
     /// Set once the web view has loaded; links that arrive earlier wait in `pending`.
     ui_ready: std::sync::atomic::AtomicBool,
     pending: Mutex<Vec<Vec<IncomingItem>>>,
+    when_done: Mutex<PowerAction>,
+    /// Bumped to cancel a running countdown.
+    power_generation: std::sync::atomic::AtomicU64,
 }
+
+/// What to do once every download has finished. One-shot: it goes back to `Nothing` after
+/// it runs or is cancelled, so the PC never shuts down by surprise days later.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PowerAction {
+    #[default]
+    Nothing,
+    Sleep,
+    Hibernate,
+    Shutdown,
+}
+
+impl PowerAction {
+    fn verb(self) -> &'static str {
+        match self {
+            PowerAction::Nothing => "",
+            PowerAction::Sleep => "The PC will go to sleep",
+            PowerAction::Hibernate => "The PC will hibernate",
+            PowerAction::Shutdown => "The PC will shut down",
+        }
+    }
+}
+
+/// Seconds the user has to cancel a sleep / hibernate / shutdown.
+const POWER_COUNTDOWN_SECS: u64 = 60;
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -214,6 +243,24 @@ async fn check_for_updates(app: AppHandle, st: State<'_, AppState>) -> CmdResult
 #[tauri::command]
 async fn install_update(app: AppHandle, st: State<'_, AppState>) -> CmdResult<()> {
     updater::install(&app, &st.manager, &st.updates).await
+}
+
+#[tauri::command]
+fn get_when_done(st: State<'_, AppState>) -> PowerAction {
+    st.when_done.lock().map(|a| *a).unwrap_or_default()
+}
+
+#[tauri::command]
+fn set_when_done(st: State<'_, AppState>, action: PowerAction) {
+    if let Ok(mut a) = st.when_done.lock() {
+        *a = action;
+    }
+}
+
+#[tauri::command]
+fn cancel_power_action(app: AppHandle, st: State<'_, AppState>) {
+    st.power_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _ = app.emit("power-cancelled", ());
 }
 
 #[tauri::command]
@@ -426,7 +473,12 @@ fn notify_transitions(
         let (title, body) = match s.status {
             DownloadStatus::Completed if prefs.notify_on_complete => ("Download complete", s.name.clone()),
             DownloadStatus::Error if prefs.notify_on_error => {
-                ("Download failed", format!("{}: {}", s.name, s.error.clone().unwrap_or_default()))
+                let title = if matches!(s.scan, Some(abdm_core::scan::ScanResult::Threat(_))) {
+                    "Threat found in download"
+                } else {
+                    "Download failed"
+                };
+                (title, format!("{}: {}", s.name, s.error.clone().unwrap_or_default()))
             }
             _ => continue,
         };
@@ -434,6 +486,49 @@ fn notify_transitions(
             tracing::debug!("notification failed: {e}");
         }
     }
+}
+
+/// Every download has finished: play the sound and run the chosen power action after a
+/// countdown the user can cancel in the window.
+fn all_done(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    if st.manager.settings().app.sound_when_done {
+        abdm_core::sys::notification_sound();
+    }
+    let action = st.when_done.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
+    if action == PowerAction::Nothing {
+        return;
+    }
+    let _ = app.emit("when-done-changed", PowerAction::Nothing);
+    let generation = st.power_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    show_main(app);
+    let _ = app.emit("power-countdown", (action, POWER_COUNTDOWN_SECS));
+    let body = format!("{} in {POWER_COUNTDOWN_SECS} seconds. Open the app to cancel.", action.verb());
+    let _ = app.notification().builder().title("All downloads finished").body(body).show();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(POWER_COUNTDOWN_SECS)).await;
+        let st = app.state::<AppState>();
+        // Cancelled, or something new started downloading meanwhile.
+        if st.power_generation.load(std::sync::atomic::Ordering::SeqCst) != generation || !st.manager.is_idle() {
+            let _ = app.emit("power-cancelled", ());
+            return;
+        }
+        st.manager.shutdown().await;
+        tracing::info!("all downloads finished: {action:?}");
+        let result = tauri::async_runtime::spawn_blocking(move || match action {
+            PowerAction::Sleep => abdm_core::sys::suspend(false),
+            PowerAction::Hibernate => abdm_core::sys::suspend(true),
+            PowerAction::Shutdown => abdm_core::sys::shut_down(),
+            PowerAction::Nothing => Ok(()),
+        })
+        .await;
+        let _ = app.emit("power-cancelled", ());
+        if let Ok(Err(e)) = result {
+            tracing::warn!("{action:?} failed: {e}");
+            let _ = app.notification().builder().title("Could not change power state").body(format!("{}: {e}", action.verb())).show();
+        }
+    });
 }
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
@@ -481,6 +576,7 @@ fn forward_events(app: AppHandle, manager: Arc<DownloadManager>) {
                     Ok(ManagerEvent::Removed(id)) => { changed.remove(&id); removed.insert(id); }
                     Ok(ManagerEvent::QueuesChanged) => queues = true,
                     Ok(ManagerEvent::SettingsChanged) => settings = true,
+                    Ok(ManagerEvent::AllDone) => all_done(&app),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         changed.extend(manager.list().into_iter().map(|s| s.id));
                         queues = true;
@@ -544,6 +640,8 @@ fn main() {
                 updates: Arc::new(updater::UpdateState::default()),
                 ui_ready: std::sync::atomic::AtomicBool::new(false),
                 pending: Mutex::new(Vec::new()),
+                when_done: Mutex::new(PowerAction::Nothing),
+                power_generation: std::sync::atomic::AtomicU64::new(0),
             });
             sync_native_host(&manager);
             sync_deep_link(manager.settings().app.deep_links);
@@ -608,6 +706,9 @@ fn main() {
             update_status,
             check_for_updates,
             install_update,
+            get_when_done,
+            set_when_done,
+            cancel_power_action,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build the app")

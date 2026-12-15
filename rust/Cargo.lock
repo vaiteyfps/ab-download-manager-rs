@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abdm-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "abdm-core",
  "abdm-integration",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "abdm-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes",
  "axum",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "abdm-integration"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "hex",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "abdm-native-host"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "abdm-core",
  "abdm-integration",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "abdm-release"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "abdm-core",
  "ed25519-dalek",

@@ -16,6 +16,7 @@ pub mod http;
 mod job;
 pub mod manager;
 pub mod model;
+pub mod scan;
 pub mod speed;
 pub mod split;
 pub mod storage;

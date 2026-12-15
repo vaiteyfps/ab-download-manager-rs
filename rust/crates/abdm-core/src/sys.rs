@@ -36,6 +36,27 @@ pub fn free_space(path: &Path) -> Option<u64> {
     imp::free_space(path)
 }
 
+/// Reset the idle timer so Windows does not go to sleep on its own while downloads run.
+/// The user can still put the PC to sleep, and the screen can still turn off.
+pub fn keep_awake() {
+    imp::keep_awake()
+}
+
+/// Put the PC to sleep, or hibernate it.
+pub fn suspend(hibernate: bool) -> std::io::Result<()> {
+    imp::suspend(hibernate)
+}
+
+/// Shut Windows down the normal way: programs with unsaved work can still stop it.
+pub fn shut_down() -> std::io::Result<()> {
+    imp::shut_down()
+}
+
+/// Play the system "information" sound.
+pub fn notification_sound() {
+    imp::notification_sound()
+}
+
 #[cfg(windows)]
 mod imp {
     use std::os::windows::ffi::OsStrExt;
@@ -99,6 +120,48 @@ mod imp {
         let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) };
         (ok != 0).then_some(avail)
     }
+
+    pub fn keep_awake() {
+        use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_SYSTEM_REQUIRED};
+        // SAFETY: plain flag argument. Without ES_CONTINUOUS this only resets the idle timer.
+        unsafe { SetThreadExecutionState(ES_SYSTEM_REQUIRED) };
+    }
+
+    pub fn suspend(hibernate: bool) -> std::io::Result<()> {
+        use windows_sys::Win32::System::Power::SetSuspendState;
+        // SAFETY: plain value arguments.
+        let ok = unsafe { SetSuspendState(hibernate, false, false) };
+        if ok {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    pub fn shut_down() -> std::io::Result<()> {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut buf = [0u16; 512];
+        // SAFETY: the buffer and its length match.
+        let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 || n >= buf.len() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let exe = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])).join("shutdown.exe");
+        let status = std::process::Command::new(exe).args(["/s", "/t", "0"]).creation_flags(0x0800_0000).status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("shutdown.exe failed ({status})")))
+        }
+    }
+
+    pub fn notification_sound() {
+        use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+        use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION;
+        // SAFETY: plain flag argument.
+        unsafe { MessageBeep(MB_ICONINFORMATION) };
+    }
 }
 
 #[cfg(not(windows))]
@@ -113,6 +176,14 @@ mod imp {
     pub fn free_space(_: &Path) -> Option<u64> {
         None
     }
+    pub fn keep_awake() {}
+    pub fn suspend(_: bool) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    pub fn shut_down() -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    pub fn notification_sound() {}
 }
 
 #[cfg(test)]

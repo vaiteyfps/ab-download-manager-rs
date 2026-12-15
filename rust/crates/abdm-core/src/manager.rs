@@ -4,12 +4,14 @@ use crate::filename::{sanitize_file_name, unique_name, validate_folder};
 use crate::http::{self, RequestSpec};
 use crate::job::{transfer, JobShared, TransferContext};
 use crate::model::*;
+use crate::scan::{ScanResult, Scanner};
 use crate::speed::SpeedLimiter;
 use crate::split::initial_parts;
 use crate::storage::Storage;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -27,6 +29,9 @@ pub enum ManagerEvent {
     Removed(DownloadId),
     QueuesChanged,
     SettingsChanged,
+    /// Every download has stopped and nothing is waiting in an active queue, after at least
+    /// one download finished (the last one was not paused by the user).
+    AllDone,
 }
 
 struct Running {
@@ -57,6 +62,14 @@ pub struct DownloadManager {
     events: broadcast::Sender<ManagerEvent>,
     /// Runtime captured at `open`, so methods can be called from any thread (e.g. a UI thread).
     rt: tokio::runtime::Handle,
+    /// Virus scanner for finished files (Microsoft Defender when installed).
+    scanner: std::sync::RwLock<Option<Scanner>>,
+    /// At most two scans at a time.
+    scan_slots: tokio::sync::Semaphore,
+    /// A download completed since the manager was last idle.
+    completed_since_idle: AtomicBool,
+    /// A background save of download progress is running.
+    persisting: AtomicBool,
 }
 
 impl DownloadManager {
@@ -108,6 +121,10 @@ impl DownloadManager {
             save_lock: Mutex::new(()),
             events,
             rt: tokio::runtime::Handle::current(),
+            scanner: std::sync::RwLock::new(Scanner::defender()),
+            scan_slots: tokio::sync::Semaphore::new(2),
+            completed_since_idle: AtomicBool::new(false),
+            persisting: AtomicBool::new(false),
         });
         manager.save_settings()?;
         manager.save_lists()?;
@@ -133,6 +150,17 @@ impl DownloadManager {
 
     pub fn data_dir(&self) -> &Path {
         self.storage.root()
+    }
+
+    /// Replace the virus scanner (`None` = files are reported as not scanned).
+    pub fn set_virus_scanner(&self, scanner: Option<Scanner>) {
+        *self.scanner.write().unwrap_or_else(|p| p.into_inner()) = scanner;
+    }
+
+    /// Nothing is downloading and no queue is waiting to start more.
+    pub fn is_idle(&self) -> bool {
+        let inner = self.lock();
+        inner.running.is_empty() && !inner.queues.values().any(|q| q.active)
     }
 
     fn save_lists(&self) -> Result<()> {
@@ -297,6 +325,7 @@ impl DownloadManager {
                 speed_limit: req.speed_limit,
                 checksum: req.checksum.clone(),
                 queue_id,
+                scan: None,
             };
             inner.items.insert(id, item);
             inner.queues.get_mut(&queue_id).expect("checked").items.push(id);
@@ -323,6 +352,7 @@ impl DownloadManager {
             item.status = DownloadStatus::Downloading;
             item.error = None;
             item.complete_time = None;
+            item.scan = None;
             item.start_time.get_or_insert_with(now_millis);
             let limiter = Arc::new(SpeedLimiter::new(item.speed_limit));
             let cancel = CancellationToken::new();
@@ -622,6 +652,14 @@ impl DownloadManager {
 
     async fn run(self: Arc<Self>, id: DownloadId) {
         let result = self.clone().execute(id).await;
+        if result.is_err() {
+            // Stopped or failed: get the received bytes onto the disk before the progress
+            // that describes them is saved below.
+            let temp = self.lock().items.get(&id).filter(|i| i.kind == DownloadKind::Http).map(DownloadItem::temp_path);
+            if let Some(temp) = temp {
+                let _ = tokio::task::spawn_blocking(move || sync_file(&temp)).await;
+            }
+        }
         let queue_id = {
             let mut inner = self.lock();
             let running = inner.running.remove(&id);
@@ -668,9 +706,16 @@ impl DownloadManager {
             }
             item.queue_id
         };
+        let finished = !matches!(result, Err(Error::Cancelled));
+        if result.is_ok() {
+            self.completed_since_idle.store(true, Ordering::SeqCst);
+        }
         self.save_lists_logged();
         self.emit(ManagerEvent::Changed(id));
         self.queue_tick(queue_id);
+        if finished && self.is_idle() && self.completed_since_idle.swap(false, Ordering::SeqCst) {
+            self.emit(ManagerEvent::AllDone);
+        }
     }
 
     async fn execute(self: Arc<Self>, id: DownloadId) -> Result<()> {
@@ -819,14 +864,20 @@ impl DownloadManager {
                 Err(e) => return Err(e.into()),
             }
         }
+        let final_path = item.folder.join(&final_name);
         if let Some(it) = self.lock().items.get_mut(&id) {
             it.name = final_name;
             // The download is done: don't keep session cookies or passwords on disk.
             it.password = None;
             it.headers.retain(|k, _| !http::is_secret_header(k));
         }
-        Ok(())
+        self.scan_files(id, &settings, &shared, &[final_path]).await
     }
+}
+
+/// Flush a file's data from the system cache to the disk.
+fn sync_file(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().write(true).open(path)?.sync_data()
 }
 
 /// Fail early instead of filling the disk: `needed` more bytes plus a safety margin must fit.
@@ -952,6 +1003,7 @@ impl DownloadManager {
         ensure_space(&item.folder, stored, settings.min_free_space)?;
         let mut total = 0u64;
         let mut main_name = item.name.clone();
+        let mut outputs = Vec::new();
         for (ti, track) in tracks.iter().enumerate() {
             let stem = item.name.rsplit_once('.').map_or(item.name.as_str(), |(s, _)| s);
             let wanted = if track.suffix.is_empty() {
@@ -978,6 +1030,7 @@ impl DownloadManager {
                     Err(e) => return Err(e.into()),
                 }
             }
+            outputs.push(item.folder.join(&name));
             if ti == 0 {
                 main_name = name;
             }
@@ -989,7 +1042,65 @@ impl DownloadManager {
             it.password = None;
             it.headers.retain(|k, _| !http::is_secret_header(k));
         }
-        Ok(())
+        self.scan_files(id, &settings, &shared, &outputs).await
+    }
+
+    /// Virus-scan the finished files. A threat fails the download; a file that could not be
+    /// scanned still completes (the reason is shown with it).
+    async fn scan_files(&self, id: DownloadId, settings: &Settings, shared: &JobShared, files: &[PathBuf]) -> Result<()> {
+        if !settings.scan_downloads {
+            return Ok(());
+        }
+        let scanner = self.scanner.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let result = match scanner {
+            None => ScanResult::NotScanned("Microsoft Defender is not available on this PC".into()),
+            Some(scanner) => {
+                shared.scanning.store(true, Ordering::Relaxed);
+                self.emit(ManagerEvent::Changed(id));
+                let _slot = self.scan_slots.acquire().await;
+                let mut result = ScanResult::Clean;
+                for f in files {
+                    match scanner.scan(f).await {
+                        ScanResult::Clean => {}
+                        threat @ ScanResult::Threat(_) => {
+                            result = threat;
+                            break;
+                        }
+                        other => result = other,
+                    }
+                }
+                shared.scanning.store(false, Ordering::Relaxed);
+                result
+            }
+        };
+        if let Some(it) = self.lock().items.get_mut(&id) {
+            it.scan = Some(result.clone());
+        }
+        match result {
+            ScanResult::Clean => Ok(()),
+            ScanResult::NotScanned(why) => {
+                tracing::warn!("download {id} was not virus-scanned: {why}");
+                Ok(())
+            }
+            ScanResult::Threat(name) => {
+                // Defender usually quarantines the file within moments.
+                for _ in 0..10 {
+                    if files.iter().all(|f| !f.exists()) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                let kept = files.iter().any(|f| f.exists());
+                Err(Error::Threat(format!(
+                    "Microsoft Defender found a threat in this file ({name}). {}",
+                    if kept {
+                        "The file is still in the folder: delete it unless you are sure it is safe."
+                    } else {
+                        "Defender removed the file."
+                    }
+                )))
+            }
+        }
     }
 
     fn record_hls_progress(&self, id: DownloadId, shared: &JobShared) {
@@ -1103,6 +1214,8 @@ fn snapshot(inner: &Inner, item: &DownloadItem) -> DownloadSnapshot {
         date_added: item.date_added,
         complete_time: item.complete_time,
         parts: fractions,
+        scan: item.scan.clone(),
+        scanning: running.is_some_and(|r| r.shared.scanning.load(Ordering::Relaxed)),
     }
 }
 
@@ -1130,8 +1243,11 @@ async fn ticker(weak: Weak<DownloadManager>) {
         n = n.wrapping_add(1);
         let persist = n.is_multiple_of(PERSIST_EVERY_TICKS);
         let mut to_save = Vec::new();
+        let persist_now;
+        let awake;
         let ids: Vec<DownloadId> = {
             let mut inner = m.lock();
+            awake = inner.settings.prevent_sleep && !inner.running.is_empty();
             let now = Instant::now();
             for (id, r) in inner.running.iter_mut() {
                 r.samples.push_back((now, r.shared.downloaded()));
@@ -1141,16 +1257,41 @@ async fn ticker(weak: Weak<DownloadManager>) {
                 if persist {
                     let parts = r.shared.parts();
                     if !parts.is_empty() {
-                        to_save.push((*id, parts));
+                        to_save.push((*id, r.shared.clone(), parts));
                     }
                 }
             }
+            let to_save: Vec<_> = to_save
+                .into_iter()
+                .filter_map(|(id, shared, parts)| inner.items.get(&id).map(|i| (id, shared, i.temp_path(), parts)))
+                .collect();
+            persist_now = to_save;
             inner.running.keys().copied().collect()
         };
-        for (id, parts) in to_save {
-            if let Err(e) = m.storage.save_parts(id, &parts) {
-                tracing::warn!("could not save progress of {id}: {e}");
-            }
+        if awake && persist {
+            crate::sys::keep_awake();
+        }
+        if !persist_now.is_empty() && !m.persisting.swap(true, Ordering::SeqCst) {
+            let m2 = m.clone();
+            m.rt.spawn_blocking(move || {
+                for (id, shared, temp, parts) in persist_now {
+                    // Bytes first, then the record of them: after a power cut or a crash the
+                    // saved progress never claims data that is not really on the disk.
+                    if let Err(e) = sync_file(&temp) {
+                        tracing::debug!("could not flush {}: {e}", temp.display());
+                        continue;
+                    }
+                    // Only while that same run is still going: a finished, paused or restarted
+                    // download has already saved newer progress itself.
+                    let inner = m2.lock();
+                    if inner.running.get(&id).is_some_and(|r| Arc::ptr_eq(&r.shared, &shared)) {
+                        if let Err(e) = m2.storage.save_parts(id, &parts) {
+                            tracing::warn!("could not save progress of {id}: {e}");
+                        }
+                    }
+                }
+                m2.persisting.store(false, Ordering::SeqCst);
+            });
         }
         for id in ids {
             m.emit(ManagerEvent::Changed(id));
