@@ -55,6 +55,8 @@ pub struct DownloadManager {
     /// Serializes writes of downloads.json/queues.json so a stale snapshot never wins.
     save_lock: Mutex<()>,
     events: broadcast::Sender<ManagerEvent>,
+    /// Runtime captured at `open`, so methods can be called from any thread (e.g. a UI thread).
+    rt: tokio::runtime::Handle,
 }
 
 impl DownloadManager {
@@ -104,10 +106,11 @@ impl DownloadManager {
             inner: Mutex::new(Inner { settings, items, queues, running: HashMap::new(), saved_parts, next_id }),
             save_lock: Mutex::new(()),
             events,
+            rt: tokio::runtime::Handle::current(),
         });
         manager.save_settings()?;
         manager.save_lists()?;
-        tokio::spawn(ticker(Arc::downgrade(&manager)));
+        manager.rt.spawn(ticker(Arc::downgrade(&manager)));
         Ok(manager)
     }
 
@@ -284,7 +287,7 @@ impl DownloadManager {
                 Running { cancel, shared: Arc::default(), limiter, handle: None, samples: VecDeque::new() },
             );
             let me = self.clone();
-            let handle = tokio::spawn(async move { me.run(id).await });
+            let handle = self.rt.spawn(async move { me.run(id).await });
             if let Some(r) = inner.running.get_mut(&id) {
                 r.handle = Some(handle);
             }

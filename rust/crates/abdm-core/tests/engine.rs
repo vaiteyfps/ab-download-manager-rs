@@ -315,6 +315,27 @@ async fn remove_deletes_partial_file() {
     assert!(!dir.path().join("del.bin.abdm-part").exists());
 }
 
+/// GUI frameworks call into the manager from their own (non-Tokio) UI thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn usable_from_a_non_runtime_thread() {
+    let data = test_data(100_000);
+    let (base, _srv) = start_server(data.clone(), 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let (m2, folder) = (m.clone(), dir.path().to_path_buf());
+    let id = std::thread::spawn(move || {
+        let mut d = new(format!("{base}/files/t.bin"), &folder);
+        d.start = false;
+        let id = m2.add(d).unwrap();
+        m2.start(id).unwrap();
+        id
+    })
+    .join()
+    .expect("calling from a plain thread must not panic");
+    wait_for(&m, id, DownloadStatus::Completed).await;
+    assert_eq!(std::fs::read(dir.path().join("t.bin")).unwrap(), data);
+}
+
 fn percent_encode(s: &str) -> String {
     s.bytes()
         .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })

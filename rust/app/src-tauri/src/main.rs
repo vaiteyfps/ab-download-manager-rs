@@ -1,0 +1,410 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use abdm_core::{
+    DownloadId, DownloadManager, DownloadSnapshot, ManagerEvent, NewDownload, ProbeInfo, Queue, QueueId, Settings,
+};
+use abdm_integration::{
+    AddDownloadsRequest, ApiQueue, BoxFuture, IntegrationHandler, NewDownloadTask, ServerConfig, ServerHandle,
+};
+use serde::Serialize;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
+
+type CmdResult<T> = Result<T, String>;
+
+struct AppState {
+    manager: Arc<DownloadManager>,
+    server: tokio::sync::Mutex<Option<ServerHandle>>,
+    integration_status: Mutex<String>,
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+// ------------------------------------------------------------------ downloads
+
+#[tauri::command]
+fn list_downloads(st: State<'_, AppState>) -> Vec<DownloadSnapshot> {
+    st.manager.list()
+}
+
+#[tauri::command]
+async fn probe(st: State<'_, AppState>, req: NewDownload) -> CmdResult<ProbeInfo> {
+    st.manager.probe(&req).await.map_err(err)
+}
+
+#[tauri::command]
+fn add_download(st: State<'_, AppState>, req: NewDownload) -> CmdResult<DownloadId> {
+    st.manager.add(req).map_err(err)
+}
+
+#[tauri::command]
+fn start_downloads(st: State<'_, AppState>, ids: Vec<DownloadId>) -> CmdResult<()> {
+    ids.into_iter().try_for_each(|id| st.manager.start(id)).map_err(err)
+}
+
+#[tauri::command]
+fn pause_downloads(st: State<'_, AppState>, ids: Vec<DownloadId>) -> CmdResult<()> {
+    ids.into_iter().try_for_each(|id| st.manager.pause(id)).map_err(err)
+}
+
+#[tauri::command]
+async fn remove_downloads(st: State<'_, AppState>, ids: Vec<DownloadId>, delete_files: bool) -> CmdResult<()> {
+    for id in ids {
+        st.manager.remove(id, delete_files).await.map_err(err)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_speed_limit(st: State<'_, AppState>, id: DownloadId, bytes_per_sec: u64) -> CmdResult<()> {
+    st.manager.set_speed_limit(id, bytes_per_sec).map_err(err)
+}
+
+#[tauri::command]
+fn set_connections(st: State<'_, AppState>, id: DownloadId, connections: u32) -> CmdResult<()> {
+    st.manager.set_connections(id, connections).map_err(err)
+}
+
+/// Paths come from the manager, never from the web view.
+#[tauri::command]
+fn open_file(app: AppHandle, st: State<'_, AppState>, id: DownloadId) -> CmdResult<()> {
+    let item = st.manager.item(id).ok_or("download not found")?;
+    if item.status != abdm_core::DownloadStatus::Completed {
+        return Err("the download is not finished yet".into());
+    }
+    app.opener().open_path(item.final_path().to_string_lossy(), None::<&str>).map_err(err)
+}
+
+#[tauri::command]
+fn show_in_folder(app: AppHandle, st: State<'_, AppState>, id: DownloadId) -> CmdResult<()> {
+    let item = st.manager.item(id).ok_or("download not found")?;
+    let path = if item.final_path().exists() { item.final_path() } else { item.temp_path() };
+    if path.exists() {
+        app.opener().reveal_item_in_dir(path).map_err(err)
+    } else {
+        app.opener().open_path(item.folder.to_string_lossy(), None::<&str>).map_err(err)
+    }
+}
+
+#[tauri::command]
+async fn pick_folder(app: AppHandle) -> Option<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_folder(move |f| {
+        let _ = tx.send(f.and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned()));
+    });
+    rx.await.ok().flatten()
+}
+
+// ------------------------------------------------------------------ queues
+
+#[tauri::command]
+fn list_queues(st: State<'_, AppState>) -> Vec<Queue> {
+    st.manager.queues()
+}
+
+#[tauri::command]
+fn create_queue(st: State<'_, AppState>, name: String, max_concurrent: u32) -> CmdResult<QueueId> {
+    st.manager.create_queue(&name, max_concurrent).map_err(err)
+}
+
+#[tauri::command]
+fn update_queue(st: State<'_, AppState>, id: QueueId, name: String, max_concurrent: u32) -> CmdResult<()> {
+    st.manager.update_queue(id, &name, max_concurrent).map_err(err)
+}
+
+#[tauri::command]
+fn delete_queue(st: State<'_, AppState>, id: QueueId) -> CmdResult<()> {
+    st.manager.delete_queue(id).map_err(err)
+}
+
+#[tauri::command]
+fn start_queue(st: State<'_, AppState>, id: QueueId) -> CmdResult<()> {
+    st.manager.start_queue(id).map_err(err)
+}
+
+#[tauri::command]
+fn stop_queue(st: State<'_, AppState>, id: QueueId) -> CmdResult<()> {
+    st.manager.stop_queue(id).map_err(err)
+}
+
+#[tauri::command]
+fn move_to_queue(st: State<'_, AppState>, ids: Vec<DownloadId>, queue: QueueId) -> CmdResult<()> {
+    ids.into_iter().try_for_each(|id| st.manager.move_to_queue(id, queue)).map_err(err)
+}
+
+// ------------------------------------------------------------------ settings
+
+#[tauri::command]
+fn get_settings(st: State<'_, AppState>) -> Settings {
+    st.manager.settings()
+}
+
+#[tauri::command]
+async fn save_settings(app: AppHandle, st: State<'_, AppState>, settings: Settings) -> CmdResult<Settings> {
+    let before = st.manager.settings().integration;
+    let saved = st.manager.update_settings(settings).map_err(err)?;
+    let after = &saved.integration;
+    if before.enabled != after.enabled
+        || before.port != after.port
+        || before.api_key != after.api_key
+        || before.api_key_enforced != after.api_key_enforced
+    {
+        restart_integration(&app, &st).await;
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+fn generate_api_key() -> String {
+    abdm_integration::generate_api_key()
+}
+
+#[tauri::command]
+fn integration_status(st: State<'_, AppState>) -> String {
+    st.integration_status.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+// ------------------------------------------------------------------ integration
+
+struct Handler {
+    app: AppHandle,
+    manager: Arc<DownloadManager>,
+}
+
+#[derive(Clone, Serialize)]
+struct IncomingItem {
+    link: String,
+    headers: std::collections::BTreeMap<String, String>,
+    download_page: Option<String>,
+    suggested_name: Option<String>,
+}
+
+impl IntegrationHandler for Handler {
+    fn add_by_gui(&self, req: AddDownloadsRequest) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let items: Vec<IncomingItem> = req
+                .items
+                .into_iter()
+                .filter(|i| {
+                    let ok = i.kind.eq_ignore_ascii_case("http");
+                    if !ok {
+                        tracing::warn!("skipping unsupported {} link from browser", i.kind);
+                    }
+                    ok
+                })
+                .map(|i| IncomingItem {
+                    link: i.link,
+                    headers: i.headers.unwrap_or_default(),
+                    download_page: i.download_page,
+                    suggested_name: i.suggested_name,
+                })
+                .collect();
+            if items.is_empty() {
+                return Err("no supported links (HLS streams are not supported yet)".into());
+            }
+            if req.options.silent_add {
+                for i in items {
+                    self.manager
+                        .add(NewDownload {
+                            link: i.link,
+                            headers: i.headers,
+                            download_page: i.download_page,
+                            name: i.suggested_name,
+                            start: req.options.silent_start,
+                            ..Default::default()
+                        })
+                        .map_err(err)?;
+                }
+                return Ok(());
+            }
+            // Let the user review the links: the UI shows a confirmation dialog.
+            if let Some(w) = self.app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+            self.app.emit("integration-add", items).map_err(err)
+        })
+    }
+
+    fn list_queues(&self) -> Vec<ApiQueue> {
+        self.manager.queues().into_iter().map(|q| ApiQueue { id: q.id, name: q.name }).collect()
+    }
+
+    fn add_download(&self, task: NewDownloadTask) -> BoxFuture<'_, Result<u64, String>> {
+        Box::pin(async move {
+            if !task.download_source.kind.eq_ignore_ascii_case("http") {
+                return Err("only http downloads are supported".into());
+            }
+            let start_queue = task.start_queue && task.queue_id.is_some();
+            let id = self
+                .manager
+                .add(NewDownload {
+                    link: task.download_source.link,
+                    headers: task.download_source.headers.unwrap_or_default(),
+                    download_page: task.download_source.download_page,
+                    folder: task.folder.map(PathBuf::from),
+                    name: task.name.or(task.download_source.suggested_name),
+                    queue_id: task.queue_id,
+                    start: task.start_download && !start_queue,
+                    ..Default::default()
+                })
+                .map_err(err)?;
+            if let (true, Some(q)) = (start_queue, task.queue_id) {
+                self.manager.start_queue(q).map_err(err)?;
+            }
+            Ok(id)
+        })
+    }
+}
+
+async fn restart_integration(app: &AppHandle, st: &AppState) {
+    let mut server = st.server.lock().await;
+    if let Some(s) = server.take() {
+        s.stop().await;
+    }
+    let cfg = st.manager.settings().integration;
+    let status = if !cfg.enabled {
+        "Browser integration is off".to_string()
+    } else {
+        let handler = Arc::new(Handler { app: app.clone(), manager: st.manager.clone() });
+        let config = ServerConfig { port: cfg.port, api_key: cfg.api_key.clone(), api_key_enforced: cfg.api_key_enforced };
+        match abdm_integration::start(config, handler).await {
+            Ok(h) => {
+                let s = format!("Browser integration on 127.0.0.1:{}", h.addr.port());
+                *server = Some(h);
+                s
+            }
+            Err(e) => format!("Browser integration failed on port {}: {e}", cfg.port),
+        }
+    };
+    tracing::info!("{status}");
+    if let Ok(mut s) = st.integration_status.lock() {
+        *s = status.clone();
+    }
+    let _ = app.emit("integration-status", status);
+}
+
+/// Forward engine events to the UI, batched to at most ~3 updates per second.
+fn forward_events(app: AppHandle, manager: Arc<DownloadManager>) {
+    tauri::async_runtime::spawn(async move {
+        let mut rx = manager.subscribe();
+        let mut changed = BTreeSet::new();
+        let mut removed = BTreeSet::new();
+        let mut queues = false;
+        let mut settings = false;
+        let mut tick = tokio::time::interval(Duration::from_millis(300));
+        loop {
+            tokio::select! {
+                ev = rx.recv() => match ev {
+                    Ok(ManagerEvent::Changed(id)) => { changed.insert(id); }
+                    Ok(ManagerEvent::Removed(id)) => { changed.remove(&id); removed.insert(id); }
+                    Ok(ManagerEvent::QueuesChanged) => queues = true,
+                    Ok(ManagerEvent::SettingsChanged) => settings = true,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        changed.extend(manager.list().into_iter().map(|s| s.id));
+                        queues = true;
+                    }
+                    Err(_) => return,
+                },
+                _ = tick.tick() => {
+                    if !changed.is_empty() {
+                        let snaps: Vec<_> = changed.iter().filter_map(|id| manager.get(*id)).collect();
+                        changed.clear();
+                        let _ = app.emit("downloads-updated", snaps);
+                    }
+                    if !removed.is_empty() {
+                        let _ = app.emit("downloads-removed", removed.iter().copied().collect::<Vec<_>>());
+                        removed.clear();
+                    }
+                    if std::mem::take(&mut queues) {
+                        let _ = app.emit("queues-changed", manager.queues());
+                    }
+                    if std::mem::take(&mut settings) {
+                        let _ = app.emit("settings-changed", ());
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+
+    tauri::Builder::default()
+        // A second launch focuses the running window instead of opening the same data twice.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir()?;
+            let manager = tauri::async_runtime::block_on(async { DownloadManager::open(data_dir) })?;
+            // First launch: create an API key so headless/script use works out of the box.
+            let mut s = manager.settings();
+            if s.integration.api_key.is_empty() {
+                s.integration.api_key = abdm_integration::generate_api_key();
+                manager.update_settings(s)?;
+            }
+            app.manage(AppState {
+                manager: manager.clone(),
+                server: tokio::sync::Mutex::new(None),
+                integration_status: Mutex::new(String::new()),
+            });
+            forward_events(app.handle().clone(), manager);
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let st = handle.state::<AppState>();
+                restart_integration(&handle, &st).await;
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_downloads,
+            probe,
+            add_download,
+            start_downloads,
+            pause_downloads,
+            remove_downloads,
+            set_speed_limit,
+            set_connections,
+            open_file,
+            show_in_folder,
+            pick_folder,
+            list_queues,
+            create_queue,
+            update_queue,
+            delete_queue,
+            start_queue,
+            stop_queue,
+            move_to_queue,
+            get_settings,
+            save_settings,
+            generate_api_key,
+            integration_status,
+        ])
+        .build(tauri::generate_context!())
+        .expect("failed to build the app")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { .. } = event {
+                // Save progress of running downloads before exiting.
+                let st = app.state::<AppState>();
+                tauri::async_runtime::block_on(st.manager.shutdown());
+            }
+        });
+}

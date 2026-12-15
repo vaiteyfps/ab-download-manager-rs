@@ -1,0 +1,18 @@
+[package]
+name = "abdm-integration"
+description = "Local HTTP API used by the AB Download Manager browser extension, hardened against web-page abuse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+rand.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+reqwest = { workspace = true, features = ["json"] }

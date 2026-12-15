@@ -1,0 +1,693 @@
+// AB Download Manager (Rust edition) UI.
+// Security: never use innerHTML with data; all text goes through textContent.
+"use strict";
+
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+};
+
+// ------------------------------------------------------------------ state
+
+const state = {
+  downloads: new Map(), // id -> snapshot
+  queues: [],
+  settings: null,
+  filter: "all",
+  queueFilter: null,
+  search: "",
+  selected: new Set(),
+  lastClicked: null,
+  sort: { key: "date", asc: false },
+  incoming: [],
+};
+
+// ------------------------------------------------------------------ formatting
+
+function fmtBytes(n) {
+  if (n == null) return "—";
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(i === 0 ? 0 : v < 10 ? 2 : 1)} ${u[i]}`;
+}
+const fmtSpeed = (n) => (n > 0 ? `${fmtBytes(n)}/s` : "");
+function fmtEta(s) {
+  if (s == null) return "";
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  const h = Math.floor(s / 3600);
+  return h > 99 ? "∞" : `${h}h ${Math.floor((s % 3600) / 60)}m`;
+}
+const fmtDate = (ms) => new Date(ms).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
+const statusText = { Added: "Added", Paused: "Paused", Downloading: "Downloading", Completed: "Completed", Error: "Failed" };
+const extOf = (name) => { const i = name.lastIndexOf("."); return i > 0 && name.length - i <= 6 ? name.slice(i + 1) : "file"; };
+const progressOf = (d) => (d.content_length ? Math.min(1, d.downloaded / d.content_length) : d.status === "Completed" ? 1 : 0);
+
+let toastTimer;
+function toast(msg, isError = false) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.toggle("error", isError);
+  t.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.add("hidden"), isError ? 5000 : 2500);
+}
+
+async function call(cmd, args) {
+  try {
+    return await invoke(cmd, args);
+  } catch (e) {
+    toast(String(e), true);
+    throw e;
+  }
+}
+
+// ------------------------------------------------------------------ filtering & table
+
+function matches(d) {
+  if (state.queueFilter != null && d.queue_id !== state.queueFilter) return false;
+  switch (state.filter) {
+    case "active": if (d.status !== "Downloading") return false; break;
+    case "unfinished": if (d.status === "Completed") return false; break;
+    case "completed": if (d.status !== "Completed") return false; break;
+    case "error": if (d.status !== "Error") return false; break;
+  }
+  if (state.search && !d.name.toLowerCase().includes(state.search) && !d.link.toLowerCase().includes(state.search)) return false;
+  return true;
+}
+
+function sorted(list) {
+  const { key, asc } = state.sort;
+  const val = {
+    name: (d) => d.name.toLowerCase(),
+    size: (d) => d.content_length ?? -1,
+    progress: progressOf,
+    speed: (d) => d.speed,
+    status: (d) => d.status,
+    date: (d) => d.date_added,
+  }[key];
+  return list.sort((a, b) => {
+    const x = val(a), y = val(b);
+    return (x < y ? -1 : x > y ? 1 : 0) * (asc ? 1 : -1);
+  });
+}
+
+const rowCache = new Map(); // id -> tr
+
+function buildRow(d) {
+  const tr = el("tr");
+  tr.dataset.id = d.id;
+  const name = el("td");
+  const nc = el("div", "name-cell");
+  nc.append(el("span", "ext"), el("span", "ellipsis"));
+  name.append(nc);
+  const prog = el("td");
+  const pw = el("div", "progress");
+  const bar = el("div", "bar");
+  bar.append(el("i"));
+  pw.append(bar, el("span", "pct"));
+  prog.append(pw);
+  tr.append(name, el("td"), prog, el("td"), el("td"), el("td"), el("td"));
+  return tr;
+}
+
+function updateRow(tr, d) {
+  const [name, size, prog, speed, eta, status, date] = tr.children;
+  name.querySelector(".ext").textContent = extOf(d.name);
+  const n = name.querySelector(".ellipsis");
+  n.textContent = d.name;
+  n.title = d.name;
+  size.textContent = d.content_length != null ? fmtBytes(d.content_length) : d.downloaded ? fmtBytes(d.downloaded) : "—";
+  const p = progressOf(d);
+  const bar = prog.querySelector(".bar");
+  bar.firstChild.style.width = `${(p * 100).toFixed(1)}%`;
+  bar.className = "bar" + (d.status === "Completed" ? " done" : d.status === "Error" ? " err" : d.status === "Paused" ? " paused" : "");
+  prog.querySelector(".pct").textContent = d.content_length || d.status === "Completed" ? `${Math.floor(p * 100)}%` : "";
+  speed.textContent = d.status === "Downloading" ? fmtSpeed(d.speed) : "";
+  eta.textContent = d.status === "Downloading" ? fmtEta(d.eta_seconds) : "";
+  status.textContent = statusText[d.status] ?? d.status;
+  status.className = `status-${d.status}`;
+  status.title = d.error ?? "";
+  date.textContent = fmtDate(d.date_added);
+  tr.classList.toggle("selected", state.selected.has(d.id));
+}
+
+function render() {
+  const tbody = $("rows");
+  const list = sorted([...state.downloads.values()].filter(matches));
+  const wanted = new Set(list.map((d) => d.id));
+  for (const [id, tr] of rowCache) {
+    if (!state.downloads.has(id)) rowCache.delete(id);
+    else if (!wanted.has(id)) tr.remove();
+  }
+  let prev = null;
+  for (const d of list) {
+    let tr = rowCache.get(d.id);
+    if (!tr) { tr = buildRow(d); rowCache.set(d.id, tr); }
+    updateRow(tr, d);
+    const expectedPos = prev ? prev.nextSibling : tbody.firstChild;
+    if (expectedPos !== tr) tbody.insertBefore(tr, expectedPos);
+    prev = tr;
+  }
+  while (prev && prev.nextSibling) prev.nextSibling.remove();
+  if (!prev) tbody.replaceChildren();
+  $("empty").classList.toggle("hidden", list.length > 0);
+  for (const id of [...state.selected]) if (!state.downloads.has(id)) state.selected.delete(id);
+  renderCounts();
+  renderToolbar();
+  renderDetails();
+  renderStatusbar();
+  document.querySelectorAll("thead th").forEach((th) => {
+    th.classList.toggle("sorted", th.dataset.sort === state.sort.key);
+    th.classList.toggle("asc", state.sort.asc);
+  });
+}
+
+let renderPending = false;
+function scheduleRender() {
+  if (renderPending) return;
+  renderPending = true;
+  requestAnimationFrame(() => { renderPending = false; render(); });
+}
+
+function renderCounts() {
+  const all = [...state.downloads.values()];
+  const counts = {
+    all: all.length,
+    active: all.filter((d) => d.status === "Downloading").length,
+    unfinished: all.filter((d) => d.status !== "Completed").length,
+    completed: all.filter((d) => d.status === "Completed").length,
+    error: all.filter((d) => d.status === "Error").length,
+  };
+  document.querySelectorAll("#filters li").forEach((li) => {
+    li.querySelector(".count").textContent = counts[li.dataset.filter] || "";
+    li.classList.toggle("active", state.queueFilter == null && li.dataset.filter === state.filter);
+  });
+  const ul = $("queues");
+  ul.replaceChildren();
+  for (const q of state.queues) {
+    const li = el("li");
+    li.classList.toggle("active", state.queueFilter === q.id);
+    const dot = el("span", "q-dot" + (q.active ? " on" : ""));
+    dot.title = q.active ? "Running" : "Stopped";
+    const edit = el("button", "mini q-edit", "✎");
+    edit.title = "Edit queue";
+    edit.addEventListener("click", (e) => { e.stopPropagation(); openQueueDialog(q); });
+    li.append(dot, el("span", "ellipsis", q.name), el("span", "count", String(all.filter((d) => d.queue_id === q.id).length || "")), edit);
+    li.addEventListener("click", () => { state.queueFilter = q.id; state.filter = "all"; render(); });
+    ul.append(li);
+  }
+}
+
+function selectedDownloads() {
+  return [...state.selected].map((id) => state.downloads.get(id)).filter(Boolean);
+}
+
+function currentQueue() {
+  const id = state.queueFilter ?? 0;
+  return state.queues.find((q) => q.id === id);
+}
+
+function renderToolbar() {
+  const sel = selectedDownloads();
+  $("btn-resume").disabled = !sel.some((d) => d.status !== "Downloading" && d.status !== "Completed");
+  $("btn-pause").disabled = !sel.some((d) => d.status === "Downloading" || d.status === "Added");
+  $("btn-delete").disabled = sel.length === 0;
+  const q = currentQueue();
+  const btn = $("btn-queue-toggle");
+  btn.disabled = !q;
+  btn.textContent = q ? (q.active ? `■ Stop "${q.name}"` : `▶ Start "${q.name}"`) : "▶ Start queue";
+}
+
+function renderDetails() {
+  const sel = selectedDownloads();
+  const box = $("details");
+  if (sel.length !== 1) { box.classList.add("hidden"); return; }
+  const d = sel[0];
+  box.classList.remove("hidden");
+  if (box.dataset.id !== String(d.id)) {
+    box.dataset.id = d.id;
+    $("d-connections").value = d.connections;
+    $("d-limit").value = Math.round(d.speed_limit / 1024);
+    fillQueueSelect($("d-queue"), d.queue_id);
+  }
+  $("d-name").textContent = d.name;
+  $("d-link").textContent = d.link;
+  $("d-link").title = d.link;
+  const path = `${d.folder}${d.folder.endsWith("\\") || d.folder.endsWith("/") ? "" : navigator.userAgent.includes("Windows") ? "\\" : "/"}${d.name}`;
+  $("d-path").textContent = path;
+  $("d-path").title = path;
+  $("d-resume").textContent = d.resume_support == null ? "Unknown until started" : d.resume_support ? "Yes" : "No (restarts from the beginning)";
+  $("d-active").textContent = d.status === "Downloading" ? `${d.active_connections} active` : "";
+  $("d-error").textContent = d.error ?? "";
+  $("d-open").disabled = d.status !== "Completed";
+  const bar = $("d-parts");
+  bar.replaceChildren();
+  if (d.status === "Completed") {
+    const i = el("i"); i.style.left = "0"; i.style.width = "100%"; i.style.background = "var(--ok)"; bar.append(i);
+  } else {
+    for (const [from, , cur] of d.parts) {
+      const i = el("i");
+      i.style.left = `${from * 100}%`;
+      i.style.width = `${Math.max(0, cur - from) * 100}%`;
+      bar.append(i);
+    }
+  }
+}
+
+function renderStatusbar() {
+  const all = [...state.downloads.values()];
+  const active = all.filter((d) => d.status === "Downloading");
+  $("sb-speed").textContent = `↓ ${fmtSpeed(active.reduce((s, d) => s + d.speed, 0)) || "0 B/s"}`;
+  $("sb-active").textContent = active.length ? `${active.length} downloading` : "";
+}
+
+function fillQueueSelect(select, value) {
+  select.replaceChildren(...state.queues.map((q) => {
+    const o = el("option", null, q.name);
+    o.value = q.id;
+    return o;
+  }));
+  select.value = value ?? 0;
+}
+
+// ------------------------------------------------------------------ table interaction
+
+$("rows").addEventListener("click", (e) => {
+  const tr = e.target.closest("tr");
+  if (!tr) return;
+  const id = Number(tr.dataset.id);
+  if (e.shiftKey && state.lastClicked != null) {
+    const ids = [...$("rows").children].map((r) => Number(r.dataset.id));
+    const [a, b] = [ids.indexOf(state.lastClicked), ids.indexOf(id)].sort((x, y) => x - y);
+    if (!e.ctrlKey) state.selected.clear();
+    ids.slice(a, b + 1).forEach((x) => state.selected.add(x));
+  } else if (e.ctrlKey || e.metaKey) {
+    state.selected.has(id) ? state.selected.delete(id) : state.selected.add(id);
+    state.lastClicked = id;
+  } else {
+    state.selected = new Set([id]);
+    state.lastClicked = id;
+  }
+  render();
+});
+
+$("rows").addEventListener("dblclick", (e) => {
+  const tr = e.target.closest("tr");
+  if (!tr) return;
+  const d = state.downloads.get(Number(tr.dataset.id));
+  if (!d) return;
+  if (d.status === "Completed") call("open_file", { id: d.id }).catch(() => {});
+  else if (d.status === "Downloading") call("pause_downloads", { ids: [d.id] }).catch(() => {});
+  else call("start_downloads", { ids: [d.id] }).catch(() => {});
+});
+
+$("rows").addEventListener("contextmenu", (e) => {
+  e.preventDefault();
+  const tr = e.target.closest("tr");
+  if (!tr) return;
+  const id = Number(tr.dataset.id);
+  if (!state.selected.has(id)) { state.selected = new Set([id]); render(); }
+  const sel = selectedDownloads();
+  const one = sel.length === 1 ? sel[0] : null;
+  const menu = $("ctx");
+  const enable = (act, on) => menu.querySelector(`[data-act=${act}]`).classList.toggle("disabled", !on);
+  enable("open", one && one.status === "Completed");
+  enable("folder", !!one);
+  enable("copy", !!one);
+  enable("resume", sel.some((d) => !["Downloading", "Completed"].includes(d.status)));
+  enable("pause", sel.some((d) => d.status === "Downloading"));
+  enable("restart", one && one.status === "Completed");
+  menu.classList.remove("hidden");
+  const { innerWidth: w, innerHeight: h } = window;
+  const r = menu.getBoundingClientRect();
+  menu.style.left = `${Math.min(e.clientX, w - r.width - 4)}px`;
+  menu.style.top = `${Math.min(e.clientY, h - r.height - 4)}px`;
+});
+
+document.addEventListener("click", (e) => { if (!e.target.closest("#ctx")) $("ctx").classList.add("hidden"); });
+
+$("ctx").addEventListener("click", async (e) => {
+  const act = e.target.dataset.act;
+  if (!act) return;
+  $("ctx").classList.add("hidden");
+  const sel = selectedDownloads();
+  const ids = sel.map((d) => d.id);
+  try {
+    switch (act) {
+      case "open": await call("open_file", { id: ids[0] }); break;
+      case "folder": await call("show_in_folder", { id: ids[0] }); break;
+      case "copy": await navigator.clipboard.writeText(sel[0].link); toast("Link copied"); break;
+      case "resume": await call("start_downloads", { ids }); break;
+      case "pause": await call("pause_downloads", { ids }); break;
+      case "restart": openNewDialog({ link: sel[0].link }); break;
+      case "delete": openDeleteDialog(); break;
+    }
+  } catch { /* toast shown */ }
+});
+
+document.querySelectorAll("thead th[data-sort]").forEach((th) =>
+  th.addEventListener("click", () => {
+    const key = th.dataset.sort;
+    state.sort = { key, asc: state.sort.key === key ? !state.sort.asc : key === "name" };
+    render();
+  }),
+);
+
+document.querySelectorAll("#filters li").forEach((li) =>
+  li.addEventListener("click", () => { state.filter = li.dataset.filter; state.queueFilter = null; render(); }),
+);
+
+$("search").addEventListener("input", (e) => { state.search = e.target.value.trim().toLowerCase(); render(); });
+
+// ------------------------------------------------------------------ toolbar
+
+$("btn-new").addEventListener("click", () => openNewDialog({}));
+$("btn-resume").addEventListener("click", () => call("start_downloads", { ids: [...state.selected] }).catch(() => {}));
+$("btn-pause").addEventListener("click", () => call("pause_downloads", { ids: [...state.selected] }).catch(() => {}));
+$("btn-delete").addEventListener("click", () => openDeleteDialog());
+$("btn-settings").addEventListener("click", () => openSettings());
+$("btn-new-queue").addEventListener("click", () => openQueueDialog(null));
+$("btn-queue-toggle").addEventListener("click", async () => {
+  const q = currentQueue();
+  if (!q) return;
+  try {
+    await call(q.active ? "stop_queue" : "start_queue", { id: q.id });
+  } catch { /* toast shown */ }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (document.querySelector("dialog[open]")) return;
+  if (e.target.matches("input, select, textarea")) return;
+  if (e.ctrlKey && e.key.toLowerCase() === "n") { e.preventDefault(); openNewDialog({}); }
+  else if (e.ctrlKey && e.key.toLowerCase() === "a") {
+    e.preventDefault();
+    state.selected = new Set([...$("rows").children].map((r) => Number(r.dataset.id)));
+    render();
+  } else if (e.key === "Delete" && state.selected.size) openDeleteDialog();
+});
+
+document.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", () => b.closest("dialog").close()));
+
+// details pane edits
+$("d-connections").addEventListener("change", (e) => {
+  const id = Number($("details").dataset.id);
+  const n = Math.max(1, Math.min(32, Number(e.target.value) || 1));
+  call("set_connections", { id, connections: n }).then(() => toast("Applies the next time this download starts")).catch(() => {});
+});
+$("d-limit").addEventListener("change", (e) => {
+  const id = Number($("details").dataset.id);
+  call("set_speed_limit", { id, bytesPerSec: Math.max(0, Number(e.target.value) || 0) * 1024 }).catch(() => {});
+});
+$("d-queue").addEventListener("change", (e) => {
+  call("move_to_queue", { ids: [Number($("details").dataset.id)], queue: Number(e.target.value) }).catch(() => {});
+});
+$("d-open").addEventListener("click", () => call("open_file", { id: Number($("details").dataset.id) }).catch(() => {}));
+$("d-folder").addEventListener("click", () => call("show_in_folder", { id: Number($("details").dataset.id) }).catch(() => {}));
+$("d-copy").addEventListener("click", async () => {
+  const d = state.downloads.get(Number($("details").dataset.id));
+  if (d) { await navigator.clipboard.writeText(d.link); toast("Link copied"); }
+});
+
+// ------------------------------------------------------------------ new download
+
+let probeSeq = 0;
+let probeTimer;
+let lastProbe = null;
+
+function openNewDialog({ link = "", name = "", headers = {}, page = "" }) {
+  const s = state.settings;
+  $("n-link").value = link;
+  $("n-name").value = name;
+  $("n-name").dataset.user = name ? "1" : "";
+  $("n-folder").value = s?.default_folder ?? "";
+  $("n-connections").value = s?.default_connections ?? 8;
+  $("n-limit").value = 0;
+  $("n-checksum").value = "";
+  $("n-user").value = "";
+  $("n-pass").value = "";
+  $("n-page").value = page;
+  $("n-error").textContent = "";
+  $("n-info").textContent = "Paste a link to check it.";
+  $("form-new").dataset.headers = JSON.stringify(headers);
+  fillQueueSelect($("n-queue"), state.queueFilter ?? 0);
+  lastProbe = null;
+  $("dlg-new").showModal();
+  if (link) runProbe(); else $("n-link").focus();
+}
+
+function newRequest(start) {
+  return {
+    link: $("n-link").value.trim(),
+    headers: JSON.parse($("form-new").dataset.headers || "{}"),
+    username: $("n-user").value || null,
+    password: $("n-pass").value || null,
+    download_page: $("n-page").value.trim() || null,
+    user_agent: null,
+    folder: $("n-folder").value.trim() || null,
+    name: $("n-name").value.trim() || null,
+    connections: Number($("n-connections").value) || null,
+    speed_limit: Math.max(0, Number($("n-limit").value) || 0) * 1024,
+    checksum: $("n-checksum").value.trim() || null,
+    queue_id: Number($("n-queue").value),
+    content_length: lastProbe?.content_length ?? null,
+    start,
+  };
+}
+
+async function runProbe() {
+  const link = $("n-link").value.trim();
+  if (!/^https?:\/\//i.test(link)) { $("n-info").textContent = link ? "Only http:// and https:// links are supported." : "Paste a link to check it."; return; }
+  const seq = ++probeSeq;
+  $("n-info").textContent = "Checking link…";
+  try {
+    const info = await invoke("probe", { req: newRequest(false) });
+    if (seq !== probeSeq) return;
+    lastProbe = info;
+    if (!$("n-name").dataset.user) $("n-name").value = info.suggested_name;
+    const size = info.content_length != null ? fmtBytes(info.content_length) : "unknown size";
+    $("n-info").textContent = `${size} · ${info.resume_support ? "resumable, multi-connection" : "not resumable (single connection)"}${info.content_type ? " · " + info.content_type : ""}`;
+  } catch (e) {
+    if (seq !== probeSeq) return;
+    lastProbe = null;
+    $("n-info").textContent = `Could not check link: ${e}`;
+  }
+}
+
+$("n-link").addEventListener("input", () => { clearTimeout(probeTimer); probeTimer = setTimeout(runProbe, 500); });
+$("n-name").addEventListener("input", (e) => { e.target.dataset.user = e.target.value ? "1" : ""; });
+$("n-browse").addEventListener("click", async () => { const f = await invoke("pick_folder"); if (f) $("n-folder").value = f; });
+
+async function submitNew(start) {
+  $("n-error").textContent = "";
+  try {
+    const id = await invoke("add_download", { req: newRequest(start) });
+    $("dlg-new").close();
+    state.selected = new Set([id]);
+    await refreshAll();
+  } catch (e) {
+    $("n-error").textContent = String(e);
+  }
+}
+$("n-add").addEventListener("click", () => submitNew(false));
+$("n-start").addEventListener("click", () => submitNew(true));
+
+// ------------------------------------------------------------------ links from the browser
+
+function openBatchDialog(items) {
+  if (items.length === 1) {
+    const i = items[0];
+    openNewDialog({ link: i.link, name: i.suggested_name ?? "", headers: i.headers ?? {}, page: i.download_page ?? "" });
+    return;
+  }
+  state.incoming = items;
+  const ul = $("b-list");
+  ul.replaceChildren();
+  items.forEach((it, idx) => {
+    const li = el("li");
+    const cb = el("input");
+    cb.type = "checkbox";
+    cb.checked = true;
+    cb.dataset.idx = idx;
+    const box = el("div", "b-name");
+    let fallback = "download";
+    try { fallback = decodeURIComponent(new URL(it.link).pathname.split("/").filter(Boolean).pop() || "download"); } catch { /* keep */ }
+    box.append(el("span", "ellipsis", it.suggested_name || fallback), el("span", "b-link", it.link));
+    li.append(cb, box);
+    ul.append(li);
+  });
+  $("b-folder").value = state.settings?.default_folder ?? "";
+  fillQueueSelect($("b-queue"), 0);
+  $("b-error").textContent = "";
+  $("dlg-batch").showModal();
+}
+
+$("b-browse").addEventListener("click", async () => { const f = await invoke("pick_folder"); if (f) $("b-folder").value = f; });
+
+async function submitBatch(start) {
+  const chosen = [...$("b-list").querySelectorAll("input:checked")].map((c) => state.incoming[Number(c.dataset.idx)]);
+  const errors = [];
+  for (const it of chosen) {
+    try {
+      await invoke("add_download", {
+        req: {
+          link: it.link, headers: it.headers ?? {}, download_page: it.download_page ?? null,
+          name: it.suggested_name ?? null, folder: $("b-folder").value.trim() || null,
+          queue_id: Number($("b-queue").value), start, speed_limit: 0,
+        },
+      });
+    } catch (e) { errors.push(`${it.link}: ${e}`); }
+  }
+  if (errors.length) { $("b-error").textContent = errors.join("\n"); return; }
+  $("dlg-batch").close();
+  refreshAll();
+}
+$("b-add").addEventListener("click", () => submitBatch(false));
+$("b-start").addEventListener("click", () => submitBatch(true));
+
+// ------------------------------------------------------------------ delete
+
+function openDeleteDialog() {
+  const sel = selectedDownloads();
+  if (!sel.length) return;
+  $("del-text").textContent = sel.length === 1 ? `Remove "${sel[0].name}" from the list?` : `Remove ${sel.length} downloads from the list?`;
+  $("del-files").checked = false;
+  $("dlg-delete").showModal();
+}
+$("del-ok").addEventListener("click", async () => {
+  const ids = [...state.selected];
+  $("dlg-delete").close();
+  try {
+    await call("remove_downloads", { ids, deleteFiles: $("del-files").checked });
+    ids.forEach((id) => state.downloads.delete(id));
+    state.selected.clear();
+    render();
+  } catch { /* toast shown */ }
+});
+
+// ------------------------------------------------------------------ queues
+
+let editingQueue = null;
+function openQueueDialog(q) {
+  editingQueue = q;
+  $("q-title").textContent = q ? "Edit queue" : "New queue";
+  $("q-name").value = q?.name ?? "";
+  $("q-max").value = q?.max_concurrent ?? 2;
+  $("q-delete").classList.toggle("hidden", !q || q.id === 0);
+  $("q-error").textContent = "";
+  $("dlg-queue").showModal();
+  $("q-name").focus();
+}
+$("q-ok").addEventListener("click", async () => {
+  const name = $("q-name").value.trim();
+  const maxConcurrent = Math.max(1, Math.min(32, Number($("q-max").value) || 1));
+  try {
+    if (editingQueue) await invoke("update_queue", { id: editingQueue.id, name, maxConcurrent });
+    else await invoke("create_queue", { name, maxConcurrent });
+    $("dlg-queue").close();
+    refreshAll();
+  } catch (e) { $("q-error").textContent = String(e); }
+});
+$("q-delete").addEventListener("click", async () => {
+  try {
+    await invoke("delete_queue", { id: editingQueue.id });
+    if (state.queueFilter === editingQueue.id) state.queueFilter = null;
+    $("dlg-queue").close();
+    refreshAll();
+  } catch (e) { $("q-error").textContent = String(e); }
+});
+
+// ------------------------------------------------------------------ settings
+
+document.querySelectorAll(".tab").forEach((t) =>
+  t.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("active", x === t));
+    document.querySelectorAll(".tab-page").forEach((p) => p.classList.toggle("hidden", p.id !== t.dataset.tab));
+  }),
+);
+
+async function openSettings() {
+  const s = await call("get_settings");
+  state.settings = s;
+  $("s-folder").value = s.default_folder;
+  $("s-connections").value = s.default_connections;
+  $("s-limit").value = Math.round(s.global_speed_limit / 1024);
+  $("s-dynamic").checked = s.dynamic_part_creation;
+  $("s-prealloc").checked = s.preallocate;
+  $("s-minpart").value = Math.round(s.min_part_size / 1024);
+  $("s-retries").value = s.max_retries;
+  $("s-ua").value = s.default_user_agent ?? "";
+  $("s-int-enabled").checked = s.integration.enabled;
+  $("s-port").value = s.integration.port;
+  $("s-key").value = s.integration.api_key;
+  $("s-enforce").checked = s.integration.api_key_enforced;
+  $("s-int-status").textContent = await invoke("integration_status");
+  $("s-error").textContent = "";
+  $("dlg-settings").showModal();
+}
+$("s-browse").addEventListener("click", async () => { const f = await invoke("pick_folder"); if (f) $("s-folder").value = f; });
+$("s-copy-key").addEventListener("click", async () => { await navigator.clipboard.writeText($("s-key").value); toast("API key copied"); });
+$("s-new-key").addEventListener("click", async () => { $("s-key").value = await invoke("generate_api_key"); toast("New key: click Save, then update it in the extension"); });
+$("s-save").addEventListener("click", async () => {
+  const s = structuredClone(state.settings);
+  s.default_folder = $("s-folder").value.trim();
+  s.default_connections = Number($("s-connections").value) || 8;
+  s.global_speed_limit = Math.max(0, Number($("s-limit").value) || 0) * 1024;
+  s.dynamic_part_creation = $("s-dynamic").checked;
+  s.preallocate = $("s-prealloc").checked;
+  s.min_part_size = Math.max(1, Number($("s-minpart").value) || 512) * 1024;
+  s.max_retries = Math.max(0, Number($("s-retries").value) || 0);
+  s.default_user_agent = $("s-ua").value.trim() || null;
+  s.integration.enabled = $("s-int-enabled").checked;
+  s.integration.port = Number($("s-port").value) || 15151;
+  s.integration.api_key = $("s-key").value;
+  s.integration.api_key_enforced = $("s-enforce").checked;
+  try {
+    state.settings = await invoke("save_settings", { settings: s });
+    $("dlg-settings").close();
+    toast("Settings saved");
+  } catch (e) { $("s-error").textContent = String(e); }
+});
+
+// ------------------------------------------------------------------ data
+
+async function refreshAll() {
+  const [list, queues, settings, status] = await Promise.all([
+    invoke("list_downloads"), invoke("list_queues"), invoke("get_settings"), invoke("integration_status"),
+  ]);
+  state.downloads = new Map(list.map((d) => [d.id, d]));
+  state.queues = queues;
+  state.settings = settings;
+  $("sb-integration").textContent = status;
+  render();
+}
+
+listen("downloads-updated", (e) => { for (const d of e.payload) state.downloads.set(d.id, d); scheduleRender(); });
+listen("downloads-removed", (e) => { for (const id of e.payload) state.downloads.delete(id); scheduleRender(); });
+listen("queues-changed", (e) => { state.queues = e.payload; scheduleRender(); });
+listen("settings-changed", async () => { state.settings = await invoke("get_settings"); });
+listen("integration-status", (e) => { $("sb-integration").textContent = e.payload; });
+listen("integration-add", (e) => {
+  if (document.querySelector("dialog[open]")) document.querySelectorAll("dialog[open]").forEach((d) => d.close());
+  openBatchDialog(e.payload);
+});
+
+// Block the web view's own context menu and file drops (no navigation away from the app).
+document.addEventListener("contextmenu", (e) => { if (!e.target.closest("#rows, input")) e.preventDefault(); });
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("drop", (e) => {
+  e.preventDefault();
+  const text = e.dataTransfer?.getData("text/uri-list") || e.dataTransfer?.getData("text/plain");
+  const link = text?.split(/\r?\n/).find((l) => /^https?:\/\//i.test(l.trim()));
+  if (link) openNewDialog({ link: link.trim() });
+});
+
+refreshAll().catch((e) => toast(`Failed to load: ${e}`, true));

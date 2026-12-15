@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AB Download Manager</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="app">
+    <header class="toolbar">
+      <div class="brand"><span class="logo">AB</span><span>Download Manager</span></div>
+      <button id="btn-new" class="primary" title="New download (Ctrl+N)">＋ New</button>
+      <button id="btn-resume" title="Resume selected">▶ Resume</button>
+      <button id="btn-pause" title="Pause selected">❚❚ Pause</button>
+      <button id="btn-delete" title="Delete selected (Del)">🗑 Delete</button>
+      <span class="sep"></span>
+      <button id="btn-queue-toggle" title="Start or stop the selected queue">▶ Start queue</button>
+      <span class="grow"></span>
+      <input id="search" type="search" placeholder="Search downloads" autocomplete="off">
+      <button id="btn-settings" title="Settings">⚙</button>
+    </header>
+
+    <aside class="sidebar">
+      <div class="section-title">Status</div>
+      <ul id="filters" class="nav">
+        <li data-filter="all" class="active">All <span class="count"></span></li>
+        <li data-filter="active">Downloading <span class="count"></span></li>
+        <li data-filter="unfinished">Unfinished <span class="count"></span></li>
+        <li data-filter="completed">Completed <span class="count"></span></li>
+        <li data-filter="error">Failed <span class="count"></span></li>
+      </ul>
+      <div class="section-title">Queues <button id="btn-new-queue" class="mini" title="New queue">＋</button></div>
+      <ul id="queues" class="nav"></ul>
+    </aside>
+
+    <main class="content">
+      <div class="table-wrap">
+        <table id="table">
+          <thead>
+            <tr>
+              <th class="c-name" data-sort="name">Name</th>
+              <th class="c-size" data-sort="size">Size</th>
+              <th class="c-progress" data-sort="progress">Progress</th>
+              <th class="c-speed" data-sort="speed">Speed</th>
+              <th class="c-eta">Time left</th>
+              <th class="c-status" data-sort="status">Status</th>
+              <th class="c-date" data-sort="date">Added</th>
+            </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <div id="empty" class="empty hidden">
+          <div class="empty-icon">⬇</div>
+          <div>No downloads here yet.</div>
+          <div class="muted">Click <b>＋ New</b>, press Ctrl+N, or send a link from the browser extension.</div>
+        </div>
+      </div>
+
+      <section id="details" class="details hidden">
+        <div class="details-head">
+          <strong id="d-name"></strong>
+          <span class="grow"></span>
+          <button id="d-open" class="mini">Open</button>
+          <button id="d-folder" class="mini">Show in folder</button>
+          <button id="d-copy" class="mini">Copy link</button>
+        </div>
+        <div id="d-parts" class="parts-bar"></div>
+        <div class="details-grid">
+          <span class="muted">Link</span><span id="d-link" class="ellipsis selectable"></span>
+          <span class="muted">Saved to</span><span id="d-path" class="ellipsis selectable"></span>
+          <span class="muted">Resumable</span><span id="d-resume"></span>
+          <span class="muted">Connections</span>
+          <span><input id="d-connections" type="number" min="1" max="32" class="narrow"> <span id="d-active" class="muted"></span></span>
+          <span class="muted">Speed limit</span>
+          <span><input id="d-limit" type="number" min="0" class="narrow"> KB/s <span class="muted">(0 = unlimited)</span></span>
+          <span class="muted">Queue</span><span><select id="d-queue"></select></span>
+          <span class="muted">Error</span><span id="d-error" class="error-text"></span>
+        </div>
+      </section>
+    </main>
+
+    <footer class="statusbar">
+      <span id="sb-speed">↓ 0 B/s</span>
+      <span id="sb-active" class="muted"></span>
+      <span class="grow"></span>
+      <span id="sb-integration" class="muted"></span>
+    </footer>
+  </div>
+
+  <!-- New download -->
+  <dialog id="dlg-new">
+    <form method="dialog" class="dialog-body" id="form-new">
+      <h2>New download</h2>
+      <label>Link<input id="n-link" type="url" required placeholder="https://example.com/file.zip" autocomplete="off" spellcheck="false"></label>
+      <div id="n-info" class="info-line muted">Paste a link to check it.</div>
+      <label>File name<input id="n-name" type="text" placeholder="(from server)" spellcheck="false"></label>
+      <label>Save to
+        <span class="row"><input id="n-folder" type="text" spellcheck="false"><button type="button" id="n-browse">Browse…</button></span>
+      </label>
+      <div class="row3">
+        <label>Connections<input id="n-connections" type="number" min="1" max="32"></label>
+        <label>Speed limit (KB/s)<input id="n-limit" type="number" min="0" value="0"></label>
+        <label>Queue<select id="n-queue"></select></label>
+      </div>
+      <details>
+        <summary>Advanced</summary>
+        <label>Checksum (optional)<input id="n-checksum" type="text" placeholder="sha256:… or sha512:…" spellcheck="false"></label>
+        <div class="row">
+          <label>Username<input id="n-user" type="text" autocomplete="off"></label>
+          <label>Password<input id="n-pass" type="password" autocomplete="off"></label>
+        </div>
+        <label>Referer page<input id="n-page" type="url" spellcheck="false"></label>
+      </details>
+      <div id="n-error" class="error-text"></div>
+      <div class="actions">
+        <button type="button" data-close>Cancel</button>
+        <button type="button" id="n-add">Add to list</button>
+        <button type="button" id="n-start" class="primary">Download</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Links from the browser -->
+  <dialog id="dlg-batch">
+    <div class="dialog-body">
+      <h2>Downloads from browser</h2>
+      <div class="muted">Review the links your browser sent before adding them.</div>
+      <ul id="b-list" class="batch-list"></ul>
+      <label>Save to
+        <span class="row"><input id="b-folder" type="text" spellcheck="false"><button type="button" id="b-browse">Browse…</button></span>
+      </label>
+      <label>Queue<select id="b-queue"></select></label>
+      <div id="b-error" class="error-text"></div>
+      <div class="actions">
+        <button type="button" data-close>Cancel</button>
+        <button type="button" id="b-add">Add to list</button>
+        <button type="button" id="b-start" class="primary">Download</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Delete -->
+  <dialog id="dlg-delete">
+    <div class="dialog-body">
+      <h2>Delete downloads</h2>
+      <p id="del-text"></p>
+      <label class="check"><input id="del-files" type="checkbox"> Also delete the downloaded files from disk</label>
+      <div class="actions">
+        <button type="button" data-close>Cancel</button>
+        <button type="button" id="del-ok" class="danger">Delete</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Queue -->
+  <dialog id="dlg-queue">
+    <div class="dialog-body">
+      <h2 id="q-title">New queue</h2>
+      <label>Name<input id="q-name" type="text" maxlength="100"></label>
+      <label>Downloads at the same time<input id="q-max" type="number" min="1" max="32" value="2"></label>
+      <div id="q-error" class="error-text"></div>
+      <div class="actions">
+        <button type="button" id="q-delete" class="danger hidden">Delete queue</button>
+        <span class="grow"></span>
+        <button type="button" data-close>Cancel</button>
+        <button type="button" id="q-ok" class="primary">Save</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Settings -->
+  <dialog id="dlg-settings">
+    <div class="dialog-body wide">
+      <h2>Settings</h2>
+      <div class="tabs">
+        <button type="button" class="tab active" data-tab="t-downloads">Downloads</button>
+        <button type="button" class="tab" data-tab="t-network">Network</button>
+        <button type="button" class="tab" data-tab="t-browser">Browser integration</button>
+      </div>
+      <div id="t-downloads" class="tab-page">
+        <label>Default folder
+          <span class="row"><input id="s-folder" type="text" spellcheck="false"><button type="button" id="s-browse">Browse…</button></span>
+        </label>
+        <div class="row">
+          <label>Connections per download<input id="s-connections" type="number" min="1" max="32"></label>
+          <label>Global speed limit (KB/s, 0 = unlimited)<input id="s-limit" type="number" min="0"></label>
+        </div>
+        <label class="check"><input id="s-dynamic" type="checkbox"> Split parts dynamically so every connection stays busy</label>
+        <label class="check"><input id="s-prealloc" type="checkbox"> Reserve disk space when a download starts</label>
+      </div>
+      <div id="t-network" class="tab-page hidden">
+        <div class="row">
+          <label>Minimum part size (KB)<input id="s-minpart" type="number" min="1"></label>
+          <label>Retries per connection<input id="s-retries" type="number" min="0" max="100"></label>
+        </div>
+        <label>User agent (empty = default)<input id="s-ua" type="text" spellcheck="false"></label>
+      </div>
+      <div id="t-browser" class="tab-page hidden">
+        <label class="check"><input id="s-int-enabled" type="checkbox"> Accept downloads from the browser extension</label>
+        <label>Port<input id="s-port" type="number" min="1024" max="65535" class="narrow"></label>
+        <label>API key
+          <span class="row"><input id="s-key" type="text" readonly class="mono"><button type="button" id="s-copy-key">Copy</button><button type="button" id="s-new-key">New key</button></span>
+        </label>
+        <label class="check"><input id="s-enforce" type="checkbox"> Require the API key for every request (enter it in the extension's settings)</label>
+        <p class="muted small">Only browser extensions and local programs can reach this API. Requests from web pages are always refused. Scripts that start downloads without the app's confirmation always need the API key.</p>
+        <div id="s-int-status" class="muted small"></div>
+      </div>
+      <div id="s-error" class="error-text"></div>
+      <div class="actions">
+        <button type="button" data-close>Cancel</button>
+        <button type="button" id="s-save" class="primary">Save</button>
+      </div>
+    </div>
+  </dialog>
+
+  <ul id="ctx" class="ctx hidden">
+    <li data-act="open">Open</li>
+    <li data-act="folder">Show in folder</li>
+    <li data-act="copy">Copy link</li>
+    <li class="divider"></li>
+    <li data-act="resume">Resume</li>
+    <li data-act="pause">Pause</li>
+    <li data-act="restart">Download again</li>
+    <li class="divider"></li>
+    <li data-act="delete" class="danger-text">Delete…</li>
+  </ul>
+
+  <div id="toast" class="toast hidden"></div>
+</body>
+</html>
