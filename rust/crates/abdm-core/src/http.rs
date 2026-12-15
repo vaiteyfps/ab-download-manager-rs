@@ -1,6 +1,6 @@
 //! HTTP client setup, request building and probing.
 
-use crate::model::ProbeInfo;
+use crate::model::{ProbeInfo, ProxyMode, ProxySettings};
 use crate::{filename, Error, Result};
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 use std::collections::BTreeMap;
@@ -15,8 +15,8 @@ const FORBIDDEN_HEADERS: &[&str] = &[
     "if-range", "expect",
 ];
 
-pub fn build_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+pub fn build_client(proxy: &ProxySettings) -> Result<reqwest::Client> {
+    let mut b = reqwest::Client::builder()
         // At most 10 redirects, never from https down to http (that would let anyone on the
         // network swap the file and read cookies). reqwest drops Authorization/Cookie headers
         // when a redirect goes to another host, so credentials are not leaked to third parties.
@@ -26,8 +26,29 @@ pub fn build_client() -> Result<reqwest::Client> {
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .https_only(false)
         .tcp_keepalive(Duration::from_secs(30))
-        .pool_idle_timeout(Duration::from_secs(30))
-        .build()?)
+        .pool_idle_timeout(Duration::from_secs(30));
+    match proxy.mode {
+        // reqwest reads HTTP(S)_PROXY and the Windows Internet Settings proxy by default.
+        ProxyMode::System => {}
+        ProxyMode::None => b = b.no_proxy(),
+        ProxyMode::Manual => b = b.proxy(manual_proxy(proxy)?),
+    }
+    Ok(b.build()?)
+}
+
+fn manual_proxy(p: &ProxySettings) -> Result<reqwest::Proxy> {
+    let url = url::Url::parse(&p.url).map_err(|e| Error::InvalidProxy(e.to_string()))?;
+    if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h") || url.host_str().is_none() {
+        return Err(Error::InvalidProxy("use http://, https://, socks5:// or socks5h:// with a host".into()));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Error::InvalidProxy("put the user name and password in their own fields".into()));
+    }
+    let mut proxy = reqwest::Proxy::all(url.as_str()).map_err(|e| Error::InvalidProxy(e.to_string()))?;
+    if !p.username.is_empty() {
+        proxy = proxy.basic_auth(&p.username, &p.password);
+    }
+    Ok(proxy)
 }
 
 fn redirect_policy() -> reqwest::redirect::Policy {
@@ -172,6 +193,12 @@ pub fn parse_content_range(v: &str) -> Option<ContentRange> {
     Some(ContentRange { range, total })
 }
 
+/// Headers that carry credentials: encrypted on disk and dropped once a download finishes.
+pub fn is_secret_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    matches!(n.as_str(), "cookie" | "authorization" | "proxy-authorization") || n.contains("token") || n.contains("api-key") || n.contains("secret")
+}
+
 /// The value to send in `If-Range`: a strong ETag, else Last-Modified (weak ETags are not allowed there).
 pub fn if_range_validator(etag: Option<&str>, last_modified: Option<&str>) -> Option<String> {
     match etag {
@@ -235,6 +262,17 @@ pub async fn probe(client: &reqwest::Client, spec: &RequestSpec) -> Result<Probe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_settings_are_validated() {
+        let mk = |url: &str| ProxySettings { mode: ProxyMode::Manual, url: url.into(), ..Default::default() };
+        assert!(build_client(&mk("socks5h://127.0.0.1:9050")).is_ok());
+        assert!(build_client(&mk("http://proxy.local:8080")).is_ok());
+        assert!(build_client(&mk("ftp://x:1")).is_err());
+        assert!(build_client(&mk("http://user:pw@proxy:1")).is_err());
+        assert!(build_client(&mk("not a url")).is_err());
+        assert!(build_client(&ProxySettings { mode: ProxyMode::None, ..Default::default() }).is_ok());
+    }
 
     #[test]
     fn links() {

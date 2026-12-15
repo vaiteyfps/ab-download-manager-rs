@@ -31,6 +31,8 @@
         <li data-filter="completed">Completed <span class="count"></span></li>
         <li data-filter="error">Failed <span class="count"></span></li>
       </ul>
+      <div class="section-title">Categories</div>
+      <ul id="categories" class="nav"></ul>
       <div class="section-title">Queues <button id="btn-new-queue" class="mini" title="New queue">＋</button></div>
       <ul id="queues" class="nav"></ul>
     </aside>
@@ -175,11 +177,19 @@
     <div class="dialog-body wide">
       <h2>Settings</h2>
       <div class="tabs">
-        <button type="button" class="tab active" data-tab="t-downloads">Downloads</button>
+        <button type="button" class="tab active" data-tab="t-general">General</button>
+        <button type="button" class="tab" data-tab="t-downloads">Downloads</button>
+        <button type="button" class="tab" data-tab="t-categories">Categories</button>
         <button type="button" class="tab" data-tab="t-network">Network</button>
         <button type="button" class="tab" data-tab="t-browser">Browser integration</button>
       </div>
-      <div id="t-downloads" class="tab-page">
+      <div id="t-general" class="tab-page">
+        <label class="check"><input id="s-tray" type="checkbox"> Keep running in the notification area when the window is closed</label>
+        <label class="check"><input id="s-autostart" type="checkbox"> Start with Windows (in the notification area)</label>
+        <label class="check"><input id="s-notify-done" type="checkbox"> Notify me when a download finishes</label>
+        <label class="check"><input id="s-notify-err" type="checkbox"> Notify me when a download fails</label>
+      </div>
+      <div id="t-downloads" class="tab-page hidden">
         <label>Default folder
           <span class="row"><input id="s-folder" type="text" spellcheck="false"><button type="button" id="s-browse">Browse…</button></span>
         </label>
@@ -190,6 +200,13 @@
         <label class="check"><input id="s-dynamic" type="checkbox"> Split parts dynamically so every connection stays busy</label>
         <label class="check"><input id="s-prealloc" type="checkbox"> Reserve disk space when a download starts</label>
         <label class="check"><input id="s-motw" type="checkbox"> Mark downloads as from the internet (Windows SmartScreen checks them before they run)</label>
+        <label>Keep at least this much disk space free (MB)<input id="s-minfree" type="number" min="0" class="narrow"></label>
+      </div>
+      <div id="t-categories" class="tab-page hidden">
+        <label class="check"><input id="s-catdirs" type="checkbox"> Save files into a sub-folder of the default folder by category</label>
+        <p class="muted small">Used when you keep the default folder. Extensions are separated by spaces.</p>
+        <div id="s-cats" class="cat-list"></div>
+        <button type="button" id="s-add-cat">Add category</button>
       </div>
       <div id="t-network" class="tab-page hidden">
         <div class="row">
@@ -197,6 +214,20 @@
           <label>Retries per connection<input id="s-retries" type="number" min="0" max="100"></label>
         </div>
         <label>User agent (empty = default)<input id="s-ua" type="text" spellcheck="false"></label>
+        <div class="row">
+          <label>Proxy
+            <select id="s-proxy-mode">
+              <option value="system">Use Windows proxy settings</option>
+              <option value="none">No proxy</option>
+              <option value="manual">Manual</option>
+            </select>
+          </label>
+          <label>Proxy address<input id="s-proxy-url" type="text" spellcheck="false" placeholder="socks5h://127.0.0.1:1080 or http://proxy:8080"></label>
+        </div>
+        <div class="row" id="s-proxy-auth">
+          <label>Proxy user name<input id="s-proxy-user" type="text" spellcheck="false" autocomplete="off"></label>
+          <label>Proxy password<input id="s-proxy-pass" type="password" autocomplete="off"></label>
+        </div>
       </div>
       <div id="t-browser" class="tab-page hidden">
         <label class="check"><input id="s-int-enabled" type="checkbox"> Accept downloads from the browser extension</label>

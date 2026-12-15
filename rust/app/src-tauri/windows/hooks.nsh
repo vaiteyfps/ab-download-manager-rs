@@ -1,0 +1,21 @@
+; Uninstall cleanup: remove the browser native-messaging registrations and the
+; "start with Windows" entry the app created, but only registrations that point at
+; this app's own manifests (never another program's).
+
+!macro ABDM_REMOVE_HOST KEY FILE
+  ReadRegStr $R0 HKCU "${KEY}" ""
+  StrCmp $R0 "${FILE}" 0 +2
+    DeleteRegKey HKCU "${KEY}"
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  SetShellVarContext current
+  StrCpy $R1 "$APPDATA\dev.abdm-rs.app\native-messaging\chrome.json"
+  StrCpy $R2 "$APPDATA\dev.abdm-rs.app\native-messaging\firefox.json"
+  !insertmacro ABDM_REMOVE_HOST "Software\Google\Chrome\NativeMessagingHosts\com.abdownloadmanager" "$R1"
+  !insertmacro ABDM_REMOVE_HOST "Software\Chromium\NativeMessagingHosts\com.abdownloadmanager" "$R1"
+  !insertmacro ABDM_REMOVE_HOST "Software\Microsoft\Edge\NativeMessagingHosts\com.abdownloadmanager" "$R1"
+  !insertmacro ABDM_REMOVE_HOST "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.abdownloadmanager" "$R1"
+  !insertmacro ABDM_REMOVE_HOST "Software\Mozilla\NativeMessagingHosts\com.abdownloadmanager" "$R2"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "AB Download Manager RS"
+!macroend

@@ -18,6 +18,7 @@ pub mod model;
 pub mod speed;
 pub mod split;
 pub mod storage;
+pub mod sys;
 
 pub use error::{Error, Result};
 pub use manager::{DownloadManager, ManagerEvent};

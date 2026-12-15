@@ -21,6 +21,7 @@ const state = {
   settings: null,
   filter: "all",
   queueFilter: null,
+  categoryFilter: null,
   search: "",
   selected: new Set(),
   lastClicked: null,
@@ -72,8 +73,20 @@ async function call(cmd, args) {
 
 // ------------------------------------------------------------------ filtering & table
 
+function categoryOf(name) {
+  const ext = (name.includes(".") ? name.split(".").pop() : "").toLowerCase();
+  return (state.settings?.categories ?? []).find((c) => c.extensions.includes(ext))?.name ?? null;
+}
+
+// The default folder means "let the app decide" (category sub-folders apply).
+function chosenFolder(value) {
+  const v = value.trim();
+  return !v || v === state.settings?.default_folder ? null : v;
+}
+
 function matches(d) {
   if (state.queueFilter != null && d.queue_id !== state.queueFilter) return false;
+  if (state.categoryFilter != null && categoryOf(d.name) !== state.categoryFilter) return false;
   switch (state.filter) {
     case "active": if (d.status !== "Downloading") return false; break;
     case "unfinished": if (d.status === "Completed") return false; break;
@@ -189,7 +202,7 @@ function renderCounts() {
   };
   document.querySelectorAll("#filters li").forEach((li) => {
     li.querySelector(".count").textContent = counts[li.dataset.filter] || "";
-    li.classList.toggle("active", state.queueFilter == null && li.dataset.filter === state.filter);
+    li.classList.toggle("active", state.queueFilter == null && state.categoryFilter == null && li.dataset.filter === state.filter);
   });
   const ul = $("queues");
   ul.replaceChildren();
@@ -202,8 +215,18 @@ function renderCounts() {
     edit.title = "Edit queue";
     edit.addEventListener("click", (e) => { e.stopPropagation(); openQueueDialog(q); });
     li.append(dot, el("span", "ellipsis", q.name), el("span", "count", String(all.filter((d) => d.queue_id === q.id).length || "")), edit);
-    li.addEventListener("click", () => { state.queueFilter = q.id; state.filter = "all"; render(); });
+    li.addEventListener("click", () => { state.queueFilter = q.id; state.categoryFilter = null; state.filter = "all"; render(); });
     ul.append(li);
+  }
+  const cats = $("categories");
+  cats.replaceChildren();
+  for (const c of state.settings?.categories ?? []) {
+    const n = all.filter((d) => categoryOf(d.name) === c.name).length;
+    const li = el("li");
+    li.classList.toggle("active", state.categoryFilter === c.name);
+    li.append(el("span", "ellipsis", c.name), el("span", "count", n ? String(n) : ""));
+    li.addEventListener("click", () => { state.categoryFilter = c.name; state.queueFilter = null; state.filter = "all"; render(); });
+    cats.append(li);
   }
 }
 
@@ -363,7 +386,7 @@ document.querySelectorAll("thead th[data-sort]").forEach((th) =>
 );
 
 document.querySelectorAll("#filters li").forEach((li) =>
-  li.addEventListener("click", () => { state.filter = li.dataset.filter; state.queueFilter = null; render(); }),
+  li.addEventListener("click", () => { state.filter = li.dataset.filter; state.queueFilter = null; state.categoryFilter = null; render(); }),
 );
 
 $("search").addEventListener("input", (e) => { state.search = e.target.value.trim().toLowerCase(); render(); });
@@ -452,7 +475,7 @@ function newRequest(start) {
     password: $("n-pass").value || null,
     download_page: $("n-page").value.trim() || null,
     user_agent: null,
-    folder: $("n-folder").value.trim() || null,
+    folder: chosenFolder($("n-folder").value),
     name: $("n-name").value.trim() || null,
     connections: Number($("n-connections").value) || null,
     speed_limit: Math.max(0, Number($("n-limit").value) || 0) * 1024,
@@ -540,7 +563,7 @@ async function submitBatch(start) {
       await invoke("add_download", {
         req: {
           link: it.link, headers: it.headers ?? {}, download_page: it.download_page ?? null,
-          name: it.suggested_name ?? null, folder: $("b-folder").value.trim() || null,
+          name: it.suggested_name ?? null, folder: chosenFolder($("b-folder").value),
           queue_id: Number($("b-queue").value), start, speed_limit: 0,
         },
       });
@@ -626,6 +649,18 @@ async function openSettings() {
   $("s-minpart").value = Math.round(s.min_part_size / 1024);
   $("s-retries").value = s.max_retries;
   $("s-ua").value = s.default_user_agent ?? "";
+  $("s-proxy-mode").value = s.proxy.mode;
+  $("s-proxy-url").value = s.proxy.url;
+  $("s-proxy-user").value = s.proxy.username;
+  $("s-proxy-pass").value = s.proxy.password;
+  syncProxyFields();
+  $("s-tray").checked = s.app.close_to_tray;
+  $("s-autostart").checked = s.app.start_with_windows;
+  $("s-notify-done").checked = s.app.notify_on_complete;
+  $("s-notify-err").checked = s.app.notify_on_error;
+  $("s-minfree").value = Math.round(s.min_free_space / 1048576);
+  $("s-catdirs").checked = s.category_subfolders;
+  renderCategoryEditor(s.categories);
   $("s-int-enabled").checked = s.integration.enabled;
   $("s-port").value = s.integration.port;
   $("s-key").value = s.integration.api_key;
@@ -634,6 +669,26 @@ async function openSettings() {
   $("s-error").textContent = "";
   $("dlg-settings").showModal();
 }
+function syncProxyFields() {
+  const manual = $("s-proxy-mode").value === "manual";
+  for (const id of ["s-proxy-url", "s-proxy-user", "s-proxy-pass"]) $(id).disabled = !manual;
+}
+$("s-proxy-mode").addEventListener("change", syncProxyFields);
+
+function categoryRow(c) {
+  const row = el("div", "cat-row row");
+  const name = el("input", "cat-name"); name.value = c.name; name.placeholder = "Name";
+  const ext = el("input", "cat-ext"); ext.value = c.extensions.join(" "); ext.placeholder = "zip rar 7z"; ext.spellcheck = false;
+  const del = el("button", "mini", "✕"); del.type = "button"; del.title = "Remove category";
+  del.addEventListener("click", () => row.remove());
+  row.append(name, ext, del);
+  return row;
+}
+function renderCategoryEditor(cats) {
+  $("s-cats").replaceChildren(...cats.map(categoryRow));
+}
+$("s-add-cat").addEventListener("click", () => $("s-cats").append(categoryRow({ name: "", extensions: [] })));
+
 $("s-browse").addEventListener("click", async () => { const f = await invoke("pick_folder"); if (f) $("s-folder").value = f; });
 $("s-copy-key").addEventListener("click", async () => { await navigator.clipboard.writeText($("s-key").value); toast("API key copied"); });
 $("s-new-key").addEventListener("click", async () => { $("s-key").value = await invoke("generate_api_key"); toast("New key: click Save, then update it in the extension"); });
@@ -648,6 +703,14 @@ $("s-save").addEventListener("click", async () => {
   s.min_part_size = Math.max(1, Number($("s-minpart").value) || 512) * 1024;
   s.max_retries = Math.max(0, Number($("s-retries").value) || 0);
   s.default_user_agent = $("s-ua").value.trim() || null;
+  s.proxy = { mode: $("s-proxy-mode").value, url: $("s-proxy-url").value.trim(), username: $("s-proxy-user").value, password: $("s-proxy-pass").value };
+  s.app = { close_to_tray: $("s-tray").checked, start_with_windows: $("s-autostart").checked, notify_on_complete: $("s-notify-done").checked, notify_on_error: $("s-notify-err").checked };
+  s.min_free_space = Math.max(0, Number($("s-minfree").value) || 0) * 1048576;
+  s.category_subfolders = $("s-catdirs").checked;
+  s.categories = [...document.querySelectorAll("#s-cats .cat-row")].map((r) => ({
+    name: r.querySelector(".cat-name").value.trim(),
+    extensions: r.querySelector(".cat-ext").value.split(/[\s,]+/).map((x) => x.replace(/^\./, "").toLowerCase()).filter(Boolean),
+  })).filter((c) => c.name);
   s.integration.enabled = $("s-int-enabled").checked;
   s.integration.port = Number($("s-port").value) || 15151;
   s.integration.api_key = $("s-key").value;
@@ -655,6 +718,7 @@ $("s-save").addEventListener("click", async () => {
   try {
     state.settings = await invoke("save_settings", { settings: s });
     $("dlg-settings").close();
+    render();
     toast("Settings saved");
   } catch (e) { $("s-error").textContent = String(e); }
 });
@@ -675,7 +739,7 @@ async function refreshAll() {
 listen("downloads-updated", (e) => { for (const d of e.payload) state.downloads.set(d.id, d); scheduleRender(); });
 listen("downloads-removed", (e) => { for (const id of e.payload) state.downloads.delete(id); scheduleRender(); });
 listen("queues-changed", (e) => { state.queues = e.payload; scheduleRender(); });
-listen("settings-changed", async () => { state.settings = await invoke("get_settings"); });
+listen("settings-changed", async () => { state.settings = await invoke("get_settings"); scheduleRender(); });
 listen("integration-status", (e) => { $("sb-integration").textContent = e.payload; });
 listen("integration-add", (e) => {
   if (document.querySelector("dialog[open]")) document.querySelectorAll("dialog[open]").forEach((d) => d.close());

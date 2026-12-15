@@ -69,6 +69,10 @@ pub struct DownloadItem {
     /// name will then not replace it.
     #[serde(default)]
     pub name_is_fixed: bool,
+    /// The folder was chosen automatically (default folder / category), so it may follow
+    /// the server-provided name into the right category folder.
+    #[serde(default)]
+    pub auto_folder: bool,
 
     #[serde(default)]
     pub content_length: Option<u64>,
@@ -137,6 +141,13 @@ pub struct Settings {
     pub mark_of_the_web: bool,
     pub default_user_agent: Option<String>,
     pub integration: IntegrationSettings,
+    pub proxy: ProxySettings,
+    /// Put files into a sub-folder of the default folder per category (Video, Music...).
+    pub category_subfolders: bool,
+    pub categories: Vec<Category>,
+    /// Stop the transfer when free disk space would drop below this many bytes.
+    pub min_free_space: u64,
+    pub app: AppBehavior,
 }
 
 impl Default for Settings {
@@ -152,6 +163,11 @@ impl Default for Settings {
             mark_of_the_web: true,
             default_user_agent: None,
             integration: IntegrationSettings::default(),
+            proxy: ProxySettings::default(),
+            category_subfolders: false,
+            categories: default_categories(),
+            min_free_space: 64 * 1024 * 1024,
+            app: AppBehavior::default(),
         }
     }
 }
@@ -167,7 +183,90 @@ impl Settings {
         if self.integration.port < 1024 {
             self.integration.port = IntegrationSettings::default().port;
         }
+        self.proxy.url = self.proxy.url.trim().to_string();
+        self.categories.retain(|c| !c.name.trim().is_empty());
+        for c in &mut self.categories {
+            c.name = crate::filename::sanitize_file_name(c.name.trim());
+            c.extensions = c
+                .extensions
+                .iter()
+                .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|e| !e.is_empty() && e.len() <= 16 && e.chars().all(|ch| ch.is_ascii_alphanumeric()))
+                .collect();
+        }
+        self.categories.truncate(64);
         self
+    }
+
+    /// The category a file name belongs to, by extension.
+    pub fn category_of(&self, name: &str) -> Option<&Category> {
+        let ext = std::path::Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
+        self.categories.iter().find(|c| c.extensions.contains(&ext))
+    }
+
+    /// Where a download with this name goes when no folder was chosen.
+    pub fn auto_folder_for(&self, name: &str) -> PathBuf {
+        match self.category_of(name) {
+            Some(c) if self.category_subfolders => self.default_folder.join(&c.name),
+            _ => self.default_folder.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyMode {
+    /// Use the Windows / environment proxy configuration.
+    #[default]
+    System,
+    /// Connect directly.
+    None,
+    /// Use `url` (http://, https://, socks5:// or socks5h://).
+    Manual,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxySettings {
+    pub mode: ProxyMode,
+    pub url: String,
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Category {
+    pub name: String,
+    /// Lower-case extensions without the dot.
+    pub extensions: Vec<String>,
+}
+
+fn default_categories() -> Vec<Category> {
+    let c = |name: &str, ext: &str| Category { name: name.into(), extensions: ext.split(' ').map(str::to_string).collect() };
+    vec![
+        c("Compressed", "zip rar 7z tar gz tgz bz2 xz zst iso cab"),
+        c("Documents", "pdf doc docx xls xlsx ppt pptx odt ods odp txt rtf csv epub md"),
+        c("Music", "mp3 flac wav aac ogg opus m4a wma"),
+        c("Video", "mp4 mkv avi mov wmv webm flv m4v mpg mpeg ts 3gp"),
+        c("Programs", "exe msi msix appx apk dmg pkg deb rpm appimage"),
+        c("Images", "jpg jpeg png gif webp bmp svg tif tiff heic avif ico"),
+    ]
+}
+
+/// Desktop-app behaviour (used by the GUI, stored with the other settings).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppBehavior {
+    /// Closing the window keeps the app running in the notification area.
+    pub close_to_tray: bool,
+    pub notify_on_complete: bool,
+    pub notify_on_error: bool,
+    pub start_with_windows: bool,
+}
+
+impl Default for AppBehavior {
+    fn default() -> Self {
+        Self { close_to_tray: true, notify_on_complete: true, notify_on_error: true, start_with_windows: false }
     }
 }
 

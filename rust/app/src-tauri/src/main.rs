@@ -11,7 +11,14 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, State};
+mod system;
+
+use abdm_core::DownloadStatus;
+use std::collections::HashMap;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
@@ -149,7 +156,14 @@ fn get_settings(st: State<'_, AppState>) -> Settings {
 #[tauri::command]
 async fn save_settings(app: AppHandle, st: State<'_, AppState>, settings: Settings) -> CmdResult<Settings> {
     let before = st.manager.settings().integration;
+    let before_app = st.manager.settings().app;
     let saved = st.manager.update_settings(settings).map_err(err)?;
+    if before_app.start_with_windows != saved.app.start_with_windows {
+        system::set_autostart(saved.app.start_with_windows).map_err(|e| format!("start with Windows: {e}"))?;
+    }
+    if before.enabled != saved.integration.enabled {
+        sync_native_host(&st.manager);
+    }
     let after = &saved.integration;
     if before.enabled != after.enabled
         || before.port != after.port
@@ -225,11 +239,7 @@ impl IntegrationHandler for Handler {
                 return Ok(());
             }
             // Let the user review the links: the UI shows a confirmation dialog.
-            if let Some(w) = self.app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
+            show_main(&self.app);
             self.app.emit("integration-add", items).map_err(err)
         })
     }
@@ -292,6 +302,71 @@ async fn restart_integration(app: &AppHandle, st: &AppState) {
     let _ = app.emit("integration-status", status);
 }
 
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+fn sync_native_host(manager: &DownloadManager) {
+    let enabled = manager.settings().integration.enabled;
+    match system::sync_native_host(manager.data_dir(), enabled) {
+        Ok(s) => tracing::info!("browser native messaging: {s}"),
+        Err(e) => tracing::warn!("browser native messaging: {e}"),
+    }
+}
+
+/// Desktop notification when a download that was running finishes or fails.
+fn notify_transitions(app: &AppHandle, manager: &DownloadManager, last: &mut HashMap<DownloadId, DownloadStatus>, snaps: &[DownloadSnapshot]) {
+    let prefs = manager.settings().app;
+    for s in snaps {
+        let prev = last.insert(s.id, s.status);
+        if prev != Some(DownloadStatus::Downloading) || prev == Some(s.status) {
+            continue;
+        }
+        let (title, body) = match s.status {
+            DownloadStatus::Completed if prefs.notify_on_complete => ("Download complete", s.name.clone()),
+            DownloadStatus::Error if prefs.notify_on_error => {
+                ("Download failed", format!("{}: {}", s.name, s.error.clone().unwrap_or_default()))
+            }
+            _ => continue,
+        };
+        if let Err(e) = app.notification().builder().title(title).body(body).show() {
+            tracing::debug!("notification failed: {e}");
+        }
+    }
+}
+
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "Open AB Download Manager", true, None::<&str>)?;
+    let pause = MenuItem::with_id(app, "pause_all", "Pause all downloads", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(app, &[&show, &pause, &sep, &quit])?;
+    let mut tray = TrayIconBuilder::with_id("main")
+        .tooltip("AB Download Manager")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, e| match e.id.as_ref() {
+            "show" => show_main(app),
+            "pause_all" => app.state::<AppState>().manager.pause_all(),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, e| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                show_main(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
 /// Forward engine events to the UI, batched to at most ~3 updates per second.
 fn forward_events(app: AppHandle, manager: Arc<DownloadManager>) {
     tauri::async_runtime::spawn(async move {
@@ -300,6 +375,8 @@ fn forward_events(app: AppHandle, manager: Arc<DownloadManager>) {
         let mut removed = BTreeSet::new();
         let mut queues = false;
         let mut settings = false;
+        let mut last_status: HashMap<DownloadId, DownloadStatus> =
+            manager.list().into_iter().map(|s| (s.id, s.status)).collect();
         let mut tick = tokio::time::interval(Duration::from_millis(300));
         loop {
             tokio::select! {
@@ -318,6 +395,7 @@ fn forward_events(app: AppHandle, manager: Arc<DownloadManager>) {
                     if !changed.is_empty() {
                         let snaps: Vec<_> = changed.iter().filter_map(|id| manager.get(*id)).collect();
                         changed.clear();
+                        notify_transitions(&app, &manager, &mut last_status, &snaps);
                         let _ = app.emit("downloads-updated", snaps);
                     }
                     if !removed.is_empty() {
@@ -343,13 +421,13 @@ fn main() {
 
     tauri::Builder::default()
         // A second launch focuses the running window instead of opening the same data twice.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.show();
-                let _ = w.set_focus();
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // The browser host starts us with --background: it only needs the API running.
+            if !args.iter().any(|a| a == "--background") {
+                show_main(app);
             }
         }))
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
@@ -366,13 +444,32 @@ fn main() {
                 server: tokio::sync::Mutex::new(None),
                 integration_status: Mutex::new(String::new()),
             });
+            sync_native_host(&manager);
+            if manager.settings().app.start_with_windows {
+                // Keep the Run entry pointing at this copy of the app (e.g. after an update).
+                let _ = system::set_autostart(true);
+            }
             forward_events(app.handle().clone(), manager);
+            build_tray(app)?;
+            if !std::env::args().any(|a| a == "--background") {
+                show_main(app.handle());
+            }
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let st = handle.state::<AppState>();
                 restart_integration(&handle, &st).await;
             });
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let st = window.app_handle().state::<AppState>();
+                if st.manager.settings().app.close_to_tray {
+                    // Keep downloading in the background; the tray icon brings it back.
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             list_downloads,

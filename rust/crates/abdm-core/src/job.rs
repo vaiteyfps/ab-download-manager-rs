@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 const WRITE_BUFFER: usize = 256 * 1024;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+const SPACE_CHECK_EVERY: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 struct Slot {
@@ -83,6 +84,8 @@ pub(crate) struct TransferContext {
     pub validator: Option<String>,
     /// File size reported by the probe; every ranged response must agree.
     pub expected_total: Option<u64>,
+    /// For downloads of unknown size: stop before free disk space drops below this.
+    pub min_free_space: Option<u64>,
 }
 
 /// Download every incomplete part. Returns `Err(Cancelled)` when paused.
@@ -249,6 +252,8 @@ async fn download_part(ctx: &TransferContext, shared: &JobShared, stop: &Cancell
     let mut buf: Vec<u8> = Vec::with_capacity(WRITE_BUFFER);
     let mut write_pos = start;
     let mut last_flush = Instant::now();
+    // Check right away, then every SPACE_CHECK_EVERY bytes.
+    let mut since_space_check = SPACE_CHECK_EVERY;
 
     loop {
         let next = tokio::select! {
@@ -290,6 +295,19 @@ async fn download_part(ctx: &TransferContext, shared: &JobShared, stop: &Cancell
         if reached_end || buf.len() >= WRITE_BUFFER || last_flush.elapsed() >= FLUSH_INTERVAL {
             flush(&mut file, shared, idx, &mut write_pos, &mut buf).await?;
             last_flush = Instant::now();
+        }
+        if let Some(margin) = ctx.min_free_space {
+            since_space_check += take as u64;
+            if since_space_check >= SPACE_CHECK_EVERY {
+                since_space_check = 0;
+                let dir = ctx.temp_path.parent().unwrap_or(std::path::Path::new("."));
+                if let Some(available) = crate::sys::free_space(dir) {
+                    if available < margin {
+                        flush(&mut file, shared, idx, &mut write_pos, &mut buf).await?;
+                        return Err(Error::DiskFull { needed: margin, available });
+                    }
+                }
+            }
         }
         if reached_end {
             return Ok(());

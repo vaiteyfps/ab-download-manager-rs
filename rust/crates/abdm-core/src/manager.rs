@@ -49,7 +49,7 @@ struct Inner {
 
 pub struct DownloadManager {
     storage: Storage,
-    client: reqwest::Client,
+    client: std::sync::RwLock<reqwest::Client>,
     global_limiter: Arc<SpeedLimiter>,
     inner: Mutex<Inner>,
     /// Serializes writes of downloads.json/queues.json so a stale snapshot never wins.
@@ -101,7 +101,7 @@ impl DownloadManager {
         let (events, _) = broadcast::channel(4096);
         let manager = Arc::new(Self {
             storage,
-            client: http::build_client()?,
+            client: std::sync::RwLock::new(http::build_client(&settings.proxy)?),
             global_limiter: Arc::new(SpeedLimiter::new(settings.global_speed_limit)),
             inner: Mutex::new(Inner { settings, items, queues, running: HashMap::new(), saved_parts, next_id }),
             save_lock: Mutex::new(()),
@@ -112,6 +112,10 @@ impl DownloadManager {
         manager.save_lists()?;
         manager.rt.spawn(ticker(Arc::downgrade(&manager)));
         Ok(manager)
+    }
+
+    fn client(&self) -> reqwest::Client {
+        self.client.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -161,6 +165,11 @@ impl DownloadManager {
     pub fn update_settings(&self, settings: Settings) -> Result<Settings> {
         let settings = settings.sanitized();
         validate_folder(&settings.default_folder)?;
+        if settings.proxy != self.lock().settings.proxy {
+            // Validate first: an invalid proxy is reported and the old client stays in use.
+            let client = http::build_client(&settings.proxy)?;
+            *self.client.write().unwrap_or_else(|p| p.into_inner()) = client;
+        }
         self.global_limiter.set_rate(settings.global_speed_limit);
         self.lock().settings = settings.clone();
         self.save_settings()?;
@@ -194,7 +203,7 @@ impl DownloadManager {
             ua.as_deref(),
             req.download_page.as_deref(),
         )?;
-        tokio::time::timeout(Duration::from_secs(30), http::probe(&self.client, &spec))
+        tokio::time::timeout(Duration::from_secs(30), http::probe(&self.client(), &spec))
             .await
             .map_err(|_| Error::Io(std::io::ErrorKind::TimedOut.into()))?
     }
@@ -210,10 +219,7 @@ impl DownloadManager {
         let link = http::validate_link(&req.link)?.to_string();
         let id = {
             let mut inner = self.lock();
-            let folder = match &req.folder {
-                Some(f) => validate_folder(f)?,
-                None => inner.settings.default_folder.clone(),
-            };
+            let auto_folder = req.folder.is_none();
             let queue_id = req.queue_id.unwrap_or(MAIN_QUEUE_ID);
             if !inner.queues.contains_key(&queue_id) {
                 return Err(Error::QueueNotFound(queue_id));
@@ -226,6 +232,10 @@ impl DownloadManager {
                 .or_else(|| crate::filename::from_url(&link))
                 .unwrap_or_default();
             let name = sanitize_file_name(&raw_name);
+            let folder = match &req.folder {
+                Some(f) => validate_folder(f)?,
+                None => inner.settings.auto_folder_for(&name),
+            };
             let name = unique_name(&folder, &name, &|n| name_taken(&inner, &folder, n, None));
             let id = inner.next_id;
             inner.next_id += 1;
@@ -240,6 +250,7 @@ impl DownloadManager {
                 folder,
                 name,
                 name_is_fixed,
+                auto_folder,
                 content_length: req.content_length,
                 resume_support: None,
                 server_etag: None,
@@ -607,9 +618,10 @@ impl DownloadManager {
             item.download_page.as_deref(),
         )?;
 
+        let client = self.client();
         let info = tokio::select! {
             _ = cancel.cancelled() => return Err(Error::Cancelled),
-            r = http::probe(&self.client, &spec) => r?,
+            r = http::probe(&client, &spec) => r?,
         };
 
         let stored = self.storage.load_parts(id)?;
@@ -627,14 +639,23 @@ impl DownloadManager {
         let item = {
             let mut inner = self.lock();
             let taken_check = |inner: &Inner, folder: &Path, n: &str| name_taken(inner, folder, n, Some(id));
-            let new_name = (!item.name_is_fixed && !has_progress && !temp.exists()).then(|| {
-                unique_name(&item.folder, &info.suggested_name, &|n| taken_check(&inner, &item.folder, n))
+            let fresh = !has_progress && !temp.exists();
+            // An automatically chosen folder follows the real file type (category folders).
+            let new_folder = (fresh && item.auto_folder).then(|| {
+                let name = if item.name_is_fixed { &item.name } else { &info.suggested_name };
+                settings.auto_folder_for(name)
             });
+            let folder = new_folder.clone().unwrap_or_else(|| item.folder.clone());
+            let new_name = (!item.name_is_fixed && fresh)
+                .then(|| unique_name(&folder, &info.suggested_name, &|n| taken_check(&inner, &folder, n)));
             let it = inner.items.get_mut(&id).ok_or(Error::NotFound(id))?;
             it.content_length = info.content_length;
             it.resume_support = Some(info.resume_support);
             it.server_etag = info.etag.clone();
             it.server_last_modified = info.last_modified.clone();
+            if let Some(f) = new_folder {
+                it.folder = f;
+            }
             if let Some(n) = new_name {
                 it.name = n;
             }
@@ -648,11 +669,20 @@ impl DownloadManager {
         let connections = item.connections.unwrap_or(settings.default_connections).clamp(1, MAX_CONNECTIONS);
         let resumable = info.resume_support;
         let parts = match stored {
-            Some(p) if resumable && temp.exists() && parts_are_valid(&p, info.content_length) => p,
+            Some(p) if resumable && temp.exists() && parts_are_valid(&p, info.content_length) => {
+                if let Some(len) = info.content_length {
+                    let have = std::fs::metadata(&temp).map(|m| m.len()).unwrap_or(0);
+                    ensure_space(&item.folder, len.saturating_sub(have), settings.min_free_space)?;
+                }
+                p
+            }
             _ => {
                 // Remove any stale temp file, then create a brand-new one: `create_new` never
                 // follows a link someone may have planted at that path.
                 remove_if_exists(&temp);
+                if let Some(len) = info.content_length {
+                    ensure_space(&item.folder, len, settings.min_free_space)?;
+                }
                 let f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
                 if let (true, Some(len)) = (settings.preallocate, info.content_length) {
                     f.set_len(len)?;
@@ -666,7 +696,7 @@ impl DownloadManager {
         }
 
         let ctx = Arc::new(TransferContext {
-            client: self.client.clone(),
+            client: self.client(),
             spec,
             temp_path: temp.clone(),
             global_limiter: self.global_limiter.clone(),
@@ -679,6 +709,7 @@ impl DownloadManager {
             resumable,
             validator: http::if_range_validator(info.etag.as_deref(), info.last_modified.as_deref()),
             expected_total: info.content_length,
+            min_free_space: info.content_length.is_none().then_some(settings.min_free_space),
         });
         transfer(ctx, shared.clone()).await?;
 
@@ -717,15 +748,21 @@ impl DownloadManager {
             it.name = final_name;
             // The download is done: don't keep session cookies or passwords on disk.
             it.password = None;
-            it.headers.retain(|k, _| !is_secret_header(k));
+            it.headers.retain(|k, _| !http::is_secret_header(k));
         }
         Ok(())
     }
 }
 
-fn is_secret_header(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    matches!(n.as_str(), "cookie" | "authorization" | "proxy-authorization") || n.contains("token") || n.contains("api-key")
+/// Fail early instead of filling the disk: `needed` more bytes plus a safety margin must fit.
+fn ensure_space(folder: &Path, needed: u64, margin: u64) -> Result<()> {
+    if let Some(available) = crate::sys::free_space(folder) {
+        let needed = needed.saturating_add(margin);
+        if available < needed {
+            return Err(Error::DiskFull { needed, available });
+        }
+    }
+    Ok(())
 }
 
 /// Rename `from` to `to`, failing with `AlreadyExists` instead of replacing `to`.
@@ -863,7 +900,7 @@ async fn ticker(weak: Weak<DownloadManager>) {
         interval.tick().await;
         let Some(m) = weak.upgrade() else { return };
         n = n.wrapping_add(1);
-        let persist = n % PERSIST_EVERY_TICKS == 0;
+        let persist = n.is_multiple_of(PERSIST_EVERY_TICKS);
         let mut to_save = Vec::new();
         let ids: Vec<DownloadId> = {
             let mut inner = m.lock();

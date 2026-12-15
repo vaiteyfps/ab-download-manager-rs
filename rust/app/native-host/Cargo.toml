@@ -1,0 +1,23 @@
+[package]
+name = "abdm-native-host"
+description = "Native-messaging host: lets the browser extension reach (and start) AB Download Manager RS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+abdm-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+abdm-integration.workspace = true
+tokio.workspace = true
+tempfile.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+rand.workspace = true

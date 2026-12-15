@@ -1,6 +1,6 @@
 //! End-to-end tests of the engine against a local HTTP server.
 
-use abdm_core::{DownloadManager, DownloadStatus, ManagerEvent, NewDownload};
+use abdm_core::{DownloadManager, DownloadStatus, ManagerEvent, NewDownload, ProxyMode, ProxySettings};
 use axum::body::Body;
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -407,6 +407,106 @@ async fn never_overwrites_a_file_that_appears_during_download() {
     assert_eq!(std::fs::read(dir.path().join("keep.bin")).unwrap(), b"user's own file");
     assert_eq!(s.name, "keep (1).bin");
     assert_eq!(std::fs::read(dir.path().join("keep (1).bin")).unwrap(), data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secrets_are_encrypted_on_disk_while_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let mut s = m.settings();
+    s.integration.api_key = "APIKEY-0123456789".into();
+    s.proxy.password = "PROXYPASS".into();
+    m.update_settings(s).unwrap();
+    let mut d = new("https://example.invalid/f.bin".into(), dir.path());
+    d.start = false;
+    d.headers.insert("Cookie".into(), "session=SECRETCOOKIE".into());
+    d.password = Some("SECRETPW".into());
+    let id = m.add(d).unwrap();
+    let raw = std::fs::read_to_string(dir.path().join("data/downloads.json")).unwrap()
+        + &std::fs::read_to_string(dir.path().join("data/settings.json")).unwrap();
+    if cfg!(windows) {
+        for secret in ["SECRETCOOKIE", "SECRETPW", "APIKEY-0123456789", "PROXYPASS"] {
+            assert!(!raw.contains(secret), "{secret} stored in plain text");
+        }
+    }
+    drop(m);
+    // Reopening decrypts everything again.
+    let m = DownloadManager::open(dir.path().join("data")).unwrap();
+    let item = m.item(id).unwrap();
+    assert_eq!(item.password.as_deref(), Some("SECRETPW"));
+    assert_eq!(item.headers["Cookie"], "session=SECRETCOOKIE");
+    assert_eq!(m.settings().integration.api_key, "APIKEY-0123456789");
+    assert_eq!(m.settings().proxy.password, "PROXYPASS");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refuses_to_fill_the_disk() {
+    if !cfg!(windows) {
+        return;
+    }
+    let data = test_data(100_000);
+    let (base, _srv) = start_server(data, 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let mut s = m.settings();
+    s.min_free_space = u64::MAX / 4; // more than any disk has free
+    m.update_settings(s).unwrap();
+    let id = m.add(new(format!("{base}/files/big.bin"), dir.path())).unwrap();
+    let st = wait_for(&m, id, DownloadStatus::Error).await;
+    assert!(st.error.unwrap().contains("disk space"));
+    // Unknown size: checked while streaming.
+    let id = m.add(new(format!("{base}/files/stream.bin?nolen=1&norange=1"), dir.path())).unwrap();
+    let st = wait_for(&m, id, DownloadStatus::Error).await;
+    assert!(st.error.unwrap().contains("disk space"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn category_subfolders_follow_the_file_type() {
+    let data = test_data(10_000);
+    let (base, _srv) = start_server(data, 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let mut s = m.settings();
+    s.category_subfolders = true;
+    m.update_settings(s).unwrap();
+    // No folder given: the default folder plus the category.
+    let mut d = new(format!("{base}/files/movie.mkv"), dir.path());
+    d.folder = None;
+    let id = m.add(d).unwrap();
+    let st = wait_for(&m, id, DownloadStatus::Completed).await;
+    assert_eq!(st.folder, dir.path().join("Video"));
+    assert!(dir.path().join("Video").join("movie.mkv").exists());
+    // The server's real name decides (link says nothing, Content-Disposition says .zip).
+    let mut d = new(format!("{base}/files/get?cd=attachment%3B%20filename%3Darchive.zip"), dir.path());
+    d.folder = None;
+    let id = m.add(d).unwrap();
+    let st = wait_for(&m, id, DownloadStatus::Completed).await;
+    assert_eq!(st.folder, dir.path().join("Compressed"));
+    // An explicit folder is respected.
+    let id = m.add(new(format!("{base}/files/song.mp3"), dir.path())).unwrap();
+    assert_eq!(wait_for(&m, id, DownloadStatus::Completed).await.folder, dir.path());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_proxy_is_rejected_and_direct_mode_works() {
+    let data = test_data(20_000);
+    let (base, _srv) = start_server(data.clone(), 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let mut s = m.settings();
+    s.proxy = ProxySettings { mode: ProxyMode::Manual, url: "ftp://nope".into(), ..Default::default() };
+    assert!(m.update_settings(s.clone()).is_err());
+    s.proxy = ProxySettings { mode: ProxyMode::None, ..Default::default() };
+    m.update_settings(s).unwrap();
+    let id = m.add(new(format!("{base}/files/p.bin"), dir.path())).unwrap();
+    wait_for(&m, id, DownloadStatus::Completed).await;
+    // A manual proxy that does not exist makes downloads fail (traffic really goes through it).
+    let mut s = m.settings();
+    s.proxy = ProxySettings { mode: ProxyMode::Manual, url: "http://127.0.0.1:9".into(), ..Default::default() };
+    s.max_retries = 0;
+    m.update_settings(s).unwrap();
+    let id = m.add(new(format!("{base}/files/q.bin"), dir.path())).unwrap();
+    wait_for(&m, id, DownloadStatus::Error).await;
 }
 
 /// GUI frameworks call into the manager from their own (non-Tokio) UI thread.

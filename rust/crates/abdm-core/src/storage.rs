@@ -5,7 +5,7 @@
 //! version, never a half-written file.
 
 use crate::model::{DownloadId, DownloadItem, Part, Queue, Settings};
-use crate::{Error, Result};
+use crate::{http, sys, Error, Result};
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -27,17 +27,34 @@ impl Storage {
         &self.root
     }
 
+    // Secrets (API key, proxy password, download passwords, cookie / auth headers) are
+    // encrypted with the Windows user's DPAPI key before they touch the disk.
+
     pub fn load_settings(&self) -> Result<Settings> {
-        Ok(read_json(&self.root.join("settings.json"))?.unwrap_or_default())
+        let mut s: Settings = read_json(&self.root.join("settings.json"))?.unwrap_or_default();
+        s.integration.api_key = sys::unprotect(&s.integration.api_key);
+        s.proxy.password = sys::unprotect(&s.proxy.password);
+        Ok(s)
     }
     pub fn save_settings(&self, s: &Settings) -> Result<()> {
-        write_json(&self.root.join("settings.json"), s)
+        let mut s = s.clone();
+        s.integration.api_key = sys::protect(&s.integration.api_key);
+        s.proxy.password = sys::protect(&s.proxy.password);
+        write_json(&self.root.join("settings.json"), &s)
     }
 
     pub fn load_downloads(&self) -> Result<Vec<DownloadItem>> {
-        Ok(read_json(&self.root.join("downloads.json"))?.unwrap_or_default())
+        let mut items: Vec<DownloadItem> = read_json(&self.root.join("downloads.json"))?.unwrap_or_default();
+        for i in &mut items {
+            map_secrets(i, sys::unprotect);
+        }
+        Ok(items)
     }
     pub fn save_downloads(&self, items: &[DownloadItem]) -> Result<()> {
+        let mut items = items.to_vec();
+        for i in &mut items {
+            map_secrets(i, sys::protect);
+        }
         write_json(&self.root.join("downloads.json"), &items)
     }
 
@@ -61,6 +78,17 @@ impl Storage {
         match std::fs::remove_file(self.parts_path(id)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
+        }
+    }
+}
+
+fn map_secrets(item: &mut DownloadItem, f: fn(&str) -> String) {
+    if let Some(p) = &item.password {
+        item.password = Some(f(p)).filter(|p| !p.is_empty());
+    }
+    for (k, v) in item.headers.iter_mut() {
+        if http::is_secret_header(k) {
+            *v = f(v);
         }
     }
 }

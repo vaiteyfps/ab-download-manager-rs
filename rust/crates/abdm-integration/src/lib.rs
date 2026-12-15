@@ -214,6 +214,26 @@ async fn guard(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Res
     if matches!(h.get("sec-fetch-mode").and_then(|v| v.to_str().ok()), Some("navigate" | "nested-navigate")) {
         return reject(StatusCode::FORBIDDEN, "navigation requests are not allowed");
     }
+    // Programs (our native-messaging host) can ask the app to prove it knows the API key
+    // before they send it anything sensitive, so a program squatting on the port while the
+    // app is closed gets nothing. The proof is a keyed hash of a random challenge; it does
+    // not reveal the key, so it needs no key itself.
+    if req.uri().path() == "/ping" {
+        if let Some(challenge) = h.get(CHALLENGE_HEADER).and_then(|v| v.to_str().ok()) {
+            if challenge.len() < 32 || challenge.len() > 128 || !challenge.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return reject(StatusCode::BAD_REQUEST, "invalid challenge");
+            }
+            if st.config.api_key.is_empty() {
+                return reject(StatusCode::FORBIDDEN, "set an API key in the app settings first");
+            }
+            let mut resp = (StatusCode::OK, "pong").into_response();
+            if let Ok(v) = key_proof(&st.config.api_key, challenge).parse() {
+                resp.headers_mut().insert(PROOF_HEADER, v);
+            }
+            resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().expect("static"));
+            return resp;
+        }
+    }
     let headless = req.uri().path() == "/start-headless-download";
     let needs_key = headless || st.config.api_key_enforced;
     if needs_key {
@@ -230,6 +250,21 @@ async fn guard(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Res
     headers.insert("x-content-type-options", "nosniff".parse().expect("static"));
     headers.insert(header::CACHE_CONTROL, "no-store".parse().expect("static"));
     resp
+}
+
+pub const CHALLENGE_HEADER: &str = "x-abdm-challenge";
+pub const PROOF_HEADER: &str = "x-abdm-proof";
+
+/// `hex(SHA-256(key || 0 || challenge || 0 || key))`: proves knowledge of the API key.
+pub fn key_proof(key: &str, challenge: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(key.as_bytes());
+    h.update([0]);
+    h.update(challenge.as_bytes());
+    h.update([0]);
+    h.update(key.as_bytes());
+    hex::encode(h.finalize())
 }
 
 fn host_is_loopback(h: &HeaderMap, port: u16) -> bool {

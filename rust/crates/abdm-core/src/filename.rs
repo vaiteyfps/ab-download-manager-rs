@@ -195,7 +195,7 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 /// Name from the last non-empty path segment of a URL.
 pub fn from_url(link: &str) -> Option<String> {
     let url = url::Url::parse(link).ok()?;
-    let seg = url.path_segments()?.filter(|s| !s.is_empty()).last()?;
+    let seg = url.path_segments()?.rfind(|s| !s.is_empty())?;
     let decoded = percent_decode_str(seg).decode_utf8_lossy().into_owned();
     (!decoded.trim().is_empty()).then_some(decoded)
 }

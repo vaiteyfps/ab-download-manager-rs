@@ -34,6 +34,10 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("storage error: {0}")]
     Storage(String),
+    #[error("not enough free disk space ({needed} bytes needed, {available} available)")]
+    DiskFull { needed: u64, available: u64 },
+    #[error("invalid proxy: {0}")]
+    InvalidProxy(String),
     #[error("cancelled")]
     Cancelled,
 }

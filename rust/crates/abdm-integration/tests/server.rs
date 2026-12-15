@@ -157,3 +157,22 @@ async fn bad_input_and_duplicates() {
     assert_eq!(fake.added.lock().unwrap().len(), 1);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn ping_proves_key_without_revealing_it() {
+    let (base, _fake, h) = setup(true, KEY).await;
+    let c = client();
+    let challenge = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    // No key needed for the proof, even when the key is enforced.
+    let r = c.post(format!("{base}/ping")).header(CHALLENGE_HEADER, challenge).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let proof = r.headers()[PROOF_HEADER].to_str().unwrap().to_string();
+    assert_eq!(proof, key_proof(KEY, challenge));
+    assert!(!proof.contains(KEY));
+    let r = c.post(format!("{base}/ping")).header(CHALLENGE_HEADER, "short").send().await.unwrap();
+    assert_eq!(r.status(), 400);
+    // Without a challenge the enforced key still applies.
+    let r = c.post(format!("{base}/ping")).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    h.stop().await;
+}
