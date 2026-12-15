@@ -116,6 +116,15 @@ pub struct DownloadItem {
     /// Set for BitTorrent downloads.
     #[serde(default)]
     pub torrent: Option<crate::torrent::TorrentItem>,
+    /// Video/audio from a web page (yt-dlp).
+    #[serde(default)]
+    pub media: Option<crate::media::MediaItem>,
+    /// Extract the archive when done: `None` = follow the setting.
+    #[serde(default)]
+    pub extract: Option<bool>,
+    /// What happened when the finished archive was extracted.
+    #[serde(default)]
+    pub extracted: Option<crate::extract::ExtractResult>,
 }
 
 impl DownloadItem {
@@ -170,6 +179,10 @@ pub struct Settings {
     pub app: AppBehavior,
     pub updates: UpdateSettings,
     pub torrent: crate::torrent::TorrentSettings,
+    /// Lower (or raise) the global speed limit at set times; the first matching rule wins.
+    pub speed_schedule: Vec<SpeedRule>,
+    pub extract: ExtractSettings,
+    pub media: MediaSettings,
 }
 
 /// Where the app looks for new versions (GitHub releases, signed by the publisher).
@@ -213,6 +226,9 @@ impl Default for Settings {
             app: AppBehavior::default(),
             updates: UpdateSettings::default(),
             torrent: crate::torrent::TorrentSettings::default(),
+            speed_schedule: Vec::new(),
+            extract: ExtractSettings::default(),
+            media: MediaSettings::default(),
         }
     }
 }
@@ -244,7 +260,22 @@ impl Settings {
         }
         self.categories.truncate(64);
         self.torrent = self.torrent.sanitized();
+        self.speed_schedule.truncate(MAX_SPEED_RULES);
+        self.speed_schedule = std::mem::take(&mut self.speed_schedule).into_iter().map(SpeedRule::sanitized).collect();
         self
+    }
+
+    /// The global speed limit in force at this local time, and whether a schedule rule set it.
+    pub fn speed_limit_at(&self, weekday: u8, minute: u32) -> (u64, bool) {
+        match self.speed_schedule.iter().find(|r| r.applies(weekday, minute)) {
+            Some(r) => (r.limit, true),
+            None => (self.global_speed_limit, false),
+        }
+    }
+
+    /// Whether a finished download with this name is extracted.
+    pub fn extracts(&self, item_choice: Option<bool>, name: &str) -> bool {
+        item_choice.unwrap_or(self.extract.enabled) && crate::extract::is_archive(name)
     }
 
     /// The category a file name belongs to, by extension.
@@ -270,6 +301,88 @@ pub enum DownloadKind {
     Hls,
     /// BitTorrent (`.torrent` file or `magnet:` link).
     Torrent,
+    /// Video or audio from a web page (YouTube and other sites), through yt-dlp.
+    Media,
+}
+
+pub const MAX_SPEED_RULES: usize = 32;
+
+/// "From `start` to `end` on these days, limit all downloads to `limit` bytes/s (0 = no limit)".
+/// An end earlier than the start runs overnight into the next day; equal times mean all day.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpeedRule {
+    pub days: Vec<u8>,
+    pub start_minute: u32,
+    pub end_minute: u32,
+    pub limit: u64,
+}
+
+impl Default for SpeedRule {
+    fn default() -> Self {
+        Self { days: (0..7).collect(), start_minute: 9 * 60, end_minute: 18 * 60, limit: 1024 * 1024 }
+    }
+}
+
+impl SpeedRule {
+    pub fn sanitized(mut self) -> Self {
+        self.start_minute %= 1440;
+        self.end_minute %= 1440;
+        self.days.retain(|d| *d < 7);
+        self.days.sort_unstable();
+        self.days.dedup();
+        self
+    }
+    pub fn applies(&self, weekday: u8, minute: u32) -> bool {
+        let yesterday = (weekday + 6) % 7;
+        let (s, e) = (self.start_minute, self.end_minute);
+        if s == e {
+            self.days.contains(&weekday)
+        } else if s < e {
+            self.days.contains(&weekday) && (s..e).contains(&minute)
+        } else {
+            (self.days.contains(&weekday) && minute >= s) || (self.days.contains(&yesterday) && minute < e)
+        }
+    }
+}
+
+/// Extract finished archives (zip, 7z, rar, tar...) with Windows' own `tar.exe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtractSettings {
+    pub enabled: bool,
+    /// Delete the archive after it was extracted successfully.
+    pub delete_archive: bool,
+}
+
+impl Default for ExtractSettings {
+    fn default() -> Self {
+        Self { enabled: true, delete_archive: false }
+    }
+}
+
+/// Video sites (yt-dlp).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaSettings {
+    /// Keep yt-dlp up to date (sites change often); checked at most once a day.
+    pub auto_update: bool,
+}
+
+impl Default for MediaSettings {
+    fn default() -> Self {
+        Self { auto_update: true }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    /// Follow the Windows light/dark setting.
+    #[default]
+    System,
+    Dark,
+    Light,
 }
 
 /// When a queue starts and stops by itself (local time). Like the original app, both
@@ -373,6 +486,9 @@ pub struct AppBehavior {
     pub deep_links: bool,
     /// Play the system notification sound when all downloads have finished.
     pub sound_when_done: bool,
+    /// Offer to download links (files, magnet links, videos) when they are copied.
+    pub clipboard_watch: bool,
+    pub theme: Theme,
 }
 
 impl Default for AppBehavior {
@@ -384,6 +500,8 @@ impl Default for AppBehavior {
             start_with_windows: false,
             deep_links: true,
             sound_when_done: false,
+            clipboard_watch: true,
+            theme: Theme::System,
         }
     }
 }
@@ -437,6 +555,11 @@ pub struct NewDownload {
     pub torrent: Option<String>,
     /// Torrent: indices of the files to download (`None` = all).
     pub torrent_files: Option<Vec<usize>>,
+    /// Video sites: the quality preset (`MediaFormat`), and the title from the probe.
+    pub media_format: Option<crate::media::MediaFormat>,
+    pub media_title: Option<String>,
+    /// Extract the archive when done (`None` = follow the setting).
+    pub extract: Option<bool>,
     pub start: bool,
 }
 
@@ -485,6 +608,35 @@ pub struct DownloadSnapshot {
     /// The finished file is being scanned for viruses right now.
     pub scanning: bool,
     pub torrent: Option<TorrentLive>,
+    /// The finished archive is being extracted.
+    pub extracting: bool,
+    /// Will be extracted when done.
+    pub extract: bool,
+    pub extracted: Option<crate::extract::ExtractResult>,
+    /// Video sites: the quality preset.
+    pub media_format: Option<crate::media::MediaFormat>,
+    /// Video sites: joining video and audio / converting.
+    pub processing: bool,
+}
+
+/// The speed limit in force right now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeedLimitNow {
+    pub limit: u64,
+    /// Set by a speed schedule rule (not the plain global limit).
+    pub scheduled: bool,
+}
+
+/// An earlier download of the same link.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuplicateInfo {
+    pub id: DownloadId,
+    pub name: String,
+    pub status: DownloadStatus,
+    pub date_added: i64,
+    pub complete_time: Option<i64>,
+    /// The finished file is still in its folder.
+    pub file_exists: bool,
 }
 
 /// Live torrent details for UIs.
@@ -502,4 +654,30 @@ pub struct TorrentLive {
 
 pub fn now_millis() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speed_rules() {
+        let day = SpeedRule { days: vec![0], start_minute: 9 * 60, end_minute: 18 * 60, limit: 100 };
+        assert!(day.applies(0, 9 * 60));
+        assert!(!day.applies(0, 18 * 60));
+        assert!(!day.applies(1, 12 * 60));
+        // Overnight Monday 23:00 to Tuesday 06:00.
+        let night = SpeedRule { days: vec![0], start_minute: 23 * 60, end_minute: 6 * 60, limit: 0 };
+        assert!(night.applies(0, 23 * 60 + 30));
+        assert!(night.applies(1, 5 * 60));
+        assert!(!night.applies(1, 23 * 60 + 30));
+        assert!(!night.applies(0, 5 * 60));
+        let all_day = SpeedRule { days: vec![5, 6], start_minute: 0, end_minute: 0, limit: 7 };
+        assert!(all_day.applies(6, 0) && all_day.applies(5, 1439) && !all_day.applies(4, 600));
+
+        let s = Settings { global_speed_limit: 50, speed_schedule: vec![day, all_day], ..Default::default() };
+        assert_eq!(s.speed_limit_at(0, 600), (100, true));
+        assert_eq!(s.speed_limit_at(6, 600), (7, true));
+        assert_eq!(s.speed_limit_at(2, 600), (50, false));
+    }
 }

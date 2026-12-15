@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+mod clipboard;
 mod deeplink;
 mod system;
 mod updater;
@@ -36,6 +37,8 @@ struct AppState {
     when_done: Mutex<PowerAction>,
     /// Bumped to cancel a running countdown.
     power_generation: std::sync::atomic::AtomicU64,
+    /// The main window got the Mica backdrop.
+    mica: std::sync::atomic::AtomicBool,
 }
 
 /// What to do once every download has finished. One-shot: it goes back to `Nothing` after
@@ -211,6 +214,12 @@ async fn save_settings(app: AppHandle, st: State<'_, AppState>, settings: Settin
     if before.enabled != saved.integration.enabled {
         sync_native_host(&st.manager);
     }
+    if before_app.theme != saved.app.theme {
+        apply_theme(&app, saved.app.theme);
+    }
+    if !saved.app.clipboard_watch {
+        clipboard::hide(&app);
+    }
     let after = &saved.integration;
     if before.enabled != after.enabled
         || before.port != after.port
@@ -271,6 +280,119 @@ fn cancel_power_action(app: AppHandle, st: State<'_, AppState>) {
 #[tauri::command]
 fn integration_status(st: State<'_, AppState>) -> String {
     st.integration_status.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+// ------------------------------------------------------------------ 0.6: duplicates, speed schedule, video sites, archives, clipboard, look
+
+#[tauri::command]
+fn find_duplicates(st: State<'_, AppState>, link: String) -> Vec<abdm_core::DuplicateInfo> {
+    st.manager.find_duplicates(&link)
+}
+
+#[tauri::command]
+fn speed_limit_now(st: State<'_, AppState>) -> abdm_core::SpeedLimitNow {
+    st.manager.speed_limit_now()
+}
+
+#[tauri::command]
+async fn probe_media(st: State<'_, AppState>, link: String) -> CmdResult<abdm_core::media::MediaInfo> {
+    st.manager.probe_media(&link).await.map_err(err)
+}
+
+#[tauri::command]
+fn media_tools_status(st: State<'_, AppState>) -> abdm_core::media::ToolsStatus {
+    st.manager.media_tools_status()
+}
+
+/// Download and verify yt-dlp and FFmpeg; progress goes out as "tools-progress" events.
+#[tauri::command]
+async fn install_media_tools(app: AppHandle, st: State<'_, AppState>) -> CmdResult<abdm_core::media::ToolsStatus> {
+    let progress = move |what: &str, got: u64, total: Option<u64>| {
+        let _ = app.emit("tools-progress", (what, got, total));
+    };
+    st.manager.install_media_tools(&progress).await.map_err(err)
+}
+
+#[tauri::command]
+async fn uninstall_media_tools(st: State<'_, AppState>) -> CmdResult<()> {
+    st.manager.uninstall_media_tools().await.map_err(err)
+}
+
+/// Show what a finished archive was extracted to (the path comes from the manager).
+#[tauri::command]
+fn open_extracted(app: AppHandle, st: State<'_, AppState>, id: DownloadId) -> CmdResult<()> {
+    let item = st.manager.item(id).ok_or("download not found")?;
+    match item.extracted {
+        Some(abdm_core::extract::ExtractResult::Extracted(p)) if p.exists() => app.opener().reveal_item_in_dir(p).map_err(err),
+        _ => Err("the extracted files are no longer there".into()),
+    }
+}
+
+#[derive(Serialize)]
+struct UiEnv {
+    /// The window has the Windows 11 Mica backdrop (the page can be see-through).
+    mica: bool,
+    version: &'static str,
+}
+
+#[tauri::command]
+fn ui_env(st: State<'_, AppState>) -> UiEnv {
+    UiEnv { mica: st.mica.load(std::sync::atomic::Ordering::SeqCst), version: env!("CARGO_PKG_VERSION") }
+}
+
+fn apply_theme(app: &AppHandle, theme: abdm_core::Theme) {
+    app.set_theme(match theme {
+        abdm_core::Theme::System => None,
+        abdm_core::Theme::Dark => Some(tauri::Theme::Dark),
+        abdm_core::Theme::Light => Some(tauri::Theme::Light),
+    });
+}
+
+/// The Windows 11 Mica backdrop behind the main window (Windows 10 keeps a solid window).
+fn apply_mica(app: &AppHandle) -> bool {
+    if !system::is_windows_11() {
+        return false;
+    }
+    let Some(w) = app.get_webview_window("main") else { return false };
+    let effects = tauri::window::EffectsBuilder::new().effect(tauri::window::Effect::Mica).build();
+    w.set_effects(effects).is_ok()
+}
+
+#[tauri::command]
+fn clip_current(app: AppHandle) -> Option<clipboard::Offer> {
+    clipboard::current(&app)
+}
+
+/// "Download" in the popup: open the New download dialog with the link (nothing is added yet).
+#[tauri::command]
+fn clip_accept(app: AppHandle) -> CmdResult<()> {
+    let Some(o) = clipboard::take(&app) else { return Ok(()) };
+    let kind = if o.kind == "torrent" && abdm_core::torrent::is_magnet(&o.link) { "torrent" } else { "http" };
+    deliver_incoming(
+        &app,
+        vec![IncomingItem {
+            link: o.link,
+            headers: Default::default(),
+            download_page: None,
+            suggested_name: None,
+            kind: kind.into(),
+            torrent: None,
+        }],
+    )
+}
+
+#[tauri::command]
+fn clip_dismiss(app: AppHandle) {
+    clipboard::take(&app);
+}
+
+#[tauri::command]
+fn clip_disable(app: AppHandle, st: State<'_, AppState>) -> CmdResult<()> {
+    clipboard::take(&app);
+    let mut s = st.manager.settings();
+    s.app.clipboard_watch = false;
+    st.manager.update_settings(s).map_err(err)?;
+    Ok(())
 }
 
 // ------------------------------------------------------------------ torrents
@@ -547,6 +669,12 @@ fn sync_deep_link(enabled: bool) {
     }
 }
 
+/// Debug builds only: `ABDM_PREVIEW` runs a side-by-side copy (built with another
+/// identifier) that registers nothing with Windows or the browsers and opens no API port.
+fn preview_mode() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("ABDM_PREVIEW").is_some()
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -683,6 +811,7 @@ fn forward_events(app: AppHandle, manager: Arc<DownloadManager>) {
                     Ok(ManagerEvent::QueuesChanged) => queues = true,
                     Ok(ManagerEvent::SettingsChanged) => settings = true,
                     Ok(ManagerEvent::AllDone) => all_done(&app),
+                    Ok(ManagerEvent::SpeedLimitChanged) => { let _ = app.emit("speed-limit", manager.speed_limit_now()); }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         changed.extend(manager.list().into_iter().map(|s| s.id));
                         queues = true;
@@ -748,11 +877,20 @@ fn main() {
                 pending: Mutex::new(Vec::new()),
                 when_done: Mutex::new(PowerAction::Nothing),
                 power_generation: std::sync::atomic::AtomicU64::new(0),
+                mica: std::sync::atomic::AtomicBool::new(false),
             });
-            sync_native_host(&manager);
-            sync_deep_link(manager.settings().app.deep_links);
-            sync_magnet(manager.settings().torrent.magnet_links);
-            if manager.settings().app.start_with_windows {
+            app.manage(clipboard::ClipState::default());
+            apply_theme(app.handle(), manager.settings().app.theme);
+            let mica = apply_mica(app.handle());
+            app.state::<AppState>().mica.store(mica, std::sync::atomic::Ordering::SeqCst);
+            clipboard::spawn(app.handle().clone());
+            let preview = preview_mode();
+            if !preview {
+                sync_native_host(&manager);
+                sync_deep_link(manager.settings().app.deep_links);
+                sync_magnet(manager.settings().torrent.magnet_links);
+            }
+            if !preview && manager.settings().app.start_with_windows {
                 // Keep the Run entry pointing at this copy of the app (e.g. after an update).
                 let _ = system::set_autostart(true);
             }
@@ -764,15 +902,15 @@ fn main() {
             } else if !args.iter().any(|a| a == "--background") {
                 show_main(app.handle());
             }
-            {
+            if !preview {
                 let st = app.state::<AppState>();
                 updater::spawn_background(app.handle().clone(), st.manager.clone(), st.updates.clone());
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = handle.state::<AppState>();
+                    restart_integration(&handle, &st).await;
+                });
             }
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let st = handle.state::<AppState>();
-                restart_integration(&handle, &st).await;
-            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -819,6 +957,18 @@ fn main() {
             inspect_torrent,
             inspect_torrent_url,
             pick_torrent_file,
+            find_duplicates,
+            speed_limit_now,
+            probe_media,
+            media_tools_status,
+            install_media_tools,
+            uninstall_media_tools,
+            open_extracted,
+            ui_env,
+            clip_current,
+            clip_accept,
+            clip_dismiss,
+            clip_disable,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build the app")

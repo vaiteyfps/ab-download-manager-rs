@@ -20,6 +20,8 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "media")]
+mod media_jobs;
 #[cfg(feature = "torrent")]
 mod torrent_jobs;
 
@@ -48,6 +50,8 @@ pub enum ManagerEvent {
     /// Every download has stopped and nothing is waiting in an active queue, after at least
     /// one download finished (the last one was not paused by the user).
     AllDone,
+    /// The speed limit in force changed (settings or a speed schedule rule).
+    SpeedLimitChanged,
 }
 
 struct Running {
@@ -94,6 +98,11 @@ pub struct DownloadManager {
     /// Torrents read for the "add" dialog: (info, .torrent bytes, magnet link).
     #[cfg_attr(not(feature = "torrent"), allow(dead_code))]
     inspected: Mutex<VecDeque<InspectedTorrent>>,
+    /// yt-dlp and FFmpeg for video sites.
+    #[cfg(feature = "media")]
+    media_tools: crate::media::MediaTools,
+    /// The global speed limit in force (plain setting or a schedule rule).
+    speed_now: Mutex<SpeedLimitNow>,
 }
 
 impl DownloadManager {
@@ -102,6 +111,8 @@ impl DownloadManager {
         let storage = Storage::open(data_dir)?;
         #[cfg(feature = "torrent")]
         let torrent_root = storage.root().to_path_buf();
+        #[cfg(feature = "media")]
+        let media_tools = crate::media::MediaTools::new(storage.root());
         let settings = storage.load_settings()?.sanitized();
         let mut items: BTreeMap<_, _> = storage.load_downloads()?.into_iter().map(|i| (i.id, i)).collect();
         for item in items.values_mut() {
@@ -154,7 +165,11 @@ impl DownloadManager {
             #[cfg(feature = "torrent")]
             torrents: TorrentEngine::new(torrent_root),
             inspected: Mutex::new(VecDeque::new()),
+            #[cfg(feature = "media")]
+            media_tools,
+            speed_now: Mutex::new(SpeedLimitNow::default()),
         });
+        manager.apply_speed_limit();
         manager.save_settings()?;
         manager.save_lists()?;
         manager.rt.spawn(ticker(Arc::downgrade(&manager)));
@@ -228,12 +243,32 @@ impl DownloadManager {
             let client = http::build_client(&settings.proxy)?;
             *self.client.write().unwrap_or_else(|p| p.into_inner()) = client;
         }
-        self.global_limiter.set_rate(settings.global_speed_limit);
-        self.update_torrent_limits(&settings);
         self.lock().settings = settings.clone();
+        self.apply_speed_limit();
         self.save_settings()?;
         self.emit(ManagerEvent::SettingsChanged);
         Ok(settings)
+    }
+
+    /// Apply the global speed limit for the current local time (speed schedule).
+    fn apply_speed_limit(&self) {
+        let now = crate::sys::local_now();
+        let settings = self.settings();
+        let (limit, scheduled) = settings.speed_limit_at(now.weekday, now.minute);
+        self.global_limiter.set_rate(limit);
+        self.update_torrent_limits(&settings, limit);
+        let new = SpeedLimitNow { limit, scheduled };
+        let changed = {
+            let mut s = self.speed_now.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::replace(&mut *s, new) != new
+        };
+        if changed {
+            self.emit(ManagerEvent::SpeedLimitChanged);
+        }
+    }
+
+    pub fn speed_limit_now(&self) -> SpeedLimitNow {
+        *self.speed_now.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     // ---------------------------------------------------------------- queries
@@ -250,6 +285,28 @@ impl DownloadManager {
 
     pub fn item(&self, id: DownloadId) -> Option<DownloadItem> {
         self.lock().items.get(&id).cloned()
+    }
+
+    /// Earlier downloads of the same link (same address without its `#fragment`, or the same
+    /// torrent), newest first.
+    pub fn find_duplicates(&self, link: &str) -> Vec<DuplicateInfo> {
+        let Some(key) = link_key(link) else { return Vec::new() };
+        let inner = self.lock();
+        let mut found: Vec<DuplicateInfo> = inner
+            .items
+            .values()
+            .filter(|i| link_key(&i.link).as_deref() == Some(key.as_str()))
+            .map(|i| DuplicateInfo {
+                id: i.id,
+                name: i.name.clone(),
+                status: i.status,
+                date_added: i.date_added,
+                complete_time: i.complete_time,
+                file_exists: i.status == DownloadStatus::Completed && i.final_path().exists(),
+            })
+            .collect();
+        found.sort_by_key(|d| std::cmp::Reverse(d.date_added));
+        found
     }
 
     pub async fn probe(&self, req: &NewDownload) -> Result<ProbeInfo> {
@@ -296,6 +353,9 @@ impl DownloadManager {
     pub fn add(self: &Arc<Self>, req: NewDownload) -> Result<DownloadId> {
         if req.kind == Some(DownloadKind::Torrent) || req.torrent.is_some() {
             return self.add_torrent(req);
+        }
+        if req.kind == Some(DownloadKind::Media) || req.media_format.is_some() {
+            return self.add_media(req);
         }
         // Validates scheme, header names/values and the referer before anything is stored.
         RequestSpec::new(&req.link, &req.headers, req.username.as_deref(), req.password.as_deref(), req.user_agent.as_deref(), None)?;
@@ -360,6 +420,9 @@ impl DownloadManager {
                 queue_id,
                 scan: None,
                 torrent: None,
+                media: None,
+                extract: req.extract,
+                extracted: None,
             };
             inner.items.insert(id, item);
             inner.queues.get_mut(&queue_id).expect("checked").items.push(id);
@@ -454,6 +517,8 @@ impl DownloadManager {
         let _ = self.storage.delete_parts(id);
         remove_if_exists(&item.temp_path());
         let _ = std::fs::remove_dir_all(hls_work_dir(&item));
+        let _ = std::fs::remove_dir_all(media_work_dir(&item));
+        let _ = std::fs::remove_dir_all(crate::extract::work_dir(&item.folder, item.id));
         if item.kind == DownloadKind::Torrent {
             self.delete_torrent_files(&item, delete_file);
         } else if delete_file && item.status == DownloadStatus::Completed {
@@ -765,6 +830,9 @@ impl DownloadManager {
         if item.kind == DownloadKind::Torrent {
             return self.execute_torrent(id, item, settings, cancel, shared).await;
         }
+        if item.kind == DownloadKind::Media {
+            return self.execute_media(id, item, settings, cancel, shared).await;
+        }
         let ua = item.user_agent.clone().or(settings.default_user_agent.clone());
         let spec = RequestSpec::new(
             &item.link,
@@ -911,13 +979,36 @@ impl DownloadManager {
             it.password = None;
             it.headers.retain(|k, _| !http::is_secret_header(k));
         }
-        self.scan_files(id, &settings, &shared, &[final_path]).await
+        self.scan_files(id, &settings, &shared, std::slice::from_ref(&final_path)).await?;
+        let finished_name = final_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if settings.extracts(item.extract, &finished_name) {
+            self.extract_archive(id, &settings, &shared, &final_path, &cancel, &info.final_url, item.download_page.as_deref()).await;
+        }
+        Ok(())
     }
 }
 
 /// Flush a file's data from the system cache to the disk.
 fn sync_file(path: &Path) -> std::io::Result<()> {
     std::fs::OpenOptions::new().write(true).open(path)?.sync_data()
+}
+
+/// Builds without the `media` feature (the browser helper, tools) refuse video sites.
+#[cfg(not(feature = "media"))]
+impl DownloadManager {
+    fn add_media(self: &Arc<Self>, _req: NewDownload) -> Result<DownloadId> {
+        Err(Error::Media("this build has no video-site support".into()))
+    }
+    async fn execute_media(
+        self: Arc<Self>,
+        _id: DownloadId,
+        _item: DownloadItem,
+        _settings: Settings,
+        _cancel: CancellationToken,
+        _shared: Arc<JobShared>,
+    ) -> Result<()> {
+        Err(Error::Media("this build has no video-site support".into()))
+    }
 }
 
 /// Builds without the `torrent` feature (the browser helper, tools) refuse torrents.
@@ -938,7 +1029,7 @@ impl DownloadManager {
     }
     async fn stop_seeding(&self, _id: DownloadId) {}
     fn delete_torrent_files(&self, _item: &DownloadItem, _delete_files: bool) {}
-    fn update_torrent_limits(&self, _settings: &Settings) {}
+    fn update_torrent_limits(&self, _settings: &Settings, _download_limit: u64) {}
 }
 
 /// Fail early instead of filling the disk: `needed` more bytes plus a safety margin must fit.
@@ -954,7 +1045,7 @@ fn ensure_space(folder: &Path, needed: u64, margin: u64) -> Result<()> {
 
 /// Rename `from` to `to`, failing with `AlreadyExists` instead of replacing `to`.
 /// (`std::fs::rename` silently overwrites on Windows.)
-fn move_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn move_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
     match std::fs::hard_link(from, to) {
         Ok(()) => {
             let _ = std::fs::remove_file(from);
@@ -1109,31 +1200,7 @@ impl DownloadManager {
     /// Virus-scan the finished files. A threat fails the download; a file that could not be
     /// scanned still completes (the reason is shown with it).
     async fn scan_files(&self, id: DownloadId, settings: &Settings, shared: &JobShared, files: &[PathBuf]) -> Result<()> {
-        if !settings.scan_downloads {
-            return Ok(());
-        }
-        let scanner = self.scanner.read().unwrap_or_else(|p| p.into_inner()).clone();
-        let result = match scanner {
-            None => ScanResult::NotScanned("Microsoft Defender is not available on this PC".into()),
-            Some(scanner) => {
-                shared.scanning.store(true, Ordering::Relaxed);
-                self.emit(ManagerEvent::Changed(id));
-                let _slot = self.scan_slots.acquire().await;
-                let mut result = ScanResult::Clean;
-                for f in files {
-                    match scanner.scan(f).await {
-                        ScanResult::Clean => {}
-                        threat @ ScanResult::Threat(_) => {
-                            result = threat;
-                            break;
-                        }
-                        other => result = other,
-                    }
-                }
-                shared.scanning.store(false, Ordering::Relaxed);
-                result
-            }
-        };
+        let Some(result) = self.scan_paths(id, settings, shared, files).await else { return Ok(()) };
         if let Some(it) = self.lock().items.get_mut(&id) {
             it.scan = Some(result.clone());
         }
@@ -1164,6 +1231,88 @@ impl DownloadManager {
         }
     }
 
+    /// Scan files or folders; `None` when scanning is turned off.
+    async fn scan_paths(&self, id: DownloadId, settings: &Settings, shared: &JobShared, files: &[PathBuf]) -> Option<ScanResult> {
+        if !settings.scan_downloads {
+            return None;
+        }
+        let scanner = self.scanner.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let result = match scanner {
+            None => ScanResult::NotScanned("Microsoft Defender is not available on this PC".into()),
+            Some(scanner) => {
+                shared.scanning.store(true, Ordering::Relaxed);
+                self.emit(ManagerEvent::Changed(id));
+                let _slot = self.scan_slots.acquire().await;
+                let mut result = ScanResult::Clean;
+                for f in files {
+                    match scanner.scan(f).await {
+                        ScanResult::Clean => {}
+                        threat @ ScanResult::Threat(_) => {
+                            result = threat;
+                            break;
+                        }
+                        other => result = other,
+                    }
+                }
+                shared.scanning.store(false, Ordering::Relaxed);
+                result
+            }
+        };
+        Some(result)
+    }
+
+    /// Extract a finished archive next to it (see `crate::extract`). Never fails the download:
+    /// the outcome is recorded with it.
+    #[allow(clippy::too_many_arguments)]
+    async fn extract_archive(
+        &self,
+        id: DownloadId,
+        settings: &Settings,
+        shared: &JobShared,
+        archive: &Path,
+        cancel: &CancellationToken,
+        url: &str,
+        referrer: Option<&str>,
+    ) {
+        shared.extracting.store(true, Ordering::Relaxed);
+        self.emit(ManagerEvent::Changed(id));
+        let motw = settings.mark_of_the_web;
+        let mark = |f: &Path| {
+            if motw {
+                mark_of_the_web(f, url, referrer);
+            }
+        };
+        let outcome = match crate::extract::unpack(archive, id, settings.min_free_space, cancel, &mark).await {
+            Err(e) => Err(e),
+            Ok(extraction) => {
+                let temp = extraction.temp().to_path_buf();
+                match self.scan_paths(id, settings, shared, &[temp]).await {
+                    Some(ScanResult::Threat(name)) => {
+                        drop(extraction);
+                        Err(format!("Microsoft Defender found a threat in the extracted files ({name}); they were deleted"))
+                    }
+                    _ => extraction.place(),
+                }
+            }
+        };
+        shared.extracting.store(false, Ordering::Relaxed);
+        let result = match outcome {
+            Ok(path) => {
+                if settings.extract.delete_archive {
+                    remove_if_exists(archive);
+                }
+                crate::extract::ExtractResult::Extracted(path)
+            }
+            Err(e) => {
+                tracing::warn!("download {id}: not extracted: {e}");
+                crate::extract::ExtractResult::Failed(e)
+            }
+        };
+        if let Some(it) = self.lock().items.get_mut(&id) {
+            it.extracted = Some(result);
+        }
+    }
+
     fn record_hls_progress(&self, id: DownloadId, shared: &JobShared) {
         let done = shared.hls.done.load(std::sync::atomic::Ordering::Relaxed);
         let total = shared.hls.total.load(std::sync::atomic::Ordering::Relaxed);
@@ -1173,6 +1322,27 @@ impl DownloadManager {
             it.content_length = None;
         }
     }
+}
+
+/// Where a video-site download is assembled.
+fn media_work_dir(item: &DownloadItem) -> PathBuf {
+    item.folder.join(format!(".abdm-media-{}", item.id))
+}
+
+/// A comparable form of a link: http(s) without the `#fragment`, or a magnet's torrent hash.
+fn link_key(link: &str) -> Option<String> {
+    let link = link.trim();
+    if crate::torrent::is_magnet(link) {
+        let lower = link.to_ascii_lowercase();
+        let hash = lower.split(['?', '&']).find_map(|kv| kv.strip_prefix("xt=urn:btih:"))?;
+        return Some(format!("btih:{hash}"));
+    }
+    let mut url = url::Url::parse(link).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    url.set_fragment(None);
+    Some(url.to_string())
 }
 
 /// Where the segments of an HLS download are kept until they are joined.
@@ -1232,7 +1402,8 @@ fn snapshot(inner: &Inner, item: &DownloadItem) -> DownloadSnapshot {
             (
                 parts.iter().map(Part::downloaded).sum::<u64>()
                     + item.hls_progress.map_or(0, |p| p.2)
-                    + item.torrent.as_ref().map_or(0, |t| t.downloaded),
+                    + item.torrent.as_ref().map_or(0, |t| t.downloaded)
+                    + item.media.as_ref().map_or(0, |m| m.downloaded),
                 0,
                 0,
                 parts,
@@ -1263,7 +1434,15 @@ fn snapshot(inner: &Inner, item: &DownloadItem) -> DownloadSnapshot {
             (None, None) => TorrentLive { uploaded: t.uploaded, files, ..Default::default() },
         }
     });
-    let eta_seconds = match (item.content_length, speed) {
+    // Video sites: the expected size is known only while yt-dlp runs (or from the last run).
+    let content_length = match (item.kind, running) {
+        (DownloadKind::Media, Some(r)) if item.status != DownloadStatus::Completed => {
+            Some(r.shared.media.total.load(Ordering::Relaxed)).filter(|t| *t > 0).or(item.content_length)
+        }
+        (DownloadKind::Media, None) if item.status != DownloadStatus::Completed => item.media.as_ref().and_then(|m| m.total),
+        _ => item.content_length,
+    };
+    let eta_seconds = match (content_length, speed) {
         (Some(len), s) if s > 0 => Some(len.saturating_sub(downloaded) / s),
         // HLS: estimate the total from the average size of the finished pieces.
         (None, s) if s > 0 => match segments {
@@ -1275,7 +1454,7 @@ fn snapshot(inner: &Inner, item: &DownloadItem) -> DownloadSnapshot {
         },
         _ => None,
     };
-    let fractions = match item.content_length {
+    let fractions = match content_length {
         Some(len) if len > 0 => parts
             .iter()
             .filter_map(|p| {
@@ -1292,7 +1471,7 @@ fn snapshot(inner: &Inner, item: &DownloadItem) -> DownloadSnapshot {
         link: item.link.clone(),
         status: item.status,
         error: item.error.clone(),
-        content_length: item.content_length,
+        content_length,
         kind: item.kind,
         segments: if item.status == DownloadStatus::Completed { None } else { segments },
         downloaded,
@@ -1309,6 +1488,11 @@ fn snapshot(inner: &Inner, item: &DownloadItem) -> DownloadSnapshot {
         scan: item.scan.clone(),
         scanning: running.is_some_and(|r| r.shared.scanning.load(Ordering::Relaxed)),
         torrent,
+        extracting: running.is_some_and(|r| r.shared.extracting.load(Ordering::Relaxed)),
+        extract: item.kind == DownloadKind::Http && inner.settings.extracts(item.extract, &item.name),
+        extracted: item.extracted.clone(),
+        media_format: item.media.as_ref().map(|m| m.format),
+        processing: running.is_some_and(|r| r.shared.media.processing.load(Ordering::Relaxed)),
     }
 }
 
@@ -1331,6 +1515,7 @@ async fn ticker(weak: Weak<DownloadManager>) {
                     m.apply_schedule(t.weekday, t.minute);
                 }
             }
+            m.apply_speed_limit();
             last_minute = now_minute;
         }
         n = n.wrapping_add(1);

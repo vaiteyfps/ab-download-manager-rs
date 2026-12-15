@@ -24,6 +24,8 @@ ed25519-dalek.workspace = true
 base64.workspace = true
 semver.workspace = true
 librqbit = { workspace = true, optional = true }
+rsa = { workspace = true, optional = true }
+sha1 = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
@@ -44,3 +46,5 @@ tokio = { workspace = true, features = ["test-util"] }
 [features]
 # BitTorrent downloads (librqbit). Only the desktop app turns this on.
 torrent = ["dep:librqbit"]
+# Video sites through yt-dlp (its releases are checked with rPGP). Desktop app only.
+media = ["dep:rsa", "dep:sha1"]

@@ -112,6 +112,19 @@ Compared to the original:
   OpenSSL). No UPnP port mapping and no local peer discovery broadcast; the listening port and
   DHT can be turned off in Settings → Torrents. Finished torrents get Mark-of-the-Web and the
   virus scan like other downloads.
+* **Video sites**: yt-dlp is installed only after the SHA-256 checksum file of its release
+  carries a valid OpenPGP signature from the yt-dlp signing key built into the app (fingerprint
+  `AC0C BBE6 848D 6A87 3464 AF4E 57CF 6593 3B5A 7581`), checked by a small verifier on the
+  `rsa` crate; FFmpeg is installed only if it matches its published SHA-256. Both are hashed
+  again before every use, so a changed program is refused. yt-dlp runs with `--ignore-config`,
+  no plugins, no cookies from browsers, only the one video asked for, and inside a Windows job
+  object so pausing stops it and every program it started.
+* **Archives**: extracted with Windows' own `tar.exe` into a new folder next to the archive
+  (never over existing files). The listing is checked first and archives with absolute paths,
+  `..` or drive letters are refused; links that come out of an archive are deleted, free space
+  is watched while extracting, and extracted files get Mark-of-the-Web and the virus scan.
+* **Clipboard**: only the text format is read, at most 4,096 characters, and nothing is added
+  without a click on the popup; the popup never takes focus from the app you are typing in.
 * Desktop UI: strict CSP (no inline script/style), no `innerHTML` with data, frozen
   prototypes, minimal Tauri capabilities; opening files/folders goes through commands that
   take a download id, never a path from the web view. Single-instance lock.
@@ -162,6 +175,31 @@ Downloads resume after pause, restart or a crash by checking the pieces already 
 Finished torrents keep sharing (seeding) until the upload ratio or time limit in Settings →
 Torrents; set the ratio to 0 to stop as soon as they finish. Built on librqbit (native Rust, no
 aria2 process), with DHT, trackers and peer exchange.
+
+**Video sites (yt-dlp)**: paste a YouTube, Vimeo, X, Reddit or other video page into New
+download and pick a quality (best, 2160p … 360p, audio, or MP3). The first time, "Set up" fetches
+yt-dlp and FFmpeg (about 115 MB, verified as described under Security); Settings → Video sites
+shows their versions, can keep yt-dlp up to date (at most once a day) and can remove them.
+
+**Copied links**: when you copy a download link, a magnet link or a video page while the app is
+in the background, a small popup at the bottom right offers to download it (12 seconds, paused
+while the mouse is over it). "Don't offer again" or Settings → General turns it off.
+
+**Speed schedule**: Settings → Downloads can set a different total speed limit for chosen days
+and hours (for example 1 MB/s on weekdays 09:00–18:00); the first matching rule wins, and the
+status bar shows the limit in force.
+
+**Extract when done**: archives (zip, 7z, rar, tar and friends) can be extracted automatically
+when they finish (Settings → Downloads, or per download in New download), optionally deleting
+the archive afterwards. "Extracted files" in the details opens the folder.
+
+**Duplicate warning**: New download and batch add warn when a link was downloaded before and say
+whether the file is still there; in batch add those links start unticked.
+
+**Look**: dark and light themes or "Follow Windows" (Settings → General), Mica on Windows 11,
+animated lists, progress and dialogs (calmer when Windows' "Animation effects" is off),
+keyboard control (arrows, Enter, Space, Delete, Ctrl+A/F/N), live speed graphs in the sidebar
+and details.
 
 **Search**: Ctrl+F jumps to the search box, which matches names, links and folders; Esc clears it.
 

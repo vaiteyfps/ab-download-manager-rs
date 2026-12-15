@@ -10,11 +10,13 @@
 //!   redirects, TLS via rustls, optional SHA-256/SHA-512 checksum verification.
 
 pub mod error;
+pub mod extract;
 pub mod filename;
 pub mod hls;
 pub mod http;
 mod job;
 pub mod manager;
+pub mod media;
 pub mod model;
 pub mod scan;
 pub mod speed;

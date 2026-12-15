@@ -241,3 +241,17 @@ mod reg {
         Ok(())
     }
 }
+
+/// Windows 11 or later (build 22000+), where the Mica backdrop exists.
+pub fn is_windows_11() -> bool {
+    #[cfg(windows)]
+    {
+        let key = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+        key.ok()
+            .and_then(|k| k.get_value::<String, _>("CurrentBuildNumber").ok())
+            .and_then(|b| b.trim().parse::<u32>().ok())
+            .is_some_and(|b| b >= 22000)
+    }
+    #[cfg(not(windows))]
+    false
+}

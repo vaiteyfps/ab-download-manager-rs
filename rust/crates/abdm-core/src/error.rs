@@ -47,6 +47,9 @@ pub enum Error {
     Threat(String),
     #[error("{0}")]
     Torrent(String),
+    /// Video sites (yt-dlp / FFmpeg).
+    #[error("{0}")]
+    Media(String),
     #[error("cancelled")]
     Cancelled,
 }

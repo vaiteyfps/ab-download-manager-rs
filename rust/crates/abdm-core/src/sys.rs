@@ -57,6 +57,33 @@ pub fn notification_sound() {
     imp::notification_sound()
 }
 
+/// Windows' own `System32` folder (never taken from `PATH`).
+pub fn system_dir() -> Option<std::path::PathBuf> {
+    imp::system_dir()
+}
+
+/// A started program and every process it starts, ended together when this is dropped
+/// (a Windows job object with "kill on close").
+pub struct ProcessTree {
+    #[cfg(windows)]
+    job: isize,
+}
+
+impl ProcessTree {
+    /// Put `child` (and the processes it will start) into a new job.
+    pub fn contain(child: &tokio::process::Child) -> Option<Self> {
+        imp::contain(child)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from CreateJobObjectW and is closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.job as _) };
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::os::windows::ffi::OsStrExt;
@@ -138,16 +165,48 @@ mod imp {
         }
     }
 
-    pub fn shut_down() -> std::io::Result<()> {
-        use std::os::windows::process::CommandExt;
+    pub fn system_dir() -> Option<std::path::PathBuf> {
         use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
         let mut buf = [0u16; 512];
         // SAFETY: the buffer and its length match.
         let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-        if n == 0 || n >= buf.len() {
-            return Err(std::io::Error::last_os_error());
+        (n > 0 && n < buf.len()).then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+    }
+
+    pub fn contain(child: &tokio::process::Child) -> Option<super::ProcessTree> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        let process = child.raw_handle()?;
+        // SAFETY: plain Win32 calls with valid arguments; the job handle is owned by the
+        // returned ProcessTree (or closed here on failure).
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) != 0
+                && AssignProcessToJobObject(job, process as _) != 0;
+            if !ok {
+                CloseHandle(job);
+                return None;
+            }
+            Some(super::ProcessTree { job: job as isize })
         }
-        let exe = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])).join("shutdown.exe");
+    }
+
+    pub fn shut_down() -> std::io::Result<()> {
+        use std::os::windows::process::CommandExt;
+        let exe = system_dir().ok_or_else(std::io::Error::last_os_error)?.join("shutdown.exe");
         let status = std::process::Command::new(exe).args(["/s", "/t", "0"]).creation_flags(0x0800_0000).status()?;
         if status.success() {
             Ok(())
@@ -184,6 +243,12 @@ mod imp {
         Err(std::io::ErrorKind::Unsupported.into())
     }
     pub fn notification_sound() {}
+    pub fn system_dir() -> Option<std::path::PathBuf> {
+        None
+    }
+    pub fn contain(_: &tokio::process::Child) -> Option<super::ProcessTree> {
+        Some(super::ProcessTree {})
+    }
 }
 
 #[cfg(test)]
@@ -301,4 +366,18 @@ mod time_tests {
         let now = local_now();
         assert!(now.minute < 1440 && now.weekday < 7);
     }
+}
+
+/// Give a file or folder the "hidden" attribute (work folders next to downloads).
+pub fn hide(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // SAFETY: a NUL-terminated wide string.
+        unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN) };
+    }
+    #[cfg(not(windows))]
+    let _ = path;
 }

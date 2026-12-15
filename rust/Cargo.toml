@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/abdm-core", "crates/abdm-integration", "app/src-tauri", "app/native-host", "tools/abdm-release"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -28,12 +28,15 @@ ed25519-dalek = "3"
 base64 = "0.22"
 semver = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_Debug"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_Debug", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 winreg = "0.56"
 tempfile = "3"
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
+# Only to verify yt-dlp's RSA release signature (no keys, no encryption).
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15", "std"] }
+sha1 = "0.10"
 
 [profile.release]
 lto = "thin"

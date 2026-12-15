@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "clip",
+  "description": "The small \"download this copied link?\" popup: it only listens for its offer and calls the app's clip_* commands.",
+  "windows": ["clip"],
+  "permissions": ["core:event:default"]
+}

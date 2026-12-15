@@ -50,6 +50,9 @@ pub(crate) struct JobShared {
     /// The finished file is being virus-scanned.
     pub scanning: std::sync::atomic::AtomicBool,
     pub torrent: TorrentProgress,
+    pub media: crate::media::MediaProgress,
+    /// The finished archive is being extracted.
+    pub extracting: std::sync::atomic::AtomicBool,
 }
 
 /// Progress of a torrent, updated from the BitTorrent session.
@@ -79,6 +82,7 @@ impl JobShared {
         self.lock().iter().map(|s| s.part.downloaded()).sum::<u64>()
             + self.hls.bytes.load(Ordering::Relaxed)
             + self.torrent.bytes.load(Ordering::Relaxed)
+            + self.media.bytes.load(Ordering::Relaxed)
     }
 }
 

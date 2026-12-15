@@ -154,6 +154,9 @@ impl DownloadManager {
                 queue_id,
                 scan: None,
                 torrent: Some(t),
+                media: None,
+                extract: Some(false),
+                extracted: None,
             };
             inner.items.insert(id, item);
             inner.queues.get_mut(&queue_id).expect("checked").items.push(id);
@@ -198,7 +201,7 @@ impl DownloadManager {
 
         let session = tokio::select! {
             _ = cancel.cancelled() => return Err(Error::Cancelled),
-            s = self.torrents.session(&settings.torrent, settings.global_speed_limit) => s?,
+            s = self.torrents.session(&settings.torrent, self.speed_limit_now().limit) => s?,
         };
         let opts = AddTorrentOptions {
             // Resume: librqbit checks the pieces already on disk and keeps the good ones.
@@ -369,11 +372,11 @@ impl DownloadManager {
     }
 
     /// Apply new speed limits to a running BitTorrent session.
-    pub(super) fn update_torrent_limits(&self, settings: &Settings) {
+    pub(super) fn update_torrent_limits(&self, settings: &Settings, download_limit: u64) {
         if let Some(s) = self.torrents.started() {
             let to_limit = |v: u64| std::num::NonZeroU32::new(v.min(u32::MAX as u64) as u32);
             s.ratelimits.set_upload_bps(to_limit(settings.torrent.upload_limit));
-            s.ratelimits.set_download_bps(to_limit(settings.global_speed_limit));
+            s.ratelimits.set_download_bps(to_limit(download_limit));
         }
     }
 }
