@@ -650,7 +650,10 @@ impl DownloadManager {
         let parts = match stored {
             Some(p) if resumable && temp.exists() && parts_are_valid(&p, info.content_length) => p,
             _ => {
-                let f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&temp)?;
+                // Remove any stale temp file, then create a brand-new one: `create_new` never
+                // follows a link someone may have planted at that path.
+                remove_if_exists(&temp);
+                let f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
                 if let (true, Some(len)) = (settings.preallocate, info.content_length) {
                     f.set_len(len)?;
                 }
@@ -674,6 +677,8 @@ impl DownloadManager {
             max_retries: settings.max_retries,
             dynamic_parts: settings.dynamic_part_creation,
             resumable,
+            validator: http::if_range_validator(info.etag.as_deref(), info.last_modified.as_deref()),
+            expected_total: info.content_length,
         });
         transfer(ctx, shared.clone()).await?;
 
@@ -690,22 +695,77 @@ impl DownloadManager {
         if let Some(c) = &item.checksum {
             verify_checksum(&temp, c).await?;
         }
-        let final_name = {
-            let inner = self.lock();
-            let mut name = item.name.clone();
-            if item.folder.join(&name).exists() {
-                name = unique_name(&item.folder, &name, &|n| name_taken(&inner, &item.folder, n, Some(id)));
-            }
-            name
-        };
-        let final_path = item.folder.join(&final_name);
-        std::fs::rename(&temp, &final_path)?;
-        if final_name != item.name {
-            if let Some(it) = self.lock().items.get_mut(&id) {
-                it.name = final_name;
+        if settings.mark_of_the_web {
+            mark_of_the_web(&temp, &info.final_url, item.download_page.as_deref());
+        }
+        // Move into place without ever replacing an existing file; if a file with that name
+        // appeared meanwhile, pick the next free name.
+        let mut final_name = item.name.clone();
+        let mut attempts = 0;
+        loop {
+            match move_no_clobber(&temp, &item.folder.join(&final_name)) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 20 => {
+                    attempts += 1;
+                    let inner = self.lock();
+                    final_name = unique_name(&item.folder, &item.name, &|n| name_taken(&inner, &item.folder, n, Some(id)));
+                }
+                Err(e) => return Err(e.into()),
             }
         }
+        if let Some(it) = self.lock().items.get_mut(&id) {
+            it.name = final_name;
+            // The download is done: don't keep session cookies or passwords on disk.
+            it.password = None;
+            it.headers.retain(|k, _| !is_secret_header(k));
+        }
         Ok(())
+    }
+}
+
+fn is_secret_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    matches!(n.as_str(), "cookie" | "authorization" | "proxy-authorization") || n.contains("token") || n.contains("api-key")
+}
+
+/// Rename `from` to `to`, failing with `AlreadyExists` instead of replacing `to`.
+/// (`std::fs::rename` silently overwrites on Windows.)
+fn move_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(from);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        // File systems without hard links (FAT32/exFAT USB drives, some network shares).
+        Err(_) => {
+            if to.exists() {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            std::fs::rename(from, to)
+        }
+    }
+}
+
+/// Tag the file as downloaded from the internet (the `Zone.Identifier` stream browsers write),
+/// so Windows SmartScreen and Office Protected View check it before it is opened.
+/// Credentials and query strings are left out of the recorded URLs.
+fn mark_of_the_web(path: &Path, url: &str, referrer: Option<&str>) {
+    if !cfg!(windows) {
+        return;
+    }
+    let mut content = String::from("[ZoneTransfer]\r\nZoneId=3\r\n");
+    if let Some(r) = referrer.and_then(http::redacted_url) {
+        content.push_str(&format!("ReferrerUrl={r}\r\n"));
+    }
+    if let Some(h) = http::redacted_url(url) {
+        content.push_str(&format!("HostUrl={h}\r\n"));
+    }
+    let mut ads = path.as_os_str().to_owned();
+    ads.push(":Zone.Identifier");
+    if let Err(e) = std::fs::write(PathBuf::from(ads), content) {
+        // Not supported on FAT32/exFAT; the download itself is fine.
+        tracing::debug!("could not write Mark-of-the-Web for {}: {e}", path.display());
     }
 }
 

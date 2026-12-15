@@ -41,6 +41,7 @@ Compared to the original:
 * **Web pages cannot use the local API.** Requests whose `Origin` is a web page (or `null`)
   are refused, as are page navigations/form posts; no CORS headers are ever sent. The
   original accepts `/add` from any page when the API key is not enforced (the default).
+* Requests browsers mark as coming from a page (`Sec-Fetch-Site`) are refused even without `Origin`.
 * **DNS-rebinding protection**: the `Host` header must be loopback.
 * API key compared in constant time; 256-bit random key generated on first launch;
   always required for `/start-headless-download`.
@@ -50,8 +51,15 @@ Compared to the original:
 * File names from servers, links and extensions are sanitized to a single safe path
   component (no `..`, separators, drive prefixes, Windows device names, control or bidi
   characters), so a download can never be written outside its folder. API folders must be absolute.
+* Finished files get the Windows "Mark of the Web" (`Zone.Identifier`, ZoneId=3, URLs without
+  credentials/query) so SmartScreen and Office Protected View check them, like browser downloads.
+* Every connection sends `If-Range` and checks the total size, so a file that changes on the server
+  mid-download is detected instead of stitched together from two versions.
+* Redirects from https to http are refused.
+* Cookies, auth headers and passwords are removed from saved state once a download finishes.
+* `desktop.ini`, `autorun.inf` and similar Explorer-read names are renamed.
 * Downloads go to `name.abdm-part` and are only moved into place after the size (and,
-  if given, the SHA-256/SHA-512 checksum) is verified. Existing files are never overwritten.
+  if given, the SHA-256/SHA-512 checksum) is verified. Existing files are never overwritten (no-clobber move; temp files are created fresh).
 * TLS via rustls (TLS 1.2+), at most 10 redirects; credentials and cookies are dropped on
   cross-host redirects.
 * State files are written atomically (temp file + fsync + rename).

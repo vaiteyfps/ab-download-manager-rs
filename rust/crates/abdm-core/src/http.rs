@@ -17,9 +17,10 @@ const FORBIDDEN_HEADERS: &[&str] = &[
 
 pub fn build_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
-        // At most 10 redirects; reqwest drops Authorization/Cookie headers when a redirect
-        // goes to another host, so credentials are not leaked to third parties.
-        .redirect(reqwest::redirect::Policy::limited(10))
+        // At most 10 redirects, never from https down to http (that would let anyone on the
+        // network swap the file and read cookies). reqwest drops Authorization/Cookie headers
+        // when a redirect goes to another host, so credentials are not leaked to third parties.
+        .redirect(redirect_policy())
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(60))
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
@@ -27,6 +28,19 @@ pub fn build_client() -> Result<reqwest::Client> {
         .tcp_keepalive(Duration::from_secs(30))
         .pool_idle_timeout(Duration::from_secs(30))
         .build()?)
+}
+
+fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let downgrade = attempt.previous().iter().any(|u| u.scheme() == "https") && attempt.url().scheme() == "http";
+        if downgrade {
+            attempt.error("refused redirect from https to insecure http")
+        } else if attempt.previous().len() > 10 {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    })
 }
 
 /// Accept only absolute `http`/`https` links with a host.
@@ -98,6 +112,21 @@ impl RequestSpec {
         })
     }
 
+    /// Ranged GET that only succeeds with 206 if the file is still the same version
+    /// (`If-Range` with the strong ETag, else Last-Modified). A changed file yields 200.
+    pub fn get_if_range(
+        &self,
+        client: &reqwest::Client,
+        range: (u64, Option<u64>),
+        validator: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let req = self.get(client, Some(range));
+        match validator.and_then(|v| HeaderValue::from_str(v).ok()) {
+            Some(v) => req.header(header::IF_RANGE, v),
+            None => req,
+        }
+    }
+
     /// GET request; `range` is `(from, Some(to))`, `(from, None)` for open-ended, or `None`.
     pub fn get(&self, client: &reqwest::Client, range: Option<(u64, Option<u64>)>) -> reqwest::RequestBuilder {
         let mut req = client.get(self.url.clone()).headers(self.headers.clone());
@@ -141,6 +170,24 @@ pub fn parse_content_range(v: &str) -> Option<ContentRange> {
         }
     };
     Some(ContentRange { range, total })
+}
+
+/// The value to send in `If-Range`: a strong ETag, else Last-Modified (weak ETags are not allowed there).
+pub fn if_range_validator(etag: Option<&str>, last_modified: Option<&str>) -> Option<String> {
+    match etag {
+        Some(e) if !e.starts_with("W/") && e.starts_with('"') => Some(e.to_string()),
+        _ => last_modified.map(str::to_string),
+    }
+}
+
+/// `scheme://host[:port]/path` without credentials, query or fragment (they may hold tokens).
+pub fn redacted_url(u: &str) -> Option<String> {
+    let mut url = url::Url::parse(u).ok()?;
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
 }
 
 fn header_str(h: &HeaderMap, name: header::HeaderName) -> Option<String> {

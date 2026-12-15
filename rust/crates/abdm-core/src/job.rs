@@ -79,6 +79,10 @@ pub(crate) struct TransferContext {
     pub max_retries: u32,
     pub dynamic_parts: bool,
     pub resumable: bool,
+    /// `If-Range` value (strong ETag or Last-Modified) so every connection gets the same version.
+    pub validator: Option<String>,
+    /// File size reported by the probe; every ranged response must agree.
+    pub expected_total: Option<u64>,
 }
 
 /// Download every incomplete part. Returns `Err(Cancelled)` when paused.
@@ -203,10 +207,14 @@ async fn download_part(ctx: &TransferContext, shared: &JobShared, stop: &Cancell
     shared.active_connections.fetch_add(1, Ordering::Relaxed);
     let _active = ActiveGuard(&shared.active_connections);
 
-    let range = ctx.resumable.then_some((start, to));
+    let request = if ctx.resumable {
+        ctx.spec.get_if_range(&ctx.client, (start, to), ctx.validator.as_deref())
+    } else {
+        ctx.spec.get(&ctx.client, None)
+    };
     let resp = tokio::select! {
         _ = stop.cancelled() => return Err(Error::Cancelled),
-        r = ctx.spec.get(&ctx.client, range).send() => r?,
+        r = request.send() => r?,
     };
     let status = resp.status().as_u16();
     if ctx.resumable {
@@ -221,7 +229,14 @@ async fn download_part(ctx: &TransferContext, shared: &JobShared, stop: &Cancell
                 if cr.range.map(|r| r.0) != Some(start) {
                     return Err(Error::RangeMismatch);
                 }
+                if let (Some(expected), Some(total)) = (ctx.expected_total, cr.total) {
+                    if expected != total {
+                        return Err(Error::FileChanged);
+                    }
+                }
             }
+            // With If-Range, a full 200 response means the file changed on the server.
+            200 if ctx.validator.is_some() => return Err(Error::FileChanged),
             200 => return Err(Error::ResumeNotSupported),
             s => return Err(Error::HttpStatus(s)),
         }

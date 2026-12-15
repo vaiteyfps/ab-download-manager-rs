@@ -95,6 +95,9 @@ async fn web_pages_are_rejected() {
         .await
         .unwrap();
     assert_eq!(r.status(), 403, "form posts from pages are rejected");
+    // e.g. <script src="http://localhost:15151/queues"> sends no Origin but is marked cross-site.
+    let r = c.get(format!("{base}/queues")).header("Sec-Fetch-Site", "cross-site").send().await.unwrap();
+    assert_eq!(r.status(), 403, "page subresource requests are rejected");
     assert!(fake.added.lock().unwrap().is_empty());
     h.stop().await;
 }

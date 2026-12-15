@@ -219,7 +219,7 @@ pub fn sanitize_file_name(raw: &str) -> String {
     if name.chars().all(|c| c == '.') {
         name.clear();
     }
-    if is_windows_reserved(&name) {
+    if is_windows_reserved(&name) || is_shell_special(&name) {
         name.insert(0, '_');
     }
     if name.len() > MAX_NAME_BYTES {
@@ -238,6 +238,12 @@ fn is_windows_reserved(name: &str) -> bool {
         || ((stem.starts_with("COM") || stem.starts_with("LPT"))
             && stem.len() == 4
             && matches!(stem.as_bytes()[3], b'0'..=b'9' | 0xB9 | 0xB2 | 0xB3))
+}
+
+/// Files Windows Explorer reads by itself when a folder is opened: a downloaded
+/// `desktop.ini` can point the folder's icon at a network share and leak your login hash.
+fn is_shell_special(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(), "desktop.ini" | "autorun.inf" | "folder.htt" | "thumbs.db")
 }
 
 fn truncate_keep_extension(name: &str, max: usize) -> String {
@@ -346,6 +352,8 @@ mod tests {
         assert_eq!(sanitize_file_name("a<b>c:d\"e|f?g*h"), "a_b_c_d_e_f_g_h");
         assert_eq!(sanitize_file_name("tab\there\n.txt"), "tab_here_.txt");
         assert_eq!(sanitize_file_name("photo\u{202E}gpj.exe"), "photo_gpj.exe");
+        assert_eq!(sanitize_file_name("Desktop.ini"), "_Desktop.ini");
+        assert_eq!(sanitize_file_name("autorun.inf"), "_autorun.inf");
     }
 
     #[test]

@@ -193,11 +193,22 @@ async fn guard(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Res
     if !host_is_loopback(h, st.port) {
         return reject(StatusCode::FORBIDDEN, "forbidden host");
     }
-    if let Some(origin) = h.get(header::ORIGIN) {
-        let Ok(origin) = origin.to_str() else { return reject(StatusCode::FORBIDDEN, "forbidden origin") };
-        if !origin_is_extension(origin) {
-            return reject(StatusCode::FORBIDDEN, "web pages may not use this API");
+    let from_extension = match h.get(header::ORIGIN) {
+        Some(origin) => {
+            let Ok(origin) = origin.to_str() else { return reject(StatusCode::FORBIDDEN, "forbidden origin") };
+            if !origin_is_extension(origin) {
+                return reject(StatusCode::FORBIDDEN, "web pages may not use this API");
+            }
+            true
         }
+        None => false,
+    };
+    // Browsers mark requests a page makes (images, scripts, GETs without Origin) as
+    // cross-site/same-site; extensions and local programs never look like that.
+    if !from_extension
+        && matches!(h.get("sec-fetch-site").and_then(|v| v.to_str().ok()), Some("cross-site" | "same-site" | "same-origin"))
+    {
+        return reject(StatusCode::FORBIDDEN, "web pages may not use this API");
     }
     // Requests a page makes through a form/navigation carry this; extensions' fetches do not.
     if matches!(h.get("sec-fetch-mode").and_then(|v| v.to_str().ok()), Some("navigate" | "nested-navigate")) {

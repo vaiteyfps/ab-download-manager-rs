@@ -17,6 +17,8 @@ struct Srv {
     requests: AtomicUsize,
     /// Fail every Nth ranged request mid-stream (0 = never).
     flaky_every: usize,
+    /// Current file version, exposed as ETag `"v<n>"` when `?versioned` is set.
+    version: AtomicUsize,
 }
 
 fn test_data(len: usize) -> Vec<u8> {
@@ -44,6 +46,15 @@ async fn serve(State(s): State<Arc<Srv>>, Query(q): Query<HashMap<String, String
     if let Some(tag) = q.get("etag") {
         b = b.header(header::ETAG, tag.as_str());
     }
+    let mut ignore_range = false;
+    if q.contains_key("versioned") {
+        let etag = format!("\"v{}\"", s.version.load(Ordering::SeqCst));
+        if let Some(ir) = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()) {
+            // RFC 9110: serve the whole (new) file when the validator does not match.
+            ignore_range = ir != etag;
+        }
+        b = b.header(header::ETAG, etag);
+    }
     let range = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
@@ -51,7 +62,7 @@ async fn serve(State(s): State<Arc<Srv>>, Query(q): Query<HashMap<String, String
         .and_then(|v| v.split_once('-'))
         .map(|(a, z)| (a.parse::<u64>().unwrap(), z.parse::<u64>().ok()));
     let (status, start, end) = match range {
-        Some((a, z)) if !no_range => {
+        Some((a, z)) if !no_range && !ignore_range => {
             let end = z.unwrap_or(total - 1).min(total - 1);
             b = b.header(header::CONTENT_RANGE, format!("bytes {a}-{end}/{total}"));
             (StatusCode::PARTIAL_CONTENT, a, end)
@@ -84,7 +95,7 @@ fn async_stream(body: Vec<u8>, slow: bool, flaky: bool) -> impl futures_util::St
 }
 
 async fn start_server(data: Vec<u8>, flaky_every: usize) -> (String, Arc<Srv>) {
-    let srv = Arc::new(Srv { data, requests: AtomicUsize::new(0), flaky_every });
+    let srv = Arc::new(Srv { data, requests: AtomicUsize::new(0), flaky_every, version: AtomicUsize::new(1) });
     let app = Router::new().route("/files/{name}", get(serve)).with_state(srv.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -313,6 +324,89 @@ async fn remove_deletes_partial_file() {
     m.remove(id, true).await.unwrap();
     assert!(m.get(id).is_none());
     assert!(!dir.path().join("del.bin.abdm-part").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_changing_on_server_mid_download_is_detected() {
+    let data = test_data(4 * 1024 * 1024);
+    let (base, srv) = start_server(data, 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let mut d = new(format!("{base}/files/v.bin?versioned=1"), dir.path());
+    d.speed_limit = 1024 * 1024;
+    d.connections = Some(4);
+    let id = m.add(d).unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    srv.version.fetch_add(1, Ordering::SeqCst); // the publisher replaced the file
+    // Force new requests: pause and resume (resume re-probes, sees the new ETag).
+    m.pause(id).unwrap();
+    wait_for(&m, id, DownloadStatus::Paused).await;
+    m.start(id).unwrap();
+    let s = wait_for(&m, id, DownloadStatus::Error).await;
+    assert!(s.error.unwrap().contains("changed"), "mixed versions must never be stitched together");
+    assert!(!dir.path().join("v.bin").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn if_range_mismatch_on_a_connection_fails_download() {
+    // The file changes while a connection is waiting to retry; its next request carries
+    // If-Range with the old ETag, the server answers 200 with the new file, and we must stop.
+    let data = test_data(2 * 1024 * 1024);
+    let (base, srv) = start_server(data, 2).await; // every 2nd request drops mid-stream
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let mut d = new(format!("{base}/files/w.bin?versioned=1"), dir.path());
+    d.connections = Some(2);
+    let id = m.add(d).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await; // retry backoff is >= 1s
+    srv.version.fetch_add(1, Ordering::SeqCst);
+    let s = wait_for(&m, id, DownloadStatus::Error).await;
+    assert!(s.error.unwrap().contains("changed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secrets_are_dropped_after_completion_and_file_is_marked() {
+    let data = test_data(50_000);
+    let (base, _srv) = start_server(data, 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let mut d = new(format!("{base}/files/c.bin?token=SECRET123"), dir.path());
+    d.headers.insert("Cookie".into(), "session=abc".into());
+    d.headers.insert("Accept-Language".into(), "en".into());
+    d.username = Some("me".into());
+    d.password = Some("hunter2".into());
+    d.download_page = Some("https://example.com/page?ref=SECRET456".into());
+    let id = m.add(d).unwrap();
+    wait_for(&m, id, DownloadStatus::Completed).await;
+    let item = m.item(id).unwrap();
+    assert!(item.password.is_none());
+    assert!(!item.headers.contains_key("Cookie"));
+    assert!(item.headers.contains_key("Accept-Language"));
+    let saved = std::fs::read_to_string(dir.path().join("data").join("downloads.json")).unwrap();
+    assert!(!saved.contains("session=abc") && !saved.contains("hunter2"), "secrets not left on disk");
+    if cfg!(windows) {
+        let motw = std::fs::read_to_string(dir.path().join("c.bin:Zone.Identifier")).expect("Mark-of-the-Web written");
+        assert!(motw.contains("ZoneId=3"));
+        assert!(motw.contains("HostUrl=http://127.0.0.1"));
+        assert!(!motw.contains("SECRET"), "tokens in URLs are not recorded");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn never_overwrites_a_file_that_appears_during_download() {
+    let data = test_data(1024 * 1024);
+    let (base, _srv) = start_server(data.clone(), 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let mut d = new(format!("{base}/files/keep.bin"), dir.path());
+    d.speed_limit = 1024 * 1024;
+    let id = m.add(d).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::write(dir.path().join("keep.bin"), b"user's own file").unwrap();
+    let s = wait_for(&m, id, DownloadStatus::Completed).await;
+    assert_eq!(std::fs::read(dir.path().join("keep.bin")).unwrap(), b"user's own file");
+    assert_eq!(s.name, "keep (1).bin");
+    assert_eq!(std::fs::read(dir.path().join("keep (1).bin")).unwrap(), data);
 }
 
 /// GUI frameworks call into the manager from their own (non-Tokio) UI thread.

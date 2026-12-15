@@ -133,6 +133,8 @@ pub struct Settings {
     pub max_retries: u32,
     pub dynamic_part_creation: bool,
     pub preallocate: bool,
+    /// Tag finished files as "from the internet" so SmartScreen / Protected View check them.
+    pub mark_of_the_web: bool,
     pub default_user_agent: Option<String>,
     pub integration: IntegrationSettings,
 }
@@ -147,6 +149,7 @@ impl Default for Settings {
             max_retries: 8,
             dynamic_part_creation: true,
             preallocate: true,
+            mark_of_the_web: true,
             default_user_agent: None,
             integration: IntegrationSettings::default(),
         }

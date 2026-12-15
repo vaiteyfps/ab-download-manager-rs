@@ -622,6 +622,7 @@ async function openSettings() {
   $("s-limit").value = Math.round(s.global_speed_limit / 1024);
   $("s-dynamic").checked = s.dynamic_part_creation;
   $("s-prealloc").checked = s.preallocate;
+  $("s-motw").checked = s.mark_of_the_web;
   $("s-minpart").value = Math.round(s.min_part_size / 1024);
   $("s-retries").value = s.max_retries;
   $("s-ua").value = s.default_user_agent ?? "";
@@ -643,6 +644,7 @@ $("s-save").addEventListener("click", async () => {
   s.global_speed_limit = Math.max(0, Number($("s-limit").value) || 0) * 1024;
   s.dynamic_part_creation = $("s-dynamic").checked;
   s.preallocate = $("s-prealloc").checked;
+  s.mark_of_the_web = $("s-motw").checked;
   s.min_part_size = Math.max(1, Number($("s-minpart").value) || 512) * 1024;
   s.max_retries = Math.max(0, Number($("s-retries").value) || 0);
   s.default_user_agent = $("s-ua").value.trim() || null;
