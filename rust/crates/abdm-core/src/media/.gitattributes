@@ -1,0 +1,4 @@
+# Signed test data and the pinned key: keep the exact bytes.
+test-SHA2-256SUMS -text
+*.sig binary
+*.asc -text
