@@ -1318,7 +1318,7 @@ fn snapshot(inner: &Inner, item: &DownloadItem) -> DownloadSnapshot {
     let mut segments = item.hls_progress.map(|(d, t, _)| (d, t));
     let (downloaded, speed, active, parts) = match running {
         Some(r) => {
-            let parts = r.shared.parts();
+            let parts = r.shared.parts_busy();
             if item.kind == DownloadKind::Hls {
                 let total = r.shared.hls.total.load(std::sync::atomic::Ordering::Relaxed);
                 if total > 0 {
@@ -1333,9 +1333,10 @@ fn snapshot(inner: &Inner, item: &DownloadItem) -> DownloadSnapshot {
         }
         None if item.status == DownloadStatus::Completed => (item.content_length.unwrap_or(0), 0, 0, Vec::new()),
         None => {
-            let parts = inner.saved_parts.get(&item.id).cloned().unwrap_or_default();
+            let parts: Vec<(Part, bool)> =
+                inner.saved_parts.get(&item.id).map(|v| v.iter().map(|p| (*p, false)).collect()).unwrap_or_default();
             (
-                parts.iter().map(Part::downloaded).sum::<u64>()
+                parts.iter().map(|(p, _)| p.downloaded()).sum::<u64>()
                     + item.hls_progress.map_or(0, |p| p.2)
                     + item.media.as_ref().map_or(0, |m| m.downloaded),
                 0,
@@ -1364,15 +1365,15 @@ fn snapshot(inner: &Inner, item: &DownloadItem) -> DownloadSnapshot {
         },
         _ => None,
     };
-    let fractions = match content_length {
+    let (fractions, parts_busy) = match content_length {
         Some(len) if len > 0 => parts
             .iter()
-            .filter_map(|p| {
+            .filter_map(|(p, busy)| {
                 let to = p.to?;
-                Some((p.from as f32 / len as f32, (to + 1) as f32 / len as f32, p.current as f32 / len as f32))
+                Some(((p.from as f32 / len as f32, (to + 1) as f32 / len as f32, p.current as f32 / len as f32), *busy))
             })
-            .collect(),
-        _ => Vec::new(),
+            .unzip(),
+        _ => (Vec::new(), Vec::new()),
     };
     DownloadSnapshot {
         id: item.id,
@@ -1396,6 +1397,7 @@ fn snapshot(inner: &Inner, item: &DownloadItem) -> DownloadSnapshot {
         complete_time: item.complete_time,
         last_try: item.last_try.or(item.start_time).unwrap_or(item.date_added),
         parts: fractions,
+        parts_busy,
         scan: item.scan.clone(),
         scanning: running.is_some_and(|r| r.shared.scanning.load(Ordering::Relaxed)),
         extracting: running.is_some_and(|r| r.shared.extracting.load(Ordering::Relaxed)),

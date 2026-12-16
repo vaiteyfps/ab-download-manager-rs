@@ -1,8 +1,10 @@
-//! A download's progress window (IDM style: status, speed limiter, options on completion),
-//! which turns into "Download complete" when it finishes.
+//! A download's progress window, in AB Download Manager's look: Info and Settings tabs, the
+//! progress bar and Part Info; when the download finishes it offers Open and Folder.
 
-use super::{fmt, icons, manager, shared, ConnRow, PartRow, ProgressWindow};
+use super::{fmt, manager, shared, InfoRow, PartLine, PartRow, ProgressWindow};
 use crate::PowerAction;
+use abdm_core::extract::ExtractResult;
+use abdm_core::scan::ScanResult;
 use abdm_core::{DownloadId, DownloadSnapshot, DownloadStatus};
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, VecModel};
 use std::cell::RefCell;
@@ -30,6 +32,7 @@ fn get(id: DownloadId) -> Option<ProgressWindow> {
 pub fn open(id: DownloadId) {
     if let Some(w) = get(id) {
         super::show_front(w.window());
+        super::abdm_title_bar(w.window());
         return;
     }
     if OPEN.with(|o| o.borrow().len()) >= MAX_OPEN {
@@ -49,13 +52,18 @@ pub fn open(id: DownloadId) {
     w.set_when_done(crate::when_done(super::app()).index());
     w.set_limit_on(s.speed_limit > 0);
     w.set_limit_kb(shared(if s.speed_limit > 0 { (s.speed_limit / 1024).to_string() } else { "500".into() }));
-    w.set_file_icon(icons::for_name(&s.name));
-    fill(&w, &s);
+    if s.status == DownloadStatus::Completed && !s.extracting {
+        fill_done(&w, &s);
+    } else {
+        fill(&w, &s);
+    }
     wire(&w, id);
-    super::place(w.window(), 580.0, w.get_content_height());
+    // ABDM's window is 450 wide, 290 high with its title bar.
+    super::place(w.window(), 450.0, w.get_content_height() + 34.0);
     OPEN.with(|o| o.borrow_mut().insert(id, w.clone_strong()));
     set_open_list();
     super::show_front(w.window());
+    super::abdm_title_bar(w.window());
 }
 
 fn close(id: DownloadId) {
@@ -71,7 +79,7 @@ pub fn retheme() {
     let all: Vec<ProgressWindow> = OPEN.with(|o| o.borrow().values().map(|w| w.clone_strong()).collect());
     for w in all {
         super::themed(&w);
-        super::title_bar(w.window());
+        super::abdm_title_bar(w.window());
     }
 }
 
@@ -90,9 +98,9 @@ pub fn changed(snaps: &[DownloadSnapshot], removed: &[DownloadId]) {
         let Some(w) = get(s.id) else { continue };
         if s.status == DownloadStatus::Completed && !s.extracting && !w.get_done() {
             if manager().settings().app.complete_window {
-                w.set_file_icon(icons::for_name(&s.name));
                 fill_done(&w, s);
                 super::show_front(w.window());
+                super::abdm_title_bar(w.window());
             } else {
                 close(s.id);
             }
@@ -106,88 +114,159 @@ pub fn changed(snaps: &[DownloadSnapshot], removed: &[DownloadId]) {
     }
 }
 
-fn fill(w: &ProgressWindow, s: &DownloadSnapshot) {
-    let p = fmt::progress_of(s);
-    let state = fmt::state_of(s, false);
-    let pct = if p >= 0.0 { format!("{:.0}%", (p * 100.0).floor()) } else { String::new() };
-    w.set_window_title(shared(if pct.is_empty() { s.name.clone() } else { format!("{pct} {}", s.name) }));
-    w.set_name(shared(s.name.as_str()));
-    w.set_url(shared(s.link.as_str()));
-    w.set_state(state);
-    w.set_pct_text(shared(pct));
-    w.set_progress(p.max(0.0));
-    w.set_indeterminate(p < 0.0 && s.status == DownloadStatus::Downloading);
-    let status = match s.status {
-        DownloadStatus::Downloading if s.scanning => "Scanning for viruses…".to_string(),
-        DownloadStatus::Downloading if s.extracting => "Extracting…".to_string(),
-        DownloadStatus::Downloading if s.processing => "Converting…".to_string(),
-        DownloadStatus::Downloading if s.downloaded == 0 && s.speed == 0 => "Connecting…".to_string(),
-        DownloadStatus::Downloading => "Receiving data…".to_string(),
-        DownloadStatus::Completed if s.extracting => "Extracting…".to_string(),
-        DownloadStatus::Completed => "Complete".to_string(),
-        DownloadStatus::Error => "Error".to_string(),
-        DownloadStatus::Paused | DownloadStatus::Added => "Paused".to_string(),
+fn row(label: &str, value: impl Into<String>, kind: i32) -> InfoRow {
+    InfoRow { label: shared(label), value: shared(value.into()), kind }
+}
+
+/// "39%-name", as ABDM titles the window.
+fn title(s: &DownloadSnapshot) -> String {
+    match fmt::progress_of(s) {
+        p if p >= 0.0 => format!("{}%-{}", (p * 100.0).floor() as u32, s.name),
+        _ => s.name.clone(),
+    }
+}
+
+/// The Status line, in ABDM's words.
+fn status(s: &DownloadSnapshot) -> &'static str {
+    match s.status {
+        DownloadStatus::Downloading if s.scanning => "Scanning for viruses",
+        DownloadStatus::Downloading if s.extracting => "Extracting",
+        DownloadStatus::Downloading if s.processing => "Converting",
+        DownloadStatus::Downloading if s.downloaded == 0 && s.speed == 0 => "Resuming",
+        DownloadStatus::Downloading => "Downloading",
+        DownloadStatus::Completed if s.extracting => "Extracting",
+        DownloadStatus::Completed => "Finished",
+        DownloadStatus::Error => "Error",
+        DownloadStatus::Paused => "Paused",
+        DownloadStatus::Added => "IDLE",
+    }
+}
+
+/// The scan and extract results, when there are any.
+fn results(s: &DownloadSnapshot, rows: &mut Vec<InfoRow>) {
+    match &s.scan {
+        Some(ScanResult::Threat(t)) => rows.push(row("Virus Scan", format!("Threat found: {t}"), 2)),
+        Some(ScanResult::Clean) => rows.push(row("Virus Scan", "No threats found", 1)),
+        _ => {}
+    }
+    match &s.extracted {
+        Some(ExtractResult::Extracted(p)) => rows.push(row("Extracted To", p.display().to_string(), 0)),
+        Some(ExtractResult::Failed(e)) => rows.push(row("Extract", format!("Failed: {e}"), 2)),
+        None => {}
+    }
+}
+
+fn resume_row(r: Option<bool>) -> InfoRow {
+    let kind = match r {
+        Some(true) => 1,
+        Some(false) => 2,
+        None => 0,
     };
-    w.set_status_text(shared(status));
-    w.set_size_text(shared(match s.content_length {
-        Some(t) => fmt::bytes(t),
-        None => "(unknown)".into(),
-    }));
-    w.set_downloaded_text(shared(match (s.segments, p >= 0.0) {
-        (Some((d, t)), _) => format!("{d} of {t} pieces"),
-        (None, true) => format!("{} ({:.2} %)", fmt::bytes(s.downloaded), p * 100.0),
-        (None, false) => fmt::bytes(s.downloaded),
-    }));
-    let running = s.status == DownloadStatus::Downloading;
-    w.set_rate_text(shared(if running && s.speed > 0 { fmt::speed(s.speed) } else { "—".into() }));
-    w.set_eta_text(shared(if running { s.eta_seconds.map(fmt::eta).unwrap_or_else(|| "—".into()) } else { "—".into() }));
-    w.set_resume_text(shared(fmt::resume_text(s.resume_support)));
-    w.set_toggle_text(shared(if running { "Pause" } else { "Resume" }));
-    w.set_can_toggle(s.status != DownloadStatus::Completed && !(running && (s.scanning || s.extracting || s.processing)));
-    w.set_error_text(shared(if s.status == DownloadStatus::Error { s.error.clone().unwrap_or_default() } else { String::new() }));
-    let parts: Vec<PartRow> = s.parts.iter().map(|&(from, to, cur)| PartRow { from, to, cur }).collect();
-    let conns: Vec<ConnRow> = s
-        .parts
+    row("Resume Support", fmt::resume_text(r), kind)
+}
+
+/// Each piece of the file: 0 idle, 1 receiving, 2 connecting, 3 finished, 4 disconnected
+/// (stopped part-way).
+fn part_kinds(s: &DownloadSnapshot) -> Vec<i32> {
+    let running = s.status == DownloadStatus::Downloading && !(s.scanning || s.extracting || s.processing);
+    s.parts
         .iter()
         .enumerate()
         .map(|(i, &(from, to, cur))| {
-            let span = (to - from).max(f32::EPSILON);
-            let frac = ((cur - from) / span).clamp(0.0, 1.0);
-            ConnRow {
-                n: shared((i + 1).to_string()),
-                progress: frac,
-                pct: shared(format!("{:.0}%", frac * 100.0)),
-                state: if frac >= 1.0 { 2 } else { state },
+            let busy = running && s.parts_busy.get(i).copied().unwrap_or(false);
+            if cur >= to {
+                3
+            } else if busy {
+                if cur > from {
+                    1
+                } else {
+                    2
+                }
+            } else if !running && cur > from {
+                4
+            } else {
+                0
             }
         })
+        .collect()
+}
+
+const PART_STATUS: [&str; 5] = ["IDLE", "Receiving Data", "Send Get", "Completed", "Disconnected"];
+
+fn fill(w: &ProgressWindow, s: &DownloadSnapshot) {
+    let p = fmt::progress_of(s);
+    let running = s.status == DownloadStatus::Downloading;
+    let busy = running && (s.scanning || s.extracting || s.processing);
+    w.set_window_title(shared(title(s)));
+    let mut rows = vec![
+        row("Name", s.name.as_str(), 0),
+        row("Status", status(s), 0),
+        row("Size", s.content_length.map(fmt::size).unwrap_or_else(|| "unknown".into()), 0),
+        row(
+            "Downloaded",
+            match s.segments {
+                Some((d, t)) => format!("{} ({d} of {t} pieces)", fmt::size(s.downloaded)),
+                None => fmt::size(s.downloaded),
+            },
+            0,
+        ),
+        row("Speed", fmt::rate(if running { s.speed } else { 0 }), 0),
+        row("Remaining Time", if running { s.eta_seconds.map(fmt::left).unwrap_or_default() } else { String::new() }, 0),
+        resume_row(s.resume_support),
+    ];
+    if let Some(e) = s.error.as_deref().filter(|_| s.status == DownloadStatus::Error) {
+        rows.insert(2, row("Error", e, 2));
+    }
+    results(s, &mut rows);
+    w.set_info(ModelRc::new(VecModel::from(rows)));
+    w.set_progress(p.max(0.0));
+    w.set_indeterminate(p < 0.0 && running);
+    w.set_bar_kind(match s.status {
+        DownloadStatus::Downloading if busy => 4,
+        DownloadStatus::Downloading => 0,
+        DownloadStatus::Completed => 1,
+        DownloadStatus::Error => 3,
+        DownloadStatus::Paused | DownloadStatus::Added => 2,
+    });
+    w.set_toggle_text(shared(if running { "Pause" } else { "Resume" }));
+    w.set_can_toggle(s.status != DownloadStatus::Completed && !busy);
+    // Pausing would lose what was downloaded: ask first, as ABDM does.
+    w.set_toggle_warn(running && s.resume_support == Some(false));
+    let kinds = part_kinds(s);
+    let len = s.content_length.unwrap_or(0) as f64;
+    let parts: Vec<PartRow> = s.parts.iter().zip(&kinds).map(|(&(from, to, cur), &kind)| PartRow { from, to, cur, kind }).collect();
+    let lines: Vec<PartLine> = s
+        .parts
+        .iter()
+        .zip(&kinds)
+        .enumerate()
+        // As in ABDM, only the pieces that are (or were) being downloaded.
+        .filter(|(_, (_, &k))| matches!(k, 1 | 2 | 4))
+        .map(|(n, (&(from, to, cur), &k))| PartLine {
+            n: shared((n + 1).to_string()),
+            status: shared(PART_STATUS[k as usize]),
+            done: shared(fmt::size((f64::from(cur - from).max(0.0) * len) as u64)),
+            total: shared(if len > 0.0 { fmt::size((f64::from(to - from) * len) as u64) } else { "Unknown".into() }),
+        })
         .collect();
-    w.set_conn_title(shared(if s.parts.is_empty() {
-        "Connections".to_string()
-    } else {
-        format!("Connections: {} active of {} parts", s.active_connections, s.parts.len())
-    }));
     w.set_parts(ModelRc::new(VecModel::from(parts)));
-    w.set_conns(ModelRc::new(VecModel::from(conns)));
+    w.set_lines(ModelRc::new(VecModel::from(lines)));
 }
 
 fn fill_done(w: &ProgressWindow, s: &DownloadSnapshot) {
     w.set_done(true);
-    w.set_window_title(shared("Download complete"));
-    w.set_name(shared(s.name.as_str()));
-    w.set_url(shared(s.link.as_str()));
-    w.set_saved_path(shared(s.folder.join(&s.name).to_string_lossy().as_ref()));
-    w.set_done_size(shared(fmt::bytes(s.content_length.unwrap_or(s.downloaded))));
-    let threat = matches!(s.scan, Some(abdm_core::scan::ScanResult::Threat(_)));
-    let (extra, kind) = match (&s.scan, &s.extracted) {
-        (Some(abdm_core::scan::ScanResult::Threat(t)), _) => (format!("Microsoft Defender found a threat: {t}"), 4),
-        (_, Some(abdm_core::extract::ExtractResult::Extracted(p))) => (format!("Extracted to {}", p.display()), 2),
-        (_, Some(abdm_core::extract::ExtractResult::Failed(e))) => (format!("Not extracted: {e}"), 3),
-        (Some(abdm_core::scan::ScanResult::Clean), _) => ("Scanned by Microsoft Defender: no threats found".into(), 2),
-        _ => (String::new(), 0),
-    };
-    w.set_done_extra(shared(extra));
-    w.set_done_extra_kind(kind);
-    w.set_can_open(!threat);
+    w.set_window_title(shared(title(s)));
+    let mut rows = vec![
+        row("Name", s.name.as_str(), 0),
+        row("Status", status(s), 0),
+        row("Size", fmt::size(s.content_length.unwrap_or(s.downloaded)), 0),
+    ];
+    results(s, &mut rows);
+    w.set_info(ModelRc::new(VecModel::from(rows)));
+    w.set_progress(1.0);
+    w.set_indeterminate(false);
+    w.set_bar_kind(1);
+    w.set_can_open(!matches!(s.scan, Some(ScanResult::Threat(_))));
 }
 
 fn wire(w: &ProgressWindow, id: DownloadId) {
@@ -200,27 +279,16 @@ fn wire(w: &ProgressWindow, id: DownloadId) {
         let Some(s) = mgr.get(id) else { return };
         let r = if s.status == DownloadStatus::Downloading { mgr.pause(id) } else { mgr.start(id) };
         if let Err(e) = r {
-            if let Some(w) = get(id) {
-                w.set_error_text(shared(e.to_string()));
-            }
+            super::dialogs::message("Cannot do that", &e.to_string());
         }
     });
-    // Cancel stops the download (it stays in the list and can be resumed) and closes.
-    w.on_cancel(move || {
-        let mgr = manager();
-        if mgr.get(id).is_some_and(|s| s.status == DownloadStatus::Downloading) {
-            let _ = mgr.pause(id);
-        }
-        close(id);
-    });
-    w.on_details_changed(|_| {});
     w.on_limit_apply(move || {
         let Some(w) = get(id) else { return };
         let limit = if w.get_limit_on() {
             match fmt::number(&w.get_limit_kb()) {
                 Some(kb) if kb > 0 => kb.saturating_mul(1024),
                 _ => {
-                    w.set_error_text(shared("Enter the speed in KB/s, for example 500."));
+                    w.set_limit_error(shared("Enter the speed in KB/s, for example 500."));
                     return;
                 }
             }
@@ -228,12 +296,11 @@ fn wire(w: &ProgressWindow, id: DownloadId) {
             0
         };
         match manager().set_speed_limit(id, limit) {
-            Ok(()) => w.set_error_text(shared("")),
-            Err(e) => w.set_error_text(shared(e.to_string())),
+            Ok(()) => w.set_limit_error(shared("")),
+            Err(e) => w.set_limit_error(shared(e.to_string())),
         }
     });
     w.on_show_complete_changed(set_complete_window);
-    w.on_never_changed(|never| set_complete_window(!never));
     w.on_when_done_chosen(|i| crate::set_when_done(super::app(), PowerAction::from_index(i)));
     w.on_open(move || match crate::open_file(super::app(), id) {
         Ok(()) => close(id),
@@ -243,6 +310,7 @@ fn wire(w: &ProgressWindow, id: DownloadId) {
         Ok(()) => close(id),
         Err(e) => super::dialogs::message("Cannot open the folder", &e),
     });
+    // Close only closes the window; the download goes on.
     w.on_close_window(move || close(id));
 }
 

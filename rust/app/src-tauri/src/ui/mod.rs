@@ -104,6 +104,26 @@ fn title_bar(w: &slint::Window) {
     w.with_winit_window(|ww| ww.set_theme(winit_theme()));
 }
 
+/// The title bar of the windows in AB Download Manager's look ("Add download", progress):
+/// the same colour as the window, as in ABDM (Windows 11; older Windows keep their own).
+fn abdm_title_bar(w: &slint::Window) {
+    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use slint::winit_030::WinitWindowAccessor;
+    title_bar(w);
+    let dark = match scheme() {
+        ColorScheme::Light => false,
+        ColorScheme::Dark => true,
+        _ => imp::system_dark().unwrap_or(true),
+    };
+    w.with_winit_window(|ww| {
+        if let Ok(h) = ww.window_handle() {
+            if let RawWindowHandle::Win32(h) = h.as_raw() {
+                imp::caption_colours(h.hwnd.get(), dark);
+            }
+        }
+    });
+}
+
 /// Show a window (or bring it back) in front of the others.
 fn show_front(w: &slint::Window) {
     use slint::winit_030::WinitWindowAccessor;
@@ -384,6 +404,22 @@ mod imp {
         };
         (r == 0).then_some(value == 0)
     }
+
+    /// Colour a window's title bar: ABDM's background (#16161E dark, #E5E5E5 light) with
+    /// its text colour. Windows 10 does not support it and keeps its own colours.
+    pub fn caption_colours(hwnd: isize, dark: bool) {
+        use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR};
+        // COLORREF is 0x00BBGGRR.
+        let (caption, text): (u32, u32) = if dark { (0x001E_1616, 0x00AA_AAAA) } else { (0x00E5_E5E5, 0x0035_3535) };
+        let size = std::mem::size_of::<u32>() as u32;
+        for (attr, value) in [(DWMWA_CAPTION_COLOR, caption), (DWMWA_BORDER_COLOR, caption), (DWMWA_TEXT_COLOR, text)] {
+            // SAFETY: `hwnd` is a live window of this thread; the value is a u32 we own,
+            // and its size is passed.
+            unsafe {
+                DwmSetWindowAttribute(hwnd as _, attr as u32, (&value as *const u32).cast(), size);
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -397,4 +433,5 @@ mod imp {
     pub fn system_dark() -> Option<bool> {
         None
     }
+    pub fn caption_colours(_: isize, _: bool) {}
 }

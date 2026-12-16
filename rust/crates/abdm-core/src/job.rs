@@ -66,6 +66,12 @@ impl JobShared {
         v.sort_by_key(|p| p.from);
         v
     }
+    /// The parts (by position) and whether a connection is working on each right now.
+    pub fn parts_busy(&self) -> Vec<(Part, bool)> {
+        let mut v: Vec<(Part, bool)> = self.lock().iter().map(|s| (s.part, s.assigned && !s.done())).collect();
+        v.sort_by_key(|(p, _)| p.from);
+        v
+    }
     pub fn downloaded(&self) -> u64 {
         self.lock().iter().map(|s| s.part.downloaded()).sum::<u64>()
             + self.hls.bytes.load(Ordering::Relaxed)

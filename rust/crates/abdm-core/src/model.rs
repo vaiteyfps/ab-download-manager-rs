@@ -607,6 +607,8 @@ pub struct DownloadSnapshot {
     pub segments: Option<(u32, u32)>,
     /// Per-part progress, as (start, end, downloaded) fractions of the file, for progress bars.
     pub parts: Vec<(f32, f32, f32)>,
+    /// Whether a connection is working on each of `parts` right now.
+    pub parts_busy: Vec<bool>,
     pub scan: Option<crate::scan::ScanResult>,
     /// The finished file is being scanned for viruses right now.
     pub scanning: bool,

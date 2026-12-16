@@ -224,6 +224,57 @@ pub fn parse_hhmm(t: &str) -> Option<u32> {
     (h < 24 && m < 60).then_some(h * 60 + m)
 }
 
+// ------------------------------------------------------------------ ABDM's way of writing them
+// (the "Add download" and progress windows copy AB Download Manager, numbers included).
+
+/// Up to two decimals, no trailing zeros: "465.35 MB", "1.1 GB", "512 B".
+pub fn size(n: u64) -> String {
+    const UNITS: [(u64, &str); 3] = [(1 << 30, "GB"), (1 << 20, "MB"), (1 << 10, "KB")];
+    for (unit, name) in UNITS {
+        if n >= unit {
+            return format!("{} {name}", two_decimals(n as f64 / unit as f64));
+        }
+    }
+    format!("{n} B")
+}
+
+/// "4.91 MB/s" ("0 B/s" when nothing is coming in).
+pub fn rate(n: u64) -> String {
+    format!("{}/s", size(n))
+}
+
+fn two_decimals(v: f64) -> String {
+    let s = format!("{:.2}", (v * 100.0).round() / 100.0);
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// "2 m 22 s left", "1 hr 5 m 3 s left" (at most three parts, like ABDM).
+pub fn left(secs: u64) -> String {
+    let days = secs / 86_400;
+    let parts = [(days, "d"), ((secs % 86_400) / 3600, "hr"), ((secs % 3600) / 60, "m"), (secs % 60, "s")];
+    let text: Vec<String> = parts.iter().filter(|(v, _)| *v > 0).take(3).map(|(v, u)| format!("{v} {u}")).collect();
+    if text.is_empty() {
+        "0 s left".into()
+    } else {
+        format!("{} left", text.join(" "))
+    }
+}
+
+/// The file type icon of the "Add download" window: 0 other, 1 archive, 2 program,
+/// 3 video, 4 music, 5 picture, 6 document.
+pub fn file_kind(name: &str) -> i32 {
+    const KINDS: [(i32, &str); 6] = [
+        (1, "zip rar 7z tar gz tgz bz2 xz zst iso cab"),
+        (2, "exe msi msix appx apk dmg pkg deb rpm appimage"),
+        (3, "mp4 mkv avi mov wmv webm flv m4v mpg mpeg ts 3gp m3u8"),
+        (4, "mp3 flac wav aac ogg opus m4a wma"),
+        (5, "jpg jpeg png gif webp bmp svg tif tiff heic avif ico"),
+        (6, "pdf doc docx xls xlsx ppt pptx odt ods odp txt rtf csv epub md"),
+    ];
+    let Some((_, ext)) = name.rsplit_once('.') else { return 0 };
+    let ext = ext.to_ascii_lowercase();
+    KINDS.iter().find(|(_, list)| list.split(' ').any(|e| e == ext)).map(|(k, _)| *k).unwrap_or(0)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +298,23 @@ mod tests {
         assert_eq!(number("12a"), None);
     }
 
+    #[test]
+    fn abdm_numbers() {
+        assert_eq!(size(512), "512 B");
+        assert_eq!(size(1024), "1 KB");
+        assert_eq!(size(372_070), "363.35 KB");
+        assert_eq!(size(487_955_005), "465.35 MB");
+        assert_eq!(size(1_181_116_006), "1.1 GB");
+        assert_eq!(rate(0), "0 B/s");
+        assert_eq!(rate(5_148_508), "4.91 MB/s");
+        assert_eq!(left(142), "2 m 22 s left");
+        assert_eq!(left(0), "0 s left");
+        assert_eq!(left(3600 + 5), "1 hr 5 s left");
+        assert_eq!(left(90_061), "1 d 1 hr 1 m left");
+        assert_eq!(file_kind("Firefox Installer.exe"), 2);
+        assert_eq!(file_kind("a.MP4"), 3);
+        assert_eq!(file_kind("noext"), 0);
+    }
     #[test]
     fn calendar() {
         for (y, m, d) in [(1970, 1, 1), (2000, 2, 29), (2026, 12, 16), (1999, 12, 31)] {

@@ -178,14 +178,21 @@ download and pick a quality (best, 2160p … 360p, audio, or MP3). The first tim
 yt-dlp and FFmpeg (about 115 MB, verified as described under Security); Settings → Video sites
 shows their versions, can keep yt-dlp up to date (at most once a day) and can remove them.
 
-**Download windows (like IDM)**: clicking a download link in the browser opens a small
-"Download file info" window (address, file name, folder, queue, size and whether it can resume,
-and a warning if you downloaded it before) with Start download, Download later and Cancel. A
-download started there gets its own progress window (status, size, speed, time left, one bar
-per connection under Show details, a speed limit for that download, Pause/Resume and Cancel),
-which becomes "Download complete" with Open and Open folder. Video pages and several links at
-once still open in the main window. Settings → General turns each window off. Cookies the
-browser sent are only used for the address they came with: edit the address and they are dropped.
+**Download windows (like AB Download Manager)**: clicking a download link in the browser opens
+a compact "Add download" window in ABDM's own look and size: the link (with a paste button),
+the location (with a folder picker and a list of recent folders), the file name, the file type
+and size, a tick or cross for resume support, Refresh, and a settings button for this download
+(speed limit, connections, quality for video streams, extract when done). A line under the name
+warns if you downloaded it before or the link has a problem. Download starts it; Add puts it in
+a queue (or none) without starting; Esc cancels. A started download gets ABDM's progress window
+(titled "39%-name"): Info and Settings tabs (name, status, size, downloaded, speed, time left,
+resume support; speed limit, completion window, what to do when all downloads finish), the
+progress bar in ABDM's colours, and Part Info with each piece and the connections at work.
+Pause asks first when a download cannot resume; Close only closes the window. When it finishes,
+the same window offers Open and Folder. For a video page the settings button offers its
+qualities; several links at once open a list to pick from. Settings → General turns each
+window off. Cookies the browser sent are only used for the address they came with: edit the
+address and they are dropped.
 
 **Memory**: the windows are native (Slint, software-rendered), so the app needs about 20 MB
 with the main window open and about 7 MB in the notification area, where WebView2 used about
@@ -198,8 +205,8 @@ live panel with the total speed and a graph of the last minute while something d
 filter chips (file types, or the queues in the Queues view), and
 downloads as cards with thick animated progress bars and Pause/Resume and folder buttons.
 Selection, progress, the rail and view changes are animated; nothing animates while idle.
-Light and dark themes can follow Windows, and Download File Info, progress and
-"Download complete" windows use the same colours. Keyboard: arrows, Home/End, Enter, Space,
+Light and dark themes can follow Windows; "Add download" and the progress window use ABDM's
+own colours (and title bar) in both. Keyboard: arrows, Home/End, Enter, Space,
 Delete, Ctrl+A/C/N. Screen readers can use every control.
 
 **Copied links**: when you copy a download link or a video page while the app is

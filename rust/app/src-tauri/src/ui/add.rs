@@ -1,20 +1,23 @@
-//! "Download File Info" (one link, IDM style) and the list of links to add (several).
+//! "Add download" (one link, in AB Download Manager's look) and the list of links to add
+//! (several).
 
 use super::{fmt, icons, manager, shared, strings, BatchRow, BatchWindow, FileInfoWindow};
 use crate::IncomingItem;
 use abdm_core::media::{MediaFormat, MediaInfo};
-use abdm_core::{DownloadKind, NewDownload, ProbeInfo, QueueId};
+use abdm_core::{DownloadKind, NewDownload, ProbeInfo, QueueId, MAX_CONNECTIONS};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-/// At most this many "Download File Info" windows at once.
+/// At most this many "Add download" windows at once.
 const MAX_OPEN: usize = 6;
 /// Most links taken from one batch.
 const MAX_BATCH: usize = 500;
+/// Most folders offered under the folder field.
+const MAX_FOLDERS: usize = 20;
 
 /// What the Quality list offers.
 #[derive(Clone)]
@@ -24,14 +27,25 @@ enum Choice {
     Media(MediaFormat),
 }
 
+/// A line under the name field: a note, a warning or an error.
+const NOTE: i32 = 0;
+const WARNING: i32 = 3;
+const ERROR: i32 = 4;
+
 struct Info {
     win: FileInfoWindow,
     item: IncomingItem,
     probe: Option<ProbeInfo>,
     media: Option<MediaInfo>,
     choices: Vec<Choice>,
-    /// The Save As text the window last filled in itself (anything else was typed).
-    auto_path: String,
+    /// The folder and name the window last filled in itself (anything else was typed or
+    /// chosen, and is kept).
+    auto_folder: String,
+    auto_name: String,
+    /// What the window says about the link (text, kind) and the "already in your list"
+    /// warning; the more serious one shows.
+    note: (String, i32),
+    dup: String,
     seq: u64,
     timer: slint::Timer,
 }
@@ -51,7 +65,7 @@ pub fn retheme() {
         if let Ok(m) = m.try_borrow() {
             for i in m.values() {
                 super::themed(&i.win);
-                super::title_bar(i.win.window());
+                super::abdm_title_bar(i.win.window());
             }
         }
     });
@@ -74,18 +88,21 @@ pub fn incoming(mut items: Vec<IncomingItem>, on_top: bool) {
     }
 }
 
-/// Add URL: a link from the clipboard is filled in, like IDM.
+/// A single link copied to the clipboard, if there is one.
+fn clipboard_link() -> Option<String> {
+    crate::clipboard::read_any().map(|t| t.trim().to_string()).filter(|t| crate::is_web_link(t) && !t.contains(char::is_whitespace))
+}
+
+/// Add URL: a link from the clipboard is filled in.
 pub fn open_new(link: Option<String>) {
-    let link = link.or_else(|| {
-        crate::clipboard::read_any().map(|t| t.trim().to_string()).filter(|t| crate::is_web_link(t) && !t.contains(char::is_whitespace))
-    });
+    let link = link.or_else(clipboard_link);
     open(IncomingItem { link: link.unwrap_or_default(), kind: "http".into(), ..Default::default() }, false);
 }
 
 /// Tasks → Add links from the clipboard: every web link in the copied text.
 pub fn from_clipboard() {
     let text = crate::clipboard::read_any().unwrap_or_default();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let items: Vec<IncomingItem> = text
         .split(|c: char| c.is_whitespace() || c == '"' || c == '<' || c == '>')
         .map(|t| t.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '\'')))
@@ -104,25 +121,26 @@ fn queue_list() -> (Vec<QueueId>, Vec<String>) {
     manager().queues().into_iter().map(|q| (q.id, q.name)).unzip()
 }
 
-fn category_names() -> Vec<String> {
-    std::iter::once("General".to_string()).chain(manager().settings().categories.into_iter().map(|c| c.name)).collect()
+/// The folders offered under the folder field: where recent downloads went, then the
+/// download folder and its category folders.
+fn folder_choices() -> Vec<String> {
+    let mgr = manager();
+    let s = mgr.settings();
+    let mut list = mgr.list();
+    list.sort_unstable_by_key(|d| std::cmp::Reverse(d.date_added));
+    let recent = list.into_iter().map(|d| d.folder);
+    let categories = s.categories.iter().filter(|_| s.category_subfolders).map(|c| s.default_folder.join(&c.name));
+    let mut seen = HashSet::new();
+    recent
+        .chain(std::iter::once(s.default_folder.clone()))
+        .chain(categories)
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty() && seen.insert(p.to_lowercase()))
+        .take(MAX_FOLDERS)
+        .collect()
 }
 
-/// The folder a file goes to for a category (index into `category_names`).
-fn folder_for(category: usize) -> PathBuf {
-    let s = manager().settings();
-    match s.categories.get(category.wrapping_sub(1)) {
-        Some(c) if s.category_subfolders => s.default_folder.join(&c.name),
-        _ => s.default_folder,
-    }
-}
-
-fn category_index(name: &str) -> usize {
-    let s = manager().settings();
-    s.category_of(name).and_then(|c| s.categories.iter().position(|x| x.name == c.name)).map(|i| i + 1).unwrap_or(0)
-}
-
-/// Download File Info for one link.
+/// "Add download" for one link.
 pub fn open(item: IncomingItem, on_top: bool) {
     if INFOS.with(|m| m.borrow().len()) >= MAX_OPEN {
         return;
@@ -130,7 +148,7 @@ pub fn open(item: IncomingItem, on_top: bool) {
     let win = match FileInfoWindow::new() {
         Ok(w) => w,
         Err(e) => {
-            tracing::warn!("cannot open Download File Info: {e}");
+            tracing::warn!("cannot open Add download: {e}");
             return;
         }
     };
@@ -143,7 +161,7 @@ pub fn open(item: IncomingItem, on_top: bool) {
     let (_, queue_names) = queue_list();
     win.set_on_top(on_top);
     win.set_queues(strings(queue_names));
-    win.set_categories(strings(category_names()));
+    win.set_folders(strings(folder_choices()));
     win.set_url(shared(item.link.as_str()));
     let name = item
         .suggested_name
@@ -158,7 +176,10 @@ pub fn open(item: IncomingItem, on_top: bool) {
         probe: None,
         media: None,
         choices: Vec::new(),
-        auto_path: String::new(),
+        auto_folder: String::new(),
+        auto_name: String::new(),
+        note: (String::new(), NOTE),
+        dup: String::new(),
         seq: 0,
         timer: slint::Timer::default(),
     };
@@ -167,8 +188,10 @@ pub fn open(item: IncomingItem, on_top: bool) {
         i.set_name(&name);
         i.check_duplicates();
     });
-    super::place(win.window(), 620.0, win.get_content_height().max(300.0));
+    // ABDM's window is 500 × 220 with its title bar.
+    super::place(win.window(), 500.0, 220.0);
     super::show_front(win.window());
+    super::abdm_title_bar(win.window());
     probe(key);
 }
 
@@ -182,45 +205,61 @@ fn close(key: u32) {
 }
 
 impl Info {
-    /// Fill in the file name: the category follows it, and so does the folder unless the
-    /// user typed a path.
+    /// Fill in the file name, unless the user typed one.
     fn set_name(&mut self, name: &str) {
-        let current = self.win.get_save_as().to_string();
-        if !self.auto_path.is_empty() && current != self.auto_path {
+        if self.win.get_name().as_str() != self.auto_name {
             return;
         }
-        let cat = if name.is_empty() { 0 } else { category_index(name) };
-        self.win.set_category(cat as i32);
-        let path = folder_for(cat).join(if name.is_empty() { "" } else { name }).to_string_lossy().into_owned();
-        self.win.set_save_as(shared(path.as_str()));
-        self.auto_path = path;
-        self.win.set_file_icon(if name.is_empty() { icons::for_name("x.bin") } else { icons::for_name(name) });
-        self.win.set_heading(shared(if name.is_empty() { "Download File Info".to_string() } else { name.to_string() }));
+        self.win.set_name(shared(name));
+        self.auto_name = name.to_string();
+        self.name_changed();
+    }
+
+    fn typed_name(&self) -> bool {
+        self.win.get_name().as_str() != self.auto_name
+    }
+
+    /// The name changed: the type icon follows it, and so does the folder (the category's)
+    /// unless the user chose one.
+    fn name_changed(&mut self) {
+        let name = self.win.get_name().trim().to_string();
+        if self.win.get_folder().as_str() == self.auto_folder {
+            let folder = manager().settings().auto_folder_for(&name).to_string_lossy().into_owned();
+            self.win.set_folder(shared(folder.as_str()));
+            self.auto_folder = folder;
+        }
+        self.win.set_kind(if self.media.is_some() { 3 } else { fmt::file_kind(&name) });
         self.sync_extract();
     }
 
-    fn typed_path(&self) -> bool {
-        self.win.get_save_as().as_str() != self.auto_path
-    }
-
     fn sync_extract(&self) {
-        let name = Path::new(self.win.get_save_as().as_str()).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let show = self.media.is_none() && self.probe.as_ref().is_none_or(|p| p.hls.is_none()) && abdm_core::extract::is_archive(&name);
+        let name = self.win.get_name();
+        let show =
+            self.media.is_none() && self.probe.as_ref().is_none_or(|p| p.hls.is_none()) && abdm_core::extract::is_archive(name.trim());
         if show && !self.win.get_show_extract() {
             self.win.set_extract(manager().settings().extract.enabled);
         }
         self.win.set_show_extract(show);
     }
 
-    fn info(&self, text: impl Into<String>, kind: i32) {
-        self.win.set_info(shared(text.into()));
-        self.win.set_info_kind(kind);
+    fn note(&mut self, text: impl Into<String>, kind: i32) {
+        self.note = (text.into(), kind);
+        self.show_message();
     }
 
-    fn check_duplicates(&self) {
+    /// One line under the name: an error or warning about the link first, then "already
+    /// in your list", then a note.
+    fn show_message(&self) {
+        let (text, kind) =
+            if self.note.1 >= WARNING || self.dup.is_empty() { (self.note.0.as_str(), self.note.1) } else { (self.dup.as_str(), WARNING) };
+        self.win.set_message(shared(text));
+        self.win.set_message_kind(kind);
+    }
+
+    fn check_duplicates(&mut self) {
         let link = self.win.get_url().trim().to_string();
         let dups = if crate::is_web_link(&link) { manager().find_duplicates(&link) } else { Vec::new() };
-        let text = match dups.first() {
+        self.dup = match dups.first() {
             None => String::new(),
             Some(d) => {
                 let when = match d.complete_time {
@@ -233,10 +272,10 @@ impl Info {
                     _ => "",
                 };
                 let more = if dups.len() > 1 { format!(" (+{} more)", dups.len() - 1) } else { String::new() };
-                format!("Already in your list: \"{}\", {when}{file}{more}", d.name)
+                format!("Already in your list as \"{}\", {when}{file}{more}", d.name)
             }
         };
-        self.win.set_dup_text(shared(text));
+        self.show_message();
     }
 
     fn clear_found(&mut self) {
@@ -245,7 +284,31 @@ impl Info {
         self.choices.clear();
         self.win.set_show_quality(false);
         self.win.set_show_setup(false);
-        self.win.set_subheading(shared(""));
+        self.win.set_checked(false);
+        self.win.set_resume(0);
+        self.win.set_size_text(shared(""));
+        self.note = (String::new(), NOTE);
+    }
+
+    /// Options from the settings button.
+    fn options(&self) -> Result<(Option<u32>, u64), String> {
+        let c = self.win.get_connections();
+        let connections = match c.trim() {
+            "" => None,
+            t => match t.parse::<u32>() {
+                Ok(n) if (1..=MAX_CONNECTIONS).contains(&n) => Some(n),
+                _ => return Err(format!("Connections: enter a number from 1 to {MAX_CONNECTIONS}, or leave it empty.")),
+            },
+        };
+        let limit = if self.win.get_limit_on() {
+            match fmt::number(&self.win.get_limit_kb()) {
+                Some(kb) if kb > 0 => kb.saturating_mul(1024),
+                _ => return Err("Speed limit: enter the speed in KB/s, for example 500.".into()),
+            }
+        } else {
+            0
+        };
+        Ok((connections, limit))
     }
 
     fn request(&self, start: bool, queue: Option<QueueId>) -> Result<NewDownload, String> {
@@ -253,13 +316,12 @@ impl Info {
         if !crate::is_web_link(&link) {
             return Err("Enter an http:// or https:// link.".into());
         }
-        let path = PathBuf::from(self.win.get_save_as().trim());
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.trim().is_empty());
-        let folder = path
-            .parent()
-            .map(Path::to_path_buf)
-            .filter(|f| f.is_absolute())
-            .ok_or("Save As needs a full path, like C:\\Downloads\\file.zip")?;
+        let folder = PathBuf::from(self.win.get_folder().trim());
+        if !folder.is_absolute() {
+            return Err("The location needs a full path, like C:\\Downloads.".into());
+        }
+        let name = Some(self.win.get_name().trim().to_string()).filter(|n| !n.is_empty());
+        let (connections, speed_limit) = self.options()?;
         let choice = self.choices.get(self.win.get_quality().max(0) as usize).cloned();
         let same_link = link == self.item.link;
         let mut req = NewDownload {
@@ -269,6 +331,8 @@ impl Info {
             folder: Some(folder),
             queue_id: queue,
             start,
+            connections,
+            speed_limit,
             ..Default::default()
         };
         if let Some(m) = &self.media {
@@ -279,11 +343,11 @@ impl Info {
             });
             req.media_title = Some(m.title.clone());
             // The name follows the title and format unless the user typed one.
-            req.name = if self.typed_path() { name } else { None };
+            req.name = if self.typed_name() { name } else { None };
             return Ok(req);
         }
         let hls = self.probe.as_ref().is_some_and(|p| p.hls.is_some()) || (same_link && self.item.kind == "hls");
-        req.name = Some(name.ok_or("Enter a file name in Save As.")?);
+        req.name = Some(name.ok_or("Enter a name for the file.")?);
         req.content_length = self.probe.as_ref().and_then(|p| p.content_length);
         req.kind = Some(if hls { DownloadKind::Hls } else { DownloadKind::Http });
         req.hls_variant = match choice {
@@ -315,13 +379,18 @@ fn probe(key: u32) {
     };
     if !crate::is_web_link(&link) {
         with(key, |i| {
-            i.info(if link.is_empty() { "Paste a link to check it." } else { "Use an http:// or https:// link." }, 0);
+            i.win.set_loading(false);
             i.win.set_can_start(false);
+            if link.is_empty() {
+                i.note("", NOTE);
+            } else {
+                i.note("Link is not valid: use an http:// or https:// link.", ERROR);
+            }
         });
         return;
     }
     with(key, |i| {
-        i.info("Checking link…", 1);
+        i.win.set_loading(true);
         i.win.set_can_start(true);
     });
     let mgr = manager();
@@ -347,7 +416,10 @@ fn probe(key: u32) {
                 if !file_like && manager().media_tools_status().ready() {
                     look_for_video(key, seq, &format!("Could not check the link: {e}."));
                 } else {
-                    with(key, |i| i.info(format!("Could not check the link: {e}"), 4));
+                    with(key, |i| {
+                        i.win.set_loading(false);
+                        i.note(format!("Could not check the link: {e}"), ERROR);
+                    });
                 }
             }
         }
@@ -356,12 +428,14 @@ fn probe(key: u32) {
 
 fn found_file(i: &mut Info, p: ProbeInfo) {
     i.set_name(&p.suggested_name);
-    let size = p.content_length.map(fmt::bytes).unwrap_or_else(|| "unknown size".into());
-    i.win.set_subheading(shared(fmt::host_of(&p.final_url)));
+    i.win.set_loading(false);
+    i.win.set_checked(true);
     if let Some(h) = &p.hls {
-        let len = h.duration_secs.map(fmt::duration).unwrap_or_else(|| "unknown length".into());
-        let enc = if h.encrypted { " · AES-128 encrypted" } else { "" };
-        i.info(format!("Video stream (HLS) · {len} · {}{enc}", h.container.to_uppercase()), 2);
+        i.win.set_size_text(shared(h.duration_secs.map(fmt::duration).unwrap_or_else(|| "unknown".into())));
+        // Video streams resume piece by piece.
+        i.win.set_resume(1);
+        let enc = if h.encrypted { ", AES-128 encrypted" } else { "" };
+        i.note(format!("Video stream (HLS), {}{enc}", h.container.to_uppercase()), NOTE);
         if h.variants.len() >= 2 {
             let mut labels = vec!["Best available".to_string()];
             let mut choices = vec![Choice::Variant(None)];
@@ -375,12 +449,11 @@ fn found_file(i: &mut Info, p: ProbeInfo) {
             i.win.set_show_quality(true);
         }
     } else {
-        let resume = if p.resume_support { "resumable, several connections" } else { "not resumable (one connection)" };
-        let kind = p.content_type.as_deref().map(|t| format!(" · {t}")).unwrap_or_default();
-        i.info(format!("{size} · {resume}{kind}"), 2);
+        i.win.set_size_text(shared(p.content_length.map(fmt::size).unwrap_or_else(|| "unknown".into())));
+        i.win.set_resume(if p.resume_support { 1 } else { 2 });
     }
     i.probe = Some(p);
-    i.sync_extract();
+    i.name_changed();
 }
 
 /// A web page: ask yt-dlp what video it has (after setting it up, if needed).
@@ -388,12 +461,12 @@ fn look_for_video(key: u32, seq: u64, why: &str) {
     let mgr = manager();
     if !mgr.media_tools_status().ready() {
         with(key, |i| {
-            i.info(format!("{why} Set up video downloads to save videos from pages like this."), 3);
+            i.win.set_loading(false);
             i.win.set_show_setup(true);
+            i.note(format!("{why} To save videos from pages like this:"), WARNING);
         });
         return;
     }
-    with(key, |i| i.info("Looking for a video on this page…", 1));
     let link = with(key, |i| i.win.get_url().trim().to_string()).unwrap_or_default();
     let why = why.to_string();
     super::run(async move { mgr.probe_media(&link).await.map_err(|e| e.to_string()) }, move |r| {
@@ -401,9 +474,10 @@ fn look_for_video(key: u32, seq: u64, why: &str) {
             if i.seq != seq {
                 return;
             }
+            i.win.set_loading(false);
             match r {
                 Ok(m) => found_video(i, m),
-                Err(e) => i.info(format!("{why} No video was found on it: {e}"), 4),
+                Err(e) => i.note(format!("{why} No video was found on it: {e}"), ERROR),
             }
         });
     });
@@ -439,6 +513,13 @@ fn found_video(i: &mut Info, m: MediaInfo) {
     i.win.set_quality(0);
     i.win.set_show_quality(true);
     i.win.set_show_setup(false);
+    i.win.set_checked(true);
+    i.win.set_resume(0);
+    i.win.set_size_text(shared(match (max, m.duration) {
+        (h, _) if h > 0 => format!("{h}p"),
+        (_, Some(d)) => fmt::duration(d),
+        _ => "video".into(),
+    }));
     let meta: Vec<String> = [
         Some(m.site.clone()).filter(|s| !s.is_empty()),
         m.uploader.clone(),
@@ -453,20 +534,11 @@ fn found_video(i: &mut Info, m: MediaInfo) {
     .into_iter()
     .flatten()
     .collect();
-    i.win.set_subheading(shared(meta.join(" · ")));
-    i.info(
-        if max > 0 {
-            format!("Video found · up to {max}p{}", m.duration.map(|d| format!(" · {}", fmt::duration(d))).unwrap_or_default())
-        } else {
-            "Media found".into()
-        },
-        2,
-    );
+    i.note(if meta.is_empty() { String::new() } else { format!("Video: {}", meta.join(", ")) }, NOTE);
     let title = abdm_core::filename::sanitize_file_name(&m.title);
     i.media = Some(m);
     i.set_name(&format!("{title}.mp4"));
-    i.win.set_file_icon(icons::video());
-    i.sync_extract();
+    i.name_changed();
 }
 
 fn wire(win: &FileInfoWindow, key: u32) {
@@ -480,42 +552,52 @@ fn wire(win: &FileInfoWindow, key: u32) {
             i.timer.start(slint::TimerMode::SingleShot, Duration::from_millis(500), move || probe(key));
         });
     });
-    win.on_category_chosen(move |c| {
-        with(key, |i| {
-            let path = PathBuf::from(i.win.get_save_as().as_str());
-            let name = path.file_name().map(|n| n.to_owned()).unwrap_or_default();
-            let new = folder_for(c.max(0) as usize).join(name).to_string_lossy().into_owned();
-            i.win.set_save_as(shared(new.as_str()));
-            i.auto_path = new;
-        });
+    win.on_name_edited(move |_| {
+        with(key, |i| i.name_changed());
     });
+    win.on_folder_edited(|_| {});
+    win.on_folder_chosen(|_| {});
+    win.on_paste(move || {
+        let link = clipboard_link();
+        let pasted = with(key, |i| match link {
+            Some(l) => {
+                i.win.set_url(shared(l.as_str()));
+                true
+            }
+            None => {
+                i.note("The clipboard has no http:// or https:// link.", WARNING);
+                false
+            }
+        });
+        if pasted == Some(true) {
+            probe(key);
+        }
+    });
+    win.on_refresh(move || probe(key));
     win.on_quality_chosen(move |q| {
         with(key, |i| {
             if let Some(Choice::Media(f)) = i.choices.get(q.max(0) as usize).cloned() {
-                if !i.typed_path() {
-                    if let Some(m) = &i.media {
-                        let name = format!("{}.{}", abdm_core::filename::sanitize_file_name(&m.title), f.likely_extension());
-                        i.set_name(&name);
-                    }
+                if let Some(m) = &i.media {
+                    let name = format!("{}.{}", abdm_core::filename::sanitize_file_name(&m.title), f.likely_extension());
+                    i.set_name(&name);
                 }
             }
         });
     });
     win.on_browse(move || {
-        let Some((window, current)) = with(key, |i| (i.win.as_weak(), i.win.get_save_as().to_string())) else { return };
+        let Some((window, current)) = with(key, |i| (i.win.as_weak(), i.win.get_folder().to_string())) else { return };
         let Some(w) = window.upgrade() else { return };
         super::pick_folder(w.window(), &current, move |folder| {
-            with(key, |i| {
-                let name = Path::new(i.win.get_save_as().as_str()).file_name().map(|n| n.to_owned()).unwrap_or_default();
-                i.win.set_save_as(shared(folder.join(name).to_string_lossy().as_ref()));
-            });
+            with(key, |i| i.win.set_folder(shared(folder.to_string_lossy().as_ref())));
         });
     });
     win.on_setup(move || setup_tools(key));
     win.on_start(move || submit(key, true, None));
+    // Add: into a queue (or none), without starting.
     win.on_later(move |q| {
         let (ids, _) = queue_list();
-        submit(key, false, ids.get(q.max(0) as usize).copied());
+        let queue = usize::try_from(q).ok().and_then(|q| ids.get(q).copied());
+        submit(key, false, queue);
     });
 }
 
@@ -524,7 +606,7 @@ fn submit(key: u32, start: bool, queue: Option<QueueId>) {
     let req = match req {
         Ok(r) => r,
         Err(e) => {
-            with(key, |i| i.info(e, 4));
+            with(key, |i| i.note(e, ERROR));
             return;
         }
     };
@@ -538,7 +620,7 @@ fn submit(key: u32, start: bool, queue: Option<QueueId>) {
             }
         }
         Err(e) => {
-            with(key, |i| i.info(e.to_string(), 4));
+            with(key, |i| i.note(e.to_string(), ERROR));
         }
     }
 }
@@ -547,16 +629,17 @@ fn submit(key: u32, start: bool, queue: Option<QueueId>) {
 fn setup_tools(key: u32) {
     with(key, |i| {
         i.win.set_show_setup(false);
-        i.info("Setting up video downloads…", 1);
+        i.win.set_loading(true);
+        i.note("Setting up video downloads…", NOTE);
     });
     let mgr = manager();
     let progress = move |what: &str, got: u64, total: Option<u64>| {
         let text = match total {
-            Some(t) if t > 0 => format!("Downloading {what}… {}% of {}", got * 100 / t, fmt::bytes(t)),
-            _ => format!("Downloading {what}… {}", fmt::bytes(got)),
+            Some(t) if t > 0 => format!("Downloading {what}… {}% of {}", got * 100 / t, fmt::size(t)),
+            _ => format!("Downloading {what}… {}", fmt::size(got)),
         };
         super::post(move || {
-            with(key, |i| i.info(text, 1));
+            with(key, |i| i.note(text, NOTE));
         });
     };
     super::run(
@@ -568,8 +651,9 @@ fn setup_tools(key: u32) {
             Ok(_) => probe(key),
             Err(e) => {
                 with(key, |i| {
-                    i.info(format!("Could not set up video downloads: {e}"), 4);
+                    i.win.set_loading(false);
                     i.win.set_show_setup(true);
+                    i.note(format!("Could not set up video downloads: {e}"), ERROR);
                 });
             }
         },
