@@ -379,11 +379,6 @@ pub fn sandboxed() -> bool {
     option_env!("ABDM_PROTOTYPE").is_some() || (cfg!(debug_assertions) && std::env::var_os("ABDM_PREVIEW").is_some())
 }
 
-/// `--design=classic|fluent|pulse`: show the main window in that design (and keep it).
-fn design_arg(args: &[String]) -> Option<abdm_core::Design> {
-    args.iter().find_map(|a| a.strip_prefix("--design=")).and_then(abdm_core::Design::from_name)
-}
-
 /// The prototype's first run: a few downloads to play with (not started).
 fn seed_prototype(manager: &Arc<DownloadManager>) {
     if !manager.list().is_empty() {
@@ -584,9 +579,6 @@ fn main() {
     tauri::Builder::default()
         // A second launch shows the running app instead of opening the same data twice.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if let Some(d) = design_arg(&args) {
-                ui::set_design(d);
-            }
             if let Some(link) = launch_arg(&args) {
                 handle_deep_link(app, link);
             } else if !args.iter().any(|a| a == "--background") {
@@ -620,13 +612,6 @@ fn main() {
                 seed_prototype(&manager);
             }
             let args: Vec<String> = std::env::args().collect();
-            if let Some(d) = design_arg(&args) {
-                let mut s = manager.settings();
-                s.app.design = d;
-                if let Err(e) = manager.update_settings(s) {
-                    tracing::warn!("--design: {e}");
-                }
-            }
             ui::start(app.handle().clone());
             clipboard::spawn(app.handle().clone());
             if !preview {
@@ -684,20 +669,6 @@ mod tests {
         assert!(!is_web_link("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"));
         assert!(!is_web_link("file:///C:/Windows/notepad.exe"));
         assert!(is_web_link("https://example.com/a.zip") && is_web_link(" http://example.com/a.zip "));
-    }
-
-    #[test]
-    fn design_argument() {
-        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(design_arg(&args(&["app.exe", "--design=pulse"])), Some(abdm_core::Design::Pulse));
-        assert_eq!(design_arg(&args(&["app.exe", "--background", "--design=Fluent"])), Some(abdm_core::Design::Fluent));
-        assert_eq!(design_arg(&args(&["app.exe", "--design=neon"])), None);
-        assert_eq!(design_arg(&args(&["app.exe", "--design"])), None);
-        assert!(launch_arg(&["app.exe", "--design=pulse"]).is_none());
-        for d in abdm_core::Design::ALL {
-            assert_eq!(abdm_core::Design::from_index(d.index()), d);
-        }
-        assert_eq!(abdm_core::Design::from_index(-1), abdm_core::Design::Classic);
     }
 
     #[test]

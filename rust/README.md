@@ -192,20 +192,15 @@ with the main window open and about 7 MB in the notification area, where WebView
 200 MB. Every window is created when it opens and freed when it closes; the main window comes
 back as you left it (view, filters, search, selection and size).
 
-**Look**: three designs for the main window, switched live from View → Design, ⋯ → Design,
-Settings → General, Ctrl+1/2/3 or `--design=classic|fluent|pulse` on the command line:
-
-- *Classic*: laid out like IDM (toolbar, categories tree with Explorer's file icons, sortable
-  columns).
-- *Fluent*: a Windows 11 style navigation pane, a large page title with the live speed, a
-  command bar, and two-line rows whose actions appear on hover.
-- *Pulse*: an icon rail, a live panel with the total speed and a graph of the last minute,
-  filter chips, and download cards with thick animated progress bars.
-
-Each comes in a light or dark theme that can follow Windows, with animated selection, progress
-and view changes; Download File Info, progress and "Download complete" windows are shared.
-Keyboard: arrows, Home/End, Enter, Space, Delete, Ctrl+A/C/N. Screen readers can use every
-control.
+**Look**: bold and dark-first, with a violet-to-cyan accent. The main window has an icon rail
+(All, Active, Done, Queues, Schedule, Settings, More), a slim status strip that grows into a
+live panel with the total speed and a graph of the last minute while something downloads,
+filter chips (file types, or the queues in the Queues view), and
+downloads as cards with thick animated progress bars and Pause/Resume and folder buttons.
+Selection, progress, the rail and view changes are animated; nothing animates while idle.
+Light and dark themes can follow Windows, and Download File Info, progress and
+"Download complete" windows use the same colours. Keyboard: arrows, Home/End, Enter, Space,
+Delete, Ctrl+A/C/N. Screen readers can use every control.
 
 **Copied links**: when you copy a download link or a video page while the app is
 in the background, a small popup at the bottom right offers to download it (12 seconds, paused

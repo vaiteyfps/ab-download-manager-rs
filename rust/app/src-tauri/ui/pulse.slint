@@ -1,5 +1,6 @@
-// Pulse: bold and dark-first. An icon rail, a live panel with the total speed and a graph
-// of the last minute, filter chips, and downloads as cards with thick animated bars.
+// The main window's content (Pulse): bold and dark-first. An icon rail, a live panel with
+// the total speed and a graph of the last minute, filter chips, and downloads as cards with
+// thick animated bars.
 import { ListView, LineEdit } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
 import { NavItem, ProgressLine, StateColor, IconButton } from "widgets.slint";
@@ -166,6 +167,8 @@ component Chip inherits Rectangle {
                 source: root.item.icon;
                 width: 15px;
                 height: 15px;
+                // File-type icons keep their colours; line icons (queues) follow the text.
+                colorize: root.item.native-icon ? transparent : root.item.selected ? #ffffff : Theme.muted;
             }
         }
         Text {
@@ -460,18 +463,92 @@ export component PulseView inherits HorizontalLayout {
             spacing: 16px;
             if MainUi.update-version != "": UpdateBanner { }
 
-            // The live panel.
+            // The live panel: a slim strip while nothing is downloading; it grows into the
+            // speed panel with the graph while something downloads or a queue runs.
             Rectangle {
-                height: 184px;
-                border-radius: 20px;
+                height: MainUi.any-running ? 184px : 68px;
+                animate height { duration: 340ms; easing: cubic-bezier(0.2, 0.9, 0.3, 1); }
+                border-radius: MainUi.any-running ? 20px : 16px;
                 background: Theme.surface;
                 border-width: 1px;
-                border-color: Theme.line-2;
+                border-color: MainUi.any-running ? Theme.line-2 : Theme.line;
                 clip: true;
+                // The gradient glows in while live.
                 Rectangle {
                     background: @linear-gradient(115deg, Theme.accent.with-alpha(Theme.dark ? 0.38 : 0.20) 0%, Theme.accent-2.with-alpha(Theme.dark ? 0.12 : 0.08) 55%, Theme.surface.with-alpha(0) 100%);
+                    opacity: MainUi.any-running ? 1 : 0;
+                    animate opacity { duration: 420ms; easing: ease-out; }
                 }
-                HorizontalLayout {
+                if !MainUi.any-running: HorizontalLayout {
+                    y: 0;
+                    height: 66px;
+                    padding-left: 16px;
+                    padding-right: 14px;
+                    spacing: 14px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 38px;
+                            height: 38px;
+                            border-radius: 12px;
+                            background: Theme.accent-soft;
+                            Image {
+                                source: MainUi.total-count > 0 && MainUi.done-count == MainUi.total-count ? Icons.check-circle : Icons.down;
+                                width: 18px;
+                                height: 18px;
+                                colorize: Theme.accent;
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 1px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: MainUi.total-count == 0 ? "Ready when you are" : MainUi.done-count == MainUi.total-count ? "All done" : "Nothing downloading";
+                            font-size: 14px;
+                            font-weight: 600;
+                            color: Theme.text;
+                        }
+                        Text {
+                            text: MainUi.summary;
+                            font-size: Theme.font-sm;
+                            color: Theme.muted;
+                            overflow: elide;
+                        }
+                    }
+                    if MainUi.limit-text != "": Text {
+                        text: MainUi.limit-text;
+                        vertical-alignment: center;
+                        font-size: Theme.font-sm;
+                        color: Theme.warn;
+                    }
+                    if MainUi.when-done != 0: Text {
+                        text: MainUi.when-done == 1 ? "Sleep when done" : MainUi.when-done == 2 ? "Hibernate when done" : "Shut down when done";
+                        vertical-alignment: center;
+                        font-size: Theme.font-sm;
+                        color: Theme.violet;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        GhostButton {
+                            text: "Start queue";
+                            icon: Icons.list-play;
+                            clicked => { MainUi.action("queue-start"); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        GlowButton {
+                            text: "Add download";
+                            icon: Icons.plus;
+                            clicked => { MainUi.action("add"); }
+                        }
+                    }
+                }
+                if MainUi.any-running: HorizontalLayout {
+                    y: 0;
+                    height: 182px;
                     padding: 24px;
                     padding-right: 26px;
                     spacing: 28px;
@@ -487,21 +564,21 @@ export component PulseView inherits HorizontalLayout {
                                     width: 8px;
                                     height: 8px;
                                     border-radius: 4px;
-                                    background: MainUi.any-running ? Theme.ok : Theme.faint;
+                                    background: Theme.ok;
                                     opacity: root.blink;
                                 }
                             }
                             Text {
-                                text: MainUi.running-count > 0 ? (MainUi.running-count == 1 ? "DOWNLOADING 1 FILE" : "DOWNLOADING " + MainUi.running-count + " FILES") : MainUi.queued-count > 0 ? MainUi.queued-count + " WAITING IN QUEUE" : "ALL QUIET";
+                                text: MainUi.running-count > 0 ? (MainUi.running-count == 1 ? "DOWNLOADING 1 FILE" : "DOWNLOADING " + MainUi.running-count + " FILES") : MainUi.queued-count + " WAITING IN QUEUE";
                                 font-size: 11px;
                                 font-weight: 700;
                                 letter-spacing: 1.4px;
-                                color: MainUi.any-running ? Theme.accent-2 : Theme.muted;
+                                color: Theme.accent-2;
                                 horizontal-stretch: 1;
                             }
                         }
                         Text {
-                            text: MainUi.any-running ? MainUi.speed-text : MainUi.total-count == 0 ? "Ready" : MainUi.done-count + " of " + MainUi.total-count + " done";
+                            text: MainUi.speed-text;
                             font-family: "Segoe UI Variable Display";
                             font-size: 40px;
                             font-weight: 700;
@@ -529,7 +606,6 @@ export component PulseView inherits HorizontalLayout {
                             GhostButton {
                                 text: "Stop all";
                                 icon: Icons.stop-all;
-                                enabled: MainUi.any-running;
                                 clicked => { MainUi.action("stop-all"); }
                             }
                         }
@@ -556,7 +632,8 @@ export component PulseView inherits HorizontalLayout {
                             gap: 3px;
                             min-bar: 3px;
                             values: MainUi.speed-history;
-                            idle: Theme.line-2;
+                            // Bars grow out of nothing instead of a dotted line.
+                            idle: transparent;
                         }
                         HorizontalLayout {
                             spacing: 14px;
@@ -571,12 +648,6 @@ export component PulseView inherits HorizontalLayout {
                                 color: Theme.violet;
                             }
                             Rectangle { horizontal-stretch: 1; }
-                            Text {
-                                text: MainUi.integration-text;
-                                font-size: Theme.font-sm;
-                                color: Theme.faint;
-                                overflow: elide;
-                            }
                         }
                     }
                 }

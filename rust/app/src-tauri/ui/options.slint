@@ -114,7 +114,6 @@ export component OptionsWindow inherits Window {
     in-out property <bool> sound-done;
     in-out property <bool> deeplinks;
     in-out property <int> theme;
-    in-out property <int> design;
     // Save to
     in-out property <string> folder;
     in-out property <bool> catdirs;
@@ -264,20 +263,6 @@ export component OptionsWindow inherits Window {
                                 width: 200px;
                                 model: ["Same as Windows", "Light", "Dark"];
                                 current-index <=> root.theme;
-                            }
-                            Rectangle { horizontal-stretch: 1; }
-                        }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            FieldLabel { text: "Design"; }
-                            ComboBox {
-                                width: 200px;
-                                model: ["Classic (like IDM)", "Fluent (Windows 11)", "Pulse (bold)"];
-                                current-index <=> root.design;
-                            }
-                            Hint {
-                                text: "Ctrl+1, 2, 3 switch in the main window";
-                                vertical-alignment: center;
                             }
                             Rectangle { horizontal-stretch: 1; }
                         }

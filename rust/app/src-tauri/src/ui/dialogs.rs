@@ -28,7 +28,6 @@ fn drop_later<T: ComponentHandle + 'static>(w: Option<T>) {
 fn restyle<T: ComponentHandle>(w: &T)
 where
     for<'a> super::Palette<'a>: slint::Global<'a, T>,
-    for<'a> super::Theme<'a>: slint::Global<'a, T>,
 {
     super::themed(w);
     super::title_bar(w.window());

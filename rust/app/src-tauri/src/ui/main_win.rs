@@ -1,12 +1,13 @@
-//! The main window. Rust fills the `MainUi` global; the window draws it in one of three
-//! designs (Classic like IDM, Fluent, Pulse), switched live from the menus or Ctrl+1/2/3.
+//! The main window: an icon rail (All, Active, Done, Queues), a live panel with the total
+//! speed and a graph of the last minute, filter chips and download cards. Rust fills the
+//! `MainUi` global; the window only draws it.
 //!
 //! The window is dropped when it is closed to the notification area; what it showed
-//! (category, sort order, size...) is kept in `View` so it comes back the same.
+//! (view, sort order, size...) is kept in `View` so it comes back the same.
 
 use super::{fmt, icons, manager, shared, strings, DlRow, Icons, MainUi, MainWindow, NavItem};
 use crate::PowerAction;
-use abdm_core::{Design, DownloadId, DownloadSnapshot, DownloadStatus, Queue, QueueId, Settings, SpeedLimitNow, MAIN_QUEUE_ID};
+use abdm_core::{DownloadId, DownloadSnapshot, DownloadStatus, Queue, QueueId, Settings, SpeedLimitNow, MAIN_QUEUE_ID};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -19,34 +20,21 @@ const HISTORY: usize = 60;
 /// What the window showed, kept while it is closed.
 struct View {
     filter: String,
-    expanded: HashSet<String>,
     sort_col: i32,
     sort_asc: bool,
-    show_cats: bool,
-    nav_width: f32,
     size: Option<(f32, f32)>,
     dismissed_update: Option<String>,
 }
 
 impl Default for View {
     fn default() -> Self {
-        Self {
-            filter: "all".into(),
-            expanded: ["all", "queues"].into_iter().map(String::from).collect(),
-            sort_col: 5,
-            sort_asc: false,
-            show_cats: true,
-            nav_width: 236.0,
-            size: None,
-            dismissed_update: None,
-        }
+        Self { filter: "all".into(), sort_col: 5, sort_asc: false, size: None, dismissed_update: None }
     }
 }
 
 struct Main {
     win: MainWindow,
     rows: Rc<VecModel<DlRow>>,
-    nav: Rc<VecModel<NavItem>>,
     chips: Rc<VecModel<NavItem>>,
     graph: Rc<VecModel<f32>>,
     /// Total speed, one sample a second, oldest first.
@@ -101,19 +89,15 @@ pub fn show() {
     let mgr = manager();
     let settings = mgr.settings();
     let rows = Rc::new(VecModel::<DlRow>::default());
-    let nav = Rc::new(VecModel::<NavItem>::default());
     let chips = Rc::new(VecModel::<NavItem>::default());
     let graph = Rc::new(VecModel::from(vec![0.0f32; HISTORY]));
     let ui = win.global::<MainUi>();
     ui.set_rows(ModelRc::from(rows.clone()));
-    ui.set_nav(ModelRc::from(nav.clone()));
     ui.set_chips(ModelRc::from(chips.clone()));
     ui.set_speed_history(ModelRc::from(graph.clone()));
     let (w, h) = view(|v| {
         ui.set_sort_col(v.sort_col);
         ui.set_sort_asc(v.sort_asc);
-        ui.set_show_categories(v.show_cats);
-        ui.set_nav_width(v.nav_width);
         v.size.unwrap_or((1180.0, 720.0))
     });
     super::place(win.window(), w, h);
@@ -128,7 +112,6 @@ pub fn show() {
     let main = Main {
         win,
         rows,
-        nav,
         chips,
         graph,
         history: VecDeque::with_capacity(HISTORY),
@@ -160,11 +143,7 @@ pub fn show() {
 fn close() {
     with(|m| {
         let s = m.win.window().size().to_logical(m.win.window().scale_factor());
-        let nav_width = m.ui().get_nav_width();
-        view(|v| {
-            v.size = Some((s.width, s.height));
-            v.nav_width = nav_width;
-        });
+        view(|v| v.size = Some((s.width, s.height)));
         let _ = m.win.hide();
     });
     super::later(|| {
@@ -291,7 +270,6 @@ impl Main {
             abdm_core::Theme::Dark => 2,
         };
         self.ui().set_theme_choice(theme);
-        self.ui().set_design(self.settings.app.design.index());
     }
 
     fn queued(&self) -> HashSet<DownloadId> {
@@ -370,7 +348,7 @@ impl Main {
             self.rows.remove(self.rows.row_count() - 1);
         }
         self.order = ids;
-        self.refresh_nav();
+        self.refresh_chips();
         self.refresh_actions(&queued);
     }
 
@@ -409,9 +387,10 @@ impl Main {
         c.extensions.first().map(|e| icons::for_name(&format!("x.{e}")))
     }
 
-    /// The categories tree (Classic, Fluent), the filter chips (Pulse) and the title.
-    fn refresh_nav(&mut self) {
-        let (filter, expanded, show) = view(|v| (v.filter.clone(), v.expanded.clone(), v.show_cats));
+    /// The filter chips and the title. In the Queues view the chips are the queues;
+    /// elsewhere "All types" and the categories that have something in the view.
+    fn refresh_chips(&mut self) {
+        let filter = view(|v| v.filter.clone());
         let icons = self.win.global::<Icons>();
         let (base, cat) = filter_parts(&filter);
         let title = match cat {
@@ -423,84 +402,42 @@ impl Main {
         ui.set_filter(shared(filter.as_str()));
         ui.set_filter_base(shared(base));
 
-        // Chips: "All types", then the categories that have something here.
-        let mut chips = Vec::new();
-        let (n, running) = self.count(base);
-        chips.push(NavItem {
-            key: shared(base),
-            title: shared("All types"),
-            icon: icons.get_inbox(),
-            native_icon: false,
+        let chip = |key: String, title: &str, icon: slint::Image, native: bool, (n, running): (usize, bool), selected: bool| NavItem {
+            key: shared(key),
+            title: shared(title),
+            icon,
+            native_icon: native,
             level: 0,
             expandable: false,
             expanded: false,
             count: shared(if n > 0 { n.to_string() } else { String::new() }),
             running,
-            selected: cat.is_none(),
-        });
-        for c in &self.settings.categories {
-            let key = format!("{base}/{}", c.name);
-            let (n, running) = self.count(&key);
-            let selected = cat == Some(c.name.as_str());
-            if n == 0 && !selected {
-                continue;
+            selected,
+        };
+        let mut chips = Vec::new();
+        if base == "queues" || base.starts_with("queue:") {
+            chips.push(chip("queues".into(), "All queues", icons.get_list(), false, self.count("queues"), base == "queues"));
+            for q in &self.queues {
+                let key = format!("queue:{}", q.id);
+                let icon = if q.active { icons.get_list_play() } else { icons.get_list() };
+                let selected = base == key;
+                let n = self.count(&key);
+                chips.push(chip(key, &q.name, icon, false, n, selected));
             }
-            chips.push(NavItem {
-                icon: self.category_icon(&c.name).unwrap_or_else(|| icons.get_tag()),
-                key: shared(key),
-                title: shared(c.name.as_str()),
-                native_icon: true,
-                level: 0,
-                expandable: false,
-                expanded: false,
-                count: shared(n.to_string()),
-                running,
-                selected,
-            });
+        } else {
+            chips.push(chip(base.into(), "All types", icons.get_inbox(), false, self.count(base), cat.is_none()));
+            for c in &self.settings.categories {
+                let key = format!("{base}/{}", c.name);
+                let n = self.count(&key);
+                let selected = cat == Some(c.name.as_str());
+                if n.0 == 0 && !selected {
+                    continue;
+                }
+                let icon = self.category_icon(&c.name).unwrap_or_else(|| icons.get_tag());
+                chips.push(chip(key, &c.name, icon, true, n, selected));
+            }
         }
         set_model(&self.chips, chips);
-
-        // The tree (Classic only builds it while the categories pane is shown).
-        if !show && self.settings.app.design == Design::Classic {
-            return;
-        }
-        let mut items: Vec<NavItem> = Vec::new();
-        let mut node = |m: &Main, key: String, title: String, icon: slint::Image, native: bool, level: i32, expandable: bool| {
-            let (n, running) = m.count(&key);
-            items.push(NavItem {
-                selected: key == filter,
-                expanded: expandable && expanded.contains(&key),
-                count: shared(if n > 0 { n.to_string() } else { String::new() }),
-                running,
-                key: shared(key),
-                title: shared(title),
-                icon,
-                native_icon: native,
-                level,
-                expandable,
-            });
-        };
-        for (key, title, icon) in [
-            ("all", "All Downloads", icons.get_inbox()),
-            ("unfinished", "Unfinished", icons.get_down()),
-            ("finished", "Finished", icons.get_check_circle()),
-        ] {
-            node(self, key.into(), title.into(), icon, false, 0, true);
-            if expanded.contains(key) {
-                for c in &self.settings.categories {
-                    let img = self.category_icon(&c.name).unwrap_or_else(|| icons.get_tag());
-                    node(self, format!("{key}/{}", c.name), c.name.clone(), img, true, 1, false);
-                }
-            }
-        }
-        node(self, "queues".into(), "Queues".into(), icons.get_list(), false, 0, true);
-        if expanded.contains("queues") {
-            for q in &self.queues {
-                let icon = if q.active { icons.get_list_play() } else { icons.get_list() };
-                node(self, format!("queue:{}", q.id), q.name.clone(), icon, false, 1, false);
-            }
-        }
-        set_model(&self.nav, items);
     }
 
     /// The queue the queue buttons act on: the one shown, or the main queue.
@@ -538,12 +475,10 @@ impl Main {
             1 => "1 downloading".to_string(),
             n => format!("{n} downloading"),
         }));
-        // "3 of 12 downloads · 1 downloading · 8 finished · 1 failed"
-        let filtered = view(|v| v.filter != "all") || !self.search.is_empty();
+        // "12 downloads · 1 downloading · 8 finished · 1 failed" (all of them, whatever the
+        // view shows, so it never disagrees with itself).
         let mut parts = vec![if self.all.is_empty() {
-            "No downloads yet".to_string()
-        } else if filtered {
-            format!("{} of {}", self.order.len(), plural(self.all.len(), "download", "downloads"))
+            "Click a download link in your browser, copy a link, or add one".to_string()
         } else {
             plural(self.all.len(), "download", "downloads")
         }];
@@ -640,20 +575,6 @@ fn base_title(base: &str, queues: &[Queue]) -> String {
 
 // ------------------------------------------------------------------ user actions
 
-/// Save a design choice; every window follows when the settings change.
-pub fn set_design(d: Design) {
-    let mut s = manager().settings();
-    if s.app.design == d {
-        return;
-    }
-    s.app.design = d;
-    super::run(async move { crate::save_settings(super::app(), s).await }, |r| {
-        if let Err(e) = r {
-            tracing::warn!("design: {e}");
-        }
-    });
-}
-
 fn wire(win: &MainWindow) {
     win.window().on_close_requested(|| {
         if manager().settings().app.close_to_tray {
@@ -671,15 +592,6 @@ fn wire(win: &MainWindow) {
             m.selected.clear();
             m.refresh();
         });
-    });
-    ui.on_nav_toggle(|key| {
-        view(|v| {
-            let k = key.to_string();
-            if !v.expanded.remove(&k) {
-                v.expanded.insert(k);
-            }
-        });
-        with(|m| m.refresh());
     });
     ui.on_row_press(|idx, ctrl, shift, right| {
         with(|m| {
@@ -797,7 +709,6 @@ fn wire(win: &MainWindow) {
             }
         });
     });
-    ui.on_design_chosen(|i| set_design(Design::from_index(i)));
 }
 
 /// Double-click / Enter: open a finished file, show a running download's progress,
@@ -917,16 +828,6 @@ fn action(a: &str) {
         }
         "scheduler" => super::options::scheduler_open(),
         "options" => super::options::open(),
-        "toggle-cats" => {
-            let show = view(|v| {
-                v.show_cats = !v.show_cats;
-                v.show_cats
-            });
-            with(|m| {
-                m.ui().set_show_categories(show);
-                m.refresh();
-            });
-        }
         "updates" => super::dialogs::update_open(false),
         "install-update" => super::dialogs::update_open(true),
         "dismiss-update" => {

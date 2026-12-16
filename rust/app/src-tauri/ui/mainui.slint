@@ -1,5 +1,5 @@
-// What the main window shows and what it can do, shared by its three designs (Classic,
-// Fluent, Pulse). Rust fills `MainUi`; each design only draws it.
+// What the main window shows and what it can do. Rust fills `MainUi`; the view only draws
+// it. Also the pieces the view is built from (menus, keys, graph, banners).
 import { Button } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
 import { NavItem } from "widgets.slint";
@@ -22,8 +22,8 @@ export struct DlRow {
 
 export global MainUi {
     in property <[DlRow]> rows;
-    in property <[NavItem]> nav;
-    // Pulse: the categories of the current view ("All types" first).
+    // The filters under the live panel: the categories of the current view ("All types"
+    // first), or the queues in the Queues view.
     in property <[NavItem]> chips;
     // The view shown, like "all/Video", and its first part ("all").
     in property <string> filter: "all";
@@ -46,9 +46,7 @@ export global MainUi {
     in property <string> limit-text;
     in property <string> integration-text;
     in property <int> when-done;
-    in property <bool> show-categories: true;
     in property <int> theme-choice;
-    in property <int> design;
     in property <string> update-version;
     in property <string> view-title: "All Downloads";
     in property <string> summary;
@@ -60,7 +58,6 @@ export global MainUi {
     // Total speed over the last minute, 0..1 of the peak, oldest first.
     in property <[float]> speed-history;
     in property <string> speed-peak;
-    in-out property <length> nav-width: 236px;
     in-out property <string> search;
     // Requests to whichever list is on screen.
     in-out property <int> scroll-row: -1;
@@ -69,7 +66,6 @@ export global MainUi {
 
     callback action(string);
     callback nav-clicked(string);
-    callback nav-toggle(string);
     // index, ctrl, shift, right button
     callback row-press(int, bool, bool, bool);
     callback row-activate(int);
@@ -79,13 +75,11 @@ export global MainUi {
     callback when-done-chosen(int);
     callback move-to-queue(int);
     callback theme-chosen(int);
-    callback design-chosen(int);
 
     out property <[string]> sort-names: ["File name", "Size", "Status", "Time left", "Transfer rate", "Last try date", "Description"];
-    out property <[string]> design-names: ["Classic", "Fluent", "Pulse"];
 }
 
-// Keyboard control of the download list (the same in every design).
+// Keyboard control of the download list.
 export component ListKeys inherits FocusScope {
     key-pressed(e) => {
         if (e.text == Key.UpArrow) {
@@ -126,19 +120,6 @@ export component ListKeys inherits FocusScope {
         }
         if (e.modifiers.control && (e.text == "n" || e.text == "N")) {
             MainUi.action("add");
-            return accept;
-        }
-        // Ctrl+1/2/3 switch between the designs.
-        if (e.modifiers.control && e.text == "1") {
-            MainUi.design-chosen(0);
-            return accept;
-        }
-        if (e.modifiers.control && e.text == "2") {
-            MainUi.design-chosen(1);
-            return accept;
-        }
-        if (e.modifiers.control && e.text == "3") {
-            MainUi.design-chosen(2);
             return accept;
         }
         reject
@@ -203,7 +184,7 @@ export component DownloadMenu inherits ContextMenuArea {
     }
 }
 
-// Everything the Classic menu bar offers, for the designs without one (the "⋯" button).
+// The commands that have no button of their own (the "More" button).
 export component MoreMenu inherits ContextMenuArea {
     Menu {
         MenuItem {
@@ -246,14 +227,6 @@ export component MoreMenu inherits ContextMenuArea {
         }
         MenuSeparator { }
         Menu {
-            title: "Design";
-            for name[i] in MainUi.design-names: MenuItem {
-                title: name + "   (Ctrl+" + (i + 1) + ")";
-                icon: MainUi.design == i ? Icons.check : @image-url("");
-                activated => { MainUi.design-chosen(i); }
-            }
-        }
-        Menu {
             title: "Theme";
             MenuItem {
                 title: "Same as Windows";
@@ -288,7 +261,7 @@ export component MoreMenu inherits ContextMenuArea {
     }
 }
 
-// "Sort by" for the designs without column headers.
+// "Sort by" (the list has no column headers).
 export component SortMenu inherits ContextMenuArea {
     Menu {
         for name[i] in MainUi.sort-names: MenuItem {
@@ -323,7 +296,7 @@ export component SpeedBars inherits Rectangle {
 // The update offer above the content.
 export component UpdateBanner inherits Rectangle {
     height: 44px;
-    border-radius: Theme.fluent || Theme.pulse ? Theme.radius : 0px;
+    border-radius: Theme.radius;
     background: Theme.accent-soft;
     HorizontalLayout {
         padding-left: 14px;
@@ -385,13 +358,13 @@ export component EmptyState inherits Rectangle {
                     width: 72px;
                     height: 72px;
                     y: (parent.height - self.height) / 2 + 4px * Math.sin(root.t * 360deg);
-                    border-radius: Theme.pulse ? 24px : Theme.fluent ? 12px : 22px;
-                    background: Theme.pulse ? Theme.grad : Theme.accent-soft;
+                    border-radius: 24px;
+                    background: Theme.grad;
                     Image {
                         source: MainUi.searching ? Icons.search : Icons.down;
                         width: 34px;
                         height: 34px;
-                        colorize: Theme.pulse ? Theme.on-accent : Theme.accent;
+                        colorize: Theme.on-accent;
                     }
                 }
             }
