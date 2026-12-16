@@ -79,12 +79,14 @@ fn scheme() -> ColorScheme {
     }
 }
 
-/// Give a window the chosen light / dark look (before it is shown).
+/// Give a window the chosen light / dark look and design colours (before it is shown).
 fn themed<T: ComponentHandle>(w: &T)
 where
     for<'a> Palette<'a>: slint::Global<'a, T>,
+    for<'a> Theme<'a>: slint::Global<'a, T>,
 {
     w.global::<Palette>().set_color_scheme(scheme());
+    w.global::<Theme>().set_design(manager().settings().app.design.index());
 }
 
 /// The title bar and menu bar colours for the chosen look (`None` = follow Windows).
@@ -245,6 +247,11 @@ pub fn incoming(items: Vec<IncomingItem>) {
 
 pub fn clip_show(offer: crate::clipboard::Offer) {
     post(move || dialogs::clip_show(offer));
+}
+
+/// `--design=` from a second launch: switch and keep it.
+pub fn set_design(d: abdm_core::Design) {
+    post(move || main_win::set_design(d));
 }
 
 pub fn clip_hide() {

@@ -29,6 +29,18 @@ powershell -ExecutionPolicy Bypass -File build-installer.ps1   # per-user setup 
 Only one program can own port 15151: quit the original AB Download Manager before running
 this one, or change the port in Settings → Browser integration (and in the extension).
 
+To try the UI next to the installed app, build a sandboxed copy. It has its own data folder,
+registers nothing with Windows or the browsers, opens no port and never updates itself; on
+first run it lists a few sample downloads (not started).
+
+```powershell
+$env:ABDM_PROTOTYPE = "1"
+$env:TAURI_CONFIG = '{"identifier":"dev.abdm-rs.prototype","productName":"ABDM Prototype"}'
+cargo build --release -p abdm-app --features tauri/custom-protocol
+```
+
+(A debug build run with `ABDM_PREVIEW=1` behaves the same way; give it its own identifier too.)
+
 ## Browser extension
 
 The official extension ([ab-download-manager-browser-integration](https://github.com/amir1376/ab-download-manager-browser-integration))
@@ -180,9 +192,20 @@ with the main window open and about 7 MB in the notification area, where WebView
 200 MB. Every window is created when it opens and freed when it closes; the main window comes
 back as you left it (view, filters, search, selection and size).
 
-**Look**: laid out like IDM (toolbar, categories tree with Explorer's file icons, sortable
-columns, Download File Info, progress and "Download complete" windows), in a light or dark
-theme that can follow Windows. Screen readers can use every control.
+**Look**: three designs for the main window, switched live from View → Design, ⋯ → Design,
+Settings → General, Ctrl+1/2/3 or `--design=classic|fluent|pulse` on the command line:
+
+- *Classic*: laid out like IDM (toolbar, categories tree with Explorer's file icons, sortable
+  columns).
+- *Fluent*: a Windows 11 style navigation pane, a large page title with the live speed, a
+  command bar, and two-line rows whose actions appear on hover.
+- *Pulse*: an icon rail, a live panel with the total speed and a graph of the last minute,
+  filter chips, and download cards with thick animated progress bars.
+
+Each comes in a light or dark theme that can follow Windows, with animated selection, progress
+and view changes; Download File Info, progress and "Download complete" windows are shared.
+Keyboard: arrows, Home/End, Enter, Space, Delete, Ctrl+A/C/N. Screen readers can use every
+control.
 
 **Copied links**: when you copy a download link or a video page while the app is
 in the background, a small popup at the bottom right offers to download it (12 seconds, paused
@@ -199,12 +222,7 @@ the archive afterwards. "Extracted files" in the details opens the folder.
 **Duplicate warning**: New download and batch add warn when a link was downloaded before and say
 whether the file is still there; in batch add those links start unticked.
 
-**Look**: dark and light themes or "Follow Windows" (Settings → General), Mica on Windows 11,
-animated lists, progress and dialogs (calmer when Windows' "Animation effects" is off),
-keyboard control (arrows, Enter, Space, Delete, Ctrl+A/F/N), live speed graphs in the sidebar
-and details.
-
-**Search**: Ctrl+F jumps to the search box, which matches names, links and folders; Esc clears it.
+**Search**: the search box matches names, links and folders.
 
 ### Publishing an update
 

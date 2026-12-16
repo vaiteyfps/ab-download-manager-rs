@@ -380,6 +380,49 @@ pub enum Theme {
     Light,
 }
 
+/// How the main window is laid out (the dialogs follow its colours).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Design {
+    /// Toolbar, categories tree and columns, like IDM.
+    #[default]
+    Classic,
+    /// A Windows 11 style navigation pane with a two-line list.
+    Fluent,
+    /// An icon rail, a live speed panel and download cards.
+    Pulse,
+}
+
+impl Design {
+    pub const ALL: [Design; 3] = [Design::Classic, Design::Fluent, Design::Pulse];
+
+    pub fn index(self) -> i32 {
+        match self {
+            Design::Classic => 0,
+            Design::Fluent => 1,
+            Design::Pulse => 2,
+        }
+    }
+
+    pub fn from_index(i: i32) -> Self {
+        match i {
+            1 => Design::Fluent,
+            2 => Design::Pulse,
+            _ => Design::Classic,
+        }
+    }
+
+    /// `classic`, `fluent` or `pulse` (as on the command line).
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "classic" => Some(Design::Classic),
+            "fluent" => Some(Design::Fluent),
+            "pulse" => Some(Design::Pulse),
+            _ => None,
+        }
+    }
+}
+
 /// When a queue starts and stops by itself (local time). Like the original app, both
 /// times are optional and apply on the selected days.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -491,6 +534,7 @@ pub struct AppBehavior {
     /// The progress window turns into "Download complete" when it finishes (else it closes).
     pub complete_window: bool,
     pub theme: Theme,
+    pub design: Design,
 }
 
 impl Default for AppBehavior {
@@ -507,6 +551,7 @@ impl Default for AppBehavior {
             progress_window: true,
             complete_window: true,
             theme: Theme::System,
+            design: Design::Classic,
         }
     }
 }

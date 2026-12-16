@@ -116,6 +116,7 @@ fn fill(w: &OptionsWindow, s: &Settings) {
         abdm_core::Theme::Light => 1,
         abdm_core::Theme::Dark => 2,
     });
+    w.set_design(a.design.index());
     w.set_clipboard(a.clipboard_watch);
     w.set_progress_win(a.progress_window);
     w.set_complete_win(a.complete_window);
@@ -178,6 +179,7 @@ fn collect(o: &Opts) -> Result<Settings, String> {
         2 => abdm_core::Theme::Dark,
         _ => abdm_core::Theme::System,
     };
+    s.app.design = abdm_core::Design::from_index(w.get_design());
     s.app.clipboard_watch = w.get_clipboard();
     s.app.progress_window = w.get_progress_win();
     s.app.complete_window = w.get_complete_win();

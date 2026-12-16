@@ -1,0 +1,458 @@
+// What the main window shows and what it can do, shared by its three designs (Classic,
+// Fluent, Pulse). Rust fills `MainUi`; each design only draws it.
+import { Button } from "std-widgets.slint";
+import { Theme, Icons } from "theme.slint";
+import { NavItem } from "widgets.slint";
+
+export struct DlRow {
+    id: int,
+    icon: image,
+    name: string,
+    size: string,
+    status: string,
+    // 0 paused, 1 downloading, 2 done, 3 error, 4 busy, 5 queued
+    state: int,
+    progress: float,
+    eta: string,
+    rate: string,
+    last: string,
+    desc: string,
+    selected: bool,
+}
+
+export global MainUi {
+    in property <[DlRow]> rows;
+    in property <[NavItem]> nav;
+    // Pulse: the categories of the current view ("All types" first).
+    in property <[NavItem]> chips;
+    // The view shown, like "all/Video", and its first part ("all").
+    in property <string> filter: "all";
+    in property <string> filter-base: "all";
+    in property <int> sort-col: 5;
+    in property <bool> sort-asc: false;
+    in property <int> sel-count;
+    in property <bool> can-resume;
+    in property <bool> can-stop;
+    in property <bool> sel-done;
+    in property <bool> sel-extracted;
+    in property <bool> any-running;
+    in property <bool> has-done;
+    in property <bool> has-items;
+    in property <[string]> queue-names;
+    in property <string> queue-name: "Main";
+    in property <bool> queue-active;
+    in property <string> speed-text;
+    in property <string> active-text: "Idle";
+    in property <string> limit-text;
+    in property <string> integration-text;
+    in property <int> when-done;
+    in property <bool> show-categories: true;
+    in property <int> theme-choice;
+    in property <int> design;
+    in property <string> update-version;
+    in property <string> view-title: "All Downloads";
+    in property <string> summary;
+    in property <bool> searching;
+    in property <int> running-count;
+    in property <int> queued-count;
+    in property <int> done-count;
+    in property <int> total-count;
+    // Total speed over the last minute, 0..1 of the peak, oldest first.
+    in property <[float]> speed-history;
+    in property <string> speed-peak;
+    in-out property <length> nav-width: 236px;
+    in-out property <string> search;
+    // Requests to whichever list is on screen.
+    in-out property <int> scroll-row: -1;
+    in-out property <int> scroll-seq;
+    in-out property <int> focus-seq;
+
+    callback action(string);
+    callback nav-clicked(string);
+    callback nav-toggle(string);
+    // index, ctrl, shift, right button
+    callback row-press(int, bool, bool, bool);
+    callback row-activate(int);
+    callback sort-by(int);
+    callback move-sel(int, bool);
+    callback search-edited(string);
+    callback when-done-chosen(int);
+    callback move-to-queue(int);
+    callback theme-chosen(int);
+    callback design-chosen(int);
+
+    out property <[string]> sort-names: ["File name", "Size", "Status", "Time left", "Transfer rate", "Last try date", "Description"];
+    out property <[string]> design-names: ["Classic", "Fluent", "Pulse"];
+}
+
+// Keyboard control of the download list (the same in every design).
+export component ListKeys inherits FocusScope {
+    key-pressed(e) => {
+        if (e.text == Key.UpArrow) {
+            MainUi.move-sel(-1, e.modifiers.shift);
+            return accept;
+        }
+        if (e.text == Key.DownArrow) {
+            MainUi.move-sel(1, e.modifiers.shift);
+            return accept;
+        }
+        if (e.text == Key.Home) {
+            MainUi.move-sel(-1000000, e.modifiers.shift);
+            return accept;
+        }
+        if (e.text == Key.End) {
+            MainUi.move-sel(1000000, e.modifiers.shift);
+            return accept;
+        }
+        if (e.text == Key.Delete) {
+            MainUi.action("delete");
+            return accept;
+        }
+        if (e.text == Key.Return) {
+            MainUi.action("activate");
+            return accept;
+        }
+        if (e.text == " ") {
+            MainUi.action("toggle");
+            return accept;
+        }
+        if (e.modifiers.control && (e.text == "a" || e.text == "A")) {
+            MainUi.action("select-all");
+            return accept;
+        }
+        if (e.modifiers.control && (e.text == "c" || e.text == "C")) {
+            MainUi.action("copy");
+            return accept;
+        }
+        if (e.modifiers.control && (e.text == "n" || e.text == "N")) {
+            MainUi.action("add");
+            return accept;
+        }
+        // Ctrl+1/2/3 switch between the designs.
+        if (e.modifiers.control && e.text == "1") {
+            MainUi.design-chosen(0);
+            return accept;
+        }
+        if (e.modifiers.control && e.text == "2") {
+            MainUi.design-chosen(1);
+            return accept;
+        }
+        if (e.modifiers.control && e.text == "3") {
+            MainUi.design-chosen(2);
+            return accept;
+        }
+        reject
+    }
+}
+
+// Right-click menu of the download list.
+export component DownloadMenu inherits ContextMenuArea {
+    Menu {
+        MenuItem {
+            title: "Open";
+            enabled: MainUi.sel-done;
+            activated => { MainUi.action("open"); }
+        }
+        MenuItem {
+            title: "Open folder";
+            activated => { MainUi.action("folder"); }
+        }
+        MenuItem {
+            title: "Show extracted files";
+            enabled: MainUi.sel-extracted;
+            activated => { MainUi.action("extracted"); }
+        }
+        MenuItem {
+            title: "Copy address";
+            enabled: MainUi.sel-count == 1;
+            activated => { MainUi.action("copy"); }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: "Resume";
+            enabled: MainUi.can-resume;
+            activated => { MainUi.action("resume"); }
+        }
+        MenuItem {
+            title: "Stop";
+            enabled: MainUi.can-stop;
+            activated => { MainUi.action("stop"); }
+        }
+        MenuItem {
+            title: "Download again";
+            activated => { MainUi.action("redownload"); }
+        }
+        Menu {
+            title: "Move to queue";
+            for name[i] in MainUi.queue-names: MenuItem {
+                title: name;
+                activated => { MainUi.move-to-queue(i); }
+            }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: "Delete…";
+            activated => { MainUi.action("delete"); }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: "Properties";
+            enabled: MainUi.sel-count == 1;
+            activated => { MainUi.action("props"); }
+        }
+    }
+}
+
+// Everything the Classic menu bar offers, for the designs without one (the "⋯" button).
+export component MoreMenu inherits ContextMenuArea {
+    Menu {
+        MenuItem {
+            title: "Add links from the clipboard…";
+            activated => { MainUi.action("batch-clip"); }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: "Stop all";
+            enabled: MainUi.any-running;
+            activated => { MainUi.action("stop-all"); }
+        }
+        MenuItem {
+            title: "Delete all completed…";
+            enabled: MainUi.has-done;
+            activated => { MainUi.action("delete-done"); }
+        }
+        Menu {
+            title: "When all downloads finish";
+            MenuItem {
+                title: "Do nothing";
+                icon: MainUi.when-done == 0 ? Icons.check : @image-url("");
+                activated => { MainUi.when-done-chosen(0); }
+            }
+            MenuItem {
+                title: "Sleep";
+                icon: MainUi.when-done == 1 ? Icons.check : @image-url("");
+                activated => { MainUi.when-done-chosen(1); }
+            }
+            MenuItem {
+                title: "Hibernate";
+                icon: MainUi.when-done == 2 ? Icons.check : @image-url("");
+                activated => { MainUi.when-done-chosen(2); }
+            }
+            MenuItem {
+                title: "Shut down";
+                icon: MainUi.when-done == 3 ? Icons.check : @image-url("");
+                activated => { MainUi.when-done-chosen(3); }
+            }
+        }
+        MenuSeparator { }
+        Menu {
+            title: "Design";
+            for name[i] in MainUi.design-names: MenuItem {
+                title: name + "   (Ctrl+" + (i + 1) + ")";
+                icon: MainUi.design == i ? Icons.check : @image-url("");
+                activated => { MainUi.design-chosen(i); }
+            }
+        }
+        Menu {
+            title: "Theme";
+            MenuItem {
+                title: "Same as Windows";
+                icon: MainUi.theme-choice == 0 ? Icons.check : @image-url("");
+                activated => { MainUi.theme-chosen(0); }
+            }
+            MenuItem {
+                title: "Light";
+                icon: MainUi.theme-choice == 1 ? Icons.check : @image-url("");
+                activated => { MainUi.theme-chosen(1); }
+            }
+            MenuItem {
+                title: "Dark";
+                icon: MainUi.theme-choice == 2 ? Icons.check : @image-url("");
+                activated => { MainUi.theme-chosen(2); }
+            }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: "Check for updates…";
+            activated => { MainUi.action("updates"); }
+        }
+        MenuItem {
+            title: "About AB Download Manager";
+            activated => { MainUi.action("about"); }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: "Exit";
+            activated => { MainUi.action("quit"); }
+        }
+    }
+}
+
+// "Sort by" for the designs without column headers.
+export component SortMenu inherits ContextMenuArea {
+    Menu {
+        for name[i] in MainUi.sort-names: MenuItem {
+            title: name;
+            icon: MainUi.sort-col == i ? (MainUi.sort-asc ? Icons.chev-up : Icons.chev-down) : @image-url("");
+            activated => { MainUi.sort-by(i); }
+        }
+    }
+}
+
+// Total speed over the last minute as bars; the newest is on the right. Each bar eases
+// to its new height, so the graph flows instead of jumping.
+export component SpeedBars inherits Rectangle {
+    in property <[float]> values;
+    in property <brush> fill: Theme.grad;
+    in property <color> idle: Theme.surface-3;
+    in property <length> gap: 2px;
+    in property <length> min-bar: 2px;
+    property <length> step: root.values.length > 0 ? root.width / root.values.length : root.width;
+    for v[i] in root.values: Rectangle {
+        x: i * root.step;
+        width: max(1px, root.step - root.gap);
+        height: max(root.min-bar, clamp(v, 0, 1) * root.height);
+        y: root.height - self.height;
+        border-radius: min(self.width / 2, 2px);
+        background: v > 0.001 ? root.fill : root.idle;
+        opacity: 0.45 + 0.55 * (i + 1) / max(1, root.values.length);
+        animate height { duration: 450ms; easing: ease-out; }
+    }
+}
+
+// The update offer above the content.
+export component UpdateBanner inherits Rectangle {
+    height: 44px;
+    border-radius: Theme.fluent || Theme.pulse ? Theme.radius : 0px;
+    background: Theme.accent-soft;
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 8px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Image {
+                source: Icons.sparkle;
+                width: 16px;
+                height: 16px;
+                colorize: Theme.accent;
+            }
+        }
+        Text {
+            text: "Version " + MainUi.update-version + " is available.";
+            vertical-alignment: center;
+            color: Theme.text;
+            horizontal-stretch: 1;
+        }
+        VerticalLayout {
+            alignment: center;
+            Button {
+                text: "Later";
+                clicked => { MainUi.action("dismiss-update"); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Button {
+                text: "Install and restart";
+                primary: true;
+                clicked => { MainUi.action("install-update"); }
+            }
+        }
+    }
+}
+
+// Shown when the list is empty: a softly floating icon.
+export component EmptyState inherits Rectangle {
+    // Animate only while visible (the tick keeps the window redrawing).
+    property <float> t: Math.mod(animation-tick() / 1ms, 3200) / 3200;
+    VerticalLayout {
+        alignment: center;
+        spacing: 14px;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 96px;
+                height: 96px;
+                // A ring that slowly breathes behind the icon.
+                Rectangle {
+                    width: 72px + 18px * (0.5 + 0.5 * Math.sin(root.t * 360deg));
+                    height: self.width;
+                    border-radius: self.width / 2;
+                    background: Theme.accent.with-alpha(0.10 - 0.06 * (0.5 + 0.5 * Math.sin(root.t * 360deg)));
+                }
+                Rectangle {
+                    width: 72px;
+                    height: 72px;
+                    y: (parent.height - self.height) / 2 + 4px * Math.sin(root.t * 360deg);
+                    border-radius: Theme.pulse ? 24px : Theme.fluent ? 12px : 22px;
+                    background: Theme.pulse ? Theme.grad : Theme.accent-soft;
+                    Image {
+                        source: MainUi.searching ? Icons.search : Icons.down;
+                        width: 34px;
+                        height: 34px;
+                        colorize: Theme.pulse ? Theme.on-accent : Theme.accent;
+                    }
+                }
+            }
+        }
+        Text {
+            text: MainUi.searching ? "No downloads match your search" : MainUi.has-items ? "Nothing in " + MainUi.view-title : "No downloads yet";
+            horizontal-alignment: center;
+            font-size: Theme.font-lg;
+            font-weight: 600;
+            color: Theme.text;
+        }
+        Text {
+            text: MainUi.searching ? "Try another name, address or folder." : "Click a download link in your browser, copy a link, or add one here.";
+            horizontal-alignment: center;
+            color: Theme.muted;
+        }
+        if !MainUi.searching: HorizontalLayout {
+            alignment: center;
+            Button {
+                text: "Add URL";
+                primary: true;
+                icon: Icons.plus;
+                colorize-icon: true;
+                clicked => { MainUi.action("add"); }
+            }
+        }
+    }
+}
+
+// Slides and fades its content in whenever `key` changes (a new view was picked).
+export component Reveal inherits Rectangle {
+    in property <string> key;
+    property <bool> entering: true;
+    clip: true;
+    changed key => {
+        root.entering = true;
+        settle.running = true;
+    }
+    init => { settle.running = true; }
+    settle := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => {
+            root.entering = false;
+            self.running = false;
+        }
+    }
+    inner := Rectangle {
+        width: root.width;
+        height: root.height;
+        y: 0;
+        @children
+    }
+    states [
+        hidden when root.entering: {
+            inner.opacity: 0;
+            inner.y: 10px;
+            out {
+                animate inner.opacity { duration: 220ms; easing: ease-out; }
+                animate inner.y { duration: 260ms; easing: ease-out; }
+            }
+        }
+    ]
+}

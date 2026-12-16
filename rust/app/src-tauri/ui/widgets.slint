@@ -28,18 +28,27 @@ export component ToolButton inherits Rectangle {
         spacing: 5px;
         HorizontalLayout {
             alignment: center;
-            chip := Rectangle {
-                width: 34px;
-                height: 34px;
-                border-radius: 10px;
-                background: !root.enabled ? Theme.hover : root.tint.with-alpha(ta.has-hover ? (Theme.dark ? 0.30 : 0.20) : (Theme.dark ? 0.18 : 0.12));
-                animate background { duration: 150ms; }
-                Image {
-                    source: root.icon;
-                    width: 18px;
-                    height: 18px;
-                    colorize: root.enabled ? root.tint : Theme.faint;
-                    y: (parent.height - self.height) / 2 + (ta.pressed ? 1px : 0px);
+            Rectangle {
+                width: 36px;
+                height: 36px;
+                chip := Rectangle {
+                    // Pressing squeezes the chip a little; hovering lifts the icon.
+                    width: ta.pressed ? 31px : 34px;
+                    height: self.width;
+                    border-radius: 10px;
+                    background: !root.enabled ? Theme.hover : root.tint.with-alpha(ta.has-hover ? (Theme.dark ? 0.32 : 0.22) : (Theme.dark ? 0.18 : 0.12));
+                    border-width: ta.has-hover && root.enabled ? 1px : 0px;
+                    border-color: root.tint.with-alpha(0.35);
+                    animate background { duration: 150ms; }
+                    animate width { duration: 110ms; easing: ease-out; }
+                    Image {
+                        source: root.icon;
+                        width: 18px;
+                        height: 18px;
+                        colorize: root.enabled ? root.tint : Theme.faint;
+                        y: (parent.height - self.height) / 2 + (ta.pressed ? 1px : ta.has-hover && root.enabled ? -1.5px : 0px);
+                        animate y { duration: 140ms; easing: ease-out; }
+                    }
                 }
             }
         }
@@ -65,11 +74,13 @@ export component IconButton inherits Rectangle {
     in property <string> label;
     in property <length> size: 28px;
     in property <bool> enabled: true;
+    out property <bool> has-hover: ta.has-hover;
     callback clicked;
     width: root.size;
     height: root.size;
     border-radius: 6px;
     background: ta.pressed ? Theme.press : ta.has-hover ? Theme.hover : transparent;
+    animate background { duration: 120ms; }
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
@@ -187,14 +198,24 @@ export component ProgressLine inherits Rectangle {
     border-radius: self.height / 2;
     background: Theme.surface-3;
     clip: true;
-    property <float> phase: root.indeterminate ? Math.mod(animation-tick() / 1ms, 1400) / 1400 : 0;
-    Rectangle {
+    // A light band sweeps across a running download's bar. The tick is only read while
+    // something moves, so an idle bar costs nothing.
+    property <bool> sweeping: root.state == 1 && !root.indeterminate && root.value > 0.005;
+    property <float> phase: root.indeterminate || root.sweeping ? Math.mod(animation-tick() / 1ms, 1600) / 1600 : 0;
+    fill := Rectangle {
         x: root.indeterminate ? (root.phase * 1.4 - 0.4) * root.width : 0;
         width: root.indeterminate ? root.width * 0.4 : root.width * clamp(root.value, 0, 1);
         height: root.height;
         border-radius: root.height / 2;
+        clip: true;
         background: root.state == 3 ? Theme.err : root.state == 2 ? Theme.ok : root.state == 0 ? Theme.faint : root.state == 4 ? Theme.violet : root.state == 5 ? Theme.info : Theme.grad;
         animate width { duration: 280ms; easing: ease-out; }
+        if root.sweeping: Rectangle {
+            width: max(24px, fill.width * 0.35);
+            x: (root.phase * 1.7 - 0.35) * fill.width;
+            height: fill.height;
+            background: @linear-gradient(90deg, #ffffff00 0%, #ffffff59 50%, #ffffff00 100%);
+        }
     }
 }
 

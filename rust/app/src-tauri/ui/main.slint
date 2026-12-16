@@ -1,35 +1,24 @@
-// The main window: menu, toolbar, categories and the download list (laid out like IDM).
-import { Button, LineEdit, ComboBox, ListView, Palette } from "std-widgets.slint";
+// The main window. What it shows comes from `MainUi`; how it is laid out is one of three
+// designs: Classic (here, laid out like IDM), Fluent and Pulse.
+import { Button, LineEdit, ListView } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
 import { ToolButton, ToolSeparator, IconButton, NavItem, NavRow, ProgressLine, StateColor } from "widgets.slint";
+import { MainUi, DlRow, ListKeys, DownloadMenu, SpeedBars, UpdateBanner, EmptyState, Reveal } from "mainui.slint";
+import { FluentView } from "fluent.slint";
+import { PulseView } from "pulse.slint";
 
-export struct DlRow {
-    id: int,
-    icon: image,
-    name: string,
-    size: string,
-    status: string,
-    state: int,
-    progress: float,
-    eta: string,
-    rate: string,
-    last: string,
-    desc: string,
-    selected: bool,
-}
+export { MainUi, DlRow }
 
 component HeaderCell inherits Rectangle {
     in property <string> text;
     in property <int> idx;
-    in property <int> sort-col;
-    in property <bool> asc;
     in property <bool> right;
-    callback sort(int);
-    background: ta.has-hover ? Theme.hover : transparent;
+    background: ta.pressed ? Theme.press : ta.has-hover ? Theme.hover : transparent;
+    animate background { duration: 120ms; }
     accessible-role: button;
     accessible-label: root.text;
-    accessible-action-default => { root.sort(root.idx); }
-    ta := TouchArea { clicked => { root.sort(root.idx); } }
+    accessible-action-default => { MainUi.sort-by(root.idx); }
+    ta := TouchArea { clicked => { MainUi.sort-by(root.idx); } }
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 8px;
@@ -37,16 +26,16 @@ component HeaderCell inherits Rectangle {
         alignment: root.right ? end : start;
         Text {
             text: root.text;
-            color: root.sort-col == root.idx ? Theme.text : Theme.muted;
+            color: MainUi.sort-col == root.idx ? Theme.text : Theme.muted;
             font-size: Theme.font-sm;
             font-weight: 600;
             vertical-alignment: center;
             overflow: elide;
         }
-        if root.sort-col == root.idx: VerticalLayout {
+        if MainUi.sort-col == root.idx: VerticalLayout {
             alignment: center;
             Image {
-                source: root.asc ? Icons.chev-up : Icons.chev-down;
+                source: MainUi.sort-asc ? Icons.chev-up : Icons.chev-down;
                 width: 10px;
                 height: 10px;
                 colorize: Theme.accent;
@@ -93,15 +82,18 @@ component RowView inherits Rectangle {
     callback activate(int);
     height: Theme.row-h;
     background: root.dl.selected ? Theme.sel : ta.has-hover ? Theme.hover : Math.mod(root.index, 2) == 1 ? Theme.surface-2 : Theme.surface;
+    animate background { duration: 140ms; }
     accessible-role: list-item;
     accessible-label: root.dl.name + ", " + root.dl.status;
     accessible-item-selected: root.dl.selected;
     accessible-action-default => { root.activate(root.index); }
 
-    if root.dl.selected: Rectangle {
+    // The selection bar grows in from the left edge.
+    Rectangle {
         x: 0;
-        width: 3px;
+        width: root.dl.selected ? 3px : 0px;
         background: Theme.accent;
+        animate width { duration: 160ms; easing: ease-out; }
     }
     ta := TouchArea {
         pointer-event(e) => {
@@ -183,57 +175,8 @@ component RowView inherits Rectangle {
     }
 }
 
-export component MainWindow inherits Window {
-    title: "AB Download Manager";
-    icon: Icons.logo;
-    min-width: 900px;
-    min-height: 520px;
-    preferred-width: 1180px;
-    preferred-height: 720px;
-    background: Theme.window;
-    default-font-family: "Segoe UI Variable Text";
-    default-font-size: 13px;
-
-    in property <[DlRow]> rows;
-    in property <[NavItem]> nav;
-    in property <int> sort-col: 5;
-    in property <bool> sort-asc: false;
-    in property <int> sel-count;
-    in property <bool> can-resume;
-    in property <bool> can-stop;
-    in property <bool> sel-done;
-    in property <bool> sel-extracted;
-    in property <bool> any-running;
-    in property <bool> has-done;
-    in property <bool> has-items;
-    in property <[string]> queue-names;
-    in property <string> queue-name: "Main queue";
-    in property <bool> queue-active;
-    in property <string> speed-text;
-    in property <string> active-text: "Idle";
-    in property <string> limit-text;
-    in property <string> integration-text;
-    in property <int> when-done;
-    in property <bool> show-categories: true;
-    in property <int> theme-choice;
-    in property <string> update-version;
-    in property <string> view-title: "All Downloads";
-    in property <bool> searching;
-    in-out property <length> nav-width: 236px;
-    in-out property <string> search;
-
-    callback action(string);
-    callback nav-clicked(string);
-    callback nav-toggle(string);
-    callback row-press(int, bool, bool, bool);
-    callback row-activate(int);
-    callback sort-by(int);
-    callback move-sel(int, bool);
-    callback search-edited(string);
-    callback when-done-chosen(int);
-    callback move-to-queue(int);
-    callback theme-chosen(int);
-
+// Classic: big toolbar, categories tree, sortable columns, status bar (like IDM).
+component ClassicView inherits VerticalLayout {
     property <length> c-size: 86px;
     property <length> c-status: 140px;
     property <length> c-eta: 84px;
@@ -241,7 +184,13 @@ export component MainWindow inherits Window {
     property <length> c-date: 156px;
     property <length> c-desc: 210px;
 
-    public function scroll-to-row(i: int) {
+    property <int> scroll-seq: MainUi.scroll-seq;
+    changed scroll-seq => { root.scroll-to(MainUi.scroll-row); }
+    property <int> focus-seq: MainUi.focus-seq;
+    changed focus-seq => { keys.focus(); }
+    init => { keys.focus(); }
+
+    function scroll-to(i: int) {
         if (i < 0) { return; }
         if (i * Theme.row-h < -lv.content-y) {
             lv.content-y = -i * Theme.row-h;
@@ -249,464 +198,183 @@ export component MainWindow inherits Window {
             lv.content-y = -((i + 1) * Theme.row-h - lv.visible-height);
         }
     }
-    public function focus-list() {
-        fs.focus();
-    }
     function show-menu(p: Point) {
         ctx.show({ x: p.x - ctx.absolute-position.x, y: p.y - ctx.absolute-position.y });
     }
 
-    MenuBar {
-        Menu {
-            title: "Tasks";
-            MenuItem {
-                title: "Add new download…";
-                shortcut: @keys(Control + N);
-                activated => { root.action("add"); }
+    if MainUi.update-version != "": UpdateBanner { }
+
+    // Toolbar.
+    Rectangle {
+        background: Theme.panel;
+        height: 80px;
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 12px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 2px;
+            ToolButton {
+                icon: Icons.plus;
+                text: "Add URL";
+                tint: Theme.accent;
+                clicked => { MainUi.action("add"); }
             }
-            MenuItem {
-                title: "Add links from the clipboard…";
-                activated => { root.action("batch-clip"); }
+            ToolButton {
+                icon: Icons.play;
+                text: "Resume";
+                tint: Theme.ok;
+                enabled: MainUi.can-resume;
+                clicked => { MainUi.action("resume"); }
             }
-            MenuSeparator { }
-            MenuItem {
-                title: "Exit";
-                activated => { root.action("quit"); }
+            ToolButton {
+                icon: Icons.stop;
+                text: "Stop";
+                tint: Theme.warn;
+                enabled: MainUi.can-stop;
+                clicked => { MainUi.action("stop"); }
             }
-        }
-        Menu {
-            title: "File";
-            MenuItem {
-                title: "Open";
-                enabled: root.sel-done;
-                activated => { root.action("open"); }
+            ToolButton {
+                icon: Icons.stop-all;
+                text: "Stop all";
+                tint: Theme.err;
+                enabled: MainUi.any-running;
+                clicked => { MainUi.action("stop-all"); }
             }
-            MenuItem {
-                title: "Open folder";
-                enabled: root.sel-count > 0;
-                activated => { root.action("folder"); }
+            VerticalLayout {
+                alignment: center;
+                padding-left: 6px;
+                padding-right: 6px;
+                ToolSeparator { }
             }
-            MenuItem {
-                title: "Copy address";
-                enabled: root.sel-count == 1;
-                activated => { root.action("copy"); }
+            ToolButton {
+                icon: Icons.trash;
+                text: "Delete";
+                tint: Theme.err;
+                enabled: MainUi.sel-count > 0;
+                clicked => { MainUi.action("delete"); }
             }
-            MenuSeparator { }
-            MenuItem {
-                title: "Properties";
-                enabled: root.sel-count == 1;
-                activated => { root.action("props"); }
+            ToolButton {
+                icon: Icons.trash-done;
+                text: "Delete completed";
+                tint: Theme.err;
+                enabled: MainUi.has-done;
+                clicked => { MainUi.action("delete-done"); }
             }
-            MenuItem {
-                title: "Delete…";
-                enabled: root.sel-count > 0;
-                activated => { root.action("delete"); }
+            VerticalLayout {
+                alignment: center;
+                padding-left: 6px;
+                padding-right: 6px;
+                ToolSeparator { }
             }
-        }
-        Menu {
-            title: "Downloads";
-            MenuItem {
-                title: "Resume";
-                enabled: root.can-resume;
-                activated => { root.action("resume"); }
+            ToolButton {
+                icon: Icons.gear;
+                text: "Options";
+                tint: Theme.muted;
+                clicked => { MainUi.action("options"); }
             }
-            MenuItem {
-                title: "Stop";
-                enabled: root.can-stop;
-                activated => { root.action("stop"); }
+            ToolButton {
+                icon: Icons.calendar;
+                text: "Scheduler";
+                tint: Theme.violet;
+                clicked => { MainUi.action("scheduler"); }
             }
-            MenuItem {
-                title: "Stop all";
-                enabled: root.any-running;
-                activated => { root.action("stop-all"); }
+            ToolButton {
+                icon: Icons.list-play;
+                text: "Start queue";
+                tint: Theme.ok;
+                enabled: !MainUi.queue-active;
+                clicked => { MainUi.action("queue-start"); }
             }
-            MenuSeparator { }
-            MenuItem {
-                title: "Delete all completed…";
-                enabled: root.has-done;
-                activated => { root.action("delete-done"); }
+            ToolButton {
+                icon: Icons.list-stop;
+                text: "Stop queue";
+                tint: Theme.err;
+                enabled: MainUi.queue-active;
+                clicked => { MainUi.action("queue-stop"); }
             }
-            MenuSeparator { }
-            MenuItem {
-                title: "Start queue";
-                enabled: !root.queue-active;
-                activated => { root.action("queue-start"); }
-            }
-            MenuItem {
-                title: "Stop queue";
-                enabled: root.queue-active;
-                activated => { root.action("queue-stop"); }
-            }
-            MenuItem {
-                title: "Scheduler…";
-                activated => { root.action("scheduler"); }
-            }
-            Menu {
-                title: "When all downloads finish";
-                MenuItem {
-                    title: "Do nothing";
-                    icon: root.when-done == 0 ? Icons.check : @image-url("");
-                    activated => { root.when-done-chosen(0); }
-                }
-                MenuItem {
-                    title: "Sleep";
-                    icon: root.when-done == 1 ? Icons.check : @image-url("");
-                    activated => { root.when-done-chosen(1); }
-                }
-                MenuItem {
-                    title: "Hibernate";
-                    icon: root.when-done == 2 ? Icons.check : @image-url("");
-                    activated => { root.when-done-chosen(2); }
-                }
-                MenuItem {
-                    title: "Shut down";
-                    icon: root.when-done == 3 ? Icons.check : @image-url("");
-                    activated => { root.when-done-chosen(3); }
-                }
-            }
-            MenuSeparator { }
-            MenuItem {
-                title: "Options…";
-                activated => { root.action("options"); }
-            }
-        }
-        Menu {
-            title: "View";
-            MenuItem {
-                title: "Categories";
-                icon: root.show-categories ? Icons.check : @image-url("");
-                activated => { root.action("toggle-cats"); }
-            }
-            Menu {
-                title: "Theme";
-                MenuItem {
-                    title: "Same as Windows";
-                    icon: root.theme-choice == 0 ? Icons.check : @image-url("");
-                    activated => { root.theme-chosen(0); }
-                }
-                MenuItem {
-                    title: "Light";
-                    icon: root.theme-choice == 1 ? Icons.check : @image-url("");
-                    activated => { root.theme-chosen(1); }
-                }
-                MenuItem {
-                    title: "Dark";
-                    icon: root.theme-choice == 2 ? Icons.check : @image-url("");
-                    activated => { root.theme-chosen(2); }
+            Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                LineEdit {
+                    width: 230px;
+                    placeholder-text: "Search downloads";
+                    text <=> MainUi.search;
+                    edited(t) => { MainUi.search-edited(t); }
                 }
             }
         }
-        Menu {
-            title: "Help";
-            MenuItem {
-                title: "Check for updates…";
-                activated => { root.action("updates"); }
-            }
-            MenuItem {
-                title: "About AB Download Manager";
-                activated => { root.action("about"); }
-            }
+        Rectangle {
+            y: parent.height - 1px;
+            height: 1px;
+            background: Theme.line;
         }
     }
 
-    VerticalLayout {
-        // Update banner.
-        if root.update-version != "": Rectangle {
-            height: 40px;
-            background: Theme.accent-soft;
-            HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 10px;
-                spacing: 10px;
-                VerticalLayout {
-                    alignment: center;
-                    Image {
-                        source: Icons.sparkle;
-                        width: 16px;
-                        height: 16px;
-                        colorize: Theme.accent;
+    HorizontalLayout {
+        vertical-stretch: 1;
+        // Categories.
+        if MainUi.show-categories: Rectangle {
+            width: MainUi.nav-width;
+            background: Theme.panel;
+            VerticalLayout {
+                padding: 8px;
+                padding-top: 6px;
+                spacing: 2px;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    height: 30px;
+                    Text {
+                        text: "Categories";
+                        font-weight: 600;
+                        font-size: Theme.font-sm;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    IconButton {
+                        icon: Icons.x;
+                        size: 24px;
+                        label: "Hide categories";
+                        clicked => { MainUi.action("toggle-cats"); }
                     }
                 }
-                Text {
-                    text: "Version " + root.update-version + " is available.";
-                    vertical-alignment: center;
-                    color: Theme.text;
-                    horizontal-stretch: 1;
-                }
-                Button {
-                    text: "Later";
-                    clicked => { root.action("dismiss-update"); }
-                }
-                Button {
-                    text: "Install and restart";
-                    primary: true;
-                    clicked => { root.action("install-update"); }
+                ListView {
+                    for item in MainUi.nav: NavRow {
+                        item: item;
+                        clicked => { MainUi.nav-clicked(item.key); }
+                        toggle => { MainUi.nav-toggle(item.key); }
+                    }
                 }
             }
         }
-
-        // Toolbar.
-        Rectangle {
-            background: Theme.panel;
-            height: 80px;
-            HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 12px;
-                padding-top: 8px;
-                padding-bottom: 8px;
-                spacing: 2px;
-                ToolButton {
-                    icon: Icons.plus;
-                    text: "Add URL";
-                    tint: Theme.accent;
-                    clicked => { root.action("add"); }
-                }
-                ToolButton {
-                    icon: Icons.play;
-                    text: "Resume";
-                    tint: Theme.ok;
-                    enabled: root.can-resume;
-                    clicked => { root.action("resume"); }
-                }
-                ToolButton {
-                    icon: Icons.stop;
-                    text: "Stop";
-                    tint: Theme.warn;
-                    enabled: root.can-stop;
-                    clicked => { root.action("stop"); }
-                }
-                ToolButton {
-                    icon: Icons.stop-all;
-                    text: "Stop all";
-                    tint: Theme.err;
-                    enabled: root.any-running;
-                    clicked => { root.action("stop-all"); }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    padding-left: 6px;
-                    padding-right: 6px;
-                    ToolSeparator { }
-                }
-                ToolButton {
-                    icon: Icons.trash;
-                    text: "Delete";
-                    tint: Theme.err;
-                    enabled: root.sel-count > 0;
-                    clicked => { root.action("delete"); }
-                }
-                ToolButton {
-                    icon: Icons.trash-done;
-                    text: "Delete completed";
-                    tint: Theme.err;
-                    enabled: root.has-done;
-                    clicked => { root.action("delete-done"); }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    padding-left: 6px;
-                    padding-right: 6px;
-                    ToolSeparator { }
-                }
-                ToolButton {
-                    icon: Icons.gear;
-                    text: "Options";
-                    tint: Theme.muted;
-                    clicked => { root.action("options"); }
-                }
-                ToolButton {
-                    icon: Icons.calendar;
-                    text: "Scheduler";
-                    tint: Theme.violet;
-                    clicked => { root.action("scheduler"); }
-                }
-                ToolButton {
-                    icon: Icons.list-play;
-                    text: "Start queue";
-                    tint: Theme.ok;
-                    enabled: !root.queue-active;
-                    clicked => { root.action("queue-start"); }
-                }
-                ToolButton {
-                    icon: Icons.list-stop;
-                    text: "Stop queue";
-                    tint: Theme.err;
-                    enabled: root.queue-active;
-                    clicked => { root.action("queue-stop"); }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                VerticalLayout {
-                    alignment: center;
-                    search-box := LineEdit {
-                        width: 230px;
-                        placeholder-text: "Search downloads";
-                        text <=> root.search;
-                        edited(t) => { root.search-edited(t); }
-                    }
-                }
-            }
+        // Splitter.
+        if MainUi.show-categories: Rectangle {
+            width: 5px;
+            background: split.has-hover || split.pressed ? Theme.accent-soft : Theme.panel;
+            animate background { duration: 120ms; }
             Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
+                x: 2px;
+                width: 1px;
                 background: Theme.line;
             }
+            split := TouchArea {
+                mouse-cursor: col-resize;
+                moved => {
+                    if (self.pressed) {
+                        MainUi.nav-width = clamp(MainUi.nav-width + self.mouse-x - self.pressed-x, 170px, 420px);
+                    }
+                }
+            }
         }
-
-        HorizontalLayout {
-            vertical-stretch: 1;
-            // Categories.
-            if root.show-categories: Rectangle {
-                width: root.nav-width;
-                background: Theme.panel;
-                VerticalLayout {
-                    padding: 8px;
-                    padding-top: 6px;
-                    spacing: 2px;
-                    HorizontalLayout {
-                        padding-left: 8px;
-                        height: 30px;
-                        Text {
-                            text: "Categories";
-                            font-weight: 600;
-                            font-size: Theme.font-sm;
-                            color: Theme.muted;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                        }
-                        IconButton {
-                            icon: Icons.x;
-                            size: 24px;
-                            label: "Hide categories";
-                            clicked => { root.action("toggle-cats"); }
-                        }
-                    }
-                    ListView {
-                        for item in root.nav: NavRow {
-                            item: item;
-                            clicked => { root.nav-clicked(item.key); }
-                            toggle => { root.nav-toggle(item.key); }
-                        }
-                    }
-                }
-            }
-            // Splitter.
-            if root.show-categories: Rectangle {
-                width: 5px;
-                background: split.has-hover || split.pressed ? Theme.accent-soft : Theme.panel;
-                Rectangle {
-                    x: 2px;
-                    width: 1px;
-                    background: Theme.line;
-                }
-                split := TouchArea {
-                    mouse-cursor: col-resize;
-                    moved => {
-                        if (self.pressed) {
-                            root.nav-width = clamp(root.nav-width + self.mouse-x - self.pressed-x, 170px, 420px);
-                        }
-                    }
-                }
-            }
-            // The list.
-            list-area := Rectangle {
-                horizontal-stretch: 1;
-                background: Theme.surface;
-                ctx := ContextMenuArea {
-                    Menu {
-                        MenuItem {
-                            title: "Open";
-                            enabled: root.sel-done;
-                            activated => { root.action("open"); }
-                        }
-                        MenuItem {
-                            title: "Open folder";
-                            activated => { root.action("folder"); }
-                        }
-                        MenuItem {
-                            title: "Show extracted files";
-                            enabled: root.sel-extracted;
-                            activated => { root.action("extracted"); }
-                        }
-                        MenuItem {
-                            title: "Copy address";
-                            enabled: root.sel-count == 1;
-                            activated => { root.action("copy"); }
-                        }
-                        MenuSeparator { }
-                        MenuItem {
-                            title: "Resume";
-                            enabled: root.can-resume;
-                            activated => { root.action("resume"); }
-                        }
-                        MenuItem {
-                            title: "Stop";
-                            enabled: root.can-stop;
-                            activated => { root.action("stop"); }
-                        }
-                        MenuItem {
-                            title: "Download again";
-                            activated => { root.action("redownload"); }
-                        }
-                        Menu {
-                            title: "Move to queue";
-                            for name[i] in root.queue-names: MenuItem {
-                                title: name;
-                                activated => { root.move-to-queue(i); }
-                            }
-                        }
-                        MenuSeparator { }
-                        MenuItem {
-                            title: "Delete…";
-                            activated => { root.action("delete"); }
-                        }
-                        MenuSeparator { }
-                        MenuItem {
-                            title: "Properties";
-                            enabled: root.sel-count == 1;
-                            activated => { root.action("props"); }
-                        }
-                    }
-                }
-                fs := FocusScope {
-                    key-pressed(e) => {
-                        if (e.text == Key.UpArrow) {
-                            root.move-sel(-1, e.modifiers.shift);
-                            return accept;
-                        }
-                        if (e.text == Key.DownArrow) {
-                            root.move-sel(1, e.modifiers.shift);
-                            return accept;
-                        }
-                        if (e.text == Key.Home) {
-                            root.move-sel(-1000000, e.modifiers.shift);
-                            return accept;
-                        }
-                        if (e.text == Key.End) {
-                            root.move-sel(1000000, e.modifiers.shift);
-                            return accept;
-                        }
-                        if (e.text == Key.Delete) {
-                            root.action("delete");
-                            return accept;
-                        }
-                        if (e.text == Key.Return) {
-                            root.action("activate");
-                            return accept;
-                        }
-                        if (e.text == " ") {
-                            root.action("toggle");
-                            return accept;
-                        }
-                        if (e.modifiers.control && (e.text == "a" || e.text == "A")) {
-                            root.action("select-all");
-                            return accept;
-                        }
-                        if (e.modifiers.control && (e.text == "c" || e.text == "C")) {
-                            root.action("copy");
-                            return accept;
-                        }
-                        reject
-                    }
+        // The list.
+        Rectangle {
+            horizontal-stretch: 1;
+            background: Theme.surface;
+            ctx := DownloadMenu { }
+            Reveal {
+                key: MainUi.filter;
+                keys := ListKeys {
                     VerticalLayout {
                         // Column headers.
                         Rectangle {
@@ -717,63 +385,42 @@ export component MainWindow inherits Window {
                                 HeaderCell {
                                     text: "File Name";
                                     idx: 0;
-                                    sort-col: root.sort-col;
-                                    asc: root.sort-asc;
                                     horizontal-stretch: 1;
                                     min-width: 120px;
-                                    sort(c) => { root.sort-by(c); }
                                 }
                                 HeaderCell {
                                     text: "Size";
                                     idx: 1;
                                     right: true;
                                     width: root.c-size;
-                                    sort-col: root.sort-col;
-                                    asc: root.sort-asc;
-                                    sort(c) => { root.sort-by(c); }
                                 }
                                 HeaderCell {
                                     text: "Status";
                                     idx: 2;
                                     width: root.c-status;
-                                    sort-col: root.sort-col;
-                                    asc: root.sort-asc;
-                                    sort(c) => { root.sort-by(c); }
                                 }
                                 HeaderCell {
                                     text: "Time left";
                                     idx: 3;
                                     right: true;
                                     width: root.c-eta;
-                                    sort-col: root.sort-col;
-                                    asc: root.sort-asc;
-                                    sort(c) => { root.sort-by(c); }
                                 }
                                 HeaderCell {
                                     text: "Transfer rate";
                                     idx: 4;
                                     right: true;
                                     width: root.c-rate;
-                                    sort-col: root.sort-col;
-                                    asc: root.sort-asc;
-                                    sort(c) => { root.sort-by(c); }
                                 }
                                 HeaderCell {
                                     text: "Last Try Date";
                                     idx: 5;
                                     right: true;
                                     width: root.c-date;
-                                    sort-col: root.sort-col;
-                                    asc: root.sort-asc;
-                                    sort(c) => { root.sort-by(c); }
                                 }
                                 HeaderCell {
                                     text: "Description";
                                     idx: 6;
                                     width: root.c-desc;
-                                    sort-col: root.sort-col;
-                                    asc: root.sort-asc;
-                                    sort(c) => { root.sort-by(c); }
                                 }
                             }
                             Rectangle {
@@ -784,7 +431,7 @@ export component MainWindow inherits Window {
                         }
                         lv := ListView {
                             vertical-stretch: 1;
-                            for row[i] in root.rows: RowView {
+                            for row[i] in MainUi.rows: RowView {
                                 dl: row;
                                 index: i;
                                 c-size: root.c-size;
@@ -794,148 +441,304 @@ export component MainWindow inherits Window {
                                 c-date: root.c-date;
                                 c-desc: root.c-desc;
                                 press(idx, e, p) => {
-                                    fs.focus();
+                                    keys.focus();
                                     if (e.button == PointerEventButton.right) {
-                                        root.row-press(idx, false, false, true);
+                                        MainUi.row-press(idx, false, false, true);
                                         root.show-menu(p);
                                     } else if (e.button == PointerEventButton.left) {
-                                        root.row-press(idx, e.modifiers.control, e.modifiers.shift, false);
+                                        MainUi.row-press(idx, e.modifiers.control, e.modifiers.shift, false);
                                     }
                                 }
-                                activate(idx) => { root.row-activate(idx); }
-                            }
-                        }
-                    }
-                }
-                // Clicking the empty area below the rows clears the selection.
-                if root.rows.length == 0: Rectangle {
-                    VerticalLayout {
-                        alignment: center;
-                        spacing: 14px;
-                        HorizontalLayout {
-                            alignment: center;
-                            Rectangle {
-                                width: 72px;
-                                height: 72px;
-                                border-radius: 22px;
-                                background: Theme.accent-soft;
-                                Image {
-                                    source: root.searching ? Icons.search : Icons.down;
-                                    width: 34px;
-                                    height: 34px;
-                                    colorize: Theme.accent;
-                                }
-                            }
-                        }
-                        Text {
-                            text: root.searching ? "No downloads match your search" : root.has-items ? "Nothing in " + root.view-title : "No downloads yet";
-                            horizontal-alignment: center;
-                            font-size: Theme.font-lg;
-                            font-weight: 600;
-                            color: Theme.text;
-                        }
-                        Text {
-                            text: root.searching ? "Try another name, address or folder." : "Click a download link in your browser, copy a link, or add one here.";
-                            horizontal-alignment: center;
-                            color: Theme.muted;
-                        }
-                        if !root.searching: HorizontalLayout {
-                            alignment: center;
-                            Button {
-                                text: "Add URL";
-                                primary: true;
-                                icon: Icons.plus;
-                                colorize-icon: true;
-                                clicked => { root.action("add"); }
+                                activate(idx) => { MainUi.row-activate(idx); }
                             }
                         }
                     }
                 }
             }
+            if MainUi.rows.length == 0: EmptyState { }
         }
+    }
 
-        // Status bar.
+    // Status bar.
+    Rectangle {
+        height: 30px;
+        background: Theme.panel;
         Rectangle {
-            height: 30px;
-            background: Theme.panel;
-            Rectangle {
-                height: 1px;
-                y: 0;
-                background: Theme.line;
-            }
+            height: 1px;
+            y: 0;
+            background: Theme.line;
+        }
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 16px;
             HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                spacing: 16px;
-                HorizontalLayout {
-                    spacing: 6px;
-                    VerticalLayout {
-                        alignment: center;
-                        Image {
-                            source: Icons.down;
-                            width: 14px;
-                            height: 14px;
-                            colorize: root.any-running ? Theme.accent : Theme.faint;
-                        }
-                    }
-                    Text {
-                        text: root.speed-text != "" ? root.speed-text : "0 B/s";
-                        vertical-alignment: center;
-                        font-weight: 600;
-                        font-size: Theme.font-sm;
-                        color: Theme.text;
-                    }
-                    Text {
-                        text: root.active-text;
-                        vertical-alignment: center;
-                        font-size: Theme.font-sm;
-                        color: Theme.muted;
-                    }
-                }
-                if root.limit-text != "": HorizontalLayout {
-                    spacing: 5px;
-                    VerticalLayout {
-                        alignment: center;
-                        Image {
-                            source: Icons.zap;
-                            width: 13px;
-                            height: 13px;
-                            colorize: Theme.warn;
-                        }
-                    }
-                    Text {
-                        text: root.limit-text;
-                        vertical-alignment: center;
-                        font-size: Theme.font-sm;
-                        color: Theme.warn;
-                    }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                if root.when-done != 0: HorizontalLayout {
-                    spacing: 5px;
-                    VerticalLayout {
-                        alignment: center;
-                        Image {
-                            source: Icons.power;
-                            width: 13px;
-                            height: 13px;
-                            colorize: Theme.violet;
-                        }
-                    }
-                    Text {
-                        text: root.when-done == 1 ? "Sleep when done" : root.when-done == 2 ? "Hibernate when done" : "Shut down when done";
-                        vertical-alignment: center;
-                        font-size: Theme.font-sm;
-                        color: Theme.violet;
+                horizontal-stretch: 0;
+                spacing: 6px;
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        source: Icons.down;
+                        width: 14px;
+                        height: 14px;
+                        colorize: MainUi.any-running ? Theme.accent : Theme.faint;
                     }
                 }
                 Text {
-                    text: root.integration-text;
+                    text: MainUi.speed-text != "" ? MainUi.speed-text : "0 B/s";
+                    vertical-alignment: center;
+                    font-weight: 600;
+                    font-size: Theme.font-sm;
+                    color: Theme.text;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    SpeedBars {
+                        width: 72px;
+                        height: 14px;
+                        gap: 1px;
+                        values: MainUi.speed-history;
+                    }
+                }
+                Text {
+                    text: MainUi.active-text;
                     vertical-alignment: center;
                     font-size: Theme.font-sm;
-                    color: Theme.faint;
+                    color: Theme.muted;
                 }
+            }
+            if MainUi.limit-text != "": HorizontalLayout {
+                spacing: 5px;
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        source: Icons.zap;
+                        width: 13px;
+                        height: 13px;
+                        colorize: Theme.warn;
+                    }
+                }
+                Text {
+                    text: MainUi.limit-text;
+                    vertical-alignment: center;
+                    font-size: Theme.font-sm;
+                    color: Theme.warn;
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if MainUi.when-done != 0: HorizontalLayout {
+                spacing: 5px;
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        source: Icons.power;
+                        width: 13px;
+                        height: 13px;
+                        colorize: Theme.violet;
+                    }
+                }
+                Text {
+                    text: MainUi.when-done == 1 ? "Sleep when done" : MainUi.when-done == 2 ? "Hibernate when done" : "Shut down when done";
+                    vertical-alignment: center;
+                    font-size: Theme.font-sm;
+                    color: Theme.violet;
+                }
+            }
+            Text {
+                text: MainUi.integration-text;
+                vertical-alignment: center;
+                font-size: Theme.font-sm;
+                color: Theme.faint;
             }
         }
     }
+}
+
+export component MainWindow inherits Window {
+    in property <string> title-note;
+    title: "AB Download Manager" + root.title-note;
+    icon: Icons.logo;
+    min-width: 900px;
+    min-height: 560px;
+    preferred-width: 1180px;
+    preferred-height: 720px;
+    background: Theme.window;
+    default-font-family: "Segoe UI Variable Text";
+    default-font-size: 13px;
+
+    // Called from Rust; whichever design is shown carries them out.
+    public function scroll-to-row(i: int) {
+        MainUi.scroll-row = i;
+        MainUi.scroll-seq += 1;
+    }
+    public function focus-list() {
+        MainUi.focus-seq += 1;
+    }
+
+    // Only Classic has a menu bar; the other designs put the same commands under "⋯".
+    MenuBar {
+        visible: Theme.design == 0;
+        Menu {
+            title: "Tasks";
+            MenuItem {
+                title: "Add new download…";
+                shortcut: @keys(Control + N);
+                activated => { MainUi.action("add"); }
+            }
+            MenuItem {
+                title: "Add links from the clipboard…";
+                activated => { MainUi.action("batch-clip"); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Exit";
+                activated => { MainUi.action("quit"); }
+            }
+        }
+        Menu {
+            title: "File";
+            MenuItem {
+                title: "Open";
+                enabled: MainUi.sel-done;
+                activated => { MainUi.action("open"); }
+            }
+            MenuItem {
+                title: "Open folder";
+                enabled: MainUi.sel-count > 0;
+                activated => { MainUi.action("folder"); }
+            }
+            MenuItem {
+                title: "Copy address";
+                enabled: MainUi.sel-count == 1;
+                activated => { MainUi.action("copy"); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Properties";
+                enabled: MainUi.sel-count == 1;
+                activated => { MainUi.action("props"); }
+            }
+            MenuItem {
+                title: "Delete…";
+                enabled: MainUi.sel-count > 0;
+                activated => { MainUi.action("delete"); }
+            }
+        }
+        Menu {
+            title: "Downloads";
+            MenuItem {
+                title: "Resume";
+                enabled: MainUi.can-resume;
+                activated => { MainUi.action("resume"); }
+            }
+            MenuItem {
+                title: "Stop";
+                enabled: MainUi.can-stop;
+                activated => { MainUi.action("stop"); }
+            }
+            MenuItem {
+                title: "Stop all";
+                enabled: MainUi.any-running;
+                activated => { MainUi.action("stop-all"); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Delete all completed…";
+                enabled: MainUi.has-done;
+                activated => { MainUi.action("delete-done"); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Start queue";
+                enabled: !MainUi.queue-active;
+                activated => { MainUi.action("queue-start"); }
+            }
+            MenuItem {
+                title: "Stop queue";
+                enabled: MainUi.queue-active;
+                activated => { MainUi.action("queue-stop"); }
+            }
+            MenuItem {
+                title: "Scheduler…";
+                activated => { MainUi.action("scheduler"); }
+            }
+            Menu {
+                title: "When all downloads finish";
+                MenuItem {
+                    title: "Do nothing";
+                    icon: MainUi.when-done == 0 ? Icons.check : @image-url("");
+                    activated => { MainUi.when-done-chosen(0); }
+                }
+                MenuItem {
+                    title: "Sleep";
+                    icon: MainUi.when-done == 1 ? Icons.check : @image-url("");
+                    activated => { MainUi.when-done-chosen(1); }
+                }
+                MenuItem {
+                    title: "Hibernate";
+                    icon: MainUi.when-done == 2 ? Icons.check : @image-url("");
+                    activated => { MainUi.when-done-chosen(2); }
+                }
+                MenuItem {
+                    title: "Shut down";
+                    icon: MainUi.when-done == 3 ? Icons.check : @image-url("");
+                    activated => { MainUi.when-done-chosen(3); }
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Options…";
+                activated => { MainUi.action("options"); }
+            }
+        }
+        Menu {
+            title: "View";
+            MenuItem {
+                title: "Categories";
+                icon: MainUi.show-categories ? Icons.check : @image-url("");
+                activated => { MainUi.action("toggle-cats"); }
+            }
+            Menu {
+                title: "Design";
+                for name[i] in MainUi.design-names: MenuItem {
+                    title: name + "   (Ctrl+" + (i + 1) + ")";
+                    icon: MainUi.design == i ? Icons.check : @image-url("");
+                    activated => { MainUi.design-chosen(i); }
+                }
+            }
+            Menu {
+                title: "Theme";
+                MenuItem {
+                    title: "Same as Windows";
+                    icon: MainUi.theme-choice == 0 ? Icons.check : @image-url("");
+                    activated => { MainUi.theme-chosen(0); }
+                }
+                MenuItem {
+                    title: "Light";
+                    icon: MainUi.theme-choice == 1 ? Icons.check : @image-url("");
+                    activated => { MainUi.theme-chosen(1); }
+                }
+                MenuItem {
+                    title: "Dark";
+                    icon: MainUi.theme-choice == 2 ? Icons.check : @image-url("");
+                    activated => { MainUi.theme-chosen(2); }
+                }
+            }
+        }
+        Menu {
+            title: "Help";
+            MenuItem {
+                title: "Check for updates…";
+                activated => { MainUi.action("updates"); }
+            }
+            MenuItem {
+                title: "About AB Download Manager";
+                activated => { MainUi.action("about"); }
+            }
+        }
+    }
+
+    if Theme.design == 0: ClassicView { }
+    if Theme.design == 1: FluentView { }
+    if Theme.design == 2: PulseView { }
 }

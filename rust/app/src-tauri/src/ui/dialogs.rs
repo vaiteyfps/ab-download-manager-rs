@@ -28,6 +28,7 @@ fn drop_later<T: ComponentHandle + 'static>(w: Option<T>) {
 fn restyle<T: ComponentHandle>(w: &T)
 where
     for<'a> super::Palette<'a>: slint::Global<'a, T>,
+    for<'a> super::Theme<'a>: slint::Global<'a, T>,
 {
     super::themed(w);
     super::title_bar(w.window());
@@ -330,6 +331,10 @@ pub fn clip_close() {
 // ------------------------------------------------------------------ updates
 
 pub fn update_open(install: bool) {
+    if crate::sandboxed() {
+        message("Updates", "This copy is a sandboxed preview: it does not update itself. Update the installed app instead.");
+        return;
+    }
     let existing = UPDATE.with(|u| u.borrow().as_ref().map(|w| w.clone_strong()));
     let w = match existing {
         Some(w) => w,

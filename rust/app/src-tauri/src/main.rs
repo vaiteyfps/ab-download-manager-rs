@@ -133,6 +133,13 @@ pub async fn save_settings(app: &AppHandle, settings: Settings) -> CmdResult<Set
     abdm_core::update::validate_repo(settings.updates.repo.trim().trim_matches('/')).map_err(err)?;
     let before = st.manager.settings();
     let saved = st.manager.update_settings(settings).map_err(err)?;
+    if !saved.app.clipboard_watch {
+        ui::clip_hide();
+    }
+    if sandboxed() {
+        // Nothing outside its own data folder.
+        return Ok(saved);
+    }
     if before.app.start_with_windows != saved.app.start_with_windows {
         system::set_autostart(saved.app.start_with_windows).map_err(|e| format!("start with Windows: {e}"))?;
     }
@@ -141,9 +148,6 @@ pub async fn save_settings(app: &AppHandle, settings: Settings) -> CmdResult<Set
     }
     if before.integration.enabled != saved.integration.enabled {
         sync_native_host(&st.manager);
-    }
-    if !saved.app.clipboard_watch {
-        ui::clip_hide();
     }
     let (b, a) = (&before.integration, &saved.integration);
     if b.enabled != a.enabled || b.port != a.port || b.api_key != a.api_key || b.api_key_enforced != a.api_key_enforced {
@@ -367,10 +371,44 @@ fn sync_deep_link(enabled: bool) {
     }
 }
 
-/// Debug builds only: `ABDM_PREVIEW` runs a side-by-side copy (built with another
-/// identifier) that registers nothing with Windows or the browsers and opens no API port.
-fn preview_mode() -> bool {
-    cfg!(debug_assertions) && std::env::var_os("ABDM_PREVIEW").is_some()
+/// A side-by-side copy (built with another identifier, so it has its own data) that
+/// registers nothing with Windows or the browsers, opens no API port and never updates
+/// itself. Debug builds become one with `ABDM_PREVIEW` set when run; the UI prototype is
+/// built with `ABDM_PROTOTYPE` set (official builds never set it).
+pub fn sandboxed() -> bool {
+    option_env!("ABDM_PROTOTYPE").is_some() || (cfg!(debug_assertions) && std::env::var_os("ABDM_PREVIEW").is_some())
+}
+
+/// `--design=classic|fluent|pulse`: show the main window in that design (and keep it).
+fn design_arg(args: &[String]) -> Option<abdm_core::Design> {
+    args.iter().find_map(|a| a.strip_prefix("--design=")).and_then(abdm_core::Design::from_name)
+}
+
+/// The prototype's first run: a few downloads to play with (not started).
+fn seed_prototype(manager: &Arc<DownloadManager>) {
+    if !manager.list().is_empty() {
+        return;
+    }
+    let links = [
+        "https://www.7-zip.org/a/7z2409-x64.exe",
+        "https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf",
+        "https://nbg1-speed.hetzner.com/100MB.bin",
+        "https://nbg1-speed.hetzner.com/1GB.bin",
+        "https://download.blender.org/release/Blender4.2/blender-4.2.3-windows-x64.msi",
+        "https://releases.ubuntu.com/24.04/ubuntu-24.04.1-desktop-amd64.iso",
+    ];
+    for link in links {
+        let req = abdm_core::NewDownload { link: link.into(), ..Default::default() };
+        if let Err(e) = manager.add(req) {
+            tracing::warn!("prototype sample {link}: {e}");
+        }
+    }
+    // The real app already watches the clipboard; two popups for one copy would be noise.
+    let mut s = manager.settings();
+    s.app.clipboard_watch = false;
+    if let Err(e) = manager.update_settings(s) {
+        tracing::warn!("prototype settings: {e}");
+    }
 }
 
 fn sync_native_host(manager: &DownloadManager) {
@@ -469,7 +507,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let sep2 = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&show, &add, &sep, &pause, &sep2, &quit])?;
     let mut tray = TrayIconBuilder::with_id("main")
-        .tooltip("AB Download Manager")
+        .tooltip(if sandboxed() { "AB Download Manager (prototype)" } else { "AB Download Manager" })
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id.as_ref() {
@@ -546,6 +584,9 @@ fn main() {
     tauri::Builder::default()
         // A second launch shows the running app instead of opening the same data twice.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if let Some(d) = design_arg(&args) {
+                ui::set_design(d);
+            }
             if let Some(link) = launch_arg(&args) {
                 handle_deep_link(app, link);
             } else if !args.iter().any(|a| a == "--background") {
@@ -574,9 +615,20 @@ fn main() {
                 recent: Arc::default(),
             });
             app.manage(clipboard::ClipState::default());
+            let preview = sandboxed();
+            if preview {
+                seed_prototype(&manager);
+            }
+            let args: Vec<String> = std::env::args().collect();
+            if let Some(d) = design_arg(&args) {
+                let mut s = manager.settings();
+                s.app.design = d;
+                if let Err(e) = manager.update_settings(s) {
+                    tracing::warn!("--design: {e}");
+                }
+            }
             ui::start(app.handle().clone());
             clipboard::spawn(app.handle().clone());
-            let preview = preview_mode();
             if !preview {
                 sync_native_host(&manager);
                 sync_deep_link(manager.settings().app.deep_links);
@@ -588,7 +640,6 @@ fn main() {
             }
             forward_events(app.handle().clone(), manager);
             build_tray(app)?;
-            let args: Vec<String> = std::env::args().collect();
             if let Some(link) = launch_arg(&args) {
                 handle_deep_link(app.handle(), link);
             } else if !args.iter().any(|a| a == "--background") {
@@ -633,6 +684,20 @@ mod tests {
         assert!(!is_web_link("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"));
         assert!(!is_web_link("file:///C:/Windows/notepad.exe"));
         assert!(is_web_link("https://example.com/a.zip") && is_web_link(" http://example.com/a.zip "));
+    }
+
+    #[test]
+    fn design_argument() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(design_arg(&args(&["app.exe", "--design=pulse"])), Some(abdm_core::Design::Pulse));
+        assert_eq!(design_arg(&args(&["app.exe", "--background", "--design=Fluent"])), Some(abdm_core::Design::Fluent));
+        assert_eq!(design_arg(&args(&["app.exe", "--design=neon"])), None);
+        assert_eq!(design_arg(&args(&["app.exe", "--design"])), None);
+        assert!(launch_arg(&["app.exe", "--design=pulse"]).is_none());
+        for d in abdm_core::Design::ALL {
+            assert_eq!(abdm_core::Design::from_index(d.index()), d);
+        }
+        assert_eq!(abdm_core::Design::from_index(-1), abdm_core::Design::Classic);
     }
 
     #[test]

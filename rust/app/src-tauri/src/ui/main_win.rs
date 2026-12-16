@@ -1,15 +1,20 @@
-//! The main window: menu, toolbar, categories tree and the download list.
+//! The main window. Rust fills the `MainUi` global; the window draws it in one of three
+//! designs (Classic like IDM, Fluent, Pulse), switched live from the menus or Ctrl+1/2/3.
 //!
 //! The window is dropped when it is closed to the notification area; what it showed
 //! (category, sort order, size...) is kept in `View` so it comes back the same.
 
-use super::{fmt, icons, manager, shared, strings, DlRow, Icons, MainWindow, NavItem};
+use super::{fmt, icons, manager, shared, strings, DlRow, Icons, MainUi, MainWindow, NavItem};
 use crate::PowerAction;
-use abdm_core::{DownloadId, DownloadSnapshot, DownloadStatus, Queue, QueueId, Settings, SpeedLimitNow, MAIN_QUEUE_ID};
+use abdm_core::{Design, DownloadId, DownloadSnapshot, DownloadStatus, Queue, QueueId, Settings, SpeedLimitNow, MAIN_QUEUE_ID};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::time::Duration;
+
+/// Seconds of total speed kept for the graphs.
+const HISTORY: usize = 60;
 
 /// What the window showed, kept while it is closed.
 struct View {
@@ -42,6 +47,10 @@ struct Main {
     win: MainWindow,
     rows: Rc<VecModel<DlRow>>,
     nav: Rc<VecModel<NavItem>>,
+    chips: Rc<VecModel<NavItem>>,
+    graph: Rc<VecModel<f32>>,
+    /// Total speed, one sample a second, oldest first.
+    history: VecDeque<u64>,
     all: HashMap<DownloadId, DownloadSnapshot>,
     /// The ids the list shows, in order.
     order: Vec<DownloadId>,
@@ -50,6 +59,7 @@ struct Main {
     queues: Vec<Queue>,
     search: String,
     settings: Settings,
+    _ticker: slint::Timer,
 }
 
 thread_local! {
@@ -85,27 +95,43 @@ pub fn show() {
         }
     };
     super::themed(&win);
+    if crate::sandboxed() {
+        win.set_title_note(shared(" (prototype)"));
+    }
     let mgr = manager();
     let settings = mgr.settings();
     let rows = Rc::new(VecModel::<DlRow>::default());
     let nav = Rc::new(VecModel::<NavItem>::default());
-    win.set_rows(ModelRc::from(rows.clone()));
-    win.set_nav(ModelRc::from(nav.clone()));
+    let chips = Rc::new(VecModel::<NavItem>::default());
+    let graph = Rc::new(VecModel::from(vec![0.0f32; HISTORY]));
+    let ui = win.global::<MainUi>();
+    ui.set_rows(ModelRc::from(rows.clone()));
+    ui.set_nav(ModelRc::from(nav.clone()));
+    ui.set_chips(ModelRc::from(chips.clone()));
+    ui.set_speed_history(ModelRc::from(graph.clone()));
     let (w, h) = view(|v| {
-        win.set_sort_col(v.sort_col);
-        win.set_sort_asc(v.sort_asc);
-        win.set_show_categories(v.show_cats);
-        win.set_nav_width(v.nav_width);
+        ui.set_sort_col(v.sort_col);
+        ui.set_sort_asc(v.sort_asc);
+        ui.set_show_categories(v.show_cats);
+        ui.set_nav_width(v.nav_width);
         v.size.unwrap_or((1180.0, 720.0))
     });
     super::place(win.window(), w, h);
-    win.set_integration_text(shared(crate::integration_status(super::app())));
-    win.set_when_done(crate::when_done(super::app()).index());
+    ui.set_integration_text(shared(crate::integration_status(super::app())));
+    ui.set_when_done(crate::when_done(super::app()).index());
     wire(&win);
+    // Sample the total speed once a second for the graphs.
+    let ticker = slint::Timer::default();
+    ticker.start(slint::TimerMode::Repeated, Duration::from_secs(1), || {
+        with(|m| m.sample());
+    });
     let main = Main {
         win,
         rows,
         nav,
+        chips,
+        graph,
+        history: VecDeque::with_capacity(HISTORY),
         all: mgr.list().into_iter().map(|s| (s.id, s)).collect(),
         order: Vec::new(),
         selected: HashSet::new(),
@@ -113,12 +139,13 @@ pub fn show() {
         queues: mgr.queues(),
         search: String::new(),
         settings,
+        _ticker: ticker,
     };
     MAIN.with(|m| *m.borrow_mut() = Some(main));
     with(|m| {
         m.apply_settings();
         m.refresh();
-        m.win.set_update_version(shared(update_banner()));
+        m.ui().set_update_version(shared(update_banner()));
         speed_limit_into(m, mgr.speed_limit_now());
         super::show_front(m.win.window());
         // A size the user chose earlier (set once shown: the scale is known then).
@@ -133,7 +160,7 @@ pub fn show() {
 fn close() {
     with(|m| {
         let s = m.win.window().size().to_logical(m.win.window().scale_factor());
-        let nav_width = m.win.get_nav_width();
+        let nav_width = m.ui().get_nav_width();
         view(|v| {
             v.size = Some((s.width, s.height));
             v.nav_width = nav_width;
@@ -194,11 +221,11 @@ pub fn settings(s: &Settings) {
 }
 
 pub fn when_done(a: PowerAction) {
-    with(|m| m.win.set_when_done(a.index()));
+    with(|m| m.ui().set_when_done(a.index()));
 }
 
 pub fn integration(s: &str) {
-    with(|m| m.win.set_integration_text(shared(s)));
+    with(|m| m.ui().set_integration_text(shared(s)));
 }
 
 pub fn speed_limit(l: SpeedLimitNow) {
@@ -211,12 +238,12 @@ fn speed_limit_into(m: &Main, l: SpeedLimitNow) {
     } else {
         String::new()
     };
-    m.win.set_limit_text(shared(text));
+    m.ui().set_limit_text(shared(text));
 }
 
 pub fn update_available(version: &str) {
     let _ = version;
-    with(|m| m.win.set_update_version(shared(update_banner())));
+    with(|m| m.ui().set_update_version(shared(update_banner())));
 }
 
 /// Select a download (just added) and scroll to it.
@@ -244,14 +271,27 @@ fn filter_parts(filter: &str) -> (&str, Option<&str>) {
     }
 }
 
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
 impl Main {
+    fn ui(&self) -> MainUi<'_> {
+        self.win.global::<MainUi>()
+    }
+
     fn apply_settings(&mut self) {
         let theme = match self.settings.app.theme {
             abdm_core::Theme::System => 0,
             abdm_core::Theme::Light => 1,
             abdm_core::Theme::Dark => 2,
         };
-        self.win.set_theme_choice(theme);
+        self.ui().set_theme_choice(theme);
+        self.ui().set_design(self.settings.app.design.index());
     }
 
     fn queued(&self) -> HashSet<DownloadId> {
@@ -330,7 +370,7 @@ impl Main {
             self.rows.remove(self.rows.row_count() - 1);
         }
         self.order = ids;
-        self.refresh_nav(&queued);
+        self.refresh_nav();
         self.refresh_actions(&queued);
     }
 
@@ -352,30 +392,81 @@ impl Main {
         }
     }
 
-    fn refresh_nav(&mut self, _queued: &HashSet<DownloadId>) {
+    fn count(&self, filter: &str) -> (usize, bool) {
+        let mut n = 0;
+        let mut running = false;
+        for s in self.all.values() {
+            if self.matches(s, filter) {
+                n += 1;
+                running |= s.status == DownloadStatus::Downloading;
+            }
+        }
+        (n, running)
+    }
+
+    fn category_icon(&self, name: &str) -> Option<slint::Image> {
+        let c = self.settings.categories.iter().find(|c| c.name == name)?;
+        c.extensions.first().map(|e| icons::for_name(&format!("x.{e}")))
+    }
+
+    /// The categories tree (Classic, Fluent), the filter chips (Pulse) and the title.
+    fn refresh_nav(&mut self) {
         let (filter, expanded, show) = view(|v| (v.filter.clone(), v.expanded.clone(), v.show_cats));
-        if !show {
+        let icons = self.win.global::<Icons>();
+        let (base, cat) = filter_parts(&filter);
+        let title = match cat {
+            Some(c) => format!("{} › {c}", base_title(base, &self.queues)),
+            None => base_title(base, &self.queues),
+        };
+        let ui = self.ui();
+        ui.set_view_title(shared(title));
+        ui.set_filter(shared(filter.as_str()));
+        ui.set_filter_base(shared(base));
+
+        // Chips: "All types", then the categories that have something here.
+        let mut chips = Vec::new();
+        let (n, running) = self.count(base);
+        chips.push(NavItem {
+            key: shared(base),
+            title: shared("All types"),
+            icon: icons.get_inbox(),
+            native_icon: false,
+            level: 0,
+            expandable: false,
+            expanded: false,
+            count: shared(if n > 0 { n.to_string() } else { String::new() }),
+            running,
+            selected: cat.is_none(),
+        });
+        for c in &self.settings.categories {
+            let key = format!("{base}/{}", c.name);
+            let (n, running) = self.count(&key);
+            let selected = cat == Some(c.name.as_str());
+            if n == 0 && !selected {
+                continue;
+            }
+            chips.push(NavItem {
+                icon: self.category_icon(&c.name).unwrap_or_else(|| icons.get_tag()),
+                key: shared(key),
+                title: shared(c.name.as_str()),
+                native_icon: true,
+                level: 0,
+                expandable: false,
+                expanded: false,
+                count: shared(n.to_string()),
+                running,
+                selected,
+            });
+        }
+        set_model(&self.chips, chips);
+
+        // The tree (Classic only builds it while the categories pane is shown).
+        if !show && self.settings.app.design == Design::Classic {
             return;
         }
-        let icons = self.win.global::<Icons>();
         let mut items: Vec<NavItem> = Vec::new();
-        let count = |f: &str| -> (usize, bool) {
-            let mut n = 0;
-            let mut running = false;
-            for s in self.all.values() {
-                if self.matches(s, f) {
-                    n += 1;
-                    running |= s.status == DownloadStatus::Downloading;
-                }
-            }
-            (n, running)
-        };
-        let cat_icon = |name: &str| -> Option<slint::Image> {
-            let c = self.settings.categories.iter().find(|c| c.name == name)?;
-            c.extensions.first().map(|e| icons::for_name(&format!("x.{e}")))
-        };
-        let mut node = |key: String, title: String, icon: slint::Image, native: bool, level: i32, expandable: bool| {
-            let (n, running) = count(&key);
+        let mut node = |m: &Main, key: String, title: String, icon: slint::Image, native: bool, level: i32, expandable: bool| {
+            let (n, running) = m.count(&key);
             items.push(NavItem {
                 selected: key == filter,
                 expanded: expandable && expanded.contains(&key),
@@ -394,35 +485,22 @@ impl Main {
             ("unfinished", "Unfinished", icons.get_down()),
             ("finished", "Finished", icons.get_check_circle()),
         ] {
-            node(key.into(), title.into(), icon, false, 0, true);
+            node(self, key.into(), title.into(), icon, false, 0, true);
             if expanded.contains(key) {
                 for c in &self.settings.categories {
-                    let img = cat_icon(&c.name).unwrap_or_else(|| icons.get_tag());
-                    node(format!("{key}/{}", c.name), c.name.clone(), img, true, 1, false);
+                    let img = self.category_icon(&c.name).unwrap_or_else(|| icons.get_tag());
+                    node(self, format!("{key}/{}", c.name), c.name.clone(), img, true, 1, false);
                 }
             }
         }
-        node("queues".into(), "Queues".into(), icons.get_list(), false, 0, true);
+        node(self, "queues".into(), "Queues".into(), icons.get_list(), false, 0, true);
         if expanded.contains("queues") {
             for q in &self.queues {
                 let icon = if q.active { icons.get_list_play() } else { icons.get_list() };
-                node(format!("queue:{}", q.id), q.name.clone(), icon, false, 1, false);
+                node(self, format!("queue:{}", q.id), q.name.clone(), icon, false, 1, false);
             }
         }
-        if self.nav.row_count() == items.len() {
-            for (i, it) in items.into_iter().enumerate() {
-                if self.nav.row_data(i).as_ref() != Some(&it) {
-                    self.nav.set_row_data(i, it);
-                }
-            }
-        } else {
-            self.nav.set_vec(items);
-        }
-        let title = match filter_parts(&filter) {
-            (b, Some(c)) => format!("{} › {c}", base_title(b, &self.queues)),
-            (b, None) => base_title(b, &self.queues),
-        };
-        self.win.set_view_title(shared(title));
+        set_model(&self.nav, items);
     }
 
     /// The queue the queue buttons act on: the one shown, or the main queue.
@@ -434,30 +512,83 @@ impl Main {
 
     fn refresh_actions(&mut self, queued: &HashSet<DownloadId>) {
         let sel: Vec<&DownloadSnapshot> = self.selected.iter().filter_map(|id| self.all.get(id)).collect();
-        let w = &self.win;
+        let w = self.ui();
         w.set_sel_count(sel.len() as i32);
         w.set_can_resume(sel.iter().any(|s| matches!(s.status, DownloadStatus::Added | DownloadStatus::Paused | DownloadStatus::Error)));
         w.set_can_stop(sel.iter().any(|s| s.status == DownloadStatus::Downloading || queued.contains(&s.id)));
         w.set_sel_done(sel.iter().any(|s| s.status == DownloadStatus::Completed));
         w.set_sel_extracted(sel.len() == 1 && matches!(sel[0].extracted, Some(abdm_core::extract::ExtractResult::Extracted(_))));
         let running: Vec<&DownloadSnapshot> = self.all.values().filter(|s| s.status == DownloadStatus::Downloading).collect();
+        let waiting = queued.iter().filter(|id| self.all.get(id).is_some_and(|s| s.status != DownloadStatus::Downloading)).count();
+        let done = self.all.values().filter(|s| s.status == DownloadStatus::Completed).count();
+        let failed = self.all.values().filter(|s| s.status == DownloadStatus::Error).count();
         w.set_any_running(!running.is_empty() || !queued.is_empty());
-        w.set_has_done(self.all.values().any(|s| s.status == DownloadStatus::Completed));
+        w.set_has_done(done > 0);
         w.set_has_items(!self.all.is_empty());
         w.set_searching(!self.search.is_empty());
+        w.set_running_count(running.len() as i32);
+        w.set_queued_count(waiting as i32);
+        w.set_done_count(done as i32);
+        w.set_total_count(self.all.len() as i32);
         let total: u64 = running.iter().map(|s| s.speed).sum();
         w.set_speed_text(shared(fmt::speed(total)));
         w.set_active_text(shared(match running.len() {
-            0 if queued.is_empty() => "Idle".to_string(),
-            0 => format!("{} queued", queued.len()),
+            0 if waiting == 0 => "Idle".to_string(),
+            0 => format!("{waiting} queued"),
             1 => "1 downloading".to_string(),
             n => format!("{n} downloading"),
         }));
+        // "3 of 12 downloads · 1 downloading · 8 finished · 1 failed"
+        let filtered = view(|v| v.filter != "all") || !self.search.is_empty();
+        let mut parts = vec![if self.all.is_empty() {
+            "No downloads yet".to_string()
+        } else if filtered {
+            format!("{} of {}", self.order.len(), plural(self.all.len(), "download", "downloads"))
+        } else {
+            plural(self.all.len(), "download", "downloads")
+        }];
+        if !running.is_empty() {
+            parts.push(format!("{} downloading", running.len()));
+        }
+        if waiting > 0 {
+            parts.push(format!("{waiting} queued"));
+        }
+        if done > 0 {
+            parts.push(format!("{done} finished"));
+        }
+        if failed > 0 {
+            parts.push(format!("{failed} failed"));
+        }
+        w.set_summary(shared(parts.join("  ·  ")));
         w.set_queue_names(strings(self.queues.iter().map(|q| q.name.clone())));
         if let Some(q) = self.current_queue() {
             w.set_queue_name(shared(q.name.as_str()));
             w.set_queue_active(q.active);
         }
+    }
+
+    /// One graph sample (every second). Nothing is redrawn while all stays idle.
+    fn sample(&mut self) {
+        let total: u64 = self.all.values().filter(|s| s.status == DownloadStatus::Downloading).map(|s| s.speed).sum();
+        let was_idle = self.history.iter().all(|&v| v == 0);
+        if self.history.len() == HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(total);
+        if was_idle && total == 0 {
+            return;
+        }
+        let peak = self.history.iter().copied().max().unwrap_or(0);
+        // Small speeds are not blown up to full height.
+        let scale = peak.max(64 * 1024) as f32;
+        let pad = HISTORY - self.history.len();
+        let values = std::iter::repeat_n(0.0, pad).chain(self.history.iter().map(|&v| v as f32 / scale));
+        for (i, v) in values.enumerate() {
+            if self.graph.row_data(i) != Some(v) {
+                self.graph.set_row_data(i, v);
+            }
+        }
+        self.ui().set_speed_peak(shared(if peak > 0 { fmt::speed(peak) } else { String::new() }));
     }
 
     fn selected_ids(&self) -> Vec<DownloadId> {
@@ -481,6 +612,19 @@ impl Main {
     }
 }
 
+/// Update a model in place when only rows changed (so the list does not jump).
+fn set_model(model: &VecModel<NavItem>, items: Vec<NavItem>) {
+    if model.row_count() == items.len() {
+        for (i, it) in items.into_iter().enumerate() {
+            if model.row_data(i).as_ref() != Some(&it) {
+                model.set_row_data(i, it);
+            }
+        }
+    } else {
+        model.set_vec(items);
+    }
+}
+
 fn base_title(base: &str, queues: &[Queue]) -> String {
     match base {
         "unfinished" => "Unfinished".into(),
@@ -496,6 +640,20 @@ fn base_title(base: &str, queues: &[Queue]) -> String {
 
 // ------------------------------------------------------------------ user actions
 
+/// Save a design choice; every window follows when the settings change.
+pub fn set_design(d: Design) {
+    let mut s = manager().settings();
+    if s.app.design == d {
+        return;
+    }
+    s.app.design = d;
+    super::run(async move { crate::save_settings(super::app(), s).await }, |r| {
+        if let Err(e) = r {
+            tracing::warn!("design: {e}");
+        }
+    });
+}
+
 fn wire(win: &MainWindow) {
     win.window().on_close_requested(|| {
         if manager().settings().app.close_to_tray {
@@ -505,15 +663,16 @@ fn wire(win: &MainWindow) {
         }
         CloseRequestResponse::HideWindow
     });
-    win.on_action(|a| action(a.as_str()));
-    win.on_nav_clicked(|key| {
+    let ui = win.global::<MainUi>();
+    ui.on_action(|a| action(a.as_str()));
+    ui.on_nav_clicked(|key| {
         view(|v| v.filter = key.to_string());
         with(|m| {
             m.selected.clear();
             m.refresh();
         });
     });
-    win.on_nav_toggle(|key| {
+    ui.on_nav_toggle(|key| {
         view(|v| {
             let k = key.to_string();
             if !v.expanded.remove(&k) {
@@ -522,7 +681,7 @@ fn wire(win: &MainWindow) {
         });
         with(|m| m.refresh());
     });
-    win.on_row_press(|idx, ctrl, shift, right| {
+    ui.on_row_press(|idx, ctrl, shift, right| {
         with(|m| {
             let Some(&id) = m.order.get(idx as usize) else { return };
             let mut sel = m.selected.clone();
@@ -552,7 +711,7 @@ fn wire(win: &MainWindow) {
             m.set_selection(sel);
         });
     });
-    win.on_row_activate(|idx| {
+    ui.on_row_activate(|idx| {
         let id = with(|m| {
             let id = m.order.get(idx as usize).copied();
             if let Some(id) = id {
@@ -566,7 +725,7 @@ fn wire(win: &MainWindow) {
             activate(id);
         }
     });
-    win.on_move_sel(|delta, shift| {
+    ui.on_move_sel(|delta, shift| {
         with(|m| {
             if m.order.is_empty() {
                 return;
@@ -591,7 +750,7 @@ fn wire(win: &MainWindow) {
             m.win.invoke_scroll_to_row(next as i32);
         });
     });
-    win.on_sort_by(|col| {
+    ui.on_sort_by(|col| {
         view(|v| {
             if v.sort_col == col {
                 v.sort_asc = !v.sort_asc;
@@ -602,19 +761,19 @@ fn wire(win: &MainWindow) {
         });
         with(|m| {
             let (c, a) = view(|v| (v.sort_col, v.sort_asc));
-            m.win.set_sort_col(c);
-            m.win.set_sort_asc(a);
+            m.ui().set_sort_col(c);
+            m.ui().set_sort_asc(a);
             m.refresh();
         });
     });
-    win.on_search_edited(|t| {
+    ui.on_search_edited(|t| {
         with(|m| {
             m.search = t.trim().to_string();
             m.refresh();
         });
     });
-    win.on_when_done_chosen(|i| crate::set_when_done(super::app(), PowerAction::from_index(i)));
-    win.on_move_to_queue(|i| {
+    ui.on_when_done_chosen(|i| crate::set_when_done(super::app(), PowerAction::from_index(i)));
+    ui.on_move_to_queue(|i| {
         let mgr = manager();
         with(|m| {
             let Some(q) = m.queues.get(i as usize).map(|q| q.id) else { return };
@@ -625,7 +784,7 @@ fn wire(win: &MainWindow) {
             }
         });
     });
-    win.on_theme_chosen(|i| {
+    ui.on_theme_chosen(|i| {
         let mut s = manager().settings();
         s.app.theme = match i {
             1 => abdm_core::Theme::Light,
@@ -638,6 +797,7 @@ fn wire(win: &MainWindow) {
             }
         });
     });
+    ui.on_design_chosen(|i| set_design(Design::from_index(i)));
 }
 
 /// Double-click / Enter: open a finished file, show a running download's progress,
@@ -763,7 +923,7 @@ fn action(a: &str) {
                 v.show_cats
             });
             with(|m| {
-                m.win.set_show_categories(show);
+                m.ui().set_show_categories(show);
                 m.refresh();
             });
         }
@@ -772,7 +932,7 @@ fn action(a: &str) {
         "dismiss-update" => {
             let v = crate::state(app).updates.status().available.map(|u| u.version);
             view(|vw| vw.dismissed_update = v);
-            with(|m| m.win.set_update_version(shared("")));
+            with(|m| m.ui().set_update_version(shared("")));
         }
         "about" => super::dialogs::about_open(),
         "redownload" => {
