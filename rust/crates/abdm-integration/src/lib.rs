@@ -121,6 +121,47 @@ pub struct ServerConfig {
     pub port: u16,
     pub api_key: String,
     pub api_key_enforced: bool,
+    /// Requests already received, shared with the app's other ways in (`abdm://` links), so
+    /// one click that the extension sends over several of them is handled once.
+    pub recent: Arc<RecentRequests>,
+}
+
+/// The extension gives each click a `requestId` and sends it again, with the same id, over
+/// its next way in (HTTP, native messaging, `abdm://` link) when one fails or times out.
+/// This remembers the last few ids so such repeats are ignored.
+#[derive(Debug, Default)]
+pub struct RecentRequests {
+    ids: Mutex<VecDeque<String>>,
+}
+
+impl RecentRequests {
+    const KEEP: usize = 256;
+
+    /// Record a request's `requestId`. False if it was seen before (a repeat to ignore).
+    /// Requests without a usable id are always new.
+    pub fn first_time(&self, request_id: Option<&str>) -> bool {
+        let Some(id) = usable_id(request_id) else { return true };
+        let mut ids = self.ids.lock().unwrap_or_else(|p| p.into_inner());
+        if ids.iter().any(|s| s == id) {
+            return false;
+        }
+        ids.push_back(id.to_string());
+        if ids.len() > Self::KEEP {
+            ids.pop_front();
+        }
+        true
+    }
+
+    /// Forget an id again: adding that request failed, so a retry must be handled.
+    pub fn forget(&self, request_id: Option<&str>) {
+        if let Some(id) = usable_id(request_id) {
+            self.ids.lock().unwrap_or_else(|p| p.into_inner()).retain(|s| s != id);
+        }
+    }
+}
+
+fn usable_id(request_id: Option<&str>) -> Option<&str> {
+    request_id.filter(|r| !r.is_empty() && r.len() <= 128)
 }
 
 /// Generate a random 256-bit API key.
@@ -135,7 +176,6 @@ struct AppState {
     handler: Arc<dyn IntegrationHandler>,
     config: ServerConfig,
     port: u16,
-    seen_requests: Mutex<VecDeque<String>>,
 }
 
 pub struct ServerHandle {
@@ -157,7 +197,7 @@ impl ServerHandle {
 pub async fn start(config: ServerConfig, handler: Arc<dyn IntegrationHandler>) -> std::io::Result<ServerHandle> {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, config.port)).await?;
     let addr = listener.local_addr()?;
-    let state = Arc::new(AppState { handler, port: addr.port(), config, seen_requests: Mutex::new(VecDeque::new()) });
+    let state = Arc::new(AppState { handler, port: addr.port(), config });
     let app = router(state);
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(async move {
@@ -334,19 +374,14 @@ async fn add(State(st): State<Arc<AppState>>, body: String) -> Response {
         Ok(r) => r,
         Err(e) => return reject(StatusCode::BAD_REQUEST, e),
     };
-    if let Some(rid) = req.request_id.as_ref().filter(|r| !r.is_empty() && r.len() <= 128) {
-        let mut seen = st.seen_requests.lock().unwrap_or_else(|p| p.into_inner());
-        if seen.contains(rid) {
-            return "OK".into_response();
-        }
-        seen.push_back(rid.clone());
-        if seen.len() > 256 {
-            seen.pop_front();
-        }
+    let request_id = req.request_id.clone();
+    if !st.config.recent.first_time(request_id.as_deref()) {
+        return "OK".into_response();
     }
     match st.handler.add_by_gui(req).await {
         Ok(()) => "OK".into_response(),
         Err(e) => {
+            st.config.recent.forget(request_id.as_deref());
             tracing::warn!("add from integration failed: {e}");
             reject(StatusCode::BAD_REQUEST, "could not add download")
         }

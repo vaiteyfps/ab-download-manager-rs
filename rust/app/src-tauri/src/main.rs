@@ -4,7 +4,9 @@ use abdm_core::torrent::{TorrentInfo, TorrentSource};
 use abdm_core::{
     DownloadId, DownloadKind, DownloadManager, DownloadSnapshot, ManagerEvent, NewDownload, ProbeInfo, Queue, QueueId, Schedule, Settings,
 };
-use abdm_integration::{AddDownloadsRequest, ApiQueue, BoxFuture, IntegrationHandler, NewDownloadTask, ServerConfig, ServerHandle};
+use abdm_integration::{
+    AddDownloadsRequest, ApiQueue, BoxFuture, IntegrationHandler, NewDownloadTask, RecentRequests, ServerConfig, ServerHandle,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -39,6 +41,8 @@ struct AppState {
     power_generation: std::sync::atomic::AtomicU64,
     /// The main window got the Mica backdrop.
     mica: std::sync::atomic::AtomicBool,
+    /// Extension requests already received (over HTTP or `abdm://`), to skip repeats.
+    recent: Arc<RecentRequests>,
 }
 
 /// What to do once every download has finished. One-shot: it goes back to `Nothing` after
@@ -603,7 +607,12 @@ async fn restart_integration(app: &AppHandle, st: &AppState) {
         "Browser integration is off".to_string()
     } else {
         let handler = Arc::new(Handler { app: app.clone(), manager: st.manager.clone() });
-        let config = ServerConfig { port: cfg.port, api_key: cfg.api_key.clone(), api_key_enforced: cfg.api_key_enforced };
+        let config = ServerConfig {
+            port: cfg.port,
+            api_key: cfg.api_key.clone(),
+            api_key_enforced: cfg.api_key_enforced,
+            recent: st.recent.clone(),
+        };
         match abdm_integration::start(config, handler).await {
             Ok(h) => {
                 let s = format!("Browser integration on 127.0.0.1:{}", h.addr.port());
@@ -647,9 +656,18 @@ fn handle_deep_link(app: &AppHandle, link: String) {
             return;
         }
     };
+    // The extension falls back to an abdm:// link when its direct request failed or timed
+    // out; if that request did reach us, this is the same click again.
+    let request_id = req.request_id.clone();
+    if !st.recent.first_time(request_id.as_deref()) {
+        tracing::info!("ignoring an abdm:// link for a request that already arrived");
+        return;
+    }
+    let recent = st.recent.clone();
     let handler = Handler { app: app.clone(), manager: st.manager.clone() };
     tauri::async_runtime::spawn(async move {
         if let Err(e) = handler.add_by_gui(req).await {
+            recent.forget(request_id.as_deref());
             tracing::warn!("abdm:// link: {e}");
         }
     });
@@ -878,6 +896,7 @@ fn main() {
                 when_done: Mutex::new(PowerAction::Nothing),
                 power_generation: std::sync::atomic::AtomicU64::new(0),
                 mica: std::sync::atomic::AtomicBool::new(false),
+                recent: Arc::default(),
             });
             app.manage(clipboard::ClipState::default());
             apply_theme(app.handle(), manager.settings().app.theme);

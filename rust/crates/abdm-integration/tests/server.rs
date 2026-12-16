@@ -4,11 +4,18 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct Fake {
     added: Mutex<Vec<AddDownloadsRequest>>,
+    /// Fail the next add_by_gui calls (like the app refusing a link).
+    fail_next: Mutex<usize>,
     headless: Mutex<Vec<NewDownloadTask>>,
 }
 
 impl IntegrationHandler for Fake {
     fn add_by_gui(&self, req: AddDownloadsRequest) -> BoxFuture<'_, Result<(), String>> {
+        let mut fail = self.fail_next.lock().unwrap();
+        if *fail > 0 {
+            *fail -= 1;
+            return Box::pin(async { Err("refused".to_string()) });
+        }
         self.added.lock().unwrap().push(req);
         Box::pin(async { Ok(()) })
     }
@@ -26,7 +33,9 @@ const BODY: &str = r#"{"items":[{"type":"http","link":"https://example.com/a.zip
 
 async fn setup(enforced: bool, key: &str) -> (String, Arc<Fake>, ServerHandle) {
     let fake = Arc::new(Fake::default());
-    let h = start(ServerConfig { port: 0, api_key: key.into(), api_key_enforced: enforced }, fake.clone()).await.unwrap();
+    let h = start(ServerConfig { port: 0, api_key: key.into(), api_key_enforced: enforced, recent: Default::default() }, fake.clone())
+        .await
+        .unwrap();
     (format!("http://127.0.0.1:{}", h.addr.port()), fake, h)
 }
 
@@ -176,4 +185,50 @@ async fn ping_proves_key_without_revealing_it() {
     let r = c.post(format!("{base}/ping")).send().await.unwrap();
     assert_eq!(r.status(), 401);
     h.stop().await;
+}
+
+/// One click comes over several ways in with the same requestId: HTTP, then native messaging
+/// (which posts to the same server) and finally an `abdm://` link handled by the app, which
+/// shares the server's record. A request that failed is forgotten, so its retry is handled.
+#[tokio::test]
+async fn repeats_are_skipped_across_ways_in_but_failures_can_be_retried() {
+    let fake = Arc::new(Fake::default());
+    let recent = Arc::new(RecentRequests::default());
+    let config = ServerConfig { port: 0, api_key: String::new(), api_key_enforced: false, recent: recent.clone() };
+    let h = start(config, fake.clone()).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", h.addr.port());
+    let c = client();
+
+    // Refused the first time: the retry with the same id must still be added.
+    *fake.fail_next.lock().unwrap() = 1;
+    assert_eq!(c.post(format!("{base}/add")).body(BODY).send().await.unwrap().status(), 400);
+    assert_eq!(c.post(format!("{base}/add")).body(BODY).send().await.unwrap().status(), 200);
+    assert_eq!(fake.added.lock().unwrap().len(), 1);
+
+    // The same click arriving as an abdm:// link afterwards is a repeat.
+    assert!(!recent.first_time(Some("abc")));
+    // A different click is new; requests without (or with unusable) ids always are.
+    assert!(recent.first_time(Some("def")));
+    assert!(recent.first_time(None) && recent.first_time(None));
+    assert!(recent.first_time(Some("")) && recent.first_time(Some("")));
+    let long = "x".repeat(129);
+    assert!(recent.first_time(Some(&long)) && recent.first_time(Some(&long)));
+    // And one that arrived by abdm:// first is skipped over HTTP.
+    let other = BODY.replace("\"abc\"", "\"ghi\"");
+    assert!(recent.first_time(Some("ghi")));
+    assert_eq!(c.post(format!("{base}/add")).body(other).send().await.unwrap().status(), 200);
+    assert_eq!(fake.added.lock().unwrap().len(), 1);
+    h.stop().await;
+}
+
+#[test]
+fn only_the_last_requests_are_remembered() {
+    let recent = RecentRequests::default();
+    for i in 0..300 {
+        assert!(recent.first_time(Some(&format!("id-{i}"))));
+    }
+    assert!(!recent.first_time(Some("id-299")));
+    assert!(recent.first_time(Some("id-0")), "the oldest ids are dropped");
+    recent.forget(Some("id-299"));
+    assert!(recent.first_time(Some("id-299")));
 }

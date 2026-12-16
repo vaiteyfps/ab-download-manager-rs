@@ -71,7 +71,9 @@ fn write_settings(dir: &std::path::Path, port: u16, enforced: bool) {
 async fn browser_add_reaches_the_app_with_the_api_key() {
     let fake = Arc::new(Fake::default());
     // Key enforced: the request only gets through if the host authenticates.
-    let h = start(ServerConfig { port: 0, api_key: KEY.into(), api_key_enforced: true }, fake.clone()).await.unwrap();
+    let h = start(ServerConfig { port: 0, api_key: KEY.into(), api_key_enforced: true, recent: Default::default() }, fake.clone())
+        .await
+        .unwrap();
     let dir = tempfile::tempdir().unwrap();
     write_settings(dir.path(), h.addr.port(), true);
 

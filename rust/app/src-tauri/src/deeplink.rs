@@ -97,6 +97,16 @@ mod tests {
         assert_eq!(r.items.len(), 1);
     }
 
+    /// What the extension (Dec 2026, DeeplinkUrl.ts) opens when it cannot reach the app directly:
+    /// `abdm://add?data=<encodeURIComponent(JSON.stringify(request))>`.
+    #[test]
+    fn extension_fallback_link_keeps_its_request_id() {
+        let json = r#"{"requestId":"6f1c2a9e-1111-4c4c-9f9f-123456789abc","items":[{"link":"https://cdn.example.com/setup.exe","downloadPage":"https://example.com/","headers":null,"description":null,"suggestedName":null,"type":"http"}],"options":{"silentAdd":false,"silentStart":false}}"#;
+        let r = parse(&format!("abdm://add?data={}", enc(json))).unwrap();
+        assert_eq!(r.request_id.as_deref(), Some("6f1c2a9e-1111-4c4c-9f9f-123456789abc"));
+        assert_eq!(r.items[0].link, "https://cdn.example.com/setup.exe");
+    }
+
     #[test]
     fn rejects_bad_links() {
         assert!(parse("abdm://delete?data=x").is_err());
