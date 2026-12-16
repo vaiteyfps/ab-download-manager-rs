@@ -480,6 +480,13 @@ pub struct AppBehavior {
     pub sound_when_done: bool,
     /// Offer to download links (files, videos) when they are copied.
     pub clipboard_watch: bool,
+    /// A link clicked in the browser opens the "Download file info" window (like IDM) instead
+    /// of the main window's dialog.
+    pub download_popup: bool,
+    /// A download started from that window shows its own progress window.
+    pub progress_window: bool,
+    /// The progress window turns into "Download complete" when it finishes (else it closes).
+    pub complete_window: bool,
     pub theme: Theme,
 }
 
@@ -493,6 +500,9 @@ impl Default for AppBehavior {
             deep_links: true,
             sound_when_done: false,
             clipboard_watch: true,
+            download_popup: true,
+            progress_window: true,
+            complete_window: true,
             theme: Theme::System,
         }
     }

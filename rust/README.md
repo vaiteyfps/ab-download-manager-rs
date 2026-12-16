@@ -164,6 +164,20 @@ download and pick a quality (best, 2160p … 360p, audio, or MP3). The first tim
 yt-dlp and FFmpeg (about 115 MB, verified as described under Security); Settings → Video sites
 shows their versions, can keep yt-dlp up to date (at most once a day) and can remove them.
 
+**Download windows (like IDM)**: clicking a download link in the browser opens a small
+"Download file info" window (address, file name, folder, queue, size and whether it can resume,
+and a warning if you downloaded it before) with Start download, Download later and Cancel. A
+download started there gets its own progress window (status, size, speed, time left, one bar
+per connection under Show details, a speed limit for that download, Pause/Resume and Cancel),
+which becomes "Download complete" with Open and Open folder. Video pages and several links at
+once still open in the main window. Settings → General turns each window off. Cookies the
+browser sent are only used for the address they came with: edit the address and they are dropped.
+
+**Memory**: the window's web view (WebView2) is most of the app's memory, so it is released
+20 seconds after the window is closed to the notification area and created again when you open
+it, looking as you left it (view, filters, search, selection, scroll, position and size). In
+the tray the app uses about 10 MB instead of about 200 MB. Popups are released when closed.
+
 **Copied links**: when you copy a download link or a video page while the app is
 in the background, a small popup at the bottom right offers to download it (12 seconds, paused
 while the mouse is over it). "Don't offer again" or Settings → General turns it off.

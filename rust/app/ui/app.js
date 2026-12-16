@@ -1482,6 +1482,9 @@ async function openSettings(tab) {
   $("s-notify-err").checked = s.app.notify_on_error;
   $("s-deeplinks").checked = s.app.deep_links;
   $("s-clipboard").checked = s.app.clipboard_watch;
+  $("s-popup").checked = s.app.download_popup;
+  $("s-progress-win").checked = s.app.progress_window;
+  $("s-complete-win").checked = s.app.complete_window;
   $("s-update-auto").checked = s.updates.auto_check;
   $("s-update-repo").value = s.updates.repo;
   $("s-update-token").value = s.updates.token;
@@ -1567,6 +1570,9 @@ $("s-save").addEventListener("click", async () => {
     deep_links: $("s-deeplinks").checked,
     sound_when_done: $("s-sound-done").checked,
     clipboard_watch: $("s-clipboard").checked,
+    download_popup: $("s-popup").checked,
+    progress_window: $("s-progress-win").checked,
+    complete_window: $("s-complete-win").checked,
     theme: settingsTheme ?? s.app.theme,
   };
   s.updates = { auto_check: $("s-update-auto").checked, repo: $("s-update-repo").value.trim(), token: $("s-update-token").value.trim() };
@@ -1772,7 +1778,40 @@ invoke("ui_env").then((env) => {
   $("brand-version").textContent = `Manager · v${env.version}`;
 }).catch(() => {});
 
-refreshAll()
+// The window is released while it sits in the notification area and created again when
+// opened: it saves what it shows before hiding and puts it back here, so it looks the same.
+function saveView() {
+  const view = {
+    filter: state.filter, queue: state.queueFilter, category: state.categoryFilter,
+    search: $("search").value, sort: state.sort, selected: [...state.selected],
+    scroll: $("rows").scrollTop, updateDismissed,
+  };
+  invoke("remember_view", { view: JSON.stringify(view), keep: !!document.querySelector("dialog[open]") }).catch(() => {});
+}
+listen("save-view", saveView);
+document.addEventListener("visibilitychange", () => { if (document.hidden) saveView(); });
+async function recallView() {
+  try {
+    const v = JSON.parse((await invoke("recall_view")) || "null");
+    if (!v || typeof v !== "object") return null;
+    if (["all", "active", "unfinished", "completed", "error"].includes(v.filter)) state.filter = v.filter;
+    state.queueFilter = Number.isInteger(v.queue) ? v.queue : null;
+    state.categoryFilter = typeof v.category === "string" ? v.category : null;
+    if (typeof v.search === "string") { $("search").value = v.search; state.search = v.search.trim().toLowerCase(); }
+    if (v.sort && typeof v.sort.key === "string") state.sort = { key: v.sort.key, asc: !!v.sort.asc };
+    if (Array.isArray(v.selected)) state.selected = new Set(v.selected.filter(Number.isInteger));
+    if (typeof v.updateDismissed === "string") updateDismissed = v.updateDismissed;
+    return v;
+  } catch { return null; }
+}
+
+recallView()
+  .then((view) => refreshAll().then(() => {
+    if (!view) return;
+    for (const id of state.selected) if (!state.downloads.has(id)) state.selected.delete(id);
+    render();
+    requestAnimationFrame(() => { $("rows").scrollTop = Number(view.scroll) || 0; });
+  }))
   .catch((e) => toast(`Failed to load: ${e}`, true))
   // Links that arrived while the window was loading (abdm:// links, the browser extension).
   .then(() => incomingReady)

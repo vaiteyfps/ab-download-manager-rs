@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 mod clipboard;
 mod deeplink;
+mod popups;
 mod system;
 mod updater;
 
@@ -42,6 +43,29 @@ struct AppState {
     mica: std::sync::atomic::AtomicBool,
     /// Extension requests already received (over HTTP or `abdm://`), to skip repeats.
     recent: Arc<RecentRequests>,
+    /// The main window is created only while it is open (see `show_main`).
+    main: MainWindow,
+}
+
+/// Where the main window was: position, size, and whether it was maximized.
+type Geometry = (tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>, bool);
+
+/// The main window's web view is the app's biggest memory user (about 200 MB with WebView2),
+/// so it is destroyed a little after the window is closed to the notification area and
+/// created again when it is opened; what it was showing is kept here meanwhile.
+#[derive(Default)]
+struct MainWindow {
+    building: std::sync::atomic::AtomicBool,
+    /// Shown as soon as its page has loaded.
+    show_when_ready: std::sync::atomic::AtomicBool,
+    /// Bumped whenever the window is shown, to cancel a pending release.
+    generation: std::sync::atomic::AtomicU64,
+    /// Position, size and maximized state of the last window.
+    geometry: Mutex<Option<Geometry>>,
+    /// The page's view (filters, search, sort, selection, scroll), as it saved it.
+    view: Mutex<Option<String>>,
+    /// A dialog was open when the window was hidden: keep the window so nothing is lost.
+    keep: std::sync::atomic::AtomicBool,
 }
 
 /// What to do once every download has finished. One-shot: it goes back to `Nothing` after
@@ -237,9 +261,43 @@ fn generate_api_key() -> String {
 
 /// Called by the web view once it is listening; returns links that arrived before.
 #[tauri::command]
-fn frontend_ready(st: State<'_, AppState>) -> Vec<Vec<IncomingItem>> {
+fn frontend_ready(window: tauri::WebviewWindow, st: State<'_, AppState>) -> Vec<Vec<IncomingItem>> {
+    if window.label() != "main" {
+        return Vec::new();
+    }
+    if st.main.show_when_ready.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
     st.ui_ready.store(true, std::sync::atomic::Ordering::SeqCst);
     st.pending.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default()
+}
+
+/// The longest view state the main window may keep (it is a few hundred bytes).
+const MAX_VIEW: usize = 64 * 1024;
+
+/// The main window saves what it shows before it is hidden, so it looks the same when it is
+/// created again. Kept in memory only.
+#[tauri::command]
+fn remember_view(window: tauri::WebviewWindow, st: State<'_, AppState>, view: String, keep: bool) {
+    if window.label() != "main" || view.len() > MAX_VIEW {
+        return;
+    }
+    st.main.keep.store(keep, std::sync::atomic::Ordering::SeqCst);
+    *st.main.view.lock().unwrap_or_else(|p| p.into_inner()) = Some(view);
+}
+
+#[tauri::command]
+fn recall_view(window: tauri::WebviewWindow, st: State<'_, AppState>) -> Option<String> {
+    if window.label() != "main" {
+        return None;
+    }
+    st.main.view.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+#[tauri::command]
+fn get_download(st: State<'_, AppState>, id: DownloadId) -> Option<DownloadSnapshot> {
+    st.manager.get(id)
 }
 
 #[tauri::command]
@@ -347,14 +405,14 @@ fn apply_theme(app: &AppHandle, theme: abdm_core::Theme) {
     });
 }
 
-/// The Windows 11 Mica backdrop behind the main window (Windows 10 keeps a solid window).
-fn apply_mica(app: &AppHandle) -> bool {
-    if !system::is_windows_11() {
-        return false;
-    }
-    let Some(w) = app.get_webview_window("main") else { return false };
-    let effects = tauri::window::EffectsBuilder::new().effect(tauri::window::Effect::Mica).build();
-    w.set_effects(effects).is_ok()
+/// The Windows 11 Mica backdrop behind a window (Windows 10 keeps a solid window). The
+/// result is what the pages are told (`ui_env`), so it is the same for every window.
+fn apply_mica_to(app: &AppHandle, w: &tauri::WebviewWindow) -> bool {
+    let st = app.state::<AppState>();
+    let ok =
+        system::is_windows_11() && w.set_effects(tauri::window::EffectsBuilder::new().effect(tauri::window::Effect::Mica).build()).is_ok();
+    st.mica.store(ok, std::sync::atomic::Ordering::SeqCst);
+    ok
 }
 
 #[tauri::command]
@@ -366,10 +424,13 @@ fn clip_current(app: AppHandle) -> Option<clipboard::Offer> {
 #[tauri::command]
 fn clip_accept(app: AppHandle) -> CmdResult<()> {
     let Some(o) = clipboard::take(&app) else { return Ok(()) };
-    deliver_incoming(
-        &app,
-        vec![IncomingItem { link: o.link, headers: Default::default(), download_page: None, suggested_name: None, kind: "http".into() }],
-    )
+    let item = IncomingItem { link: o.link, headers: Default::default(), download_page: None, suggested_name: None, kind: "http".into() };
+    // Video pages need the quality choice in the main window.
+    if o.kind == "video" {
+        deliver_to_main(&app, vec![item])
+    } else {
+        deliver_incoming(&app, vec![item])
+    }
 }
 
 #[tauri::command]
@@ -534,8 +595,21 @@ async fn restart_integration(app: &AppHandle, st: &AppState) {
     let _ = app.emit("integration-status", status);
 }
 
-/// Show links in the confirmation dialog (queued until the web view is ready).
-fn deliver_incoming(app: &AppHandle, items: Vec<IncomingItem>) -> Result<(), String> {
+/// Let the user confirm links: one file link opens the "Download file info" window (when
+/// that is turned on), anything else the main window's dialog.
+fn deliver_incoming(app: &AppHandle, mut items: Vec<IncomingItem>) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    if st.manager.settings().app.download_popup && items.len() == 1 && items[0].kind == "http" {
+        if let Some(item) = items.pop() {
+            popups::open_add(app, item);
+        }
+        return Ok(());
+    }
+    deliver_to_main(app, items)
+}
+
+/// Show links in the main window's confirmation dialog (queued until the web view is ready).
+fn deliver_to_main(app: &AppHandle, items: Vec<IncomingItem>) -> Result<(), String> {
     show_main(app);
     let st = app.state::<AppState>();
     if st.ui_ready.load(std::sync::atomic::Ordering::SeqCst) {
@@ -591,12 +665,106 @@ fn preview_mode() -> bool {
     cfg!(debug_assertions) && std::env::var_os("ABDM_PREVIEW").is_some()
 }
 
+/// How long the main window stays in memory after it is closed to the notification area, so
+/// opening it again right away is instant.
+const MAIN_RELEASE_DELAY: Duration = Duration::from_secs(20);
+
 fn show_main(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    st.main.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+        return;
     }
+    if st.main.building.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    // Web views are created on the main thread, but never from inside a command (that can
+    // deadlock WebView2), so the work is handed over from another thread.
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let a = app.clone();
+        if app.run_on_main_thread(move || build_main(&a)).is_err() {
+            app.state::<AppState>().main.building.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+}
+
+fn build_main(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let built = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .ok_or_else(|| "no main window in the configuration".to_string())
+        .and_then(|config| tauri::WebviewWindowBuilder::from_config(app, config).and_then(|b| b.build()).map_err(err));
+    st.main.building.store(false, std::sync::atomic::Ordering::SeqCst);
+    let w = match built {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::error!("could not open the main window: {e}");
+            return;
+        }
+    };
+    apply_mica_to(app, &w);
+    // Back where the user left it.
+    let geometry = *st.main.geometry.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((pos, size, maximized)) = geometry {
+        let _ = w.set_size(size);
+        let _ = w.set_position(pos);
+        if maximized {
+            let _ = w.maximize();
+        }
+    }
+    // Shown when the page has loaded (`frontend_ready`), or after a moment regardless.
+    st.main.show_when_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(2500));
+        if w.app_handle().state::<AppState>().main.show_when_ready.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    });
+}
+
+/// The main window was closed to the notification area: destroy its web view if it stays
+/// hidden for a while.
+fn schedule_main_release(app: &AppHandle) {
+    let generation = app.state::<AppState>().main.generation.load(std::sync::atomic::Ordering::SeqCst);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(MAIN_RELEASE_DELAY).await;
+        let st = app.state::<AppState>();
+        if st.main.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            tracing::debug!("main window: opened again, not released");
+            return;
+        }
+        if st.main.keep.load(std::sync::atomic::Ordering::SeqCst) {
+            tracing::info!("main window: a dialog is open, keeping it");
+            return;
+        }
+        let Some(w) = app.get_webview_window("main") else { return };
+        if w.is_visible().unwrap_or(true) {
+            tracing::debug!("main window: visible, not released");
+            return;
+        }
+        let maximized = w.is_maximized().unwrap_or(false);
+        if let (Ok(pos), Ok(size)) = (w.outer_position(), w.inner_size()) {
+            // A maximized window comes back maximized, at its last normal size underneath.
+            let mut g = st.main.geometry.lock().unwrap_or_else(|p| p.into_inner());
+            *g = match (*g, maximized) {
+                (Some((p, s, _)), true) => Some((p, s, true)),
+                _ => Some((pos, size, maximized)),
+            };
+        }
+        st.ui_ready.store(false, std::sync::atomic::Ordering::SeqCst);
+        tracing::info!("releasing the main window while it is in the notification area");
+        let _ = w.destroy();
+    });
 }
 
 fn sync_native_host(manager: &DownloadManager) {
@@ -652,9 +820,21 @@ fn all_done(app: &AppHandle) {
     let _ = app.emit("when-done-changed", PowerAction::Nothing);
     let generation = st.power_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     show_main(app);
-    let _ = app.emit("power-countdown", (action, POWER_COUNTDOWN_SECS));
     let body = format!("{} in {POWER_COUNTDOWN_SECS} seconds. Open the app to cancel.", action.verb());
     let _ = app.notification().builder().title("All downloads finished").body(body).show();
+    let started = std::time::Instant::now();
+    // The window may have to be created first: show the countdown once its page listens.
+    let countdown_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let st = countdown_app.state::<AppState>();
+        while !st.ui_ready.load(std::sync::atomic::Ordering::SeqCst) && started.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let left = POWER_COUNTDOWN_SECS.saturating_sub(started.elapsed().as_secs()).max(1);
+        if st.power_generation.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            let _ = countdown_app.emit("power-countdown", (action, left));
+        }
+    });
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(POWER_COUNTDOWN_SECS)).await;
@@ -795,11 +975,11 @@ fn main() {
                 power_generation: std::sync::atomic::AtomicU64::new(0),
                 mica: std::sync::atomic::AtomicBool::new(false),
                 recent: Arc::default(),
+                main: MainWindow::default(),
             });
             app.manage(clipboard::ClipState::default());
+            app.manage(popups::Popups::default());
             apply_theme(app.handle(), manager.settings().app.theme);
-            let mica = apply_mica(app.handle());
-            app.state::<AppState>().mica.store(mica, std::sync::atomic::Ordering::SeqCst);
             clipboard::spawn(app.handle().clone());
             let preview = preview_mode();
             if !preview {
@@ -831,13 +1011,24 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let st = window.app_handle().state::<AppState>();
-                if st.manager.settings().app.close_to_tray {
-                    // Keep downloading in the background; the tray icon brings it back.
-                    api.prevent_close();
-                    let _ = window.hide();
+            let app = window.app_handle();
+            match event {
+                WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
+                    if app.state::<AppState>().manager.settings().app.close_to_tray {
+                        // Keep downloading in the background; the tray icon brings it back.
+                        api.prevent_close();
+                        let _ = app.emit_to("main", "save-view", ());
+                        let _ = window.hide();
+                        schedule_main_release(app);
+                    } else {
+                        app.exit(0);
+                    }
                 }
+                WindowEvent::CloseRequested { .. } => popups::closed(app, window.label()),
+                WindowEvent::Destroyed if window.label() == "main" => {
+                    app.state::<AppState>().ui_ready.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -883,11 +1074,28 @@ fn main() {
             clip_accept,
             clip_dismiss,
             clip_disable,
+            remember_view,
+            recall_view,
+            get_download,
+            popups::popup_info,
+            popups::popup_ready,
+            popups::popup_fit,
+            popups::popup_close,
+            popups::popup_add,
+            popups::popup_to_main,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build the app")
         .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { .. } = event {
+            if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+                // The last window closing is not quitting: the app lives in the notification
+                // area, and the main window is created again when it is opened. Quitting
+                // always goes through `exit` (the tray menu, closing without close-to-tray,
+                // installing an update), which sets a code.
+                if code.is_none() {
+                    api.prevent_exit();
+                    return;
+                }
                 // Save progress of running downloads before exiting.
                 let st = app.state::<AppState>();
                 tauri::async_runtime::block_on(st.manager.shutdown());

@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AB Download Manager RS",
   "mainBinaryName": "abdm-app",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "identifier": "dev.abdm-rs.app",
   "build": {
     "frontendDist": "../ui"
@@ -12,6 +12,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "AB Download Manager",
         "width": 1180,
         "height": 720,

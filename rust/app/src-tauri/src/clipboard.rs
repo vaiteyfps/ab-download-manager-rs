@@ -165,10 +165,23 @@ pub fn take(app: &AppHandle) -> Option<Offer> {
     app.state::<ClipState>().current.lock().unwrap_or_else(|p| p.into_inner()).take()
 }
 
+/// Hide the popup, then destroy its web view a moment later (outside the popup's own call)
+/// so it uses no memory until the next offer, unless that offer already showed it again.
 pub fn hide(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("clip") {
-        let _ = w.hide();
-    }
+    let Some(w) = app.get_webview_window("clip") else { return };
+    let _ = w.hide();
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        let a = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(w) = a.get_webview_window("clip") {
+                if !w.is_visible().unwrap_or(true) {
+                    let _ = w.destroy();
+                }
+            }
+        });
+    });
 }
 
 #[cfg(windows)]
