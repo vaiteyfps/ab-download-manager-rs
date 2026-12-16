@@ -104,14 +104,6 @@ Compared to the original:
   saved (about every 2 seconds), so after a crash or power cut a download resumes from where it
   was instead of restarting, and never trusts bytes that did not reach the disk. Video pieces
   are flushed before they count as done.
-* **Torrents**: every file name in a torrent is checked component by component (no `..`, drive
-  letters, reserved names, separators or symlinks), and a torrent that names more than 100,000
-  files is refused, so it cannot write outside its own folder. Nothing is written into files or
-  folders that already existed before the download began. `.torrent` files from the web are
-  fetched with the same HTTP client and limited to 16 MiB; the torrent library uses rustls (no
-  OpenSSL). No UPnP port mapping and no local peer discovery broadcast; the listening port and
-  DHT can be turned off in Settings → Torrents. Finished torrents get Mark-of-the-Web and the
-  virus scan like other downloads.
 * **Video sites**: yt-dlp is installed only after the SHA-256 checksum file of its release
   carries a valid OpenPGP signature from the yt-dlp signing key built into the app (fingerprint
   `AC0C BBE6 848D 6A87 3464 AF4E 57CF 6593 3B5A 7581`), checked by a small verifier on the
@@ -167,21 +159,12 @@ starts meanwhile. Shutdown is the normal kind, so programs with unsaved work can
 Settings → General can also play a sound when everything has finished. While downloads run the
 app keeps Windows from going to sleep on its own (Settings → Downloads).
 
-**Torrents and magnet links**: paste a `magnet:` link or a link to a `.torrent` file in New
-download, use ".torrent file…", drop a magnet link on the window, or click a magnet link in the
-browser (the app registers itself for `magnet:` only when no other program has, and appears in
-"Open with" for `.torrent` files). The dialog shows the files so you can pick which to download.
-Downloads resume after pause, restart or a crash by checking the pieces already on disk.
-Finished torrents keep sharing (seeding) until the upload ratio or time limit in Settings →
-Torrents; set the ratio to 0 to stop as soon as they finish. Built on librqbit (native Rust, no
-aria2 process), with DHT, trackers and peer exchange.
-
 **Video sites (yt-dlp)**: paste a YouTube, Vimeo, X, Reddit or other video page into New
 download and pick a quality (best, 2160p … 360p, audio, or MP3). The first time, "Set up" fetches
 yt-dlp and FFmpeg (about 115 MB, verified as described under Security); Settings → Video sites
 shows their versions, can keep yt-dlp up to date (at most once a day) and can remove them.
 
-**Copied links**: when you copy a download link, a magnet link or a video page while the app is
+**Copied links**: when you copy a download link or a video page while the app is
 in the background, a small popup at the bottom right offers to download it (12 seconds, paused
 while the mouse is over it). "Don't offer again" or Settings → General turns it off.
 

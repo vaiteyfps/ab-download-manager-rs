@@ -23,6 +23,7 @@ impl Storage {
         remove_stale_temp_files(&root);
         remove_stale_temp_files(&root.join("parts"));
         restrict_permissions(&root);
+        remove_torrent_leftovers(&root);
         Ok(Self { root })
     }
 
@@ -49,7 +50,17 @@ impl Storage {
     }
 
     pub fn load_downloads(&self) -> Result<Vec<DownloadItem>> {
-        let mut items: Vec<DownloadItem> = read_json(&self.root.join("downloads.json"))?.unwrap_or_default();
+        let saved: Vec<Saved> = read_json(&self.root.join("downloads.json"))?.unwrap_or_default();
+        let mut items: Vec<DownloadItem> = saved
+            .into_iter()
+            .filter_map(|s| match s {
+                Saved::Item(i) => Some(*i),
+                Saved::Torrent => {
+                    tracing::info!("dropping a saved torrent download (torrent support was removed; its files are kept)");
+                    None
+                }
+            })
+            .collect();
         for i in &mut items {
             map_secrets(i, sys::unprotect);
         }
@@ -79,38 +90,6 @@ impl Storage {
     pub fn save_parts(&self, id: DownloadId, parts: &[Part]) -> Result<()> {
         write_json(&self.parts_path(id), &parts)
     }
-    fn torrent_path(&self, info_hash: &str) -> Result<PathBuf> {
-        if info_hash.len() != 40 || !info_hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-            return Err(Error::Storage(format!("invalid info hash {info_hash:?}")));
-        }
-        Ok(self.root.join("torrents").join(format!("{info_hash}.torrent")))
-    }
-    /// Keep a torrent's metadata (the `.torrent` file) for later starts.
-    pub fn save_torrent(&self, info_hash: &str, bytes: &[u8]) -> Result<()> {
-        let path = self.torrent_path(info_hash)?;
-        std::fs::create_dir_all(path.parent().expect("has parent"))?;
-        let tmp = path.with_extension("tmp");
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
-    }
-    pub fn load_torrent(&self, info_hash: &str) -> Result<Option<Vec<u8>>> {
-        match std::fs::read(self.torrent_path(info_hash)?) {
-            Ok(b) => Ok(Some(b)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-    pub fn delete_torrent(&self, info_hash: &str) {
-        if let Ok(p) = self.torrent_path(info_hash) {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-
     pub fn delete_parts(&self, id: DownloadId) -> Result<()> {
         // The backup too, or it would bring finished progress back.
         let _ = std::fs::remove_file(backup_path(&self.parts_path(id)));
@@ -130,6 +109,32 @@ fn map_secrets(item: &mut DownloadItem, f: fn(&str) -> String) {
             *v = f(v);
         }
     }
+}
+
+/// A saved download as read from `downloads.json`. Torrent downloads (removed in 0.7.0) are
+/// recognised and dropped; anything else that cannot be read still counts as damage, so the
+/// backup copy is used as before.
+enum Saved {
+    Item(Box<DownloadItem>),
+    Torrent,
+}
+
+impl<'de> serde::Deserialize<'de> for Saved {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        if v.get("kind").and_then(|k| k.as_str()) == Some("Torrent") {
+            return Ok(Saved::Torrent);
+        }
+        serde_json::from_value(v).map(|i| Saved::Item(Box::new(i))).map_err(serde::de::Error::custom)
+    }
+}
+
+/// The app's own torrent data from before 0.7.0: kept `.torrent` metadata, the DHT node list
+/// and the engine's scratch folder. Downloaded files elsewhere are never touched.
+fn remove_torrent_leftovers(root: &Path) {
+    let _ = std::fs::remove_dir_all(root.join("torrents"));
+    let _ = std::fs::remove_dir_all(root.join("torrent-tmp"));
+    let _ = std::fs::remove_file(root.join("torrent-dht.json"));
 }
 
 fn backup_path(path: &Path) -> PathBuf {

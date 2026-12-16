@@ -1,5 +1,5 @@
-//! Archive extraction (with Windows' real tar.exe), duplicate detection and the speed
-//! schedule, end to end through the download manager.
+//! Archive extraction (with Windows' real tar.exe), duplicate detection, the speed schedule
+//! and upgrading from versions with torrents, end to end through the download manager.
 
 use abdm_core::extract::ExtractResult;
 use abdm_core::{DownloadManager, DownloadStatus, NewDownload, SpeedRule};
@@ -198,4 +198,57 @@ async fn speed_schedule_sets_the_limit_in_force() {
     s.speed_schedule = vec![SpeedRule { days: (0..7).collect(), start_minute: 0, end_minute: 0, limit: 1234 }];
     m.update_settings(s).unwrap();
     assert_eq!(m.speed_limit_now(), abdm_core::SpeedLimitNow { limit: 1234, scheduled: true });
+}
+
+/// Data from 0.6.x, which had torrents: the torrent download, its queue slot, its settings and
+/// the engine's files are dropped on start; every other download is kept, and so are the
+/// files the torrent downloaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn upgrading_from_a_version_with_torrents_keeps_everything_else() {
+    let base = server(vec![("/file.bin", vec![7u8; 1000])]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let kept = {
+        let m = manager(dir.path()).await;
+        let s = download(&m, format!("{base}/file.bin")).await;
+        m.shutdown().await;
+        s.id
+    };
+    // Add a torrent entry the way 0.6.1 saved it, plus its leftovers.
+    let path = data.join("downloads.json");
+    let mut items: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut t = items[0].clone();
+    t["id"] = 99.into();
+    t["kind"] = "Torrent".into();
+    t["name"] = "Debian Live".into();
+    t["link"] = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into();
+    t["torrent"] = serde_json::json!({"info_hash": "0123456789abcdef0123456789abcdef01234567", "uploaded": 5});
+    items.push(t);
+    std::fs::write(&path, serde_json::to_vec(&items).unwrap()).unwrap();
+    let qpath = data.join("queues.json");
+    let mut queues: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(&qpath).unwrap()).unwrap();
+    queues[0]["items"].as_array_mut().unwrap().push(99.into());
+    std::fs::write(&qpath, serde_json::to_vec(&queues).unwrap()).unwrap();
+    let spath = data.join("settings.json");
+    let mut settings: serde_json::Value = serde_json::from_slice(&std::fs::read(&spath).unwrap()).unwrap();
+    settings["torrent"] = serde_json::json!({"magnet_links": true, "dht": true, "seed_ratio": 1.0});
+    std::fs::write(&spath, serde_json::to_vec(&settings).unwrap()).unwrap();
+    std::fs::create_dir_all(data.join("torrents")).unwrap();
+    std::fs::write(data.join("torrents").join("0123456789abcdef0123456789abcdef01234567.torrent"), b"d4:infodee").unwrap();
+    std::fs::create_dir_all(data.join("torrent-tmp")).unwrap();
+    std::fs::write(data.join("torrent-dht.json"), b"{}").unwrap();
+    let torrent_file = dir.path().join("dl").join("debian-live.iso");
+    std::fs::write(&torrent_file, b"downloaded by the torrent").unwrap();
+
+    let m = manager(dir.path()).await;
+    let list = m.list();
+    assert_eq!(list.iter().map(|s| s.id).collect::<Vec<_>>(), vec![kept], "only the torrent is dropped");
+    assert_eq!(list[0].status, DownloadStatus::Completed);
+    assert!(!m.queues().iter().any(|q| q.items.contains(&99)), "and its queue slot");
+    assert!(!data.join("torrents").exists() && !data.join("torrent-tmp").exists() && !data.join("torrent-dht.json").exists());
+    assert!(torrent_file.exists(), "files the torrent downloaded are not touched");
+    // Not set aside as damaged: the next start reads the same list.
+    assert!(!std::fs::read_dir(&data).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("corrupt")));
+    m.shutdown().await;
+    assert_eq!(manager(dir.path()).await.list().len(), 1);
 }

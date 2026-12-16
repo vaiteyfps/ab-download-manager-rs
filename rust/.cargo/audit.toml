@@ -1,8 +1,0 @@
-# Reviewed exceptions for `cargo audit`. Each one says why it cannot affect this app.
-[advisories]
-ignore = [
-    # ringbuf 0.4: double free in Consumer::skip/clear only when an element's Drop panics.
-    # Its one user here (librqbit-utp, uTP transport for torrents) stores `u8`, whose drop does
-    # nothing and cannot panic. No patched 0.4 release exists; remove when librqbit moves on.
-    "RUSTSEC-2026-0293",
-]

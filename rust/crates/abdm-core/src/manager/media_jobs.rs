@@ -91,7 +91,6 @@ impl DownloadManager {
                 checksum: None,
                 queue_id,
                 scan: None,
-                torrent: None,
                 media: Some(MediaItem { format, title, downloaded: 0, total: None }),
                 extract: Some(false),
                 extracted: None,

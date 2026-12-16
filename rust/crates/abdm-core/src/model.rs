@@ -113,9 +113,6 @@ pub struct DownloadItem {
     /// Result of the virus scan of the finished file.
     #[serde(default)]
     pub scan: Option<crate::scan::ScanResult>,
-    /// Set for BitTorrent downloads.
-    #[serde(default)]
-    pub torrent: Option<crate::torrent::TorrentItem>,
     /// Video/audio from a web page (yt-dlp).
     #[serde(default)]
     pub media: Option<crate::media::MediaItem>,
@@ -178,7 +175,6 @@ pub struct Settings {
     pub min_free_space: u64,
     pub app: AppBehavior,
     pub updates: UpdateSettings,
-    pub torrent: crate::torrent::TorrentSettings,
     /// Lower (or raise) the global speed limit at set times; the first matching rule wins.
     pub speed_schedule: Vec<SpeedRule>,
     pub extract: ExtractSettings,
@@ -225,7 +221,6 @@ impl Default for Settings {
             min_free_space: 64 * 1024 * 1024,
             app: AppBehavior::default(),
             updates: UpdateSettings::default(),
-            torrent: crate::torrent::TorrentSettings::default(),
             speed_schedule: Vec::new(),
             extract: ExtractSettings::default(),
             media: MediaSettings::default(),
@@ -259,7 +254,6 @@ impl Settings {
                 .collect();
         }
         self.categories.truncate(64);
-        self.torrent = self.torrent.sanitized();
         self.speed_schedule.truncate(MAX_SPEED_RULES);
         self.speed_schedule = std::mem::take(&mut self.speed_schedule).into_iter().map(SpeedRule::sanitized).collect();
         self
@@ -299,8 +293,6 @@ pub enum DownloadKind {
     Http,
     /// HLS video stream (`.m3u8`).
     Hls,
-    /// BitTorrent (`.torrent` file or `magnet:` link).
-    Torrent,
     /// Video or audio from a web page (YouTube and other sites), through yt-dlp.
     Media,
 }
@@ -486,7 +478,7 @@ pub struct AppBehavior {
     pub deep_links: bool,
     /// Play the system notification sound when all downloads have finished.
     pub sound_when_done: bool,
-    /// Offer to download links (files, magnet links, videos) when they are copied.
+    /// Offer to download links (files, videos) when they are copied.
     pub clipboard_watch: bool,
     pub theme: Theme,
 }
@@ -551,10 +543,6 @@ pub struct NewDownload {
     pub kind: Option<DownloadKind>,
     /// HLS quality: one of `ProbeInfo::hls.variants[].uri`.
     pub hls_variant: Option<String>,
-    /// Torrent: info hash returned by `DownloadManager::inspect_torrent`.
-    pub torrent: Option<String>,
-    /// Torrent: indices of the files to download (`None` = all).
-    pub torrent_files: Option<Vec<usize>>,
     /// Video sites: the quality preset (`MediaFormat`), and the title from the probe.
     pub media_format: Option<crate::media::MediaFormat>,
     pub media_title: Option<String>,
@@ -607,7 +595,6 @@ pub struct DownloadSnapshot {
     pub scan: Option<crate::scan::ScanResult>,
     /// The finished file is being scanned for viruses right now.
     pub scanning: bool,
-    pub torrent: Option<TorrentLive>,
     /// The finished archive is being extracted.
     pub extracting: bool,
     /// Will be extracted when done.
@@ -637,19 +624,6 @@ pub struct DuplicateInfo {
     pub complete_time: Option<i64>,
     /// The finished file is still in its folder.
     pub file_exists: bool,
-}
-
-/// Live torrent details for UIs.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct TorrentLive {
-    pub peers: u32,
-    pub upload_speed: u64,
-    pub uploaded: u64,
-    /// Verifying the pieces already on disk.
-    pub checking: bool,
-    /// Finished and still sharing with other peers.
-    pub seeding: bool,
-    pub files: usize,
 }
 
 pub fn now_millis() -> i64 {

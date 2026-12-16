@@ -87,21 +87,12 @@ pub fn sync_deep_link(enabled: bool) -> Result<&'static str, String> {
     }
 }
 
-/// Open `magnet:` links with this app (only when no other program handles them), and offer
-/// it in Explorer's "Open with" list for `.torrent` files without becoming their default.
-pub fn sync_magnet(enabled: bool) -> Result<&'static str, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let command = format!("\"{}\" \"%1\"", exe.display());
-    reg::set_open_with("torrent", TORRENT_PROGID, &command, &exe.to_string_lossy());
-    if enabled {
-        reg::set_protocol("magnet", &command, &exe.to_string_lossy())
-    } else {
-        reg::remove_protocol_if_ours("magnet", &command);
-        Ok("unregistered")
-    }
+/// Torrents were removed in 0.7.0: take back the `magnet:` link handler and the `.torrent`
+/// "Open with" entry that earlier versions added, but only where they start this app.
+pub fn remove_torrent_registrations() {
+    reg::remove_protocol_if_ours_any("magnet");
+    reg::remove_open_with_if_ours("torrent", "ABDMRS.torrent");
 }
-
-const TORRENT_PROGID: &str = "ABDMRS.torrent";
 
 /// Start the app (hidden, in the notification area) when the user signs in.
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
@@ -194,22 +185,33 @@ mod reg {
         }
     }
 
-    /// Add the app to "Open with" for `.<ext>` files (never changes the default program).
-    pub fn set_open_with(ext: &str, progid: &str, command: &str, exe: &str) {
-        let root = RegKey::predef(HKEY_CURRENT_USER);
-        let set = || -> std::io::Result<()> {
-            let (p, _) = root.create_subkey(format!(r"Software\Classes\{progid}"))?;
-            p.set_value("", &"Torrent file")?;
-            let (icon, _) = p.create_subkey("DefaultIcon")?;
-            icon.set_value("", &format!("\"{exe}\",0"))?;
-            let (cmd, _) = p.create_subkey(r"shell\open\command")?;
-            cmd.set_value("", &command)?;
-            let (owp, _) = root.create_subkey(format!(r"Software\Classes\.{ext}\OpenWithProgids"))?;
-            owp.set_value(progid, &"")
-        };
-        if let Err(e) = set() {
-            tracing::debug!("open-with registration for .{ext}: {e}");
+    /// Remove a link handler that any copy of this app registered (an older install path too).
+    pub fn remove_protocol_if_ours_any(scheme: &str) {
+        if protocol_command(scheme).is_some_and(|c| is_our_command(&c)) {
+            if let Ok(k) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(r"Software\Classes", KEY_READ | KEY_WRITE) {
+                let _ = k.delete_subkey_all(scheme);
+            }
         }
+    }
+
+    /// Remove this app's "Open with" entry for `.<ext>` files.
+    pub fn remove_open_with_if_ours(ext: &str, progid: &str) {
+        let root = RegKey::predef(HKEY_CURRENT_USER);
+        let command: Option<String> =
+            root.open_subkey(format!(r"Software\Classes\{progid}\shell\open\command")).ok().and_then(|k| k.get_value("").ok());
+        if !command.is_some_and(|c| is_our_command(&c)) {
+            return;
+        }
+        if let Ok(k) = root.open_subkey_with_flags(r"Software\Classes", KEY_READ | KEY_WRITE) {
+            let _ = k.delete_subkey_all(progid);
+        }
+        if let Ok(k) = root.open_subkey_with_flags(format!(r"Software\Classes\.{ext}\OpenWithProgids"), KEY_READ | KEY_WRITE) {
+            let _ = k.delete_value(progid);
+        }
+    }
+
+    fn is_our_command(command: &str) -> bool {
+        Path::new(&command_program(command)).file_name().is_some_and(|n| n.eq_ignore_ascii_case("abdm-app.exe"))
     }
 
     pub fn set_run(value: &str, enabled: bool) -> Result<(), String> {
@@ -236,7 +238,8 @@ mod reg {
         Ok("not supported on this platform")
     }
     pub fn remove_protocol_if_ours(_: &str, _: &str) {}
-    pub fn set_open_with(_: &str, _: &str, _: &str, _: &str) {}
+    pub fn remove_protocol_if_ours_any(_: &str) {}
+    pub fn remove_open_with_if_ours(_: &str, _: &str) {}
     pub fn set_run(_: &str, _: bool) -> Result<(), String> {
         Ok(())
     }

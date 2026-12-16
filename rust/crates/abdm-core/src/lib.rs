@@ -23,7 +23,6 @@ pub mod speed;
 pub mod split;
 pub mod storage;
 pub mod sys;
-pub mod torrent;
 pub mod update;
 
 pub use error::{Error, Result};

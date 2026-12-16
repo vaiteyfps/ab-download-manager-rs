@@ -1,5 +1,5 @@
-//! Offer to download links the user copies: file links (by extension), magnet links and
-//! pages of video sites. Only the clipboard's change counter is polled; the text is read
+//! Offer to download links the user copies: file links (by extension) and pages of video
+//! sites. Only the clipboard's change counter is polled; the text is read
 //! only when it changed, never stored, never sent anywhere, and nothing is added without
 //! the user clicking Download in the popup and then confirming in the New download dialog.
 
@@ -17,7 +17,7 @@ const POPUP_H: f64 = 132.0;
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Offer {
     pub link: String,
-    /// "file", "torrent" or "video".
+    /// "file" or "video".
     pub kind: &'static str,
     pub name: String,
     pub host: String,
@@ -54,14 +54,6 @@ pub fn candidate(text: &str, extensions: &[String]) -> Option<Offer> {
     if t.is_empty() || t.len() > MAX_TEXT || t.chars().any(char::is_whitespace) {
         return None;
     }
-    if abdm_core::torrent::is_magnet(t) {
-        let name = t
-            .split(['?', '&'])
-            .find_map(|kv| kv.strip_prefix("dn="))
-            .map(|n| percent_decode(n).replace('+', " "))
-            .unwrap_or_else(|| "Torrent".into());
-        return Some(Offer { link: t.into(), kind: "torrent", name, host: "magnet link".into() });
-    }
     let url = url::Url::parse(t).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;
@@ -70,8 +62,8 @@ pub fn candidate(text: &str, extensions: &[String]) -> Option<Offer> {
     let file = abdm_core::filename::from_url(t);
     let ext = file.as_deref().and_then(|f| f.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase());
     if let (Some(f), Some(e)) = (&file, &ext) {
-        if e == "torrent" || e == "m3u8" || extensions.iter().any(|x| x == e) {
-            return Some(Offer { link: t.into(), kind: if e == "torrent" { "torrent" } else { "file" }, name: f.clone(), host });
+        if e == "m3u8" || extensions.iter().any(|x| x == e) {
+            return Some(Offer { link: t.into(), kind: "file", name: f.clone(), host });
         }
     }
     let path = url.path();
@@ -79,24 +71,6 @@ pub fn candidate(text: &str, extensions: &[String]) -> Option<Offer> {
         && path.len() > 1
         && !matches!(path, "/feed" | "/results" | "/explore" | "/home");
     video.then(|| Offer { link: t.into(), kind: "video", name: "Video".into(), host })
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(b);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).chars().take(200).collect()
 }
 
 /// Watch the clipboard on a background thread.
@@ -267,9 +241,6 @@ mod tests {
         let o = candidate("https://example.com/files/setup.exe", &ext).unwrap();
         assert_eq!((o.kind, o.name.as_str(), o.host.as_str()), ("file", "setup.exe", "example.com"));
         assert_eq!(candidate("  https://example.com/a.zip?x=1  ", &ext).unwrap().name, "a.zip");
-        assert_eq!(candidate("https://example.com/x.torrent", &ext).unwrap().kind, "torrent");
-        let m = candidate("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=My%20Show", &ext).unwrap();
-        assert_eq!((m.kind, m.name.as_str()), ("torrent", "My Show"));
         assert_eq!(candidate("https://www.youtube.com/watch?v=abc", &ext).unwrap().kind, "video");
         assert_eq!(candidate("https://youtu.be/abc", &ext).unwrap().kind, "video");
         // Not offered: pages, plain text, other schemes, sentences with links, site home pages.
@@ -281,6 +252,8 @@ mod tests {
             "https://www.youtube.com/",
             "https://notyoutube.com/watch?v=1",
             "file:///C:/a.zip",
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=My%20Show",
+            "https://example.com/x.torrent",
         ] {
             assert!(candidate(t, &ext).is_none(), "{t}");
         }
