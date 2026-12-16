@@ -1,0 +1,88 @@
+// AB Download Manager: colours, sizes and icons shared by every window.
+import { Palette } from "std-widgets.slint";
+
+export global Theme {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    out property <color> window: dark ? #1b1c20 : #f2f4f8;
+    out property <color> panel: dark ? #202127 : #e9edf4;
+    out property <color> surface: dark ? #25262c : #ffffff;
+    out property <color> surface-2: dark ? #2c2d34 : #f6f7fb;
+    out property <color> surface-3: dark ? #383a43 : #e3e7ef;
+    out property <color> line: dark ? #ffffff12 : #1018281a;
+    out property <color> line-2: dark ? #ffffff21 : #10182826;
+    out property <color> text: dark ? #f1f2f6 : #161a23;
+    out property <color> muted: dark ? #a5aabb : #5d6578;
+    out property <color> faint: dark ? #6f7587 : #949bad;
+
+    out property <color> accent: dark ? #5aa9ff : #0b6bd3;
+    out property <color> accent-2: dark ? #9b8cff : #6b4dff;
+    out property <color> on-accent: #ffffff;
+    out property <brush> grad: @linear-gradient(120deg, accent 0%, accent-2 100%);
+    out property <color> accent-soft: dark ? #5aa9ff24 : #0b6bd31c;
+
+    out property <color> ok: dark ? #4ad295 : #12a064;
+    out property <color> warn: dark ? #f5c04f : #b97500;
+    out property <color> err: dark ? #ff7b86 : #d63543;
+    out property <color> info: dark ? #6cc4ff : #0a84d6;
+    out property <color> violet: dark ? #c08bff : #8a4dff;
+
+    out property <color> hover: dark ? #ffffff0c : #10182809;
+    out property <color> press: dark ? #ffffff16 : #10182812;
+    out property <color> sel: dark ? #5aa9ff2e : #0b6bd31f;
+    out property <color> shadow: dark ? #00000080 : #1e285033;
+
+    out property <length> radius: 8px;
+    out property <length> radius-lg: 12px;
+    out property <length> row-h: 34px;
+    out property <length> font-sm: 11.5px;
+    out property <length> font: 13px;
+    out property <length> font-lg: 15px;
+    out property <length> font-xl: 20px;
+}
+
+export global Icons {
+    out property <image> plus: @image-url("icons/plus.svg");
+    out property <image> play: @image-url("icons/play.svg");
+    out property <image> pause: @image-url("icons/pause.svg");
+    out property <image> stop: @image-url("icons/stop.svg");
+    out property <image> stop-all: @image-url("icons/stop-all.svg");
+    out property <image> trash: @image-url("icons/trash.svg");
+    out property <image> trash-done: @image-url("icons/trash-done.svg");
+    out property <image> search: @image-url("icons/search.svg");
+    out property <image> gear: @image-url("icons/gear.svg");
+    out property <image> inbox: @image-url("icons/inbox.svg");
+    out property <image> down: @image-url("icons/down.svg");
+    out property <image> clock: @image-url("icons/clock.svg");
+    out property <image> check: @image-url("icons/check.svg");
+    out property <image> check-circle: @image-url("icons/check-circle.svg");
+    out property <image> alert: @image-url("icons/alert.svg");
+    out property <image> folder: @image-url("icons/folder.svg");
+    out property <image> tag: @image-url("icons/tag.svg");
+    out property <image> list: @image-url("icons/list.svg");
+    out property <image> list-play: @image-url("icons/list-play.svg");
+    out property <image> list-stop: @image-url("icons/list-stop.svg");
+    out property <image> edit: @image-url("icons/edit.svg");
+    out property <image> x: @image-url("icons/x.svg");
+    out property <image> copy: @image-url("icons/copy.svg");
+    out property <image> open: @image-url("icons/open.svg");
+    out property <image> file: @image-url("icons/file.svg");
+    out property <image> refresh: @image-url("icons/refresh.svg");
+    out property <image> calendar: @image-url("icons/calendar.svg");
+    out property <image> link: @image-url("icons/link.svg");
+    out property <image> globe: @image-url("icons/globe.svg");
+    out property <image> shield: @image-url("icons/shield.svg");
+    out property <image> zap: @image-url("icons/zap.svg");
+    out property <image> power: @image-url("icons/power.svg");
+    out property <image> chev: @image-url("icons/chev.svg");
+    out property <image> chev-down: @image-url("icons/chev-down.svg");
+    out property <image> chev-up: @image-url("icons/chev-up.svg");
+    out property <image> sparkle: @image-url("icons/sparkle.svg");
+    out property <image> box-open: @image-url("icons/box-open.svg");
+    out property <image> video: @image-url("icons/video.svg");
+    out property <image> clipboard: @image-url("icons/clipboard.svg");
+    out property <image> info: @image-url("icons/info.svg");
+    out property <image> more: @image-url("icons/more.svg");
+    out property <image> logo: @image-url("icons/logo.svg");
+    out property <image> done-badge: @image-url("icons/done-badge.svg");
+}

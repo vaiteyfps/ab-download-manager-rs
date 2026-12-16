@@ -83,6 +83,7 @@ impl DownloadManager {
                 server_last_modified: None,
                 date_added: now_millis(),
                 start_time: None,
+                last_try: None,
                 complete_time: None,
                 status: DownloadStatus::Added,
                 error: None,

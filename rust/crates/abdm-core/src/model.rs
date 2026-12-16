@@ -94,6 +94,9 @@ pub struct DownloadItem {
     pub date_added: i64,
     #[serde(default)]
     pub start_time: Option<i64>,
+    /// When it was last started (the "Last Try Date" column).
+    #[serde(default)]
+    pub last_try: Option<i64>,
     #[serde(default)]
     pub complete_time: Option<i64>,
     pub status: DownloadStatus,
@@ -597,6 +600,8 @@ pub struct DownloadSnapshot {
     pub queue_id: QueueId,
     pub date_added: i64,
     pub complete_time: Option<i64>,
+    /// When it was last started (or added, if it never was).
+    pub last_try: i64,
     pub kind: DownloadKind,
     /// HLS: (pieces done, pieces total).
     pub segments: Option<(u32, u32)>,

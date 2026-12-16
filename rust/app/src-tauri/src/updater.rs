@@ -5,7 +5,7 @@ use abdm_core::DownloadManager;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
 
 /// The publisher's Ed25519 key; only manifests signed with its private half are installed.
@@ -73,13 +73,13 @@ pub async fn check(app: &AppHandle, manager: &DownloadManager, state: &UpdateSta
                 *n = Some(info.version.clone());
                 first
             };
-            let _ = app.emit("update-available", info.clone());
+            crate::ui::update_available(info.version.clone());
             if first_time {
                 let _ = app
                     .notification()
                     .builder()
                     .title("Update available")
-                    .body(format!("AB Download Manager RS {} is ready to install (Settings → General).", info.version))
+                    .body(format!("AB Download Manager RS {} is ready to install (Help → Check for updates).", info.version))
                     .show();
             }
         }
@@ -137,7 +137,7 @@ async fn install_inner(app: &AppHandle, manager: &DownloadManager, state: &Updat
         if let Ok(mut t) = last_emit.lock() {
             if t.elapsed() >= Duration::from_millis(200) || got == total {
                 *t = Instant::now();
-                let _ = app.emit("update-progress", (got, total));
+                crate::ui::update_progress(got, total);
             }
         }
     })

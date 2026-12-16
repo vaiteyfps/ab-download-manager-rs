@@ -1,7 +1,9 @@
 # AB Download Manager — Rust edition
 
 A Rust rewrite of [AB Download Manager](https://github.com/amir1376/ab-download-manager)
-(Apache-2.0; see `../LICENSE`). Engine and API are pure Rust; the desktop UI uses Tauri 2.
+(Apache-2.0; see `../LICENSE`). Everything is Rust: the windows are native ([Slint](https://slint.dev),
+drawn on the CPU, no web view) and Tauri 2 provides the tray, notifications, single instance,
+updater and installer.
 
 ## Layout
 
@@ -9,13 +11,12 @@ A Rust rewrite of [AB Download Manager](https://github.com/amir1376/ab-download-
 |---|---|
 | `crates/abdm-core` | Download engine: segmented multi-connection HTTP(S), dynamic part splitting, crash-safe resume, speed limits, queues, checksum verification |
 | `crates/abdm-integration` | Local HTTP API on `127.0.0.1:15151`, wire-compatible with the official browser extension |
-| `app/src-tauri` | Desktop app (Rust side: Tauri commands, tray, notifications, browser registration) |
+| `app/src-tauri` | Desktop app: tray, notifications, browser registration; `src/ui` + `ui/*.slint` are the windows |
 | `app/native-host` | Native-messaging host: lets the extension start the app when it is closed |
-| `app/ui` | Desktop UI (plain HTML/CSS/JS, no build step) |
 
 ## Build and run (Windows)
 
-Needs Rust (stable, MSVC) and the Visual Studio C++ Build Tools. WebView2 ships with Windows 11.
+Needs Rust (stable, MSVC) and the Visual Studio C++ Build Tools. No WebView2 is needed.
 
 ```powershell
 cd rust
@@ -117,9 +118,10 @@ Compared to the original:
   is watched while extracting, and extracted files get Mark-of-the-Web and the virus scan.
 * **Clipboard**: only the text format is read, at most 4,096 characters, and nothing is added
   without a click on the popup; the popup never takes focus from the app you are typing in.
-* Desktop UI: strict CSP (no inline script/style), no `innerHTML` with data, frozen
-  prototypes, minimal Tauri capabilities; opening files/folders goes through commands that
-  take a download id, never a path from the web view. Single-instance lock.
+* Desktop UI: native windows with no web view, so there is no script engine, no HTML and no
+  IPC surface to attack (Tauri has no windows and no capabilities; its CSP denies
+  everything). Opening files and folders goes by download id and refuses files the virus
+  scan flagged. Single-instance lock.
 
 ## Features
 
@@ -173,10 +175,14 @@ which becomes "Download complete" with Open and Open folder. Video pages and sev
 once still open in the main window. Settings → General turns each window off. Cookies the
 browser sent are only used for the address they came with: edit the address and they are dropped.
 
-**Memory**: the window's web view (WebView2) is most of the app's memory, so it is released
-20 seconds after the window is closed to the notification area and created again when you open
-it, looking as you left it (view, filters, search, selection, scroll, position and size). In
-the tray the app uses about 10 MB instead of about 200 MB. Popups are released when closed.
+**Memory**: the windows are native (Slint, software-rendered), so the app needs about 20 MB
+with the main window open and about 7 MB in the notification area, where WebView2 used about
+200 MB. Every window is created when it opens and freed when it closes; the main window comes
+back as you left it (view, filters, search, selection and size).
+
+**Look**: laid out like IDM (toolbar, categories tree with Explorer's file icons, sortable
+columns, Download File Info, progress and "Download complete" windows), in a light or dark
+theme that can follow Windows. Screen readers can use every control.
 
 **Copied links**: when you copy a download link or a video page while the app is
 in the background, a small popup at the bottom right offers to download it (12 seconds, paused

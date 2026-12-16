@@ -8,23 +8,10 @@
     "frontendDist": "../ui"
   },
   "app": {
-    "withGlobalTauri": true,
-    "windows": [
-      {
-        "label": "main",
-        "create": false,
-        "title": "AB Download Manager",
-        "width": 1180,
-        "height": 720,
-        "minWidth": 820,
-        "minHeight": 500,
-        "center": true,
-        "visible": false,
-        "transparent": true
-      }
-    ],
+    "withGlobalTauri": false,
+    "windows": [],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+      "csp": "default-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'",
       "freezePrototype": true,
       "dangerousDisableAssetCspModification": false
     }

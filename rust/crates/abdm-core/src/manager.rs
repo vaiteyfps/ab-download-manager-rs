@@ -378,6 +378,7 @@ impl DownloadManager {
                 server_last_modified: None,
                 date_added: now_millis(),
                 start_time: None,
+                last_try: None,
                 complete_time: None,
                 status: DownloadStatus::Added,
                 error: None,
@@ -417,6 +418,7 @@ impl DownloadManager {
             item.complete_time = None;
             item.scan = None;
             item.start_time.get_or_insert_with(now_millis);
+            item.last_try = Some(now_millis());
             let limiter = Arc::new(SpeedLimiter::new(item.speed_limit));
             let cancel = CancellationToken::new();
             inner.running.insert(id, Running { cancel, shared: Arc::default(), limiter, handle: None, samples: VecDeque::new() });
@@ -1392,6 +1394,7 @@ fn snapshot(inner: &Inner, item: &DownloadItem) -> DownloadSnapshot {
         queue_id: item.queue_id,
         date_added: item.date_added,
         complete_time: item.complete_time,
+        last_try: item.last_try.or(item.start_time).unwrap_or(item.date_added),
         parts: fractions,
         scan: item.scan.clone(),
         scanning: running.is_some_and(|r| r.shared.scanning.load(Ordering::Relaxed)),

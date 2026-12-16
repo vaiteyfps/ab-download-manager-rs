@@ -1,0 +1,1011 @@
+// Options (settings) and the queue scheduler.
+import { Button, LineEdit, ComboBox, CheckBox, Switch, ListView, ScrollView } from "std-widgets.slint";
+import { Theme, Icons } from "theme.slint";
+import { IconButton, ProgressLine, FieldLabel, Card, InfoLine, DayPill } from "widgets.slint";
+
+export struct CatRow {
+    name: string,
+    exts: string,
+}
+
+export struct RuleRow {
+    days: [bool],
+    from: string,
+    to: string,
+    limit: string,
+}
+
+component SideTab inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> on;
+    callback clicked;
+    height: 34px;
+    border-radius: 6px;
+    background: root.on ? Theme.sel : ta.has-hover ? Theme.hover : transparent;
+    animate background { duration: 120ms; }
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-item-selected: root.on;
+    accessible-action-default => { root.clicked(); }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    Rectangle {
+        x: 0;
+        width: 3px;
+        height: root.on ? 16px : 0px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+        animate height { duration: 160ms; easing: ease-out; }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Image {
+                source: root.icon;
+                width: 16px;
+                height: 16px;
+                colorize: root.on ? Theme.accent : Theme.muted;
+            }
+        }
+        Text {
+            text: root.text;
+            vertical-alignment: center;
+            color: Theme.text;
+            font-weight: root.on ? 600 : 400;
+        }
+    }
+}
+
+component Section inherits Text {
+    font-size: Theme.font-lg;
+    font-weight: 600;
+    color: Theme.text;
+}
+
+component Hint inherits Text {
+    color: Theme.faint;
+    font-size: Theme.font-sm;
+    wrap: word-wrap;
+}
+
+component NumberField inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> unit;
+    in-out property <string> value;
+    in property <length> field-width: 110px;
+    spacing: 10px;
+    FieldLabel {
+        text: root.label;
+        min-width: 230px;
+    }
+    LineEdit {
+        width: root.field-width;
+        input-type: number;
+        text <=> root.value;
+    }
+    Text {
+        text: root.unit;
+        color: Theme.muted;
+        vertical-alignment: center;
+    }
+    Rectangle { horizontal-stretch: 1; }
+}
+
+export component OptionsWindow inherits Window {
+    title: "Options";
+    icon: Icons.logo;
+    width: 820px;
+    height: 600px;
+    background: Theme.window;
+    default-font-family: "Segoe UI Variable Text";
+    default-font-size: 13px;
+
+    in-out property <int> page;
+    // General
+    in-out property <bool> clipboard;
+    in-out property <bool> progress-win;
+    in-out property <bool> complete-win;
+    in-out property <bool> tray;
+    in-out property <bool> autostart;
+    in-out property <bool> notify-done;
+    in-out property <bool> notify-err;
+    in-out property <bool> sound-done;
+    in-out property <bool> deeplinks;
+    in-out property <int> theme;
+    // Save to
+    in-out property <string> folder;
+    in-out property <bool> catdirs;
+    in property <[CatRow]> cats;
+    // Downloads
+    in-out property <string> connections;
+    in-out property <string> limit;
+    in-out property <bool> extract;
+    in-out property <bool> extract-delete;
+    in-out property <bool> dynamic;
+    in-out property <bool> prealloc;
+    in-out property <bool> motw;
+    in-out property <bool> scan;
+    in-out property <bool> awake;
+    in-out property <string> minfree;
+    // Speed schedule
+    in property <[RuleRow]> rules;
+    // Connection
+    in-out property <string> minpart;
+    in-out property <string> retries;
+    in-out property <string> ua;
+    in-out property <int> proxy-mode;
+    in-out property <string> proxy-url;
+    in-out property <string> proxy-user;
+    in-out property <string> proxy-pass;
+    // Video
+    in property <string> media-status;
+    in property <bool> media-installed;
+    in property <bool> media-busy;
+    in property <float> media-progress: -1;
+    in-out property <bool> media-auto;
+    // Browser
+    in-out property <bool> int-enabled;
+    in-out property <string> port;
+    in property <string> api-key;
+    in-out property <bool> enforce;
+    in property <string> int-status;
+    // Updates
+    in property <string> version;
+    in property <string> update-status;
+    in property <bool> update-busy;
+    in-out property <bool> update-auto;
+    in-out property <string> update-repo;
+    in-out property <string> update-token;
+
+    in property <string> error;
+    in property <bool> saving;
+
+    callback browse();
+    callback cat-edited(int, int, string);
+    callback cat-add();
+    callback cat-remove(int);
+    callback rule-add();
+    callback rule-remove(int);
+    callback rule-day(int, int);
+    callback rule-edited(int, int, string);
+    callback media-install();
+    callback media-remove();
+    callback copy-key();
+    callback new-key();
+    callback check-update();
+    callback ok();
+    callback cancel();
+
+    VerticalLayout {
+        HorizontalLayout {
+            vertical-stretch: 1;
+            Rectangle {
+                width: 210px;
+                background: Theme.panel;
+                VerticalLayout {
+                    padding: 10px;
+                    padding-top: 16px;
+                    spacing: 2px;
+                    alignment: start;
+                    Text {
+                        text: "Options";
+                        font-size: Theme.font-xl;
+                        font-weight: 600;
+                        color: Theme.text;
+                        height: 44px;
+                    }
+                    SideTab {
+                        text: "General";
+                        icon: Icons.gear;
+                        on: root.page == 0;
+                        clicked => { root.page = 0; }
+                    }
+                    SideTab {
+                        text: "Save to";
+                        icon: Icons.folder;
+                        on: root.page == 1;
+                        clicked => { root.page = 1; }
+                    }
+                    SideTab {
+                        text: "Downloads";
+                        icon: Icons.down;
+                        on: root.page == 2;
+                        clicked => { root.page = 2; }
+                    }
+                    SideTab {
+                        text: "Speed limiter";
+                        icon: Icons.zap;
+                        on: root.page == 3;
+                        clicked => { root.page = 3; }
+                    }
+                    SideTab {
+                        text: "Connection";
+                        icon: Icons.globe;
+                        on: root.page == 4;
+                        clicked => { root.page = 4; }
+                    }
+                    SideTab {
+                        text: "Video sites";
+                        icon: Icons.video;
+                        on: root.page == 5;
+                        clicked => { root.page = 5; }
+                    }
+                    SideTab {
+                        text: "Browser";
+                        icon: Icons.link;
+                        on: root.page == 6;
+                        clicked => { root.page = 6; }
+                    }
+                    SideTab {
+                        text: "Updates";
+                        icon: Icons.sparkle;
+                        on: root.page == 7;
+                        clicked => { root.page = 7; }
+                    }
+                }
+            }
+            ScrollView {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding: 24px;
+                    spacing: 12px;
+                    alignment: start;
+
+                    if root.page == 0: VerticalLayout {
+                        spacing: 10px;
+                        Section { text: "General"; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            FieldLabel { text: "Theme"; }
+                            ComboBox {
+                                width: 200px;
+                                model: ["Same as Windows", "Light", "Dark"];
+                                current-index <=> root.theme;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        Switch {
+                            text: "Offer to download links I copy (files, video pages)";
+                            checked <=> root.clipboard;
+                        }
+                        Switch {
+                            text: "Show a progress window for downloads I start from Download File Info";
+                            checked <=> root.progress-win;
+                        }
+                        Switch {
+                            text: "Show \"Download complete\" when they finish";
+                            checked <=> root.complete-win;
+                        }
+                        Switch {
+                            text: "Keep running in the notification area when the window is closed";
+                            checked <=> root.tray;
+                        }
+                        Switch {
+                            text: "Start with Windows (in the notification area)";
+                            checked <=> root.autostart;
+                        }
+                        Switch {
+                            text: "Notify me when a download finishes";
+                            checked <=> root.notify-done;
+                        }
+                        Switch {
+                            text: "Notify me when a download fails";
+                            checked <=> root.notify-err;
+                        }
+                        Switch {
+                            text: "Play a sound when all downloads finish";
+                            checked <=> root.sound-done;
+                        }
+                        Switch {
+                            text: "Open abdm:// links (always asks before adding anything)";
+                            checked <=> root.deeplinks;
+                        }
+                    }
+
+                    if root.page == 1: VerticalLayout {
+                        spacing: 10px;
+                        Section { text: "Save to"; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            FieldLabel { text: "Default folder"; }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.folder;
+                            }
+                            Button {
+                                text: "Browse…";
+                                clicked => { root.browse(); }
+                            }
+                        }
+                        Switch {
+                            text: "Save files into a sub-folder for their category";
+                            checked <=> root.catdirs;
+                        }
+                        Text {
+                            text: "Categories";
+                            font-weight: 600;
+                            color: Theme.text;
+                        }
+                        Hint { text: "Files go into a category by their extension (separate extensions with spaces)."; }
+                        for c[i] in root.cats: HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                width: 150px;
+                                text: c.name;
+                                edited(t) => { root.cat-edited(i, 0, t); }
+                            }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text: c.exts;
+                                edited(t) => { root.cat-edited(i, 1, t); }
+                            }
+                            IconButton {
+                                icon: Icons.trash;
+                                label: "Remove category";
+                                size: 32px;
+                                clicked => { root.cat-remove(i); }
+                            }
+                        }
+                        HorizontalLayout {
+                            Button {
+                                text: "Add category";
+                                icon: Icons.plus;
+                                colorize-icon: true;
+                                clicked => { root.cat-add(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+
+                    if root.page == 2: VerticalLayout {
+                        spacing: 10px;
+                        Section { text: "Downloads"; }
+                        NumberField {
+                            label: "Connections per download (1–32)";
+                            value <=> root.connections;
+                        }
+                        NumberField {
+                            label: "Keep at least this much disk space free";
+                            unit: "MB";
+                            value <=> root.minfree;
+                        }
+                        Switch {
+                            text: "Split parts dynamically so every connection stays busy";
+                            checked <=> root.dynamic;
+                        }
+                        Switch {
+                            text: "Reserve disk space when a download starts";
+                            checked <=> root.prealloc;
+                        }
+                        Switch {
+                            text: "Extract archives when they finish (zip, 7z, rar, tar)";
+                            checked <=> root.extract;
+                        }
+                        Switch {
+                            text: "Delete the archive after extracting it";
+                            checked <=> root.extract-delete;
+                        }
+                        Text {
+                            text: "Safety";
+                            font-weight: 600;
+                            color: Theme.text;
+                        }
+                        Switch {
+                            text: "Mark downloads as from the internet (SmartScreen checks them)";
+                            checked <=> root.motw;
+                        }
+                        Switch {
+                            text: "Scan finished downloads with Microsoft Defender";
+                            checked <=> root.scan;
+                        }
+                        Switch {
+                            text: "Keep the PC from going to sleep while downloading";
+                            checked <=> root.awake;
+                        }
+                    }
+
+                    if root.page == 3: VerticalLayout {
+                        spacing: 10px;
+                        Section { text: "Speed limiter"; }
+                        NumberField {
+                            label: "Limit all downloads to (0 = no limit)";
+                            unit: "KB/s";
+                            value <=> root.limit;
+                        }
+                        Text {
+                            text: "Schedule";
+                            font-weight: 600;
+                            color: Theme.text;
+                        }
+                        Hint { text: "Use another limit at set times (for example, slower during work hours). The first matching rule wins; times are HH:MM."; }
+                        for r[i] in root.rules: Card {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    for d[k] in r.days: DayPill {
+                                        text: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][k];
+                                        on: d;
+                                        toggled => { root.rule-day(i, k); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    IconButton {
+                                        icon: Icons.trash;
+                                        label: "Remove rule";
+                                        clicked => { root.rule-remove(i); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    FieldLabel {
+                                        text: "From";
+                                        min-width: 0;
+                                    }
+                                    LineEdit {
+                                        width: 80px;
+                                        text: r.from;
+                                        edited(t) => { root.rule-edited(i, 0, t); }
+                                    }
+                                    FieldLabel {
+                                        text: "to";
+                                        min-width: 0;
+                                    }
+                                    LineEdit {
+                                        width: 80px;
+                                        text: r.to;
+                                        edited(t) => { root.rule-edited(i, 1, t); }
+                                    }
+                                    FieldLabel {
+                                        text: "limit";
+                                        min-width: 0;
+                                    }
+                                    LineEdit {
+                                        width: 100px;
+                                        input-type: number;
+                                        text: r.limit;
+                                        edited(t) => { root.rule-edited(i, 2, t); }
+                                    }
+                                    Text {
+                                        text: "KB/s";
+                                        color: Theme.muted;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            Button {
+                                text: "Add rule";
+                                icon: Icons.plus;
+                                colorize-icon: true;
+                                clicked => { root.rule-add(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+
+                    if root.page == 4: VerticalLayout {
+                        spacing: 10px;
+                        Section { text: "Connection"; }
+                        NumberField {
+                            label: "Minimum part size";
+                            unit: "KB";
+                            value <=> root.minpart;
+                        }
+                        NumberField {
+                            label: "Retries per connection";
+                            value <=> root.retries;
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            FieldLabel {
+                                text: "User agent (empty = default)";
+                                min-width: 230px;
+                            }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.ua;
+                            }
+                        }
+                        Text {
+                            text: "Proxy";
+                            font-weight: 600;
+                            color: Theme.text;
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            FieldLabel {
+                                text: "Use";
+                                min-width: 230px;
+                            }
+                            ComboBox {
+                                width: 220px;
+                                model: ["Windows proxy settings", "No proxy", "This proxy:"];
+                                current-index <=> root.proxy-mode;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        if root.proxy-mode == 2: VerticalLayout {
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                FieldLabel {
+                                    text: "Address";
+                                    min-width: 230px;
+                                }
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    placeholder-text: "socks5h://127.0.0.1:1080 or http://proxy:8080";
+                                    text <=> root.proxy-url;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                FieldLabel {
+                                    text: "User name";
+                                    min-width: 230px;
+                                }
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    text <=> root.proxy-user;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                FieldLabel {
+                                    text: "Password";
+                                    min-width: 230px;
+                                }
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    input-type: password;
+                                    text <=> root.proxy-pass;
+                                }
+                            }
+                        }
+                    }
+
+                    if root.page == 5: VerticalLayout {
+                        spacing: 10px;
+                        Section { text: "Video sites"; }
+                        Hint { text: "Download videos from YouTube and many other sites with yt-dlp and FFmpeg. They are downloaded from their official GitHub releases and checked before use."; }
+                        Card {
+                            HorizontalLayout {
+                                padding: 14px;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Image {
+                                        source: Icons.video;
+                                        width: 22px;
+                                        height: 22px;
+                                        colorize: root.media-installed ? Theme.ok : Theme.muted;
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 6px;
+                                    alignment: center;
+                                    InfoLine {
+                                        text: root.media-status;
+                                        kind: root.media-busy ? 1 : 0;
+                                    }
+                                    if root.media-progress >= 0: ProgressLine { value: root.media-progress; }
+                                }
+                                if root.media-installed: VerticalLayout {
+                                    alignment: center;
+                                    Button {
+                                        text: "Remove";
+                                        enabled: !root.media-busy;
+                                        clicked => { root.media-remove(); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Button {
+                                        text: root.media-installed ? "Update" : "Set up";
+                                        primary: !root.media-installed;
+                                        enabled: !root.media-busy;
+                                        clicked => { root.media-install(); }
+                                    }
+                                }
+                            }
+                        }
+                        Switch {
+                            text: "Keep yt-dlp up to date (checks at most once a day, when you add a video)";
+                            checked <=> root.media-auto;
+                        }
+                    }
+
+                    if root.page == 6: VerticalLayout {
+                        spacing: 10px;
+                        Section { text: "Browser"; }
+                        Switch {
+                            text: "Accept downloads from the browser extension";
+                            checked <=> root.int-enabled;
+                        }
+                        NumberField {
+                            label: "Port";
+                            value <=> root.port;
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            FieldLabel {
+                                text: "API key";
+                                min-width: 230px;
+                            }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                read-only: true;
+                                text: root.api-key;
+                            }
+                            Button {
+                                text: "Copy";
+                                clicked => { root.copy-key(); }
+                            }
+                            Button {
+                                text: "New key";
+                                clicked => { root.new-key(); }
+                            }
+                        }
+                        Switch {
+                            text: "Require the API key for every request (enter it in the extension's settings)";
+                            checked <=> root.enforce;
+                        }
+                        Hint { text: root.int-status; }
+                    }
+
+                    if root.page == 7: VerticalLayout {
+                        spacing: 10px;
+                        Section { text: "Updates"; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: "Version " + root.version;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Button {
+                                text: "Check now";
+                                enabled: !root.update-busy;
+                                clicked => { root.check-update(); }
+                            }
+                        }
+                        InfoLine {
+                            text: root.update-status;
+                            kind: root.update-busy ? 1 : 0;
+                        }
+                        Switch {
+                            text: "Check for updates automatically";
+                            checked <=> root.update-auto;
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            FieldLabel {
+                                text: "Repository (GitHub owner/name)";
+                                min-width: 230px;
+                            }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.update-repo;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            FieldLabel {
+                                text: "GitHub token (private repository only)";
+                                min-width: 230px;
+                            }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                input-type: password;
+                                text <=> root.update-token;
+                            }
+                        }
+                        Hint { text: "Updates are signed; the app installs only releases signed with its publisher key."; }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            background: Theme.panel;
+            height: 60px;
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Theme.line;
+            }
+            HorizontalLayout {
+                padding-left: 18px;
+                padding-right: 18px;
+                spacing: 8px;
+                InfoLine {
+                    text: root.error;
+                    kind: 4;
+                    horizontal-stretch: 1;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: "Cancel";
+                        clicked => { root.cancel(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: "OK";
+                        primary: true;
+                        enabled: !root.saving;
+                        clicked => { root.ok(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ scheduler
+
+export struct QueueRow {
+    name: string,
+    running: bool,
+    count: string,
+    scheduled: bool,
+}
+
+export component SchedulerWindow inherits Window {
+    title: "Scheduler";
+    icon: Icons.logo;
+    width: 760px;
+    height: 500px;
+    background: Theme.window;
+    default-font-family: "Segoe UI Variable Text";
+    default-font-size: 13px;
+
+    in property <[QueueRow]> queues;
+    in property <int> selected;
+    in property <bool> is-main;
+    in property <bool> running;
+    in-out property <string> name;
+    in-out property <string> max;
+    in-out property <bool> start-on;
+    in-out property <string> start-at;
+    in-out property <bool> stop-on;
+    in-out property <string> stop-at;
+    in property <[bool]> days;
+    in property <string> error;
+    in property <string> saved;
+
+    callback select(int);
+    callback new-queue();
+    callback delete-queue();
+    callback start-now();
+    callback stop-now();
+    callback day(int);
+    callback save();
+    callback close-window();
+
+    VerticalLayout {
+        HorizontalLayout {
+            vertical-stretch: 1;
+            Rectangle {
+                width: 240px;
+                background: Theme.panel;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+                    Text {
+                        text: "Queues";
+                        font-size: Theme.font-xl;
+                        font-weight: 600;
+                        color: Theme.text;
+                        height: 40px;
+                        vertical-alignment: center;
+                    }
+                    ListView {
+                        vertical-stretch: 1;
+                        for q[i] in root.queues: Rectangle {
+                            height: 40px;
+                            border-radius: 6px;
+                            background: i == root.selected ? Theme.sel : qa.has-hover ? Theme.hover : transparent;
+                            qa := TouchArea { clicked => { root.select(i); } }
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Image {
+                                        source: q.scheduled ? Icons.calendar : Icons.list;
+                                        width: 16px;
+                                        height: 16px;
+                                        colorize: i == root.selected ? Theme.accent : Theme.muted;
+                                    }
+                                }
+                                Text {
+                                    text: q.name;
+                                    vertical-alignment: center;
+                                    color: Theme.text;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                    font-weight: i == root.selected ? 600 : 400;
+                                }
+                                if q.running: Rectangle {
+                                    width: 7px;
+                                    Rectangle {
+                                        width: 7px;
+                                        height: 7px;
+                                        border-radius: 3.5px;
+                                        background: Theme.ok;
+                                    }
+                                }
+                                Text {
+                                    text: q.count;
+                                    color: Theme.faint;
+                                    font-size: Theme.font-sm;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Button {
+                            text: "New queue";
+                            icon: Icons.plus;
+                            colorize-icon: true;
+                            clicked => { root.new-queue(); }
+                        }
+                        Button {
+                            text: "Delete";
+                            enabled: !root.is-main;
+                            clicked => { root.delete-queue(); }
+                        }
+                    }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                padding: 24px;
+                spacing: 12px;
+                alignment: start;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: root.name;
+                        font-size: Theme.font-lg;
+                        font-weight: 600;
+                        color: Theme.text;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if !root.running: Button {
+                        text: "Start now";
+                        icon: Icons.play;
+                        colorize-icon: true;
+                        clicked => { root.start-now(); }
+                    }
+                    if root.running: Button {
+                        text: "Stop";
+                        icon: Icons.stop;
+                        colorize-icon: true;
+                        clicked => { root.stop-now(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    FieldLabel {
+                        text: "Name";
+                        min-width: 190px;
+                    }
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        text <=> root.name;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    FieldLabel {
+                        text: "Downloads at the same time";
+                        min-width: 190px;
+                    }
+                    LineEdit {
+                        width: 80px;
+                        input-type: number;
+                        text <=> root.max;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                Text {
+                    text: "Schedule";
+                    font-weight: 600;
+                    color: Theme.text;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    CheckBox {
+                        text: "Start the queue at";
+                        checked <=> root.start-on;
+                        min-width: 190px;
+                    }
+                    LineEdit {
+                        width: 80px;
+                        enabled: root.start-on;
+                        text <=> root.start-at;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    CheckBox {
+                        text: "Stop the queue at";
+                        checked <=> root.stop-on;
+                        min-width: 190px;
+                    }
+                    LineEdit {
+                        width: 80px;
+                        enabled: root.stop-on;
+                        text <=> root.stop-at;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    for d[k] in root.days: DayPill {
+                        text: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][k];
+                        on: d;
+                        toggled => { root.day(k); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                Text {
+                    text: "Times are HH:MM in 24-hour format. A stop time earlier than the start time is the next morning.";
+                    color: Theme.faint;
+                    font-size: Theme.font-sm;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        Rectangle {
+            background: Theme.panel;
+            height: 60px;
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Theme.line;
+            }
+            HorizontalLayout {
+                padding-left: 18px;
+                padding-right: 18px;
+                spacing: 8px;
+                InfoLine {
+                    text: root.error != "" ? root.error : root.saved;
+                    kind: root.error != "" ? 4 : root.saved != "" ? 2 : 0;
+                    horizontal-stretch: 1;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: "Close";
+                        clicked => { root.close-window(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: "Save";
+                        primary: true;
+                        clicked => { root.save(); }
+                    }
+                }
+            }
+        }
+    }
+}

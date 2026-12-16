@@ -1,20 +1,16 @@
 //! Offer to download links the user copies: file links (by extension) and pages of video
 //! sites. Only the clipboard's change counter is polled; the text is read
 //! only when it changed, never stored, never sent anywhere, and nothing is added without
-//! the user clicking Download in the popup and then confirming in the New download dialog.
+//! the user clicking Download in the popup and then confirming in "Download File Info".
 
-use serde::Serialize;
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager};
 
 /// Longest clipboard text that is looked at (a link, not a document).
 const MAX_TEXT: usize = 4096;
-/// Popup size in logical pixels (the card plus room for its shadow).
-const POPUP_W: f64 = 404.0;
-const POPUP_H: f64 = 132.0;
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
     pub link: String,
     /// "file" or "video".
@@ -91,8 +87,8 @@ pub fn spawn(app: AppHandle) {
                 if !settings.app.clipboard_watch {
                     continue;
                 }
-                // Copying inside the app itself (Copy link) is not an offer.
-                if app.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false) {
+                // Copying inside the app itself (Copy address, a text field) is not an offer.
+                if app_is_in_front() {
                     continue;
                 }
                 let Some(text) = read_text() else { continue };
@@ -106,82 +102,47 @@ pub fn spawn(app: AppHandle) {
                     }
                     *last = offer.link.clone();
                 }
-                let app2 = app.clone();
-                let _ = app.run_on_main_thread(move || show(&app2, offer));
+                *clip.current.lock().unwrap_or_else(|p| p.into_inner()) = Some(offer.clone());
+                crate::ui::clip_show(offer);
             }
         })
         .expect("clipboard thread");
 }
 
-fn show(app: &AppHandle, offer: Offer) {
-    *app.state::<ClipState>().current.lock().unwrap_or_else(|p| p.into_inner()) = Some(offer.clone());
-    let win = match app.get_webview_window("clip") {
-        Some(w) => w,
-        None => match WebviewWindowBuilder::new(app, "clip", WebviewUrl::App("clip.html".into()))
-            .title("AB Download Manager")
-            .inner_size(POPUP_W, POPUP_H)
-            .decorations(false)
-            .transparent(true)
-            .shadow(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .resizable(false)
-            .focused(false)
-            .focusable(false)
-            .visible(false)
-            .build()
-        {
-            Ok(w) => w,
-            Err(e) => {
-                tracing::warn!("clipboard popup: {e}");
-                return;
-            }
-        },
-    };
-    // Bottom-right corner of the screen the mouse is on, above the taskbar.
-    let monitor = app
-        .cursor_position()
-        .ok()
-        .and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten())
-        .or_else(|| app.primary_monitor().ok().flatten());
-    if let Some(m) = monitor {
-        let wa = m.work_area();
-        let scale = m.scale_factor();
-        let (w, h) = ((POPUP_W * scale) as i32, (POPUP_H * scale) as i32);
-        let x = wa.position.x + wa.size.width as i32 - w - (8.0 * scale) as i32;
-        let y = wa.position.y + wa.size.height as i32 - h - (8.0 * scale) as i32;
-        let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
-    }
-    let _ = win.emit_to("clip", "clip-offer", &offer);
-    let _ = win.show();
-}
-
-pub fn current(app: &AppHandle) -> Option<Offer> {
-    app.state::<ClipState>().current.lock().unwrap_or_else(|p| p.into_inner()).clone()
-}
-
+/// The offer the popup shows, taken when the user clicks Download.
 pub fn take(app: &AppHandle) -> Option<Offer> {
-    hide(app);
     app.state::<ClipState>().current.lock().unwrap_or_else(|p| p.into_inner()).take()
 }
 
-/// Hide the popup, then destroy its web view a moment later (outside the popup's own call)
-/// so it uses no memory until the next offer, unless that offer already showed it again.
-pub fn hide(app: &AppHandle) {
-    let Some(w) = app.get_webview_window("clip") else { return };
-    let _ = w.hide();
-    let app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(400));
-        let a = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if let Some(w) = a.get_webview_window("clip") {
-                if !w.is_visible().unwrap_or(true) {
-                    let _ = w.destroy();
-                }
-            }
-        });
-    });
+pub fn forget(app: &AppHandle) {
+    app.state::<ClipState>().current.lock().unwrap_or_else(|p| p.into_inner()).take();
+}
+
+/// Put text on the clipboard (Copy address). The watcher does not offer it back.
+pub fn copy(app: &AppHandle, text: &str) -> bool {
+    *app.state::<ClipState>().last_link.lock().unwrap_or_else(|p| p.into_inner()) = text.trim().to_string();
+    write_text(text)
+}
+
+/// Whether a window of this app is the one the user is working in.
+#[cfg(windows)]
+fn app_is_in_front() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    // SAFETY: plain queries; a null window gives process id 0.
+    unsafe {
+        let w = GetForegroundWindow();
+        if w.is_null() {
+            return false;
+        }
+        GetWindowThreadProcessId(w, &mut pid);
+    }
+    pid == std::process::id()
+}
+
+#[cfg(not(windows))]
+fn app_is_in_front() -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -195,28 +156,30 @@ fn sequence() -> u32 {
     0
 }
 
+#[cfg(windows)]
+fn open_clipboard() -> bool {
+    use windows_sys::Win32::System::DataExchange::OpenClipboard;
+    for _ in 0..5 {
+        // SAFETY: no owner window; closed again by the caller.
+        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    false
+}
+
 /// The clipboard's text, if it holds short text. Tries a few times: another program may
 /// have the clipboard open for a moment.
 #[cfg(windows)]
 fn read_text() -> Option<String> {
-    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard};
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable};
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     const CF_UNICODETEXT: u32 = 13;
     // SAFETY: standard clipboard protocol; the handle is only used between Open and Close,
     // and the locked memory is read within its reported size.
     unsafe {
-        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
-            return None;
-        }
-        let mut opened = false;
-        for _ in 0..5 {
-            if OpenClipboard(std::ptr::null_mut()) != 0 {
-                opened = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        if !opened {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 || !open_clipboard() {
             return None;
         }
         let mut text = None;
@@ -242,6 +205,49 @@ fn read_text() -> Option<String> {
 #[cfg(not(windows))]
 fn read_text() -> Option<String> {
     None
+}
+
+/// Any text, up to a few links' worth (Add links from the clipboard).
+pub fn read_any() -> Option<String> {
+    read_text()
+}
+
+#[cfg(windows)]
+fn write_text(text: &str) -> bool {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: the memory is allocated with the size of `wide`, filled while locked, and
+    // handed to the clipboard (which then owns it); freed only if that fails.
+    unsafe {
+        if !open_clipboard() {
+            return false;
+        }
+        let mut ok = false;
+        if EmptyClipboard() != 0 {
+            let h = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+            if !h.is_null() {
+                let p = GlobalLock(h) as *mut u16;
+                if !p.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+                    GlobalUnlock(h);
+                    ok = !SetClipboardData(CF_UNICODETEXT, h as _).is_null();
+                }
+                if !ok {
+                    GlobalFree(h);
+                }
+            }
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
+#[cfg(not(windows))]
+fn write_text(_: &str) -> bool {
+    false
 }
 
 #[cfg(test)]

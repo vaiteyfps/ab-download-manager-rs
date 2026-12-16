@@ -1,0 +1,1520 @@
+// The smaller windows: Download File Info, progress / complete, batch, delete, properties,
+// power countdown, clipboard offer, updates and About.
+import { Button, LineEdit, ComboBox, CheckBox, Switch, ListView } from "std-widgets.slint";
+import { Theme, Icons } from "theme.slint";
+import { IconButton, ProgressLine, StateColor, FieldLabel, Card, InfoLine } from "widgets.slint";
+
+// A file icon on a soft tile.
+component FileTile inherits Rectangle {
+    in property <image> icon;
+    in property <length> size: 44px;
+    width: root.size;
+    height: root.size;
+    border-radius: root.size * 0.27;
+    background: Theme.surface-2;
+    border-width: 1px;
+    border-color: Theme.line;
+    Image {
+        source: root.icon;
+        width: root.size * 0.66;
+        height: root.size * 0.66;
+    }
+}
+
+component DialogFooter inherits Rectangle {
+    background: Theme.panel;
+    height: 60px;
+    Rectangle {
+        y: 0;
+        height: 1px;
+        background: Theme.line;
+    }
+    HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 18px;
+        spacing: 8px;
+        alignment: end;
+        @children
+    }
+}
+
+// ------------------------------------------------------------------ Download File Info
+
+export component FileInfoWindow inherits Window {
+    title: "Download File Info";
+    icon: Icons.logo;
+    width: 620px;
+    height: root.content-height;
+    background: Theme.window;
+    default-font-family: "Segoe UI Variable Text";
+    default-font-size: 13px;
+    always-on-top: root.on-top;
+
+    in property <bool> on-top;
+    in property <image> file-icon: Icons.file;
+    in property <string> heading: "Download File Info";
+    in property <string> subheading;
+    in-out property <string> url;
+    in property <[string]> categories;
+    in-out property <int> category;
+    in-out property <string> save-as;
+    in property <bool> show-quality;
+    in property <[string]> qualities;
+    in-out property <int> quality;
+    in property <bool> show-extract;
+    in-out property <bool> extract;
+    in property <string> dup-text;
+    in property <string> info;
+    in property <int> info-kind;
+    in property <bool> show-setup;
+    in property <bool> can-start: true;
+    in property <[string]> queues;
+    out property <length> content-height: body.preferred-height;
+
+    callback url-edited(string);
+    callback category-chosen(int);
+    callback quality-chosen(int);
+    callback browse();
+    callback start();
+    callback later(int);
+    callback cancel();
+    callback setup();
+
+    forward-focus: start-btn;
+
+    body := VerticalLayout {
+        VerticalLayout {
+            padding: 20px;
+            padding-bottom: 16px;
+            spacing: 14px;
+            HorizontalLayout {
+                spacing: 14px;
+                FileTile { icon: root.file-icon; }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: root.heading;
+                        font-size: Theme.font-lg;
+                        font-weight: 600;
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.subheading;
+                        color: Theme.muted;
+                        font-size: Theme.font-sm;
+                        overflow: elide;
+                    }
+                }
+            }
+            GridLayout {
+                spacing: 10px;
+                Row {
+                    FieldLabel { text: "URL"; }
+                    LineEdit {
+                        colspan: 2;
+                        text <=> root.url;
+                        placeholder-text: "https://";
+                        edited(t) => { root.url-edited(t); }
+                    }
+                }
+                Row {
+                    FieldLabel { text: "Category"; }
+                    HorizontalLayout {
+                        colspan: 2;
+                        spacing: 10px;
+                        ComboBox {
+                            width: 200px;
+                            model: root.categories;
+                            current-index <=> root.category;
+                            selected => { root.category-chosen(self.current-index); }
+                        }
+                        if root.show-quality: FieldLabel {
+                            text: "Quality";
+                            min-width: 0;
+                        }
+                        if root.show-quality: ComboBox {
+                            horizontal-stretch: 1;
+                            model: root.qualities;
+                            current-index <=> root.quality;
+                            selected => { root.quality-chosen(self.current-index); }
+                        }
+                        if !root.show-quality: Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+                Row {
+                    FieldLabel { text: "Save As"; }
+                    LineEdit { text <=> root.save-as; }
+                    Button {
+                        text: "Browse…";
+                        clicked => { root.browse(); }
+                    }
+                }
+                if root.show-extract: Row {
+                    Rectangle { }
+                    CheckBox {
+                        colspan: 2;
+                        text: "Extract the archive when it finishes";
+                        checked <=> root.extract;
+                    }
+                }
+            }
+            if root.dup-text != "": Rectangle {
+                border-radius: Theme.radius;
+                background: Theme.warn.with-alpha(0.12);
+                HorizontalLayout {
+                    padding: 9px;
+                    padding-left: 12px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: Icons.alert;
+                            width: 15px;
+                            height: 15px;
+                            colorize: Theme.warn;
+                        }
+                    }
+                    Text {
+                        text: root.dup-text;
+                        wrap: word-wrap;
+                        color: Theme.text;
+                        font-size: Theme.font-sm;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                min-height: 22px;
+                InfoLine {
+                    text: root.info;
+                    kind: root.info-kind;
+                    horizontal-stretch: 1;
+                }
+                if root.show-setup: Button {
+                    text: "Set up video downloads";
+                    clicked => { root.setup(); }
+                }
+            }
+        }
+        DialogFooter {
+            VerticalLayout {
+                alignment: center;
+                later-btn := Button {
+                    text: "Download later";
+                    icon: Icons.clock;
+                    colorize-icon: true;
+                    enabled: root.can-start;
+                    clicked => {
+                        if (root.queues.length > 1) {
+                            later-menu.show();
+                        } else {
+                            root.later(0);
+                        }
+                    }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Cancel";
+                    clicked => { root.cancel(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                start-btn := Button {
+                    text: "Start Download";
+                    primary: true;
+                    icon: Icons.down;
+                    colorize-icon: true;
+                    enabled: root.can-start;
+                    clicked => { root.start(); }
+                }
+            }
+        }
+    }
+
+    later-menu := PopupWindow {
+        x: 18px;
+        y: root.height - 64px - self.height;
+        width: 240px;
+        Rectangle {
+            background: Theme.surface;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.line-2;
+            drop-shadow-blur: 16px;
+            drop-shadow-color: Theme.shadow;
+            VerticalLayout {
+                padding: 6px;
+                Text {
+                    text: "Add to queue";
+                    color: Theme.muted;
+                    font-size: Theme.font-sm;
+                    height: 26px;
+                    vertical-alignment: center;
+                }
+                for q[i] in root.queues: Rectangle {
+                    height: 32px;
+                    border-radius: 6px;
+                    background: qa.has-hover ? Theme.hover : transparent;
+                    qa := TouchArea { clicked => { root.later(i); } }
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            Image {
+                                source: Icons.list;
+                                width: 15px;
+                                height: 15px;
+                                colorize: Theme.muted;
+                            }
+                        }
+                        Text {
+                            text: q;
+                            vertical-alignment: center;
+                            color: Theme.text;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ progress / complete
+
+export struct PartRow {
+    from: float,
+    to: float,
+    cur: float,
+}
+
+export struct ConnRow {
+    n: string,
+    progress: float,
+    pct: string,
+    state: int,
+}
+
+component TabPill inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    callback clicked;
+    height: 30px;
+    min-width: label.preferred-width + 24px;
+    border-radius: 15px;
+    background: root.on ? Theme.surface : ta.has-hover ? Theme.hover : transparent;
+    border-width: root.on ? 1px : 0px;
+    border-color: Theme.line-2;
+    animate background { duration: 140ms; }
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-item-selected: root.on;
+    accessible-action-default => { root.clicked(); }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    label := Text {
+        text: root.text;
+        font-size: Theme.font-sm;
+        font-weight: root.on ? 600 : 400;
+        color: root.on ? Theme.text : Theme.muted;
+    }
+}
+
+component Stat inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <color> value-color: Theme.text;
+    spacing: 1px;
+    Text {
+        text: root.label;
+        color: Theme.muted;
+        font-size: Theme.font-sm;
+    }
+    Text {
+        text: root.value;
+        color: root.value-color;
+        font-weight: 600;
+        overflow: elide;
+    }
+}
+
+export component ProgressWindow inherits Window {
+    title: root.window-title;
+    icon: Icons.logo;
+    width: 580px;
+    height: root.content-height;
+    background: Theme.window;
+    default-font-family: "Segoe UI Variable Text";
+    default-font-size: 13px;
+
+    in property <string> window-title: "Download";
+    in property <image> file-icon: Icons.file;
+    in property <string> name;
+    in property <string> url;
+    in property <string> status-text;
+    in property <int> state: 1;
+    in property <string> size-text;
+    in property <string> downloaded-text;
+    in property <string> rate-text;
+    in property <string> eta-text;
+    in property <string> resume-text;
+    in property <float> progress;
+    in property <bool> indeterminate;
+    in property <string> pct-text;
+    in property <[PartRow]> parts;
+    in property <[ConnRow]> conns;
+    in property <string> conn-title;
+    in property <string> toggle-text: "Pause";
+    in property <bool> can-toggle: true;
+    in property <string> error-text;
+    in-out property <bool> details;
+    in-out property <int> tab;
+    in-out property <bool> limit-on;
+    in-out property <string> limit-kb;
+    in-out property <bool> show-complete: true;
+    in-out property <int> when-done;
+    in property <bool> done;
+    in property <string> saved-path;
+    in property <string> done-size;
+    in property <string> done-extra;
+    in property <int> done-extra-kind;
+    in property <bool> can-open: true;
+    in-out property <bool> never;
+    out property <length> content-height: root.done ? done-view.preferred-height : prog-view.preferred-height;
+
+    callback toggle();
+    callback cancel();
+    callback details-changed(bool);
+    callback limit-apply();
+    callback show-complete-changed(bool);
+    callback when-done-chosen(int);
+    callback open();
+    callback open-folder();
+    callback close-window();
+    callback never-changed(bool);
+
+    // ---- while downloading
+    prog-view := VerticalLayout {
+        visible: !root.done;
+        VerticalLayout {
+            padding: 20px;
+            padding-bottom: 14px;
+            spacing: 14px;
+            HorizontalLayout {
+                spacing: 14px;
+                FileTile { icon: root.file-icon; }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: root.name;
+                        font-size: Theme.font-lg;
+                        font-weight: 600;
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.url;
+                        color: Theme.muted;
+                        font-size: Theme.font-sm;
+                        overflow: elide;
+                    }
+                }
+                Text {
+                    text: root.pct-text;
+                    font-size: 26px;
+                    font-weight: 300;
+                    color: StateColor.of(root.state);
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                height: 34px;
+                border-radius: 17px;
+                background: Theme.panel;
+                HorizontalLayout {
+                    padding: 2px;
+                    spacing: 2px;
+                    alignment: start;
+                    TabPill {
+                        text: "Download status";
+                        on: root.tab == 0;
+                        clicked => { root.tab = 0; }
+                    }
+                    TabPill {
+                        text: "Speed limiter";
+                        on: root.tab == 1;
+                        clicked => { root.tab = 1; }
+                    }
+                    TabPill {
+                        text: "Options on completion";
+                        on: root.tab == 2;
+                        clicked => { root.tab = 2; }
+                    }
+                }
+            }
+            if root.tab == 0: VerticalLayout {
+                spacing: 14px;
+                ProgressLine {
+                    height: 10px;
+                    value: root.progress;
+                    indeterminate: root.indeterminate;
+                    state: root.state;
+                }
+                GridLayout {
+                    spacing-horizontal: 18px;
+                    spacing-vertical: 10px;
+                    Row {
+                        Stat {
+                            label: "Status";
+                            value: root.status-text;
+                            value-color: StateColor.of(root.state);
+                        }
+                        Stat {
+                            label: "File size";
+                            value: root.size-text;
+                        }
+                        Stat {
+                            label: "Downloaded";
+                            value: root.downloaded-text;
+                        }
+                    }
+                    Row {
+                        Stat {
+                            label: "Transfer rate";
+                            value: root.rate-text;
+                        }
+                        Stat {
+                            label: "Time left";
+                            value: root.eta-text;
+                        }
+                        Stat {
+                            label: "Resume capability";
+                            value: root.resume-text;
+                        }
+                    }
+                }
+                if root.error-text != "": InfoLine {
+                    text: root.error-text;
+                    kind: 4;
+                }
+                if root.details: VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: root.conn-title;
+                        color: Theme.muted;
+                        font-size: Theme.font-sm;
+                    }
+                    // The file, part by part.
+                    Rectangle {
+                        height: 14px;
+                        border-radius: 4px;
+                        background: Theme.surface-3;
+                        clip: true;
+                        for p in root.parts: Rectangle {
+                            x: parent.width * p.from;
+                            width: max(0px, parent.width * (p.cur - p.from));
+                            height: parent.height;
+                            background: root.state == 2 ? Theme.ok : root.state == 1 ? Theme.accent : Theme.faint;
+                            animate width { duration: 250ms; }
+                        }
+                        for p in root.parts: Rectangle {
+                            x: parent.width * p.from;
+                            width: 1px;
+                            height: parent.height;
+                            background: Theme.surface;
+                        }
+                    }
+                    Card {
+                        height: min(168px, root.conns.length * 26px + 12px);
+                        ListView {
+                            for c in root.conns: HorizontalLayout {
+                                height: 26px;
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 12px;
+                                Text {
+                                    text: c.n;
+                                    width: 30px;
+                                    color: Theme.muted;
+                                    font-size: Theme.font-sm;
+                                    vertical-alignment: center;
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    ProgressLine {
+                                        height: 5px;
+                                        value: c.progress;
+                                        state: c.state;
+                                    }
+                                }
+                                Text {
+                                    text: c.pct;
+                                    width: 40px;
+                                    horizontal-alignment: right;
+                                    color: Theme.muted;
+                                    font-size: Theme.font-sm;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if root.tab == 1: VerticalLayout {
+                spacing: 12px;
+                padding-top: 4px;
+                Switch {
+                    text: "Use the speed limiter for this download";
+                    checked <=> root.limit-on;
+                    toggled => { root.limit-apply(); }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    FieldLabel { text: "Maximum speed"; }
+                    LineEdit {
+                        width: 120px;
+                        enabled: root.limit-on;
+                        text <=> root.limit-kb;
+                        input-type: number;
+                        accepted => { root.limit-apply(); }
+                    }
+                    Text {
+                        text: "KB/s";
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+                    Button {
+                        text: "Apply";
+                        enabled: root.limit-on;
+                        clicked => { root.limit-apply(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                Text {
+                    text: "The limit works together with the overall limit in Options.";
+                    color: Theme.faint;
+                    font-size: Theme.font-sm;
+                    wrap: word-wrap;
+                }
+            }
+            if root.tab == 2: VerticalLayout {
+                spacing: 12px;
+                padding-top: 4px;
+                CheckBox {
+                    text: "Show the \"Download complete\" window";
+                    checked <=> root.show-complete;
+                    toggled => { root.show-complete-changed(self.checked); }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    FieldLabel {
+                        text: "When all downloads finish";
+                        min-width: 0;
+                    }
+                    ComboBox {
+                        width: 170px;
+                        model: ["Do nothing", "Sleep", "Hibernate", "Shut down"];
+                        current-index <=> root.when-done;
+                        selected => { root.when-done-chosen(self.current-index); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+        DialogFooter {
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: root.details ? "Hide details" : "Show details";
+                    icon: Icons.chev-down;
+                    colorize-icon: true;
+                    clicked => {
+                        root.details = !root.details;
+                        root.tab = 0;
+                        root.details-changed(root.details);
+                    }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: root.toggle-text;
+                    icon: root.toggle-text == "Pause" ? Icons.pause : Icons.play;
+                    colorize-icon: true;
+                    enabled: root.can-toggle;
+                    clicked => { root.toggle(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Cancel";
+                    clicked => { root.cancel(); }
+                }
+            }
+        }
+    }
+
+    // ---- finished
+    done-view := VerticalLayout {
+        visible: root.done;
+        VerticalLayout {
+            padding: 22px;
+            padding-bottom: 16px;
+            spacing: 14px;
+            HorizontalLayout {
+                spacing: 14px;
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        source: Icons.done-badge;
+                        width: 44px;
+                        height: 44px;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: "Download complete";
+                        font-size: Theme.font-xl;
+                        font-weight: 600;
+                        color: Theme.text;
+                    }
+                    Text {
+                        text: root.done-size;
+                        color: Theme.muted;
+                        font-size: Theme.font-sm;
+                    }
+                }
+            }
+            Card {
+                HorizontalLayout {
+                    padding: 12px;
+                    spacing: 12px;
+                    FileTile {
+                        icon: root.file-icon;
+                        size: 40px;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 3px;
+                        Text {
+                            text: root.name;
+                            font-weight: 600;
+                            color: Theme.text;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.saved-path;
+                            color: Theme.muted;
+                            font-size: Theme.font-sm;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.url;
+                            color: Theme.faint;
+                            font-size: Theme.font-sm;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+            if root.done-extra != "": InfoLine {
+                text: root.done-extra;
+                kind: root.done-extra-kind;
+            }
+        }
+        DialogFooter {
+            VerticalLayout {
+                alignment: center;
+                CheckBox {
+                    text: "Don't show this again";
+                    checked <=> root.never;
+                    toggled => { root.never-changed(self.checked); }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Open folder";
+                    icon: Icons.folder;
+                    colorize-icon: true;
+                    clicked => { root.open-folder(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Close";
+                    clicked => { root.close-window(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Open";
+                    primary: true;
+                    icon: Icons.open;
+                    colorize-icon: true;
+                    enabled: root.can-open;
+                    clicked => { root.open(); }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ batch
+
+export struct BatchRow {
+    checked: bool,
+    name: string,
+    link: string,
+    icon: image,
+}
+
+export component BatchWindow inherits Window {
+    title: "Add downloads";
+    icon: Icons.logo;
+    width: 640px;
+    height: 520px;
+    background: Theme.window;
+    default-font-family: "Segoe UI Variable Text";
+    default-font-size: 13px;
+    always-on-top: root.on-top;
+
+    in property <bool> on-top;
+    in property <[BatchRow]> rows;
+    in property <string> heading;
+    in-out property <string> folder;
+    in property <[string]> queues;
+    in-out property <int> queue;
+    in property <string> error;
+    in property <int> checked-count;
+
+    callback toggle(int);
+    callback all(bool);
+    callback browse();
+    callback add(bool);
+    callback cancel();
+
+    VerticalLayout {
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+            vertical-stretch: 1;
+            HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: root.heading;
+                    font-size: Theme.font-lg;
+                    font-weight: 600;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    text: "Select all";
+                    clicked => { root.all(true); }
+                }
+                Button {
+                    text: "Select none";
+                    clicked => { root.all(false); }
+                }
+            }
+            Card {
+                vertical-stretch: 1;
+                ListView {
+                    for r[i] in root.rows: Rectangle {
+                        height: 44px;
+                        background: ra.has-hover ? Theme.hover : transparent;
+                        ra := TouchArea { clicked => { root.toggle(i); } }
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 10px;
+                            CheckBox {
+                                checked: r.checked;
+                                toggled => { root.toggle(i); }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Image {
+                                    source: r.icon;
+                                    width: 20px;
+                                    height: 20px;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Text {
+                                    text: r.name;
+                                    color: Theme.text;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: r.link;
+                                    color: Theme.faint;
+                                    font-size: Theme.font-sm;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            GridLayout {
+                spacing: 10px;
+                Row {
+                    FieldLabel { text: "Save to"; }
+                    LineEdit { text <=> root.folder; }
+                    Button {
+                        text: "Browse…";
+                        clicked => { root.browse(); }
+                    }
+                }
+                Row {
+                    FieldLabel { text: "Queue"; }
+                    ComboBox {
+                        model: root.queues;
+                        current-index <=> root.queue;
+                    }
+                }
+            }
+            if root.error != "": InfoLine {
+                text: root.error;
+                kind: 4;
+            }
+        }
+        DialogFooter {
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Cancel";
+                    clicked => { root.cancel(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Add to list";
+                    enabled: root.checked-count > 0;
+                    clicked => { root.add(false); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Download " + root.checked-count;
+                    primary: true;
+                    enabled: root.checked-count > 0;
+                    clicked => { root.add(true); }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ delete
+
+export component DeleteWindow inherits Window {
+    title: "Delete";
+    icon: Icons.logo;
+    width: 460px;
+    height: body.preferred-height;
+    background: Theme.window;
+    default-font-family: "Segoe UI Variable Text";
+    default-font-size: 13px;
+
+    in property <string> heading;
+    in property <string> detail;
+    in-out property <bool> also-files;
+    callback confirm();
+    callback cancel();
+
+    body := VerticalLayout {
+        HorizontalLayout {
+            padding: 22px;
+            spacing: 14px;
+            VerticalLayout {
+                alignment: start;
+                Rectangle {
+                    width: 40px;
+                    height: 40px;
+                    border-radius: 12px;
+                    background: Theme.err.with-alpha(0.14);
+                    Image {
+                        source: Icons.trash;
+                        width: 20px;
+                        height: 20px;
+                        colorize: Theme.err;
+                    }
+                }
+            }
+            VerticalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.heading;
+                    font-size: Theme.font-lg;
+                    font-weight: 600;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.detail;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                CheckBox {
+                    text: "Also delete the downloaded files from disk";
+                    checked <=> root.also-files;
+                }
+            }
+        }
+        DialogFooter {
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Cancel";
+                    clicked => { root.cancel(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Delete";
+                    primary: true;
+                    clicked => { root.confirm(); }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ properties
+
+component PropRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <color> value-color: Theme.text;
+    spacing: 12px;
+    FieldLabel {
+        text: root.label;
+        min-width: 110px;
+        vertical-alignment: top;
+    }
+    Text {
+        text: root.value;
+        color: root.value-color;
+        wrap: word-wrap;
+        horizontal-stretch: 1;
+    }
+}
+
+export component PropertiesWindow inherits Window {
+    title: "Properties";
+    icon: Icons.logo;
+    width: 600px;
+    height: body.preferred-height;
+    background: Theme.window;
+    default-font-family: "Segoe UI Variable Text";
+    default-font-size: 13px;
+
+    in property <image> file-icon: Icons.file;
+    in property <string> name;
+    in property <string> status-text;
+    in property <int> state;
+    in property <string> size-text;
+    in property <string> saved-path;
+    in property <string> url;
+    in property <string> resume-text;
+    in property <string> scan-text;
+    in property <string> archive-text;
+    in property <string> error-text;
+    in property <string> added-text;
+    in property <bool> editable;
+    in property <bool> can-open;
+    in property <bool> has-extracted;
+    in-out property <string> connections;
+    in-out property <string> limit-kb;
+    in property <[string]> queues;
+    in-out property <int> queue;
+    in property <string> error;
+
+    callback open();
+    callback open-folder();
+    callback open-extracted();
+    callback copy-link();
+    callback ok();
+    callback cancel();
+
+    body := VerticalLayout {
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+            HorizontalLayout {
+                spacing: 14px;
+                FileTile { icon: root.file-icon; }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: root.name;
+                        font-size: Theme.font-lg;
+                        font-weight: 600;
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.status-text;
+                        color: StateColor.of(root.state);
+                        font-size: Theme.font-sm;
+                    }
+                }
+            }
+            Card {
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 9px;
+                    PropRow {
+                        label: "Size";
+                        value: root.size-text;
+                    }
+                    PropRow {
+                        label: "Saved to";
+                        value: root.saved-path;
+                    }
+                    PropRow {
+                        label: "Address";
+                        value: root.url;
+                    }
+                    PropRow {
+                        label: "Added";
+                        value: root.added-text;
+                    }
+                    PropRow {
+                        label: "Resumable";
+                        value: root.resume-text;
+                    }
+                    if root.scan-text != "": PropRow {
+                        label: "Virus scan";
+                        value: root.scan-text;
+                    }
+                    if root.archive-text != "": PropRow {
+                        label: "Archive";
+                        value: root.archive-text;
+                    }
+                    if root.error-text != "": PropRow {
+                        label: "Error";
+                        value: root.error-text;
+                        value-color: Theme.err;
+                    }
+                }
+            }
+            GridLayout {
+                spacing: 10px;
+                Row {
+                    FieldLabel { text: "Connections"; }
+                    LineEdit {
+                        width: 90px;
+                        input-type: number;
+                        enabled: root.editable;
+                        text <=> root.connections;
+                    }
+                    FieldLabel {
+                        text: "Speed limit (KB/s, 0 = none)";
+                        min-width: 0;
+                    }
+                    LineEdit {
+                        width: 100px;
+                        input-type: number;
+                        enabled: root.editable;
+                        text <=> root.limit-kb;
+                    }
+                }
+                Row {
+                    FieldLabel { text: "Queue"; }
+                    ComboBox {
+                        colspan: 3;
+                        model: root.queues;
+                        current-index <=> root.queue;
+                    }
+                }
+            }
+            if root.error != "": InfoLine {
+                text: root.error;
+                kind: 4;
+            }
+        }
+        DialogFooter {
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Copy address";
+                    icon: Icons.copy;
+                    colorize-icon: true;
+                    clicked => { root.copy-link(); }
+                }
+            }
+            if root.has-extracted: VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Extracted files";
+                    icon: Icons.box-open;
+                    colorize-icon: true;
+                    clicked => { root.open-extracted(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Open folder";
+                    icon: Icons.folder;
+                    colorize-icon: true;
+                    clicked => { root.open-folder(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Open";
+                    enabled: root.can-open;
+                    clicked => { root.open(); }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Cancel";
+                    clicked => { root.cancel(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "OK";
+                    primary: true;
+                    clicked => { root.ok(); }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ power countdown
+
+export component PowerWindow inherits Window {
+    title: "All downloads finished";
+    icon: Icons.logo;
+    width: 440px;
+    height: body.preferred-height;
+    background: Theme.window;
+    default-font-family: "Segoe UI Variable Text";
+    default-font-size: 13px;
+    always-on-top: true;
+
+    in property <string> heading;
+    in property <int> seconds;
+    in property <int> total: 60;
+    callback cancel();
+
+    body := VerticalLayout {
+        HorizontalLayout {
+            padding: 22px;
+            spacing: 16px;
+            Rectangle {
+                width: 46px;
+                height: 46px;
+                border-radius: 23px;
+                background: Theme.violet.with-alpha(0.15);
+                Image {
+                    source: Icons.power;
+                    width: 22px;
+                    height: 22px;
+                    colorize: Theme.violet;
+                }
+            }
+            VerticalLayout {
+                spacing: 8px;
+                alignment: center;
+                Text {
+                    text: root.heading;
+                    font-size: Theme.font-lg;
+                    font-weight: 600;
+                    color: Theme.text;
+                }
+                Text {
+                    text: "in " + root.seconds + " seconds. Cancel to keep the PC on.";
+                    color: Theme.muted;
+                }
+                ProgressLine {
+                    value: root.total > 0 ? root.seconds / root.total : 0;
+                    state: 4;
+                }
+            }
+        }
+        DialogFooter {
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Cancel";
+                    primary: true;
+                    clicked => { root.cancel(); }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ clipboard offer
+
+export component ClipWindow inherits Window {
+    title: "AB Download Manager";
+    no-frame: true;
+    always-on-top: true;
+    width: 400px;
+    height: 118px;
+    background: transparent;
+    default-font-family: "Segoe UI Variable Text";
+    default-font-size: 13px;
+
+    in property <image> file-icon: Icons.file;
+    in property <string> heading;
+    in property <string> host;
+    callback download();
+    callback dismiss();
+    callback never();
+
+    Rectangle {
+        background: Theme.surface;
+        border-radius: Theme.radius-lg;
+        border-width: 1px;
+        border-color: Theme.line-2;
+        HorizontalLayout {
+            padding: 14px;
+            spacing: 12px;
+            FileTile {
+                icon: root.file-icon;
+                size: 40px;
+            }
+            VerticalLayout {
+                spacing: 2px;
+                horizontal-stretch: 1;
+                Text {
+                    text: "Download this link?";
+                    color: Theme.muted;
+                    font-size: Theme.font-sm;
+                }
+                Text {
+                    text: root.heading;
+                    font-weight: 600;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.host;
+                    color: Theme.faint;
+                    font-size: Theme.font-sm;
+                    overflow: elide;
+                }
+                HorizontalLayout {
+                    padding-top: 6px;
+                    spacing: 8px;
+                    Button {
+                        text: "Download";
+                        primary: true;
+                        clicked => { root.download(); }
+                    }
+                    Button {
+                        text: "Not now";
+                        clicked => { root.dismiss(); }
+                    }
+                    Text {
+                        text: "Don't offer again";
+                        color: na.has-hover ? Theme.accent : Theme.faint;
+                        font-size: Theme.font-sm;
+                        vertical-alignment: center;
+                        na := TouchArea { clicked => { root.never(); } }
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: start;
+                IconButton {
+                    icon: Icons.x;
+                    size: 24px;
+                    label: "Close";
+                    clicked => { root.dismiss(); }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ updates
+
+export component UpdateWindow inherits Window {
+    title: "Updates";
+    icon: Icons.logo;
+    width: 480px;
+    height: body.preferred-height;
+    background: Theme.window;
+    default-font-family: "Segoe UI Variable Text";
+    default-font-size: 13px;
+
+    in property <string> heading;
+    in property <string> detail;
+    in property <int> detail-kind;
+    in property <bool> busy;
+    in property <float> progress: -1;
+    in property <bool> can-install;
+    in-out property <bool> auto-check;
+    callback check();
+    callback install();
+    callback close-window();
+    callback auto-changed(bool);
+
+    body := VerticalLayout {
+        HorizontalLayout {
+            padding: 22px;
+            spacing: 16px;
+            Rectangle {
+                width: 46px;
+                height: 46px;
+                border-radius: 14px;
+                background: Theme.accent-soft;
+                Image {
+                    source: Icons.sparkle;
+                    width: 22px;
+                    height: 22px;
+                    colorize: Theme.accent;
+                }
+            }
+            VerticalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.heading;
+                    font-size: Theme.font-lg;
+                    font-weight: 600;
+                    color: Theme.text;
+                }
+                InfoLine {
+                    text: root.detail;
+                    kind: root.busy ? 1 : root.detail-kind;
+                }
+                if root.progress >= 0: ProgressLine { value: root.progress; }
+                CheckBox {
+                    text: "Check for updates automatically";
+                    checked <=> root.auto-check;
+                    toggled => { root.auto-changed(self.checked); }
+                }
+            }
+        }
+        DialogFooter {
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Check again";
+                    enabled: !root.busy;
+                    clicked => { root.check(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Close";
+                    clicked => { root.close-window(); }
+                }
+            }
+            if root.can-install: VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Install and restart";
+                    primary: true;
+                    enabled: !root.busy;
+                    clicked => { root.install(); }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ about
+
+export component AboutWindow inherits Window {
+    title: "About AB Download Manager";
+    icon: Icons.logo;
+    width: 420px;
+    height: body.preferred-height;
+    background: Theme.window;
+    default-font-family: "Segoe UI Variable Text";
+    default-font-size: 13px;
+
+    in property <string> version;
+    callback close-window();
+
+    body := VerticalLayout {
+        VerticalLayout {
+            padding: 26px;
+            spacing: 10px;
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                Image {
+                    source: Icons.logo;
+                    width: 64px;
+                    height: 64px;
+                }
+            }
+            Text {
+                text: "AB Download Manager";
+                font-size: Theme.font-xl;
+                font-weight: 600;
+                horizontal-alignment: center;
+                color: Theme.text;
+            }
+            Text {
+                text: "Version " + root.version + " · Rust edition";
+                horizontal-alignment: center;
+                color: Theme.muted;
+            }
+            Text {
+                text: "A fast, secure download manager. Based on AB Download Manager by amir1376 (Apache-2.0).";
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                color: Theme.muted;
+                font-size: Theme.font-sm;
+            }
+            Text {
+                text: "Made with Slint (slint.dev), under the Slint Royalty-free License.";
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                color: Theme.faint;
+                font-size: Theme.font-sm;
+            }
+        }
+        DialogFooter {
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Close";
+                    primary: true;
+                    clicked => { root.close-window(); }
+                }
+            }
+        }
+    }
+}
