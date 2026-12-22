@@ -204,10 +204,9 @@ choose the program), Open Folder, a grip to drag the file into another app (Shif
 instead of copying), and Close. It also says what the virus scan and extracting did. When a
 download fails, ABDM's **"Download Error"** window explains what happened and what to do, with
 Copy and Try Again or Restart Download (while the progress window is open, its red "?" opens it).
-Both stay on top but never take the keyboard, so a key
-you are pressing cannot open a file. Downloads a queue started by itself, more than five windows
-at once, and anything that ends during a full-screen game or presentation get a Windows
-notification instead.
+Both stay on top but never take the keyboard, so a key you are pressing cannot open a file.
+Downloads a queue started by itself, more than five windows at once, and anything that ends
+during a full-screen game or presentation get a Windows notification instead.
 
 **Restart download** (right-click menu) throws away what was downloaded and starts again, for a
 file that changed on the server or arrived damaged.
