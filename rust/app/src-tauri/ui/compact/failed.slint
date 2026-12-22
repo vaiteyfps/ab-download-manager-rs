@@ -3,6 +3,7 @@ import { Glyph, Icon } from "../glyphs.slint";
 import { Compact } from "theme.slint";
 import { Button } from "button.slint";
 import { Scroll } from "scroll.slint";
+import { Frame } from "../caption.slint";
 import { CompactWindow, Line, Arriving, Footer } from "frame.slint";
 
 // The icon, with a ring that spreads from it once.
@@ -48,7 +49,7 @@ export component FailedWindow inherits CompactWindow {
     title: "Download Error";
     always-on-top: true;
     width: 400px;
-    height: 266px;
+    height: Frame.height + 266px;
     escaped => { root.dismiss(); }
 
     VerticalLayout {

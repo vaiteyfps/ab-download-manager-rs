@@ -16,13 +16,13 @@ mod settings;
 use super::backdrop::{Colours, Lights};
 use super::frame::{self, MaximizeButton};
 use super::generated::{
-    Command, Dialogs, DownloadRow, Downloads, Glyph, Live, MainWindow, MenuEntry, MenuKind, Menus, Page, Question as Asked, Shell, Theme,
-    Toasts,
+    Command, Dialogs, DownloadRow, Downloads, Frame, Glyph, Live, MainWindow, MenuEntry, MenuKind, Menus, Page, Question as Asked, Shell,
+    Theme, Toasts,
 };
 use super::message::{Agreed, Answer, Question};
 use super::taskbar::{Progress, Taskbar};
 use super::window::{self, Entrance, Place};
-use super::{pace, spawn, text};
+use super::{spawn, text};
 use crate::app::app;
 use crate::browser::BrowserStatus;
 use crate::power::PowerAction;
@@ -35,7 +35,6 @@ use menus::next_entry;
 use models::update_rows;
 use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::event::WindowEvent;
-use slint::winit_030::winit::window::Window as NativeWindow;
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, PhysicalPosition, PhysicalSize, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -161,7 +160,7 @@ pub(super) fn update_changed(state: &UpdateState) {
 /// Ask in this window, if the user is in it. Otherwise the way for the answer comes back.
 pub(super) fn ask(question: &Question, answer: Answer) -> Option<Answer> {
     let Some(main) = open() else { return Some(answer) };
-    let is_here = main.window.global::<Shell>().get_active() && main.window.window().is_visible();
+    let is_here = main.window.global::<Frame>().get_active() && main.window.window().is_visible();
     if !is_here || main.answer.borrow().is_some() {
         return Some(answer);
     }
@@ -237,18 +236,12 @@ impl Main {
                 main.run(command, argument);
             }
         });
-        shell.on_minimize(self.handler(|main| main.window.window().set_minimized(true)));
-        shell.on_toggle_maximized(self.handler(|main| {
-            let window = main.window.window();
-            window.set_maximized(!window.is_maximized());
-        }));
-        shell.on_close(self.handler(|_| close()));
         self.window.window().on_close_requested(|| {
             close();
             CloseRequestResponse::KeepWindowShown
         });
         let main = Rc::downgrade(self);
-        pace::listen(&self.window, move |event| native_event(&main, event));
+        window::listen(&self.window, move |event| native_event(&main, event));
 
         let downloads = self.window.global::<Downloads>();
         downloads.on_show_shelf(self.handler_with(|main, shelf| main.change_list(|list| list.show_shelf(shelf))));
@@ -318,8 +311,8 @@ impl Main {
         let on_button = self.window.as_weak();
         frame::remove_title_bar(&native, button, move |now| {
             if let Some(window) = on_button.upgrade() {
-                window.global::<Shell>().set_maximize_hover(now.hover);
-                window.global::<Shell>().set_maximize_pressed(now.pressed);
+                window.global::<Frame>().set_maximize_hover(now.hover);
+                window.global::<Frame>().set_maximize_pressed(now.pressed);
             }
         });
         let scale = native.scale_factor() as f32;
@@ -532,13 +525,7 @@ fn close() {
 
 fn native_event(main: &Weak<Main>, event: &WindowEvent) {
     let Some(main) = main.upgrade() else { return };
-    let shell = main.window.global::<Shell>();
     match event {
-        WindowEvent::Resized(_) => {
-            let is_maximized = main.window.window().with_winit_window(NativeWindow::is_maximized);
-            shell.set_maximized(is_maximized.unwrap_or(false));
-        }
-        WindowEvent::Focused(is_active) => shell.set_active(*is_active),
         WindowEvent::ScaleFactorChanged { .. } => super::later(move || main.paint_lights()),
         WindowEvent::ThemeChanged(_) => super::later(move || {
             window::dress_all();

@@ -1,17 +1,20 @@
 //! What all windows have in common: how they look, where they appear and how they come up.
 
 use super::generated::{
-    AddWindow, BatchWindow, ClipWindow, CompletedWindow, FailedWindow, Glyphs, MainWindow, MessageWindow, Motion, Palette, PowerWindow,
-    ProgressWindow,
+    AddWindow, BatchWindow, ClipWindow, CompletedWindow, FailedWindow, Frame, Glyphs, MainWindow, MessageWindow, Motion, Palette,
+    PowerWindow, ProgressWindow,
 };
-use super::{glyphs, later, pace, platform};
+use super::pace::Pace;
+use super::{glyphs, later, platform};
 use crate::app::app;
 use abdm_core::Theme;
 use slint::language::ColorScheme;
-use slint::winit_030::WinitWindowAccessor;
-use slint::winit_030::winit::platform::windows::{Color, WindowAttributesExtWindows, WindowExtWindows};
+use slint::platform::WindowEvent as SlintEvent;
+use slint::winit_030::winit::event::WindowEvent;
+use slint::winit_030::winit::platform::windows::{Color, CornerPreference, WindowAttributesExtWindows, WindowExtWindows};
 use slint::winit_030::winit::window::{Theme as NativeTheme, Window as NativeWindow, WindowAttributes};
-use slint::{ComponentHandle, PhysicalPosition, PlatformError};
+use slint::winit_030::{EventResult, WinitWindowAccessor};
+use slint::{ComponentHandle, PhysicalPosition, PlatformError, Window};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
@@ -71,7 +74,10 @@ impl<W: AppWindow> Open for slint::Weak<W> {
     fn dress(&self) {
         if let Some(window) = self.upgrade() {
             AppWindow::dress(&window);
-            window.window().with_winit_window(|native| colour_title_bar(native, W::LOOK));
+            window.window().with_winit_window(|native| {
+                native.set_theme(Some(native_theme()));
+                native.set_border_color(Some(border_colour(W::LOOK)));
+            });
         }
     }
 }
@@ -84,6 +90,14 @@ pub(super) trait AppWindow: ComponentHandle + Sized + 'static {
 
     /// Give it the colours, icons and motion of the moment.
     fn dress(&self);
+
+    /// Let the buttons in its title bar do something.
+    fn connect_title_bar(&self);
+
+    /// Tell it whether it has the keyboard.
+    fn set_active(&self, is_active: bool);
+
+    fn set_maximized(&self, is_maximized: bool);
 }
 
 macro_rules! app_windows {
@@ -100,8 +114,34 @@ macro_rules! app_windows {
                 self.global::<Motion>().set_calm(!platform::animations_are_on());
                 self.global::<Glyphs>().on_image(glyphs::image);
             }
+
+            fn connect_title_bar(&self) {
+                let frame = self.global::<Frame>();
+                frame.on_minimize(acting_on(self, |window| window.set_minimized(true)));
+                frame.on_toggle_maximized(acting_on(self, |window| window.set_maximized(!window.is_maximized())));
+                // The same as if Windows had asked for it. Every window hears of that.
+                frame.on_close(acting_on(self, |window| window.dispatch_event(SlintEvent::CloseRequested)));
+            }
+
+            fn set_active(&self, is_active: bool) {
+                self.global::<Frame>().set_active(is_active);
+            }
+
+            fn set_maximized(&self, is_maximized: bool) {
+                self.global::<Frame>().set_maximized(is_maximized);
+            }
         }
     )*};
+}
+
+/// A callback that does something with the window it belongs to.
+fn acting_on(window: &(impl ComponentHandle + 'static), action: fn(&Window)) -> impl Fn() + 'static {
+    let window = window.as_weak();
+    move || {
+        if let Some(window) = window.upgrade() {
+            action(window.window());
+        }
+    }
 }
 
 app_windows! {
@@ -123,13 +163,38 @@ pub(super) fn create<W: AppWindow>(entrance: Entrance) -> Option<W> {
     // This makes the native window, or at least decides what it will be like.
     window.window();
     window.dress();
-    pace::listen(&window, |_| {});
+    window.connect_title_bar();
+    window.set_active(entrance == Entrance::InFront);
+    listen(&window, |_| {});
     OPEN.with_borrow_mut(|all| {
         // Even a reference to a window that is gone keeps some of its memory.
         all.retain(|window| window.is_open());
         all.push(Box::new(window.as_weak()));
     });
     Some(window)
+}
+
+/// Hear about everything that happens to a native window. This takes the place of an earlier
+/// `heard` of the same window.
+pub(super) fn listen<W: AppWindow>(window: &W, heard: impl Fn(&WindowEvent) + 'static) {
+    let component = window.as_weak();
+    let pace = Pace::new(acting_on(window, |window| {
+        window.with_winit_window(NativeWindow::request_redraw);
+    }));
+    window.window().on_winit_window_event(move |_, event| {
+        if let Some(window) = component.upgrade() {
+            match event {
+                WindowEvent::Focused(is_active) => window.set_active(*is_active),
+                WindowEvent::Resized(_) => {
+                    let is_maximized = window.window().with_winit_window(NativeWindow::is_maximized);
+                    AppWindow::set_maximized(&window, is_maximized.unwrap_or(false));
+                }
+                _ => {}
+            }
+        }
+        heard(event);
+        if pace.lets(event) { EventResult::Propagate } else { EventResult::PreventDefault }
+    });
 }
 
 /// Give every open window the look of the moment.
@@ -194,16 +259,16 @@ pub(super) fn is_dark() -> bool {
     }
 }
 
-/// The options of the native window that is being created.
+/// The options of the native window that is being created. No window has a title bar from Windows,
+/// but all of them have its shadow and its round corners.
 pub(super) fn native_options(options: WindowAttributes) -> WindowAttributes {
     let (look, entrance) = NEW.take();
-    let (background, text) = title_bar_colours(look);
     options
         .with_theme(Some(native_theme()))
         .with_active(entrance == Entrance::InFront)
         .with_skip_taskbar(entrance == Entrance::Offer)
-        .with_title_background_color(Some(background))
-        .with_title_text_color(text)
+        .with_undecorated_shadow(true)
+        .with_corner_preference(CornerPreference::Round)
         .with_border_color(Some(border_colour(look)))
 }
 
@@ -211,38 +276,20 @@ fn native_theme() -> NativeTheme {
     if is_dark() { NativeTheme::Dark } else { NativeTheme::Light }
 }
 
-fn colour_title_bar(native: &NativeWindow, look: Look) {
-    let (background, text) = title_bar_colours(look);
-    native.set_theme(Some(native_theme()));
-    native.set_title_background_color(Some(background));
-    native.set_title_text_color(text);
-    native.set_border_color(Some(border_colour(look)));
-}
-
-/// The background and the text of a title bar: like the window under it. (Windows 10 keeps its
-/// own colours.)
-fn title_bar_colours(look: Look) -> (Color, Color) {
-    match (look, is_dark()) {
-        (Look::Pulse, true) => (Color::from_rgb(0x0b, 0x0c, 0x12), Color::from_rgb(0xa5, 0xab, 0xbe)),
-        (Look::Pulse, false) => (Color::from_rgb(0xf4, 0xf5, 0xfb), Color::from_rgb(0x53, 0x5a, 0x70)),
-        (Look::Compact, true) => (Color::from_rgb(0x16, 0x16, 0x1e), Color::from_rgb(0xaa, 0xaa, 0xaa)),
-        (Look::Compact, false) => (Color::from_rgb(0xe5, 0xe5, 0xe5), Color::from_rgb(0x35, 0x35, 0x35)),
-    }
-}
-
+/// The thin line around a window. (Windows 10 keeps its own.)
 fn border_colour(look: Look) -> Color {
     match (look, is_dark()) {
         (Look::Pulse, true) => Color::from_rgb(0x2a, 0x2e, 0x3d),
         (Look::Pulse, false) => Color::from_rgb(0xc9, 0xcd, 0xdd),
-        (Look::Compact, true) => Color::from_rgb(0x16, 0x16, 0x1e),
-        (Look::Compact, false) => Color::from_rgb(0xe5, 0xe5, 0xe5),
+        (Look::Compact, true) => Color::from_rgb(0x34, 0x34, 0x3e),
+        (Look::Compact, false) => Color::from_rgb(0xc4, 0xc4, 0xc4),
     }
 }
 
 // ---------------------------------------------------------------- choosing a folder
 
 /// Let the user choose a folder. `start` is where the dialog begins.
-pub(super) async fn choose_folder(parent: &slint::Window, start: &Path) -> Option<PathBuf> {
+pub(super) async fn choose_folder(parent: &Window, start: &Path) -> Option<PathBuf> {
     let mut dialog = rfd::AsyncFileDialog::new().set_title("Choose a folder").set_parent(&parent.window_handle());
     // The folder may not exist yet, but often the one above it does.
     if let Some(folder) = start.ancestors().find(|folder| folder.is_dir()) {

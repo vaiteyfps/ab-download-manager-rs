@@ -2,7 +2,7 @@
 
 use super::generated::{ClipWindow, FileKind};
 use super::window::{self, Entrance, Place};
-use super::{add, file_kind, pace, spawn};
+use super::{add, file_kind, spawn};
 use crate::clipboard::{Offer, Offered};
 use crate::incoming::Incoming;
 use crate::prefs;
@@ -60,7 +60,7 @@ fn create() -> Option<Open> {
         });
     });
     // It waits while the mouse is on it.
-    pace::listen(&window, |event| {
+    window::listen(&window, |event| {
         OPEN.with_borrow(|open| match (event, open) {
             (WindowEvent::CursorEntered { .. }, Some(open)) => open.closing.stop(),
             (WindowEvent::CursorLeft { .. }, Some(open)) => open.closing.start(TimerMode::SingleShot, LASTS, hide),

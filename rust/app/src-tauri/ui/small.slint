@@ -4,12 +4,32 @@ import { Theme, Motion } from "look.slint";
 import { Glyph, Icon } from "glyphs.slint";
 import { FileKind, KindTile } from "kinds.slint";
 import { Button, ButtonKind, IconButton, LinkButton, Tick } from "controls.slint";
+import { Frame, TitleBar } from "caption.slint";
 
 component SmallWindow inherits Window {
+    no-frame: true;
     icon: @image-url("icons/logo.svg");
     background: Theme.window;
     default-font-family: Theme.text-font;
     default-font-size: Theme.body;
+}
+
+component TitledWindow inherits SmallWindow {
+    VerticalLayout {
+        TitleBar {
+            text: root.title;
+            colors: {
+                text: Theme.muted,
+                away: Theme.faint,
+                hover: Theme.hover,
+                window: Theme.window,
+            };
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            @children
+        }
+    }
 }
 
 export component ClipWindow inherits SmallWindow {
@@ -21,7 +41,6 @@ export component ClipWindow inherits SmallWindow {
     callback never();
 
     title: "Download this link?";
-    no-frame: true;
     always-on-top: true;
     width: 404px;
     height: 128px;
@@ -101,7 +120,7 @@ export component ClipWindow inherits SmallWindow {
     }
 }
 
-export component PowerWindow inherits SmallWindow {
+export component PowerWindow inherits TitledWindow {
     in property <string> heading;
     in property <int> seconds;
     in property <int> total: 60;
@@ -110,7 +129,7 @@ export component PowerWindow inherits SmallWindow {
     title: "AB Download Manager";
     always-on-top: true;
     width: 420px;
-    height: 176px;
+    height: Frame.height + 160px;
     forward-focus: keys;
 
     // The ring empties evenly, though the number goes down by one each second.
@@ -181,7 +200,7 @@ export component PowerWindow inherits SmallWindow {
     }
 }
 
-export component MessageWindow inherits SmallWindow {
+export component MessageWindow inherits TitledWindow {
     in property <Glyph> glyph: Glyph.alert;
     in property <string> heading;
     in property <string> text;
@@ -194,7 +213,7 @@ export component MessageWindow inherits SmallWindow {
 
     title: "AB Download Manager";
     width: 440px;
-    height: content.min-height;
+    height: Frame.height + content.min-height;
     forward-focus: keys;
 
     keys := FocusScope {

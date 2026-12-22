@@ -5,10 +5,9 @@
 //! a progress bar does, most of it is wasted. So a window is drawn less often while nobody uses it.
 
 use slint::winit_030::winit::event::WindowEvent;
-use slint::winit_030::winit::window::Window as NativeWindow;
-use slint::winit_030::{EventResult, WinitWindowAccessor};
-use slint::{ComponentHandle, Timer, TimerMode};
+use slint::{Timer, TimerMode};
 use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// A window is in use for this long after the last thing the user did with it. That is enough for
@@ -17,44 +16,42 @@ const IN_USE: Duration = Duration::from_millis(1200);
 /// The time from one picture to the next while it is not.
 const CALM: Duration = Duration::from_millis(28);
 
-#[derive(Default)]
-struct Pace {
+/// The pace of one window.
+pub(super) struct Pace {
     drawn: Cell<Option<Instant>>,
     used: Cell<Option<Instant>>,
-    /// Brings back a picture that came too early.
+    /// Asks for a picture again that came too early.
+    redraw: Rc<dyn Fn()>,
     later: Timer,
 }
 
-/// Hear about everything that happens to the native window, and keep its pace.
-pub(super) fn listen(window: &(impl ComponentHandle + 'static), heard: impl Fn(&WindowEvent) + 'static) {
-    let pace = Pace::default();
-    let component = window.as_weak();
-    window.window().on_winit_window_event(move |_, event| {
-        heard(event);
+impl Pace {
+    /// `redraw` asks for a new picture of the window.
+    pub(super) fn new(redraw: impl Fn() + 'static) -> Self {
+        Self { drawn: Cell::default(), used: Cell::default(), redraw: Rc::new(redraw), later: Timer::default() }
+    }
+
+    /// Something happened to the window. Returns whether it goes on, which it does unless it is
+    /// a picture that comes too early.
+    pub(super) fn lets(&self, event: &WindowEvent) -> bool {
+        let now = Instant::now();
         if !matches!(event, WindowEvent::RedrawRequested) {
             if is_use(event) {
-                pace.used.set(Some(Instant::now()));
+                self.used.set(Some(now));
             }
-            return EventResult::Propagate;
+            return true;
         }
-        let now = Instant::now();
-        let Some(wait) = pace.wait(now) else {
-            pace.drawn.set(Some(now));
-            return EventResult::Propagate;
+        let Some(wait) = self.wait(now) else {
+            self.drawn.set(Some(now));
+            return true;
         };
-        if !pace.later.running() {
-            let component = component.clone();
-            pace.later.start(TimerMode::SingleShot, wait, move || {
-                if let Some(component) = component.upgrade() {
-                    component.window().with_winit_window(NativeWindow::request_redraw);
-                }
-            });
+        if !self.later.running() {
+            let redraw = Rc::clone(&self.redraw);
+            self.later.start(TimerMode::SingleShot, wait, move || redraw());
         }
-        EventResult::PreventDefault
-    });
-}
+        false
+    }
 
-impl Pace {
     /// How long the next picture still has to wait, if it has to.
     fn wait(&self, now: Instant) -> Option<Duration> {
         if self.used.get().is_some_and(|used| now.duration_since(used) < IN_USE) {
@@ -76,7 +73,7 @@ mod tests {
 
     #[test]
     fn a_window_that_nobody_uses_is_drawn_less_often() {
-        let pace = Pace::default();
+        let pace = Pace::new(|| {});
         let start = Instant::now();
         let after = |millis| start + Duration::from_millis(millis);
         assert_eq!(pace.wait(start), None, "the first picture");
@@ -87,5 +84,14 @@ mod tests {
         assert_eq!(pace.wait(after(4)), None, "the user is there");
         pace.drawn.set(Some(after(1300)));
         assert_eq!(pace.wait(after(1301)), Some(Duration::from_millis(27)), "the user is gone");
+    }
+
+    #[test]
+    fn everything_but_pictures_goes_on() {
+        let pace = Pace::new(|| {});
+        assert!(pace.lets(&WindowEvent::RedrawRequested), "the first picture");
+        assert!(!pace.lets(&WindowEvent::RedrawRequested), "the next one comes too early");
+        assert!(pace.lets(&WindowEvent::Focused(true)));
+        assert!(pace.lets(&WindowEvent::RedrawRequested), "now the window is in use");
     }
 }

@@ -1,0 +1,165 @@
+// The title bar. The windows draw it themselves, instead of the one from Windows.
+import { Motion } from "look.slint";
+import { Glyph, Glyphs, Icon } from "glyphs.slint";
+
+export global Frame {
+    // The window has the keyboard.
+    in property <bool> active: true;
+    in property <bool> maximized;
+    // The mouse is on the maximize button of the main window. Windows answers for that button,
+    // so that it can offer its snap layouts there, and Slint never sees the mouse.
+    in property <bool> maximize-hover;
+    in property <bool> maximize-pressed;
+
+    // Of the title bar of a small window.
+    out property <length> height: 32px;
+
+    callback minimize();
+    callback toggle-maximized();
+    callback close();
+}
+
+export struct CaptionColors {
+    text: color,
+    // The same while another window has the keyboard.
+    away: color,
+    // Behind a button while the mouse is on it.
+    hover: color,
+    window: color,
+}
+
+component CaptionButton inherits Rectangle {
+    in property <string> label;
+    in property <CaptionColors> colors;
+    in property <color> hover-color: root.colors.hover;
+    out property <bool> has-mouse: touch.has-hover;
+    out property <bool> is-held: touch.pressed;
+    in property <bool> hover: root.has-mouse;
+    in property <bool> down: root.is-held;
+    out property <color> ink: Frame.active || root.hover ? root.colors.text : root.colors.away;
+    callback clicked <=> touch.clicked;
+    background: root.down ? root.hover-color.transparentize(0.3) : root.hover ? root.hover-color : transparent;
+    animate background { duration: Motion.quick; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { touch.clicked(); }
+    touch := TouchArea { }
+    @children
+}
+
+component Square inherits Rectangle {
+    in property <color> ink;
+    border-width: 1phx;
+    border-radius: 2px;
+    border-color: root.ink;
+}
+
+// Minimize, maximize and close.
+export component CaptionButtons inherits HorizontalLayout {
+    in property <CaptionColors> colors;
+    in property <length> button-width: 46px;
+    in property <bool> can-maximize: true;
+    // Windows watches the mouse on the maximize button (see `Frame`).
+    in property <bool> has-snap-layouts;
+
+    CaptionButton {
+        width: root.button-width;
+        label: "Minimize";
+        colors: root.colors;
+        clicked => { Frame.minimize(); }
+        Rectangle {
+            width: 10px;
+            height: 1phx;
+            background: parent.ink;
+        }
+    }
+    if root.can-maximize: maximize := CaptionButton {
+        width: root.button-width;
+        label: Frame.maximized ? "Restore" : "Maximize";
+        colors: root.colors;
+        hover: root.has-snap-layouts ? Frame.maximize-hover : self.has-mouse;
+        down: root.has-snap-layouts ? Frame.maximize-pressed : self.is-held;
+        clicked => { Frame.toggle-maximized(); }
+        if !Frame.maximized: Square {
+            width: 10px;
+            height: 10px;
+            ink: maximize.ink;
+        }
+        if Frame.maximized: Rectangle {
+            width: 11px;
+            height: 11px;
+            Square {
+                x: 3px;
+                y: 0;
+                width: 8px;
+                height: 8px;
+                ink: maximize.ink;
+            }
+            Square {
+                x: 0;
+                y: 3px;
+                width: 8px;
+                height: 8px;
+                ink: maximize.ink;
+                background: root.colors.window;
+            }
+        }
+    }
+    close := CaptionButton {
+        width: root.button-width;
+        label: "Close";
+        colors: root.colors;
+        hover-color: #e5484d;
+        clicked => { Frame.close(); }
+        Icon {
+            glyph: Glyph.close;
+            tint: close.hover ? #ffffff : close.ink;
+        }
+    }
+}
+
+// The title bar of a small window.
+export component TitleBar inherits Rectangle {
+    in property <string> text;
+    in property <CaptionColors> colors;
+    in property <bool> can-maximize;
+
+    height: Frame.height;
+    vertical-stretch: 0;
+    // Dragging it moves the window.
+    WindowMoveArea {
+        TouchArea {
+            double-clicked => {
+                if (root.can-maximize) {
+                    Frame.toggle-maximized();
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 16px;
+        spacing: 8px;
+        Image {
+            width: 16px;
+            height: 16px;
+            source: Glyphs.image(Glyph.logo, round(self.width / 1phx));
+            cross-axis-self-alignment: center;
+            accessible-role: none;
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.text;
+            color: Frame.active ? root.colors.text : root.colors.away;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+            // The window has this name already.
+            accessible-role: none;
+        }
+        CaptionButtons {
+            colors: root.colors;
+            button-width: 49px;
+            can-maximize: root.can-maximize;
+        }
+    }
+}

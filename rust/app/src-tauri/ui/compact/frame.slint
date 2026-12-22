@@ -1,11 +1,14 @@
 // What the small windows are put together from.
 import { Motion } from "../look.slint";
+import { TitleBar } from "../caption.slint";
 import { Compact } from "theme.slint";
 
 export component CompactWindow inherits Window {
+    in property <bool> can-maximize;
     // Escape was pressed, and nothing in the window had a use for it.
     callback escaped();
 
+    no-frame: true;
     icon: @image-url("../icons/logo.svg");
     background: Compact.background;
     default-font-family: "Segoe UI";
@@ -20,7 +23,17 @@ export component CompactWindow inherits Window {
             }
             reject
         }
-        @children
+        VerticalLayout {
+            TitleBar {
+                text: root.title;
+                colors: Compact.caption;
+                can-maximize: root.can-maximize;
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                @children
+            }
+        }
     }
 }
 

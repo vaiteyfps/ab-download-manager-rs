@@ -8,6 +8,7 @@ import { Button, IconButton, LinkButton } from "button.slint";
 import { Field, FieldButton } from "field.slint";
 import { Tick, Select } from "choice.slint";
 import { Scroll, ListView } from "scroll.slint";
+import { Frame } from "../caption.slint";
 import { CompactWindow, Line, Arriving, Dropping, Unrolling, Sheet, OptionRow, HintBox, Spinner } from "frame.slint";
 
 // The type and the size of the file, and under them whether the server can go on with it.
@@ -228,11 +229,13 @@ export component AddWindow inherits CompactWindow {
 
     title: "Add download";
     always-on-top: root.on-top;
+    can-maximize: true;
+    resize-border-width: 5px;
     min-width: 500px;
     preferred-width: 500px;
-    preferred-height: 186px;
+    preferred-height: Frame.height + 186px;
     // There is room for one line under the name. A second one needs a little more.
-    min-height: root.note != "" && root.category != "" ? 200px : 186px;
+    min-height: Frame.height + (root.note != "" && root.category != "" ? 200px : 186px);
     forward-focus: link-field;
     escaped => { root.cancel(); }
 
@@ -356,7 +359,8 @@ export component AddWindow inherits CompactWindow {
         }
     }
 
-    // What an entry of these does comes before `close()`: nothing after it is carried out.
+    // These stay below the title bar. What an entry of them does comes before `close()`: nothing
+    // after it is carried out.
     folder-list := PopupWindow {
         close-policy: close-on-click-outside;
         x: folder-field.absolute-position.x;
@@ -375,9 +379,9 @@ export component AddWindow inherits CompactWindow {
     queue-list := PopupWindow {
         close-policy: close-on-click-outside;
         x: 32px;
-        y: max(4px, root.height - self.height - 52px);
+        y: max(Frame.height + 4px, root.height - self.height - 52px);
         width: 250px;
-        height: min(root.height - 8px, 210px);
+        height: min(root.height - Frame.height - 8px, 210px);
         QueueSheet {
             queues: root.queues;
             chosen(index) => {
@@ -393,9 +397,9 @@ export component AddWindow inherits CompactWindow {
     options := PopupWindow {
         close-policy: close-on-click-outside;
         x: root.width - self.width - 8px;
-        y: 4px;
+        y: Frame.height + 4px;
         width: 300px;
-        height: root.height - 8px;
+        height: root.height - Frame.height - 8px;
         Sheet {
             title: "Extra Config";
             Scroll {

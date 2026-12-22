@@ -3,6 +3,7 @@
 import { Theme } from "../look.slint";
 import { Glyph } from "../glyphs.slint";
 import { FileKind } from "../kinds.slint";
+import { CaptionColors } from "../caption.slint";
 import { Tone } from "model.slint";
 
 export global Compact {
@@ -28,6 +29,12 @@ export global Compact {
     out property <brush> gradient-wash: @linear-gradient(90deg, blue.with-alpha(0.3) 0%, violet.with-alpha(0.3) 100%);
     // Of what opens above the window.
     out property <brush> sheet: @linear-gradient(135deg, surface 0%, background 100%);
+    out property <CaptionColors> caption: {
+        text: text,
+        away: text.with-alpha(0.5),
+        hover: hover,
+        window: background,
+    };
 
     out property <length> small: 10px;
     out property <length> body: 12px;

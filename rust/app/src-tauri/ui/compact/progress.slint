@@ -9,6 +9,7 @@ import { Button, IconButton, FlatButton } from "button.slint";
 import { Field } from "field.slint";
 import { Tick, Select } from "choice.slint";
 import { Scroll, ListView } from "scroll.slint";
+import { Frame } from "../caption.slint";
 import { CompactWindow, Arriving, Unrolling, Sheet, OptionRow } from "frame.slint";
 
 enum Tab {
@@ -282,7 +283,7 @@ export component ProgressWindow inherits CompactWindow {
     width: 450px;
     // The window makes room for the pieces at once, and they unroll into it. So the native window
     // changes its size only once.
-    height: 251px + (root.show-pieces || root.unrolled > 0px ? 150px : 0px);
+    height: Frame.height + 251px + (root.show-pieces || root.unrolled > 0px ? 150px : 0px);
     escaped => { root.dismiss(); }
 
     VerticalLayout {

@@ -8,6 +8,7 @@ import { Button } from "button.slint";
 import { Field, FieldButton } from "field.slint";
 import { TickBox, Select } from "choice.slint";
 import { ListView } from "scroll.slint";
+import { Frame } from "../caption.slint";
 import { CompactWindow, Arriving, Footer } from "frame.slint";
 
 component LinkLine inherits Press {
@@ -90,7 +91,7 @@ export component BatchWindow inherits CompactWindow {
     title: "Add downloads";
     always-on-top: root.on-top;
     width: 640px;
-    height: 520px;
+    height: Frame.height + 520px;
     escaped => { root.cancel(); }
 
     VerticalLayout {

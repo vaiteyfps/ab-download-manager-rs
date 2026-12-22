@@ -5,6 +5,7 @@ import { FileKind } from "../kinds.slint";
 import { Tone } from "model.slint";
 import { Compact } from "theme.slint";
 import { Button, Face, LinkButton } from "button.slint";
+import { Frame } from "../caption.slint";
 import { CompactWindow, Arriving, Footer, HintBox } from "frame.slint";
 
 // A line of text that slides through when it is too long for its place: three times, then it
@@ -131,7 +132,7 @@ export component CompletedWindow inherits CompactWindow {
     title: root.caption;
     always-on-top: true;
     width: 450px;
-    height: 126px;
+    height: Frame.height + 126px;
     escaped => { root.dismiss(); }
 
     VerticalLayout {

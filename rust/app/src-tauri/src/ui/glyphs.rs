@@ -50,6 +50,7 @@ sources! {
     List: "list",
     ListPlay: "list-play",
     ListStop: "list-stop",
+    Logo: "logo",
     Monitor: "monitor",
     Moon: "moon",
     More: "more",

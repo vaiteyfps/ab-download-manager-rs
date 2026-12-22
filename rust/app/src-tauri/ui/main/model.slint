@@ -65,23 +65,13 @@ export global Shell {
     in property <image> light-above;
     in property <image> light-below;
     in property <image> light-panel;
-    in property <bool> maximized;
-    // The window has the keyboard.
-    in property <bool> active: true;
-    // The mouse is on the maximize button. Windows answers for that button, so that it can
-    // offer its snap layouts there, and Slint never sees the mouse.
-    in property <bool> maximize-hover;
-    in property <bool> maximize-pressed;
     in property <string> new-version;
 
-    out property <length> title-height: 64px;
+    // Of the buttons in the title bar.
     out property <length> button-width: 46px;
     out property <length> button-height: 34px;
 
     callback run(command: Command, argument: int);
-    callback minimize();
-    callback toggle-maximized();
-    callback close();
 }
 
 // ---------------------------------------------------------------- menus
