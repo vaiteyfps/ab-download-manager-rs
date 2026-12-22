@@ -1,186 +1,195 @@
-//! Checks for, downloads and installs signed updates (see `abdm_core::update`).
+//! Finds, fetches and installs new versions of the app (see [`abdm_core::update`]). Nothing is
+//! installed that the publisher did not sign.
 
+use crate::app::app;
+use crate::{notifications, sandbox, ui};
+use abdm_core::http;
 use abdm_core::update::{self, Source, UpdateInfo};
-use abdm_core::DownloadManager;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use reqwest::Client;
+use std::error::Error;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tauri::AppHandle;
-use tauri_plugin_notification::NotificationExt;
+use tauri::async_runtime::Mutex as AsyncMutex;
+use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
 
-/// The publisher's Ed25519 key; only manifests signed with its private half are installed.
-/// (Created with `abdm-release keygen`; the private key stays on the publisher's PC.)
-pub const PUBLIC_KEY: &str = "08fa20992e5787293c952ab455dd4b2be49dcbefe013b4838dc6c70e40401d53";
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const FIRST_CHECK_AFTER: Duration = Duration::from_secs(60);
-const CHECK_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
-const TEMP_PREFIX: &str = "abdm-rs-update-";
+/// The version of this app.
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The key a new version must be signed with (Ed25519; `abdm-release keygen` made it, and its
+/// secret half never left the publisher's PC).
+const PUBLIC_KEY: &str = "08fa20992e5787293c952ab455dd4b2be49dcbefe013b4838dc6c70e40401d53";
+const FIRST_CHECK_AFTER: Duration = Duration::from_mins(1);
+const CHECK_EVERY: Duration = Duration::from_hours(12);
+/// How often the background check looks whether it is time, and whether it is still wanted.
+const LOOK_EVERY: Duration = Duration::from_mins(15);
+const CHECK_TIMEOUT: Duration = Duration::from_mins(1);
+const REPORT_EVERY: Duration = Duration::from_millis(100);
+/// Installers are fetched into folders with this name, in the folder for temporary files.
+const FOLDER_PREFIX: &str = "abdm-rs-update-";
+
+type Failure = Box<dyn Error + Send + Sync>;
+
+/// What is known about new versions.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct UpdateState {
+    /// The newer version that was found.
+    pub(crate) available: Option<UpdateInfo>,
+    pub(crate) step: Step,
+}
+
+/// What is going on.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum Step {
+    /// Nobody has looked since the app started.
+    #[default]
+    NotChecked,
+    Checking,
+    /// The answer is in [`UpdateState::available`].
+    Checked,
+    Downloading {
+        received: u64,
+        size: u64,
+    },
+    /// The app closes in a moment, and the new version starts.
+    Installing,
+    Failed(String),
+}
 
 #[derive(Default)]
-pub struct UpdateState {
-    available: Mutex<Option<UpdateInfo>>,
-    notified_version: Mutex<Option<String>>,
-    installing: AtomicBool,
-    last_status: Mutex<String>,
+pub(crate) struct Updater {
+    state: Mutex<UpdateState>,
+    /// Held while something is fetched. One thing at a time.
+    busy: AsyncMutex<()>,
 }
 
-#[derive(Clone, serde::Serialize)]
-pub struct UpdateStatus {
-    pub current: String,
-    pub available: Option<UpdateInfo>,
-    pub message: String,
-    pub installing: bool,
-}
-
-impl UpdateState {
-    pub fn status(&self) -> UpdateStatus {
-        UpdateStatus {
-            current: VERSION.into(),
-            available: self.available.lock().ok().and_then(|a| a.clone()),
-            message: self.last_status.lock().map(|s| s.clone()).unwrap_or_default(),
-            installing: self.installing.load(Ordering::Relaxed),
-        }
+impl Updater {
+    pub(crate) fn state(&self) -> UpdateState {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
-    fn set_message(&self, m: impl Into<String>) {
-        if let Ok(mut s) = self.last_status.lock() {
-            *s = m.into();
-        }
+
+    fn change(&self, change: impl FnOnce(&mut UpdateState)) {
+        let state = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            change(&mut state);
+            state.clone()
+        };
+        ui::update_changed(state);
     }
-}
 
-fn source_and_client(manager: &DownloadManager) -> Result<(Source, reqwest::Client), String> {
-    let s = manager.settings();
-    let source = Source::github(&s.updates.repo, &s.updates.token).map_err(|e| e.to_string())?;
-    let client = abdm_core::http::build_client(&s.proxy).map_err(|e| e.to_string())?;
-    Ok((source, client))
-}
-
-/// Check now; remembers and announces a newer version.
-pub async fn check(app: &AppHandle, manager: &DownloadManager, state: &UpdateState) -> Result<Option<UpdateInfo>, String> {
-    let key = update::parse_public_key(PUBLIC_KEY).map_err(|e| e.to_string())?;
-    let (source, client) = source_and_client(manager)?;
-    let result = tokio::time::timeout(Duration::from_secs(60), update::check(&client, &source, VERSION, &key))
-        .await
-        .map_err(|_| "timed out".to_string())
-        .and_then(|r| r.map_err(|e| e.to_string()));
-    match &result {
-        Ok(Some(info)) => {
-            state.set_message(format!("Version {} is available", info.version));
-            *state.available.lock().map_err(|_| "poisoned")? = Some(info.clone());
-            let first_time = {
-                let mut n = state.notified_version.lock().map_err(|_| "poisoned")?;
-                let first = n.as_deref() != Some(info.version.as_str());
-                *n = Some(info.version.clone());
-                first
-            };
-            crate::ui::update_available(info.version.clone());
-            if first_time {
-                let _ = app
-                    .notification()
-                    .builder()
-                    .title("Update available")
-                    .body(format!("AB Download Manager RS {} is ready to install (Help → Check for updates).", info.version))
-                    .show();
-            }
-        }
-        Ok(None) => {
-            state.set_message(format!("Up to date (version {VERSION})"));
-            *state.available.lock().map_err(|_| "poisoned")? = None;
-        }
-        Err(e) => state.set_message(format!("Update check failed: {e}")),
+    fn go_to(&self, step: Step) {
+        self.change(|state| state.step = step);
     }
-    result
-}
 
-/// Periodic background checks (when enabled in settings).
-pub fn spawn_background(app: AppHandle, manager: Arc<DownloadManager>, state: Arc<UpdateState>) {
-    cleanup_old_downloads();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(FIRST_CHECK_AFTER).await;
+    fn failed(&self, what: &str, why: &Failure) {
+        tracing::warn!("{what}: {why}");
+        self.go_to(Step::Failed(format!("{what}: {why}")));
+    }
+
+    /// Look for a new version from time to time, if the user wants that.
+    pub(crate) async fn check_regularly(&self) {
         let mut last: Option<Instant> = None;
+        tokio::time::sleep(FIRST_CHECK_AFTER).await;
         loop {
-            let due = last.is_none_or(|t| t.elapsed() >= CHECK_EVERY);
-            if due && manager.settings().updates.auto_check && !state.installing.load(Ordering::Relaxed) {
-                if let Err(e) = check(&app, &manager, &state).await {
-                    tracing::info!("update check: {e}");
-                }
+            if app().manager.settings().updates.auto_check && last.is_none_or(|last| last.elapsed() >= CHECK_EVERY) {
                 last = Some(Instant::now());
+                self.check().await;
             }
-            // Wake up regularly so turning the setting on takes effect without a restart.
-            tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+            tokio::time::sleep(LOOK_EVERY).await;
         }
-    });
+    }
+
+    /// Look for a new version now. The windows hear about the result.
+    pub(crate) async fn check(&self) {
+        // If something is going on already, its result is what the user wants to know.
+        if let Ok(_busy) = self.busy.try_lock()
+            && let Err(why) = self.look().await
+        {
+            self.failed("Could not look for updates", &why);
+        }
+    }
+
+    /// Returns the newer version, if there is one. Only while `busy` is held.
+    async fn look(&self) -> Result<Option<UpdateInfo>, Failure> {
+        if sandbox::is_test_copy() {
+            return Err("this is a test copy, which is never updated".into());
+        }
+        self.go_to(Step::Checking);
+        let known = self.state().available.map(|update| update.version);
+        let (source, client) = source()?;
+        let key = update::parse_public_key(PUBLIC_KEY)?;
+        let answer = tokio::time::timeout(CHECK_TIMEOUT, update::check(&client, &source, VERSION, &key)).await;
+        let found = answer.map_err(|_| "the server took too long to answer")??;
+        if let Some(update) = found.as_ref().filter(|update| known.as_ref() != Some(&update.version)) {
+            let text = format!("Version {} is ready to be installed. Open the app to see what is new.", update.version);
+            notifications::show("AB Download Manager can be updated", text);
+        }
+        self.change(|state| *state = UpdateState { available: found.clone(), step: Step::Checked });
+        Ok(found)
+    }
+
+    /// Fetch the new version and start its installer, which replaces the app and starts it again.
+    pub(crate) async fn install(&self) {
+        let Ok(_busy) = self.busy.try_lock() else { return };
+        if let Err(why) = self.fetch_and_install().await {
+            self.failed("The update was not installed", &why);
+        }
+    }
+
+    async fn fetch_and_install(&self) -> Result<(), Failure> {
+        // Look again: right before it is installed, everything about it is verified once more.
+        let Some(update) = self.look().await? else { return Ok(()) };
+        let (source, client) = source()?;
+        let folder = std::env::temp_dir().join(format!("{FOLDER_PREFIX}{:.16}", abdm_integration::random_token()));
+        std::fs::create_dir(&folder)?;
+
+        self.go_to(Step::Downloading { received: 0, size: update.size });
+        let reported = Mutex::new(Instant::now());
+        let report = |received, size| {
+            let mut reported = reported.lock().unwrap_or_else(PoisonError::into_inner);
+            if reported.elapsed() >= REPORT_EVERY {
+                *reported = Instant::now();
+                self.go_to(Step::Downloading { received, size });
+            }
+        };
+        let installer = update::download(&client, &source, &update, &folder, report).await?;
+        update::verify_file(&installer, &update)?;
+
+        self.go_to(Step::Installing);
+        // Downloads go on where they were when the new version starts.
+        app().manager.shutdown().await;
+        start_installer(&installer)?;
+        tracing::info!("the installer of version {} has started", update.version);
+        app().quit();
+        Ok(())
+    }
 }
 
-/// Download, verify and run the installer, then quit so it can replace the app.
-pub async fn install(app: &AppHandle, manager: &DownloadManager, state: &UpdateState) -> Result<(), String> {
-    if state.installing.swap(true, Ordering::SeqCst) {
-        return Err("an update is already being installed".into());
-    }
-    let result = install_inner(app, manager, state).await;
-    if result.is_err() {
-        state.installing.store(false, Ordering::SeqCst);
-    }
-    result
+/// Where new versions come from, and how to get there.
+fn source() -> Result<(Source, Client), Failure> {
+    let settings = app().manager.settings();
+    Ok((Source::github(&settings.updates.repo, &settings.updates.token)?, http::build_client(&settings.proxy)?))
 }
 
-async fn install_inner(app: &AppHandle, manager: &DownloadManager, state: &UpdateState) -> Result<(), String> {
-    // Always re-check: the manifest is verified again right before installing.
-    let info = check(app, manager, state).await?.ok_or("no newer version is available")?;
-    let (source, client) = source_and_client(manager)?;
-    let rand = abdm_integration::generate_api_key();
-    let dir = std::env::temp_dir().join(format!("{TEMP_PREFIX}{}", &rand[..16]));
-    std::fs::create_dir(&dir).map_err(|e| format!("cannot create a download folder: {e}"))?;
-    state.set_message(format!("Downloading version {}…", info.version));
-    let last_emit = Mutex::new(Instant::now());
-    let path = update::download(&client, &source, &info, &dir, |got, total| {
-        if let Ok(mut t) = last_emit.lock() {
-            if t.elapsed() >= Duration::from_millis(200) || got == total {
-                *t = Instant::now();
-                crate::ui::update_progress(got, total);
-            }
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    update::verify_file(&path, &info).map_err(|e| e.to_string())?;
-    state.set_message(format!("Installing version {}…", info.version));
-
-    // Pause downloads and save their progress; they resume from where they were.
-    manager.shutdown().await;
-    launch_installer(&path)?;
-    tracing::info!("started the installer for {}; exiting", info.version);
-    app.exit(0);
+/// Start an installer that asks nothing, replaces the app and starts it again.
+fn start_installer(installer: &Path) -> Result<(), Failure> {
+    let start = |flags| Command::new(installer).args(["/P", "/UPDATE", "/R"]).creation_flags(flags).spawn();
+    let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    // It has to live on when the app ends, also if that belongs to a job, which would end it as well.
+    // Not every job allows that.
+    start(flags | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| start(flags))?;
     Ok(())
 }
 
-#[cfg(windows)]
-fn launch_installer(path: &std::path::Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    // Passive install (progress only), update mode, and restart the app afterwards.
-    let args = ["/P", "/UPDATE", "/R"];
-    let spawn = |flags: u32| std::process::Command::new(path).args(args).creation_flags(flags).spawn();
-    spawn(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)
-        .or_else(|_| spawn(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP))
-        .map(|_| ())
-        .map_err(|e| format!("could not start the installer: {e}"))
-}
-
-#[cfg(not(windows))]
-fn launch_installer(_: &std::path::Path) -> Result<(), String> {
-    Err("updates are only supported on Windows".into())
-}
-
-/// Remove installers left from earlier updates.
-fn cleanup_old_downloads() {
-    if let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) {
-        for e in rd.flatten() {
-            if e.file_name().to_string_lossy().starts_with(TEMP_PREFIX) && e.file_type().is_ok_and(|t| t.is_dir()) {
-                let _ = std::fs::remove_dir_all(e.path());
-            }
+/// Delete the installers of earlier updates.
+pub(crate) fn clean_up() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for entry in entries.flatten() {
+        let is_ours = entry.file_name().to_string_lossy().starts_with(FOLDER_PREFIX) && entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if is_ours && let Err(e) = std::fs::remove_dir_all(entry.path()) {
+            tracing::debug!("an old installer was not deleted: {e}");
         }
     }
 }

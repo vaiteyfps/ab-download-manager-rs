@@ -1,70 +1,180 @@
-use thiserror::Error;
+//! What can go wrong with a download, and how each failure is reported.
 
+use serde::{Deserialize, Serialize};
+use std::io;
+
+/// A result whose error is the engine's [`Error`], unless another one is named.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-#[derive(Debug, Error)]
+/// Everything that can go wrong. The texts are shown to the user.
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// Not an absolute `http` or `https` address.
     #[error("invalid link: {0}")]
     InvalidLink(String),
+    /// A request header with characters that are not allowed.
     #[error("invalid header {0:?}")]
     InvalidHeader(String),
+    /// A value the caller passed is not allowed.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+    /// No download has this id.
     #[error("download {0} not found")]
     NotFound(u64),
+    /// No queue has this id.
     #[error("queue {0} not found")]
     QueueNotFound(u64),
+    /// The request failed: no connection, a time-out, a bad certificate...
     #[error("network error: {0}")]
     Network(#[from] reqwest::Error),
+    /// The server answered with a status that is not a success.
     #[error("server responded with HTTP {0}")]
     HttpStatus(u16),
+    /// The server ignored the byte range it was asked for.
     #[error("server sent a different byte range than requested")]
     RangeMismatch,
+    /// Size or version changed: what is on the disk no longer fits.
     #[error("the file on the server has changed since the download started")]
     FileChanged,
+    /// The server used to continue partial downloads, and stopped doing so.
     #[error("server no longer supports resuming this download")]
     ResumeNotSupported,
+    /// Fewer or more bytes arrived than announced.
     #[error("downloaded size {got} does not match expected size {expected}")]
-    SizeMismatch { expected: u64, got: u64 },
+    SizeMismatch {
+        /// Bytes the server announced.
+        expected: u64,
+        /// Bytes that arrived.
+        got: u64,
+    },
+    /// The finished file is not the one the user's checksum belongs to.
     #[error("checksum mismatch (expected {expected}, got {got})")]
-    ChecksumMismatch { expected: String, got: String },
+    ChecksumMismatch {
+        /// The checksum the user gave.
+        expected: String,
+        /// The checksum of the file.
+        got: String,
+    },
+    /// A checksum that cannot be read.
     #[error("unsupported checksum format {0:?} (use sha256:<hex> or sha512:<hex>)")]
     BadChecksum(String),
+    /// Reading or writing failed.
     #[error("i/o error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
+    /// The app's own data could not be saved or read.
     #[error("storage error: {0}")]
     Storage(String),
+    /// The disk is (almost) full.
     #[error("not enough free disk space ({needed} bytes needed, {available} available)")]
-    DiskFull { needed: u64, available: u64 },
+    DiskFull {
+        /// Bytes that must be free.
+        needed: u64,
+        /// Bytes that are free.
+        available: u64,
+    },
+    /// The proxy in the settings cannot be used.
     #[error("invalid proxy: {0}")]
     InvalidProxy(String),
+    /// A video stream (HLS) that cannot be downloaded.
     #[error("{0}")]
     Hls(String),
+    /// Checking for or fetching a new version of the app.
     #[error("update: {0}")]
     Update(String),
-    /// A virus scanner flagged the finished file (full message).
+    /// The virus scanner found something in the finished file (the full message).
     #[error("{0}")]
     Threat(String),
-    /// Video sites (yt-dlp / FFmpeg).
+    /// Video sites (yt-dlp and FFmpeg).
     #[error("{0}")]
     Media(String),
+    /// The download was paused.
     #[error("cancelled")]
     Cancelled,
 }
 
+impl From<serde_json::Error> for Error {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Storage(e.to_string())
+    }
+}
+
+/// The kind of a failure, for the explanations and suggestions the app shows. It is saved
+/// with the download, so these names must not change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    /// HTTP 401: sign in first.
+    #[serde(rename = "http_401")]
+    Unauthorized,
+    /// HTTP 403.
+    #[serde(rename = "http_403")]
+    Forbidden,
+    /// HTTP 404 or 410.
+    #[serde(rename = "http_404")]
+    NotFound,
+    /// HTTP 407: the proxy wants a sign-in.
+    #[serde(rename = "http_407")]
+    ProxyAuthentication,
+    /// HTTP 429.
+    #[serde(rename = "http_429")]
+    TooManyRequests,
+    /// Any other HTTP 4xx.
+    #[serde(rename = "http_4xx")]
+    ClientError,
+    /// HTTP 503.
+    #[serde(rename = "http_503")]
+    ServiceUnavailable,
+    /// Any other HTTP 5xx.
+    #[serde(rename = "http_5xx")]
+    ServerError,
+    /// An HTTP status that is none of the above.
+    #[serde(rename = "http")]
+    UnexpectedStatus,
+    /// The file on the server is another one now.
+    #[serde(rename = "changed")]
+    FileChanged,
+    /// The file does not fit its checksum.
+    Checksum,
+    /// The download cannot be continued, only started over.
+    #[serde(rename = "no_resume")]
+    ResumeNotSupported,
+    /// The disk is (almost) full.
+    #[serde(rename = "no_space")]
+    DiskFull,
+    /// The file could not be written.
+    Write,
+    /// The server took too long.
+    Timeout,
+    /// The server's name could not be looked up.
+    UnknownHost,
+    /// No connection to the server.
+    Unreachable,
+    /// The connection broke off.
+    #[serde(rename = "reset")]
+    ConnectionReset,
+    /// The server's certificate is not valid.
+    #[serde(rename = "ssl")]
+    Certificate,
+    /// The virus scanner found something.
+    Threat,
+    /// Everything else.
+    #[serde(other)]
+    Other,
+}
+
 impl Error {
-    /// Whether retrying the same request later could succeed.
+    /// Whether the same request could succeed later.
     pub fn is_transient(&self) -> bool {
         match self {
-            Error::Network(e) => !e.is_builder() && !e.is_redirect(),
-            Error::HttpStatus(code) => matches!(code, 408 | 425 | 429 | 500..=599),
-            Error::Io(e) => matches!(
+            Self::Network(e) => !e.is_builder() && !e.is_redirect(),
+            Self::HttpStatus(status) => matches!(status, 408 | 425 | 429 | 500..=599),
+            Self::Io(e) => matches!(
                 e.kind(),
-                std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::TimedOut
-                    | std::io::ErrorKind::UnexpectedEof
-                    | std::io::ErrorKind::Interrupted
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::Interrupted
             ),
             _ => false,
         }
@@ -74,75 +184,106 @@ impl Error {
     /// (or just drop them). The others can go on without it.
     pub(crate) fn may_be_connection_limit(&self) -> bool {
         match self {
-            Error::HttpStatus(code) => matches!(code, 403 | 408 | 409 | 425 | 429 | 500..=599),
-            e => e.is_transient(),
+            Self::HttpStatus(status) => matches!(status, 403 | 408 | 409 | 425 | 429 | 500..=599),
+            other => other.is_transient(),
         }
     }
 
-    /// A short name for the kind of failure, for the texts and suggestions the app shows.
-    pub fn code(&self) -> &'static str {
+    /// The kind of this failure.
+    pub fn kind(&self) -> FailureKind {
         match self {
-            Error::Network(e) => network_code(e),
-            Error::HttpStatus(401) => "http_401",
-            Error::HttpStatus(403) => "http_403",
-            Error::HttpStatus(404 | 410) => "http_404",
-            Error::HttpStatus(407) => "http_407",
-            Error::HttpStatus(429) => "http_429",
-            Error::HttpStatus(503) => "http_503",
-            Error::HttpStatus(400..=499) => "http_4xx",
-            Error::HttpStatus(500..=599) => "http_5xx",
-            Error::HttpStatus(_) => "http",
-            Error::FileChanged | Error::SizeMismatch { .. } => "changed",
-            Error::RangeMismatch | Error::ResumeNotSupported => "no_resume",
-            Error::ChecksumMismatch { .. } => "checksum",
-            Error::DiskFull { .. } => "no_space",
-            Error::Io(e) => match e.kind() {
-                std::io::ErrorKind::TimedOut => "timeout",
-                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::UnexpectedEof => "reset",
-                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => "no_space",
-                _ => "write",
+            Self::Network(e) => network_failure(e),
+            Self::HttpStatus(status) => match status {
+                401 => FailureKind::Unauthorized,
+                403 => FailureKind::Forbidden,
+                404 | 410 => FailureKind::NotFound,
+                407 => FailureKind::ProxyAuthentication,
+                429 => FailureKind::TooManyRequests,
+                503 => FailureKind::ServiceUnavailable,
+                400..=499 => FailureKind::ClientError,
+                500..=599 => FailureKind::ServerError,
+                _ => FailureKind::UnexpectedStatus,
             },
-            Error::Threat(_) => "threat",
-            _ => "other",
+            Self::FileChanged | Self::SizeMismatch { .. } => FailureKind::FileChanged,
+            Self::RangeMismatch | Self::ResumeNotSupported => FailureKind::ResumeNotSupported,
+            Self::ChecksumMismatch { .. } => FailureKind::Checksum,
+            Self::DiskFull { .. } => FailureKind::DiskFull,
+            Self::Io(e) => io_failure(e).unwrap_or(FailureKind::Write),
+            Self::Threat(_) => FailureKind::Threat,
+            _ => FailureKind::Other,
         }
     }
 }
 
-fn network_code(e: &reqwest::Error) -> &'static str {
+fn io_failure(e: &io::Error) -> Option<FailureKind> {
+    match e.kind() {
+        io::ErrorKind::TimedOut => Some(FailureKind::Timeout),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::UnexpectedEof => {
+            Some(FailureKind::ConnectionReset)
+        }
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Some(FailureKind::DiskFull),
+        _ => None,
+    }
+}
+
+fn network_failure(e: &reqwest::Error) -> FailureKind {
     if e.is_timeout() {
-        return "timeout";
+        return FailureKind::Timeout;
     }
-    let mut source = std::error::Error::source(e);
+    // The cause is further down: an i/o error, or (as text only) a certificate or a name
+    // look-up.
     let mut text = String::new();
-    while let Some(s) = source {
-        if let Some(io) = s.downcast_ref::<std::io::Error>() {
-            match io.kind() {
-                std::io::ErrorKind::TimedOut => return "timeout",
-                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::UnexpectedEof => {
-                    return "reset"
-                }
-                _ => {}
-            }
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        if let Some(kind) = cause.downcast_ref::<io::Error>().and_then(io_failure) {
+            return kind;
         }
-        text.push_str(&s.to_string().to_ascii_lowercase());
+        text.push_str(&cause.to_string().to_ascii_lowercase());
         text.push('\n');
-        source = s.source();
+        source = cause.source();
     }
-    if text.contains("certificate") || text.contains("tls") || text.contains("handshake") {
-        "ssl"
+    if ["certificate", "tls", "handshake"].iter().any(|word| text.contains(word)) {
+        FailureKind::Certificate
     } else if text.contains("dns") {
-        "unknown_host"
+        FailureKind::UnknownHost
     } else if e.is_connect() {
-        "unreachable"
+        FailureKind::Unreachable
     } else if e.is_body() || e.is_decode() || e.is_request() {
-        "reset"
+        FailureKind::ConnectionReset
     } else {
-        "other"
+        FailureKind::Other
     }
 }
 
-impl From<serde_json::Error> for Error {
-    fn from(e: serde_json::Error) -> Self {
-        Error::Storage(e.to_string())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_kinds_are_saved_under_stable_names() {
+        for (error, name) in [
+            (Error::HttpStatus(401), "http_401"),
+            (Error::HttpStatus(410), "http_404"),
+            (Error::HttpStatus(418), "http_4xx"),
+            (Error::HttpStatus(502), "http_5xx"),
+            (Error::HttpStatus(304), "http"),
+            (Error::FileChanged, "changed"),
+            (Error::RangeMismatch, "no_resume"),
+            (Error::DiskFull { needed: 2, available: 1 }, "no_space"),
+            (Error::Io(io::ErrorKind::PermissionDenied.into()), "write"),
+            (Error::Io(io::ErrorKind::TimedOut.into()), "timeout"),
+            (Error::Io(io::ErrorKind::UnexpectedEof.into()), "reset"),
+            (Error::Threat(String::new()), "threat"),
+            (Error::Hls(String::new()), "other"),
+        ] {
+            let saved = serde_json::to_string(&error.kind()).unwrap();
+            assert_eq!(saved, format!("{name:?}"));
+            assert_eq!(serde_json::from_str::<FailureKind>(&saved).unwrap(), error.kind());
+        }
+        for name in ["ssl", "unknown_host", "unreachable", "checksum"] {
+            assert_ne!(serde_json::from_str::<FailureKind>(&format!("{name:?}")).unwrap(), FailureKind::Other, "{name}");
+        }
+        // From a newer version of the app.
+        assert_eq!(serde_json::from_str::<FailureKind>("\"something new\"").unwrap(), FailureKind::Other);
     }
 }

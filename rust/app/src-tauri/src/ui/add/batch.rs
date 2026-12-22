@@ -1,0 +1,239 @@
+//! "Add downloads": many links at once, for the user to pick from.
+
+use super::{Layer, MAX_LINKS, calling, target};
+use crate::app::app;
+use crate::incoming::Incoming;
+use crate::ui::generated::{BatchWindow, Destination, LinkRow};
+use crate::ui::window::{self, Entrance, Place};
+use crate::ui::{blocking, file_kind, spawn, texts};
+use abdm_core::{NewDownload, QueueId, filename};
+use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use std::cell::RefCell;
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+/// So many problems fit into the window.
+const MAX_PROBLEMS: usize = 3;
+
+thread_local! {
+    static OPEN: RefCell<Option<Rc<Batch>>> = const { RefCell::new(None) };
+}
+
+struct Batch {
+    window: BatchWindow,
+    /// One for each row of the window.
+    links: RefCell<Vec<Incoming>>,
+    rows: Rc<VecModel<LinkRow>>,
+    /// The queues in the window's list.
+    queues: Vec<QueueId>,
+}
+
+/// Show links to pick from, below those that are shown already.
+pub(super) fn open(links: Vec<Incoming>, layer: Layer) {
+    spawn(async move {
+        // For each link this goes through all downloads, and looks for the file on the disk.
+        let find = move || Ok::<_, Infallible>(links.into_iter().take(MAX_LINKS).map(with_past).collect::<Vec<_>>());
+        let Ok(links) = blocking(find).await else { return };
+        match OPEN.with_borrow(Clone::clone) {
+            Some(batch) => {
+                batch.take_in(links);
+                if layer == Layer::OnTop {
+                    batch.window.set_on_top(true);
+                }
+                window::bring_to_front(&batch.window);
+            }
+            None => create(links, layer),
+        }
+    });
+}
+
+/// Whether a link was downloaded before.
+fn with_past(link: Incoming) -> (Incoming, bool) {
+    let is_known = !app().manager.find_duplicates(&link.link).is_empty();
+    (link, is_known)
+}
+
+fn create(links: Vec<(Incoming, bool)>, layer: Layer) {
+    let Some(window) = window::create::<BatchWindow>(Entrance::InFront) else { return };
+    let manager = &app().manager;
+    let (settings, queues) = (manager.settings(), manager.queues());
+    window.set_on_top(layer == Layer::OnTop);
+    window.set_can_sort(settings.category_subfolders);
+    window.set_folder(settings.default_folder.to_string_lossy().as_ref().into());
+    window.set_queues(texts(queues.iter().map(|queue| queue.name.as_str())));
+    let rows = Rc::new(VecModel::default());
+    window.set_links(ModelRc::from(Rc::clone(&rows)));
+    let queues = queues.into_iter().map(|queue| queue.id).collect();
+    let batch = Rc::new(Batch { window, links: RefCell::default(), rows, queues });
+    batch.wire();
+    batch.take_in(links);
+    window::show(&batch.window, Place::Centre { after: 0 }, 640.0, 554.0);
+    OPEN.set(Some(batch));
+}
+
+impl Batch {
+    fn wire(self: &Rc<Self>) {
+        let window = &self.window;
+        let batch = Rc::downgrade(self);
+        window.on_toggle(move |index| {
+            if let (Some(batch), Ok(index)) = (batch.upgrade(), usize::try_from(index)) {
+                change_row(&batch.rows, index, |row| row.chosen = !row.chosen);
+                batch.count();
+            }
+        });
+        let batch = Rc::downgrade(self);
+        window.on_choose_all(move |chosen| {
+            let Some(batch) = batch.upgrade() else { return };
+            for index in 0..batch.rows.row_count() {
+                change_row(&batch.rows, index, |row| row.chosen = chosen);
+            }
+            batch.count();
+        });
+        window.on_browse(calling(self, |batch| spawn(Rc::clone(batch).browse())));
+        window.on_add(calling(self, |batch| batch.add(|request| request)));
+        window.on_download(calling(self, |batch| batch.add(|request| NewDownload { start: true, ..request })));
+        window.on_cancel(calling(self, |batch| batch.close()));
+        let close = calling(self, |batch| batch.close());
+        window.window().on_close_requested(move || {
+            close();
+            CloseRequestResponse::KeepWindowShown
+        });
+    }
+
+    fn close(&self) {
+        OPEN.take();
+        window::close(self.window.clone_strong());
+    }
+
+    /// Add links to the list, as far as there is room.
+    fn take_in(&self, links: Vec<(Incoming, bool)>) {
+        let mut all = self.links.borrow_mut();
+        let room = MAX_LINKS.saturating_sub(all.len());
+        for (link, is_known) in links.into_iter().take(room) {
+            self.rows.push(row(&link, is_known));
+            all.push(link);
+        }
+        self.count();
+    }
+
+    fn count(&self) {
+        let count = self.rows.iter().filter(|row| row.chosen).count();
+        self.window.set_chosen_count(i32::try_from(count).unwrap_or(i32::MAX));
+    }
+
+    async fn browse(self: Rc<Self>) {
+        let start = PathBuf::from(self.window.get_folder().trim());
+        if let Some(folder) = window::choose_folder(self.window.window(), &start).await {
+            self.window.set_folder(folder.to_string_lossy().as_ref().into());
+        }
+    }
+
+    /// Put the chosen links on the list. `finish` says what becomes of them there.
+    fn add(self: &Rc<Self>, finish: fn(NewDownload) -> NewDownload) {
+        let (indexes, requests): (Vec<usize>, Vec<NewDownload>) = match self.requests() {
+            Ok(requests) => requests.into_iter().map(|(index, request)| (index, finish(request))).unzip(),
+            Err(problem) => return self.window.set_problem(problem.into()),
+        };
+        self.window.set_can_add(false);
+        self.window.set_problem(SharedString::new());
+        let batch = Rc::downgrade(self);
+        spawn(async move {
+            let added = blocking(move || Ok::<_, Infallible>(app().manager.add_all(requests))).await;
+            if let (Some(batch), Ok(added)) = (batch.upgrade(), added) {
+                batch.added(indexes.into_iter().zip(added));
+            }
+        });
+    }
+
+    /// A request for each chosen link, with the number of its row.
+    fn requests(&self) -> Result<Vec<(usize, NewDownload)>, String> {
+        let window = &self.window;
+        let is_sorted = window.get_can_sort() && window.get_destination() == Destination::ByType;
+        let folder = if is_sorted { None } else { Some(target::checked(Path::new(window.get_folder().trim()))?) };
+        let queue_id = usize::try_from(window.get_queue()).ok().and_then(|index| self.queues.get(index)).copied();
+        let links = self.links.borrow();
+        let chosen = self.rows.iter().zip(&*links).enumerate().filter(|(_, (row, _))| row.chosen);
+        Ok(chosen
+            .map(|(index, (_, link))| (index, NewDownload { folder: folder.clone(), queue_id, ..link.clone().into_download() }))
+            .collect())
+    }
+
+    /// Close the window, or show what could not be added.
+    fn added<T>(&self, results: impl Iterator<Item = (usize, abdm_core::Result<T>)>) {
+        let mut problems = Vec::new();
+        for (index, result) in results {
+            match result {
+                Ok(_) => change_row(&self.rows, index, |row| (row.chosen, row.known) = (false, true)),
+                Err(e) => problems.push(format!("{}: {e}", self.rows.row_data(index).unwrap_or_default().link)),
+            }
+        }
+        if problems.is_empty() {
+            return self.close();
+        }
+        self.count();
+        self.window.set_can_add(true);
+        self.window.set_problem(in_short(&problems).into());
+    }
+}
+
+/// Links that were downloaded before are not chosen at first.
+fn row(link: &Incoming, is_known: bool) -> LinkRow {
+    let name = link.suggested_name.clone().or_else(|| filename::from_url(&link.link)).unwrap_or_else(|| "download".into());
+    LinkRow { chosen: !is_known, kind: file_kind::of_name(&name), name: name.into(), link: link.link.as_str().into(), known: is_known }
+}
+
+fn change_row(rows: &VecModel<LinkRow>, index: usize, change: impl FnOnce(&mut LinkRow)) {
+    if let Some(before) = rows.row_data(index) {
+        let mut row = before.clone();
+        change(&mut row);
+        if row != before {
+            rows.set_row_data(index, row);
+        }
+    }
+}
+
+/// The first few problems, and how many more there are.
+fn in_short(problems: &[String]) -> String {
+    let mut lines: Vec<String> = problems.iter().take(MAX_PROBLEMS).cloned().collect();
+    if problems.len() > MAX_PROBLEMS {
+        lines.push(format!("… and {} more", problems.len() - MAX_PROBLEMS));
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::generated::FileKind;
+
+    #[test]
+    fn known_links_are_not_chosen() {
+        let link = Incoming::link("https://example.com/files/movie.mkv?x=1");
+        let new = row(&link, false);
+        assert_eq!((new.name.as_str(), new.kind, new.chosen, new.known), ("movie.mkv", FileKind::Video, true, false));
+        let old = row(&link, true);
+        assert_eq!((old.chosen, old.known), (false, true));
+        let named = Incoming { suggested_name: Some("My film.mp3".into()), ..link };
+        assert_eq!((row(&named, false).name.as_str(), row(&named, false).kind), ("My film.mp3", FileKind::Music));
+        assert_eq!(row(&Incoming::link("https://example.com"), false).name, "download");
+    }
+
+    #[test]
+    fn rows_are_changed_one_by_one() {
+        let rows = VecModel::from(vec![
+            row(&Incoming::link("https://example.com/a"), false),
+            row(&Incoming::link("https://example.com/b"), false),
+        ]);
+        change_row(&rows, 1, |row| row.chosen = false);
+        change_row(&rows, 7, |row| row.chosen = false);
+        assert_eq!(rows.iter().map(|row| row.chosen).collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
+    fn many_problems_are_told_in_short() {
+        let problems: Vec<String> = (1..=5).map(|number| number.to_string()).collect();
+        assert_eq!(in_short(&problems[..2]), "1\n2");
+        assert_eq!(in_short(&problems), "1\n2\n3\n… and 2 more");
+    }
+}

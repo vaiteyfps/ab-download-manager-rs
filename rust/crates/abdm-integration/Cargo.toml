@@ -1,19 +1,35 @@
 [package]
 name = "abdm-integration"
-description = "Local HTTP API used by the AB Download Manager browser extension, hardened against web-page abuse"
+description = "Local HTTP API for the AB Download Manager browser extension, hardened against web-page abuse"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = ["server"]
+# The API itself. Without it only the API key's helpers are left, for programs that talk to the app.
+server = ["dep:axum", "dep:serde", "dep:serde_json", "dep:tokio", "dep:tracing"]
 
 [dependencies]
-tokio.workspace = true
-axum.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-tracing.workspace = true
-rand.workspace = true
+axum = { workspace = true, optional = true }
 hex.workspace = true
+rand.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 sha2.workspace = true
+subtle.workspace = true
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
-reqwest = { workspace = true, features = ["json"] }
+reqwest.workspace = true
+
+[lints]
+workspace = true
+
+[[test]]
+name = "server"
+required-features = ["server"]

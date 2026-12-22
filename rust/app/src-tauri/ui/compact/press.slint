@@ -1,0 +1,77 @@
+// The base of everything that can be pressed in these windows: with the mouse, the keyboard or
+// a screen reader. The components that inherit it decide what it looks like, and how they mark
+// that the keyboard is on them.
+export component Press inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <MouseCursor> cursor;
+    // Holding it down, or pressing it with the right button, does something else.
+    in property <bool> can-hold;
+    out property <bool> has-hover: root.enabled && touch.has-hover;
+    out property <bool> pressed: root.enabled && (touch.pressed || keys.held);
+    // The keyboard is on it. The mouse never brings it there.
+    out property <bool> focused: keys.has-focus;
+    callback clicked();
+    callback held();
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
+    forward-focus: keys;
+
+    keys := FocusScope {
+        property <bool> held;
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                self.held = true;
+                return accept;
+            }
+            reject
+        }
+        key-released(event) => {
+            if (self.held && (event.text == " " || event.text == Key.Return)) {
+                self.held = false;
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        focus-lost => { self.held = false; }
+        touch := TouchArea {
+            // This press has done the other thing already.
+            property <bool> is-over;
+            enabled: root.enabled;
+            mouse-cursor: root.cursor;
+            clicked => {
+                if (!self.is-over) {
+                    root.clicked();
+                }
+            }
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    self.is-over = false;
+                    if (root.can-hold && event.button == PointerEventButton.right) {
+                        root.held();
+                    }
+                }
+            }
+        }
+    }
+    Timer {
+        interval: 500ms;
+        running: root.can-hold && touch.pressed && !touch.is-over;
+        triggered => {
+            touch.is-over = true;
+            root.held();
+        }
+    }
+
+    @children
+}

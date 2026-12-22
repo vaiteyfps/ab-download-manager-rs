@@ -1,0 +1,70 @@
+// Colours, sizes and motion of the app's own look, "Pulse": a violet to cyan accent on deep
+// blue greys, or on soft lavender greys in light.
+import { Palette } from "std-widgets.slint";
+
+export global Theme {
+    out property <bool> dark: Palette.color-scheme != ColorScheme.light;
+
+    // Surfaces, from the window up to what floats above it.
+    out property <color> window: dark ? #0b0c12 : #f4f5fb;
+    out property <color> panel: dark ? #101219 : #eceef7;
+    out property <color> surface: dark ? #151822 : #ffffff;
+    out property <color> surface-2: dark ? #1c202d : #f5f6fc;
+    out property <color> surface-3: dark ? #282d3d : #e3e6f1;
+    out property <color> floating: dark ? #1a1e2a : #ffffff;
+    out property <color> line: dark ? #ffffff12 : #1018281a;
+    out property <color> line-2: dark ? #ffffff24 : #1018282e;
+
+    out property <color> text: dark ? #f4f5fa : #0f1222;
+    out property <color> muted: dark ? #a5abbe : #535a70;
+    out property <color> faint: dark ? #767c92 : #7d839a;
+
+    out property <color> accent: dark ? #8b5cf6 : #6d28d9;
+    out property <color> accent-2: dark ? #22d3ee : #0891b2;
+    // The accent as text or a line icon on a surface.
+    out property <color> accent-ink: dark ? #a98bfa : #6d28d9;
+    out property <color> on-accent: #ffffff;
+    out property <brush> gradient: @linear-gradient(120deg, accent 0%, accent-2 100%);
+    out property <color> accent-soft: accent.with-alpha(dark ? 0.16 : 0.1);
+
+    out property <color> good: dark ? #34d399 : #059669;
+    out property <color> caution: dark ? #fbbf24 : #b45309;
+    out property <color> bad: dark ? #fb7185 : #e11d48;
+    out property <color> info: dark ? #38bdf8 : #0284c7;
+    out property <color> busy: dark ? #c084fc : #9333ea;
+
+    out property <color> hover: dark ? #ffffff0f : #1018280d;
+    out property <color> press: dark ? #ffffff1c : #1018281a;
+    out property <color> scrim: dark ? #05060ab8 : #1a1f3566;
+    out property <color> shadow: dark ? #000000a6 : #1e285038;
+
+    out property <length> radius: 10px;
+    out property <length> radius-card: 16px;
+
+    out property <length> small: 12px;
+    out property <length> body: 13px;
+    out property <length> strong: 14px;
+    out property <length> heading: 16px;
+    out property <length> title: 22px;
+    out property <string> text-font: "Segoe UI Variable Text";
+    out property <string> display-font: "Segoe UI Variable Display";
+}
+
+export global Motion {
+    // Windows' "Animation effects" are off: nothing keeps moving on its own.
+    in property <bool> calm;
+    out property <duration> quick: 140ms;
+    out property <duration> normal: 220ms;
+    out property <duration> slow: 360ms;
+
+    // 0 to 1 again and again, once every `period`. Read it only while something really
+    // moves: it keeps the window awake. It takes about 30 steps a second, which is smooth
+    // enough for soft light, and far less work than every frame of a fast screen.
+    public pure function wave(period: duration) -> float {
+        root.calm ? 0 : Math.mod(floor(animation-tick() / 32ms) * 32, period / 1ms) / (period / 1ms)
+    }
+    // The same as a soft pulse that starts and ends at 0.
+    public pure function pulse(period: duration) -> float {
+        0.5 - 0.5 * Math.cos(root.wave(period) * 360deg)
+    }
+}

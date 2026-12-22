@@ -1,0 +1,80 @@
+// Scrolling with the broad bar of the original app. It is only there when there is more to see.
+import { Compact } from "theme.slint";
+
+component ScrollBar inherits Rectangle {
+    in-out property <length> position;
+    in property <length> page;
+    in property <length> content;
+    in property <length> thickness;
+    property <length> beyond: max(0px, root.content - root.page);
+    property <length> thumb: clamp(root.height * root.page / max(root.content, 1px), 16px, max(root.height, 16px));
+    property <length> way: max(root.height - root.thumb, 1px);
+
+    function go-to(position: length) {
+        root.position = clamp(position, -root.beyond, 0px);
+    }
+
+    width: root.thickness + 4px;
+    visible: root.beyond > 0.5px;
+    Rectangle {
+        x: 0;
+        y: root.beyond > 0px ? root.way * clamp(-root.position / root.beyond, 0, 1) : 0px;
+        width: root.thickness;
+        height: root.thumb;
+        border-radius: root.thickness / 3;
+        background: Compact.text.with-alpha(touch.pressed || touch.has-hover ? 0.3 : 0.1);
+        animate background { duration: 300ms; }
+    }
+    touch := TouchArea {
+        // Where the content was when the bar was taken hold of.
+        property <length> start;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                let top = root.way * (-root.position / max(root.beyond, 1px));
+                // A click beside the bar brings it there.
+                if (self.mouse-y < top || self.mouse-y > top + root.thumb) {
+                    root.go-to((root.thumb / 2 - self.mouse-y) / root.way * root.beyond);
+                }
+                self.start = root.position;
+            }
+        }
+        moved => { root.go-to(self.start - (self.mouse-y - self.pressed-y) / root.way * root.beyond); }
+    }
+}
+
+export component Scroll inherits Rectangle {
+    out property <length> visible-width <=> area.width;
+    out property <length> visible-height <=> area.height;
+    in-out property <length> content-width <=> area.content-width;
+    in-out property <length> content-height <=> area.content-height;
+    in-out property <length> content-x <=> area.content-x;
+    in-out property <length> content-y <=> area.content-y;
+    in property <length> bar-thickness: 12px;
+    // How far the bar reaches up beside what is above.
+    in property <length> bar-above;
+
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    area := Flickable {
+        mouse-drag-pan-enabled: false;
+        width: root.width;
+        height: root.height;
+        @children
+    }
+    ScrollBar {
+        x: root.width - self.width;
+        y: -root.bar-above;
+        height: root.height + root.bar-above;
+        thickness: root.bar-thickness;
+        position <=> area.content-y;
+        page: area.height;
+        content: area.content-height;
+    }
+}
+
+// Like `Scroll`, for rows made with `for`: only the rows in view exist. (The compiler knows it
+// by its name.)
+export component ListView inherits Scroll {
+    accessible-role: list;
+    @children
+}

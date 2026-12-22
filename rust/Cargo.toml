@@ -1,41 +1,99 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["crates/abdm-core", "crates/abdm-integration", "app/src-tauri", "app/native-host", "tools/abdm-release"]
 
 [workspace.package]
-version = "0.9.0"
-edition = "2021"
+version = "0.10.0"
+edition = "2024"
+rust-version = "1.100"
 license = "Apache-2.0"
+repository = "https://github.com/vaiteyfps/ab-download-manager-rs"
+publish = false
 
 [workspace.dependencies]
 abdm-core = { path = "crates/abdm-core" }
 abdm-integration = { path = "crates/abdm-integration" }
+
+# Async, network
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time", "net", "signal", "process"] }
 tokio-util = "0.7"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "charset", "socks", "system-proxy"] }
 futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "charset", "socks", "system-proxy"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+url = "2"
+percent-encoding = "2"
+
+# Data
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+base64 = "0.22"
+hex = "0.4"
+semver = "1"
+
+# Checksums, signatures, encryption
+sha2 = "0.10"
+sha1 = "0.10"
+ed25519-dalek = "3"
+subtle = "2.6"
+rand = "0.8"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+# Only to verify yt-dlp's RSA release signature (no keys, no encryption).
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15", "std"] }
+
+# Errors, logging
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-url = "2"
-percent-encoding = "2"
-sha2 = "0.10"
-hex = "0.4"
-rand = "0.8"
-ed25519-dalek = "3"
-base64 = "0.22"
-semver = "1"
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_Debug", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }
-aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
+
+# The app: Tauri hosts the process, Slint's software renderer draws the native windows (no
+# web view and no graphics driver: a few MB).
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-build = { version = "2", features = [] }
+tauri-plugin-notification = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "compat-1-2", "software-renderer-path", "unstable-winit-030", "accessibility", "raw-window-handle-06"] }
+slint-build = "1.19.1"
+rfd = "0.18"
+
+# Windows (each crate names the parts it uses)
+windows = "0.62"
+windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 winreg = "0.56"
+
+# Tests
 tempfile = "3"
-# Only to verify yt-dlp's RSA release signature (no keys, no encryption).
-rsa = { version = "0.10", default-features = false, features = ["pkcs1v15", "std"] }
-sha1 = "0.10"
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Never panic in the app (clippy.toml allows these in tests).
+dbg_macro = "warn"
+expect_used = "warn"
+indexing_slicing = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "warn"
+# Sizes and speeds become fractions and texts all the time.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+# Reads better than a comparison with an empty array.
+assert_is_empty = "allow"
+# `Error` says what can go wrong.
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+# Settings are switches.
+struct_excessive_bools = "allow"
 
 [profile.release]
 lto = "thin"

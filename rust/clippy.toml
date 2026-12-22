@@ -1,0 +1,7 @@
+allow-dbg-in-tests = true
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
+# Names in comments that are not code.
+doc-valid-idents = ["YouTube", "FFmpeg", "OpenPGP", "SmartScreen", "WebView2", "GitHub", "PowerShell", ".."]

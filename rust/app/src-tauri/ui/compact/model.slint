@@ -1,0 +1,84 @@
+// What the small windows around a download show, and what they ask for. Rust fills this in and
+// answers the callbacks (src/ui/add, progress.rs and ended.rs).
+import { FileKind } from "../kinds.slint";
+
+// What a line of text says about how things are.
+export enum Tone {
+    plain,
+    good,
+    caution,
+    bad,
+}
+
+// ---------------------------------------------------------------- adding
+
+// How far looking at a link is.
+export enum Lookup {
+    nothing,
+    running,
+    found,
+}
+
+// Whether the server can go on with a download that was stopped.
+export enum ResumeSupport {
+    unknown,
+    yes,
+    no,
+}
+
+// One of the folders to choose from.
+export struct FolderRow {
+    path: string,
+    // The path, without its middle if it is long.
+    text: string,
+}
+
+// One of the links to choose from.
+export struct LinkRow {
+    chosen: bool,
+    kind: FileKind,
+    name: string,
+    link: string,
+    // It is on the list of downloads already.
+    known: bool,
+}
+
+// Where the files of many links go.
+export enum Destination {
+    // Each to the folder for its type.
+    by-type,
+    one-folder,
+}
+
+// ---------------------------------------------------------------- progress
+
+export struct InfoRow {
+    title: string,
+    text: string,
+    tone: Tone,
+}
+
+export enum PieceState {
+    // Nobody works on it.
+    idle,
+    connecting,
+    receiving,
+    // It was stopped part-way.
+    disconnected,
+    finished,
+}
+
+// A piece of the file. The positions are fractions of the whole file.
+export struct Piece {
+    from: float,
+    current: float,
+    state: PieceState,
+}
+
+// A piece as a row of the table.
+export struct PieceRow {
+    number: int,
+    state: PieceState,
+    received: string,
+    size: string,
+}

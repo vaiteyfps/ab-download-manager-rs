@@ -1,0 +1,127 @@
+// "Download Error": what went wrong, and what to do about it.
+import { Glyph, Icon } from "../glyphs.slint";
+import { Compact } from "theme.slint";
+import { Button } from "button.slint";
+import { Scroll } from "scroll.slint";
+import { CompactWindow, Line, Arriving, Footer } from "frame.slint";
+
+// The icon, with a ring that spreads from it once.
+component Alarm inherits Rectangle {
+    property <float> spread: 0;
+    animate spread {
+        delay: 150ms;
+        duration: 650ms;
+        easing: ease-out;
+    }
+    init => { root.spread = 1; }
+    width: 32px;
+    height: 32px;
+    Rectangle {
+        width: 28px + 22px * root.spread;
+        height: self.width;
+        border-radius: self.width / 2;
+        border-width: 2px;
+        border-color: Compact.bad.with-alpha(0.5 * (1 - root.spread));
+        visible: root.spread < 1;
+    }
+    Arriving {
+        Icon {
+            glyph: Glyph.compact-info;
+            size: 32px;
+            tint: Compact.bad;
+        }
+    }
+}
+
+export component FailedWindow inherits CompactWindow {
+    in property <string> heading;
+    in property <string> link;
+    in property <string> what-happened;
+    in property <string> what-to-do;
+    // The button that does something about it; empty for none.
+    in property <string> way-out;
+
+    callback act();
+    callback copy();
+    callback dismiss();
+
+    title: "Download Error";
+    always-on-top: true;
+    width: 400px;
+    height: 266px;
+    escaped => { root.dismiss(); }
+
+    VerticalLayout {
+        VerticalLayout {
+            vertical-stretch: 1;
+            padding: 16px;
+            padding-top: 8px;
+            padding-bottom: 0px;
+            HorizontalLayout {
+                vertical-stretch: 0;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 16px;
+                Alarm { cross-axis-self-alignment: center; }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 4px;
+                    Text {
+                        text: root.heading;
+                        color: Compact.text;
+                        font-size: Compact.heading;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.link;
+                        color: Compact.text.with-alpha(0.8);
+                        overflow: elide;
+                    }
+                }
+            }
+            Line { }
+            Scroll {
+                VerticalLayout {
+                    alignment: start;
+                    padding: 8px;
+                    padding-right: 18px;
+                    Text {
+                        text: root.what-happened;
+                        color: Compact.text;
+                        wrap: word-wrap;
+                    }
+                    Rectangle { height: 8px; }
+                    Text {
+                        text: "Suggestion:";
+                        color: Compact.good;
+                        font-size: Compact.heading;
+                        font-weight: 700;
+                    }
+                    Rectangle { height: 2px; }
+                    Text {
+                        text: root.what-to-do;
+                        color: Compact.text;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+        Footer {
+            if root.way-out != "": Button {
+                text: root.way-out;
+                clicked => { root.act(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "Copy";
+                clicked => { root.copy(); }
+            }
+            Button {
+                text: "OK";
+                clicked => { root.dismiss(); }
+            }
+        }
+    }
+}

@@ -1,0 +1,602 @@
+// The page with the downloads: the panel about what is going on, the filters, and a card for
+// each download.
+import { Theme, Motion } from "../look.slint";
+import { Glyph, Icon } from "../glyphs.slint";
+import { FileKind, KindTile } from "../kinds.slint";
+import { DownloadState, States } from "../state.slint";
+import { Pressable, Button, ButtonKind, IconButton, Bar, ListView } from "../controls.slint";
+import { Shell, Command, Downloads, DownloadRow, Chip, Menus, MenuKind } from "model.slint";
+import { LivePanel } from "live.slint";
+
+component ChipButton inherits Pressable {
+    in property <Chip> chip;
+    height: 34px;
+    min-width: content.min-width;
+    horizontal-stretch: 0;
+    label: root.chip.title;
+    ring-radius: 17px;
+    accessible-role: tab;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.chip.selected;
+    Rectangle {
+        border-radius: 17px;
+        background: root.pressed ? Theme.surface-3 : root.has-hover ? Theme.surface-2 : Theme.surface;
+        border-width: 1px;
+        border-color: root.has-hover ? Theme.line-2 : Theme.line;
+        animate background, border-color { duration: Motion.quick; }
+    }
+    Rectangle {
+        border-radius: 17px;
+        background: Theme.gradient;
+        opacity: root.chip.selected ? 1 : 0;
+        animate opacity {
+            duration: Motion.normal;
+            easing: ease-out;
+        }
+    }
+    content := HorizontalLayout {
+        padding-left: 13px;
+        padding-right: 14px;
+        spacing: 7px;
+        cross-axis-alignment: center;
+        if root.chip.glyph != Glyph.none: Icon {
+            glyph: root.chip.glyph;
+            tint: root.chip.selected ? #ffffff : root.chip.running ? Theme.good : Theme.muted;
+        }
+        Text {
+            text: root.chip.title;
+            font-size: Theme.body;
+            font-weight: root.chip.selected ? 600 : 500;
+            color: root.chip.selected ? #ffffff : Theme.text;
+        }
+        if root.chip.count > 0: Text {
+            text: root.chip.count;
+            font-size: Theme.small;
+            font-weight: 500;
+            color: root.chip.selected ? #ffffffcc : Theme.faint;
+        }
+    }
+}
+
+component MoreChips inherits IconButton {
+    size: 34px;
+    keyboard: false;
+    framed: true;
+    tint: Theme.text;
+}
+
+// The chips in a row. If there are more than fit, they scroll sideways.
+component Chips inherits TouchArea {
+    callback chosen(index: int);
+    property <length> beyond: max(0px, strip.min-width - area.width);
+    function scroll(by: length) {
+        area.content-x = clamp(area.content-x + by, -root.beyond, 0px);
+    }
+    // The window got wider: do not leave a gap at the end.
+    changed beyond => { root.scroll(0px); }
+    horizontal-stretch: 1;
+    min-width: 200px;
+    height: 34px;
+    accessible-role: tab-list;
+    accessible-label: "Filters";
+    scroll-event(event) => {
+        if (root.beyond > 0px) {
+            root.scroll(event.delta-x + event.delta-y);
+            return accept;
+        }
+        reject
+    }
+    area := Flickable {
+        interactive: false;
+        content-width: max(area.width, strip.min-width);
+        content-height: root.height;
+        animate content-x {
+            duration: Motion.normal;
+            easing: ease-out;
+        }
+        strip := HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            for chip[i] in Downloads.chips: ChipButton {
+                chip: chip;
+                clicked => { root.chosen(i); }
+            }
+        }
+    }
+    if area.content-x < -1px: MoreChips {
+        x: 0;
+        glyph: Glyph.chevron-left;
+        label: "Earlier file types";
+        clicked => { root.scroll(240px); }
+    }
+    if -area.content-x < root.beyond - 1px: MoreChips {
+        x: parent.width - self.width;
+        glyph: Glyph.chevron-right;
+        label: "More file types";
+        clicked => { root.scroll(-240px); }
+    }
+}
+
+component Card inherits Rectangle {
+    in property <DownloadRow> download;
+    in property <int> index;
+    // The cards come in one after the other when another view opens.
+    in property <bool> arriving;
+    callback pressed-at(event: PointerEvent, at: Point);
+    callback opened();
+    callback more(at: Point);
+
+    property <bool> hovered: touch.has-hover || main-button.has-hover || folder-button.has-hover || more-button.has-hover;
+    property <bool> running: root.download.state == DownloadState.running || root.download.state == DownloadState.busy;
+    property <bool> stoppable: root.running || root.download.state == DownloadState.queued;
+    property <bool> done: root.download.state == DownloadState.done;
+    // Not here yet: it comes in when its turn is up.
+    property <bool> waiting: false;
+    property <float> here: root.waiting ? 0 : 1;
+    property <float> flash: 0;
+    property <DownloadState> state: root.download.state;
+
+    height: 88px;
+    accessible-role: list-item;
+    accessible-label: root.download.name + ", " + root.download.status;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.download.selected;
+    accessible-item-index: root.index;
+    accessible-action-default => { root.opened(); }
+
+    init => {
+        if (root.arriving) {
+            root.waiting = true;
+            arrive.running = true;
+        }
+    }
+    arrive := Timer {
+        interval: 16ms + min(root.index, 9) * 28ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.waiting = false;
+        }
+    }
+    animate here {
+        duration: root.waiting ? 0ms : 320ms;
+        easing: ease-out;
+    }
+    // A download that has just finished lights up for a moment.
+    changed state => {
+        if (root.state == DownloadState.done) {
+            root.flash = 1;
+            fade.running = true;
+        }
+    }
+    fade := Timer {
+        interval: 650ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.flash = 0;
+        }
+    }
+    animate flash {
+        duration: 500ms;
+        easing: ease-out;
+    }
+
+    touch := TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                root.pressed-at(event, { x: self.absolute-position.x + self.mouse-x, y: self.absolute-position.y + self.mouse-y });
+            }
+        }
+        double-clicked => { root.opened(); }
+    }
+    Rectangle {
+        // Beside it there is room for its shadow.
+        x: 12px;
+        y: 5px + (1 - root.here) * 14px;
+        width: root.width - 26px;
+        height: root.height - 10px;
+        opacity: root.here;
+        border-radius: Theme.radius-card;
+        background: root.download.selected ? Theme.surface.mix(Theme.accent, Theme.dark ? 0.84 : 0.92) : root.hovered ? Theme.surface-2 : Theme.surface;
+        border-width: 1px;
+        border-color: root.flash > 0 ? Theme.good.with-alpha(root.flash) : root.download.selected ? Theme.accent-ink.with-alpha(0.8) : root.hovered ? Theme.line-2 : Theme.line;
+        drop-shadow-color: root.flash > 0 ? Theme.good.with-alpha(0.45 * root.flash) : Theme.shadow.with-alpha(root.hovered ? 0.3 : 0);
+        drop-shadow-blur: 10px;
+        drop-shadow-offset-y: 4px;
+        animate background, drop-shadow-color { duration: Motion.quick; }
+
+        HorizontalLayout {
+            padding-left: 15px;
+            padding-right: 12px;
+            spacing: 16px;
+            cross-axis-alignment: center;
+            KindTile {
+                kind: root.download.kind;
+                glow: root.running ? Motion.pulse(2000ms) : root.flash;
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 7px;
+                HorizontalLayout {
+                    spacing: 14px;
+                    Text {
+                        text: root.download.name;
+                        horizontal-stretch: 1;
+                        color: Theme.text;
+                        font-size: Theme.strong;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                    if !root.done && root.download.percent != "": Text {
+                        text: root.download.percent;
+                        color: root.running ? Theme.text : Theme.muted;
+                        font-size: Theme.body;
+                        font-weight: 600;
+                        horizontal-alignment: right;
+                    }
+                }
+                if !root.done: Bar {
+                    value: root.download.progress;
+                    state: root.download.state;
+                }
+                HorizontalLayout {
+                    spacing: 7px;
+                    Text {
+                        text: root.download.status;
+                        color: States.tint(root.download.state);
+                        font-size: Theme.small;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: root.download.detail != "" ? "·  " + root.download.detail : "";
+                        horizontal-stretch: 1;
+                        color: root.download.state == DownloadState.failed ? Theme.bad : Theme.muted;
+                        font-size: Theme.small;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.running ? root.download.rate : root.download.date;
+                        color: root.running ? Theme.accent-2 : Theme.faint;
+                        font-size: Theme.small;
+                        font-weight: root.running ? 600 : 400;
+                        horizontal-alignment: right;
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 4px;
+                main-button := IconButton {
+                    framed: true;
+                    keyboard: false;
+                    glyph: root.stoppable ? Glyph.pause : root.done ? Glyph.open : Glyph.play;
+                    label: root.stoppable ? "Pause" : root.done ? "Open" : root.download.state == DownloadState.failed ? "Try again" : root.download.state == DownloadState.waiting ? "Start" : "Resume";
+                    tint: root.stoppable ? Theme.caution : root.done ? Theme.accent-ink : Theme.good;
+                    hover-tint: self.tint;
+                    clicked => {
+                        Downloads.press(root.index, false, false);
+                        Shell.run(root.stoppable ? Command.pause : root.done ? Command.open : Command.resume, 0);
+                    }
+                }
+                folder-button := IconButton {
+                    keyboard: false;
+                    glyph: Glyph.folder;
+                    label: "Show in folder";
+                    clicked => {
+                        Downloads.press(root.index, false, false);
+                        Shell.run(Command.show-in-folder, 0);
+                    }
+                }
+                more-button := IconButton {
+                    keyboard: false;
+                    glyph: Glyph.more;
+                    label: "More";
+                    clicked => { root.more({ x: self.absolute-position.x, y: self.absolute-position.y + self.height + 4px }); }
+                }
+            }
+        }
+    }
+}
+
+// What there is to see without any downloads.
+component Nothing inherits VerticalLayout {
+    property <float> here: 0;
+    animate here {
+        duration: 500ms;
+        easing: cubic-bezier(0.2, 0.9, 0.3, 1);
+    }
+    init => { root.here = 1; }
+    alignment: center;
+    spacing: 6px;
+    Rectangle {
+        height: 150px;
+        for ring in 3: Rectangle {
+            width: (76px + (ring + 1) * 26px) * (0.7 + 0.3 * root.here);
+            height: self.width;
+            border-radius: self.width / 2;
+            border-width: 1px;
+            border-color: Theme.accent.with-alpha((0.3 - ring * 0.09) * root.here);
+        }
+        Rectangle {
+            width: 68px;
+            height: 68px;
+            y: (parent.height - self.height) / 2 + (1 - root.here) * 12px;
+            border-radius: 22px;
+            background: Theme.gradient;
+            drop-shadow-color: Theme.accent.with-alpha(0.55 * root.here);
+            drop-shadow-blur: 30px;
+            drop-shadow-offset-y: 8px;
+            Icon {
+                glyph: Downloads.searching ? Glyph.search : Downloads.has-any ? Glyph.inbox : Glyph.download;
+                size: 32px;
+                tint: #ffffff;
+            }
+        }
+    }
+    Text {
+        text: Downloads.searching ? "Nothing matches your search" : Downloads.has-any ? "Nothing here" : "No downloads yet";
+        horizontal-alignment: center;
+        color: Theme.text;
+        font-family: Theme.display-font;
+        font-size: 20px;
+        font-weight: 600;
+    }
+    Text {
+        text: Downloads.searching ? "Try another name, address or folder." : Downloads.has-any ? "Downloads show up here as soon as they belong here." : "Click a download in your browser, copy a link, or add one here.";
+        horizontal-alignment: center;
+        color: Theme.muted;
+        font-size: Theme.body;
+    }
+    if !Downloads.searching && !Downloads.has-any: HorizontalLayout {
+        padding-top: 16px;
+        alignment: center;
+        Button {
+            text: "Add download";
+            glyph: Glyph.plus;
+            kind: ButtonKind.primary;
+            large: true;
+            clicked => { Shell.run(Command.add, 0); }
+        }
+    }
+}
+
+// What can be done with several downloads at once. It rises when more than one is selected.
+component SelectionBar inherits Rectangle {
+    property <bool> shown: Downloads.selected-count > 1;
+    // Keeps the last number while the bar sinks.
+    property <int> count: 2;
+    property <int> selected: Downloads.selected-count;
+    changed selected => {
+        if (root.selected > 1) {
+            root.count = root.selected;
+        }
+    }
+    property <float> up: root.shown ? 1 : 0;
+    animate up {
+        duration: 380ms;
+        easing: spring(0.15);
+    }
+    visible: root.up > 0.01;
+    Rectangle {
+        y: parent.height - (self.height + 18px) * root.up;
+        width: content.min-width;
+        height: 52px;
+        border-radius: 26px;
+        background: Theme.floating;
+        border-width: 1px;
+        border-color: Theme.line-2;
+        drop-shadow-color: Theme.shadow;
+        drop-shadow-blur: 30px;
+        drop-shadow-offset-y: 10px;
+        TouchArea { }
+        content := HorizontalLayout {
+            padding-left: 22px;
+            padding-right: 9px;
+            spacing: 4px;
+            cross-axis-alignment: center;
+            Text {
+                text: root.count + " selected";
+                color: Theme.text;
+                font-size: Theme.body;
+                font-weight: 600;
+            }
+            Rectangle { width: 10px; }
+            Button {
+                text: "Resume";
+                glyph: Glyph.play;
+                kind: ButtonKind.quiet;
+                enabled: Downloads.can-resume;
+                clicked => { Shell.run(Command.resume, 0); }
+            }
+            Button {
+                text: "Pause";
+                glyph: Glyph.pause;
+                kind: ButtonKind.quiet;
+                enabled: Downloads.can-pause;
+                clicked => { Shell.run(Command.pause, 0); }
+            }
+            Button {
+                text: "Delete";
+                glyph: Glyph.trash;
+                kind: ButtonKind.quiet;
+                clicked => { Shell.run(Command.delete, 0); }
+            }
+            IconButton {
+                glyph: Glyph.close;
+                glyph-size: 12px;
+                label: "Select none";
+                clicked => { Shell.run(Command.select-none, 0); }
+            }
+        }
+    }
+}
+
+// The new version that can be installed.
+component UpdateBanner inherits Rectangle {
+    height: 52px;
+    border-radius: Theme.radius-card;
+    background: Theme.accent.with-alpha(Theme.dark ? 0.24 : 0.12);
+    border-width: 1px;
+    border-color: Theme.accent.with-alpha(0.5);
+    HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 9px;
+        spacing: 12px;
+        cross-axis-alignment: center;
+        Icon {
+            glyph: Glyph.sparkle;
+            size: 20px;
+            tint: Theme.accent-ink;
+        }
+        Text {
+            text: "Version " + Shell.new-version + " is ready.";
+            horizontal-stretch: 1;
+            color: Theme.text;
+            font-size: Theme.strong;
+            font-weight: 600;
+        }
+        Button {
+            text: "What's new";
+            kind: ButtonKind.quiet;
+            clicked => { Shell.run(Command.show-about, 0); }
+        }
+        Button {
+            text: "Later";
+            kind: ButtonKind.quiet;
+            clicked => { Shell.run(Command.dismiss-update, 0); }
+        }
+        Button {
+            text: "Install and restart";
+            kind: ButtonKind.primary;
+            clicked => { Shell.run(Command.install-update, 0); }
+        }
+    }
+}
+
+export component DownloadsPage inherits Rectangle {
+    // True for a moment when another view opens.
+    property <bool> arriving: true;
+    property <string> view: Downloads.title;
+
+    public function focus-list() { keys.focus(); }
+    public function show-row(row: int) {
+        let top = row * 88px;
+        if (row >= 0 && top < -rows.content-y) {
+            rows.content-y = -top;
+        } else if (row >= 0 && top + 88px > rows.visible-height - rows.content-y) {
+            rows.content-y = rows.visible-height - top - 88px;
+        }
+    }
+
+    init => { settle.running = true; }
+    changed view => {
+        root.arriving = true;
+        rows.content-y = 0px;
+        settle.running = true;
+    }
+    settle := Timer {
+        interval: 500ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.arriving = false;
+        }
+    }
+
+    VerticalLayout {
+        padding-left: 24px;
+        padding-right: 10px;
+        spacing: 16px;
+        VerticalLayout {
+            padding-right: 14px;
+            spacing: 14px;
+            if Shell.new-version != "": UpdateBanner { }
+            LivePanel { }
+            HorizontalLayout {
+                spacing: 8px;
+                cross-axis-alignment: center;
+                Chips {
+                    chosen(index) => {
+                        Downloads.show-chip(index);
+                        keys.focus();
+                    }
+                }
+                Button {
+                    text: Downloads.sort-name;
+                    label: "Sorted by " + Downloads.sort-name;
+                    glyph: Downloads.ascending ? Glyph.chevron-up : Glyph.chevron-down;
+                    kind: ButtonKind.quiet;
+                    clicked => {
+                        Menus.at = { x: self.absolute-position.x + self.width, y: self.absolute-position.y + self.height + 6px };
+                        Menus.open(MenuKind.sort);
+                    }
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            keys := FocusScope {
+                key-pressed(event) => {
+                    if (event.text == Key.UpArrow) {
+                        Downloads.move(-1, event.modifiers.shift);
+                    } else if (event.text == Key.DownArrow) {
+                        Downloads.move(1, event.modifiers.shift);
+                    } else if (event.text == Key.PageUp) {
+                        Downloads.move(-floor(rows.visible-height / 88px), event.modifiers.shift);
+                    } else if (event.text == Key.PageDown) {
+                        Downloads.move(floor(rows.visible-height / 88px), event.modifiers.shift);
+                    } else if (event.text == Key.Home) {
+                        Downloads.move(-1000000, event.modifiers.shift);
+                    } else if (event.text == Key.End) {
+                        Downloads.move(1000000, event.modifiers.shift);
+                    } else if (event.text == Key.Delete) {
+                        Shell.run(Command.delete, 0);
+                    } else if (event.text == Key.Return) {
+                        Shell.run(event.modifiers.alt ? Command.details : Command.activate, 0);
+                    } else if (event.text == " ") {
+                        Shell.run(Command.toggle, 0);
+                    } else if (event.text == Key.Escape && Downloads.selected-count > 1) {
+                        Shell.run(Command.select-none, 0);
+                    } else if (event.text == Key.Menu) {
+                        Menus.at = { x: rows.absolute-position.x + 90px, y: rows.absolute-position.y + 60px };
+                        Menus.open(MenuKind.download);
+                    } else if (event.modifiers.control && (event.text == "a" || event.text == "A")) {
+                        Shell.run(Command.select-all, 0);
+                    } else if (event.modifiers.control && (event.text == "c" || event.text == "C")) {
+                        Shell.run(Command.copy-link, 0);
+                    } else {
+                        return reject;
+                    }
+                    accept
+                }
+                rows := ListView {
+                    x: -12px;
+                    width: parent.width + 12px;
+                    for row[i] in Downloads.rows: Card {
+                        download: row;
+                        index: i;
+                        arriving: root.arriving;
+                        pressed-at(event, at) => {
+                            keys.focus();
+                            if (event.button == PointerEventButton.right) {
+                                Downloads.press-right(i);
+                                Menus.at = at;
+                                Menus.open(MenuKind.download);
+                            } else if (event.button == PointerEventButton.left) {
+                                Downloads.press(i, event.modifiers.control, event.modifiers.shift);
+                            }
+                        }
+                        opened => { Shell.run(Command.activate, 0); }
+                        more(at) => {
+                            Downloads.press-right(i);
+                            Menus.at = at;
+                            Menus.open(MenuKind.download);
+                        }
+                    }
+                }
+            }
+            if Downloads.rows.length == 0: Nothing { width: parent.width; height: parent.height; }
+            SelectionBar { }
+        }
+    }
+}

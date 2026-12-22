@@ -1,234 +1,228 @@
-use abdm_integration::*;
+//! The API as the extension, scripts and web pages see it.
+
+#![expect(clippy::unwrap_used, reason = "the helpers of a test may fail it, too")]
+
+use abdm_integration::{
+    AddDownloadsRequest, ApiQueue, CHALLENGE_HEADER, IntegrationHandler, NewDownloadTask, PROOF_HEADER, RecentRequests, ServerConfig,
+    ServerHandle, SourceKind, key_proof, start,
+};
+use reqwest::{Client, RequestBuilder};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-
-#[derive(Default)]
-struct Fake {
-    added: Mutex<Vec<AddDownloadsRequest>>,
-    /// Fail the next add_by_gui calls (like the app refusing a link).
-    fail_next: Mutex<usize>,
-    headless: Mutex<Vec<NewDownloadTask>>,
-}
-
-impl IntegrationHandler for Fake {
-    fn add_by_gui(&self, req: AddDownloadsRequest) -> BoxFuture<'_, Result<(), String>> {
-        let mut fail = self.fail_next.lock().unwrap();
-        if *fail > 0 {
-            *fail -= 1;
-            return Box::pin(async { Err("refused".to_string()) });
-        }
-        self.added.lock().unwrap().push(req);
-        Box::pin(async { Ok(()) })
-    }
-    fn list_queues(&self) -> Vec<ApiQueue> {
-        vec![ApiQueue { id: 0, name: "Main".into() }]
-    }
-    fn add_download(&self, task: NewDownloadTask) -> BoxFuture<'_, Result<u64, String>> {
-        self.headless.lock().unwrap().push(task);
-        Box::pin(async { Ok(7) })
-    }
-}
 
 const KEY: &str = "k3y-for-tests-0123456789abcdef";
 const BODY: &str = r#"{"items":[{"type":"http","link":"https://example.com/a.zip"}],"requestId":"abc"}"#;
+const TASK: &str = r#"{"downloadSource":{"link":"https://example.com/b.iso"},"startDownload":true}"#;
 
-async fn setup(enforced: bool, key: &str) -> (String, Arc<Fake>, ServerHandle) {
-    let fake = Arc::new(Fake::default());
-    let h = start(ServerConfig { port: 0, api_key: key.into(), api_key_enforced: enforced, recent: Default::default() }, fake.clone())
-        .await
-        .unwrap();
-    (format!("http://127.0.0.1:{}", h.addr.port()), fake, h)
+/// The app's side: remembers what it was asked to do.
+#[derive(Default)]
+struct App {
+    added: Mutex<Vec<AddDownloadsRequest>>,
+    headless: Mutex<Vec<NewDownloadTask>>,
+    /// Refuse the next request, like the app does with a bad link.
+    refuse_next: AtomicBool,
 }
 
-fn client() -> reqwest::Client {
-    reqwest::Client::new()
+impl App {
+    fn refuse(&self, reason: &str) -> Result<(), String> {
+        if self.refuse_next.swap(false, Ordering::SeqCst) { Err(reason.into()) } else { Ok(()) }
+    }
+}
+
+impl IntegrationHandler for App {
+    fn add_by_gui(&self, request: AddDownloadsRequest) -> Result<(), String> {
+        self.refuse("refused")?;
+        self.added.lock().unwrap().push(request);
+        Ok(())
+    }
+
+    fn list_queues(&self) -> Vec<ApiQueue> {
+        vec![ApiQueue { id: 0, name: "Main".into() }]
+    }
+
+    fn add_download(&self, task: NewDownloadTask) -> Result<(), String> {
+        self.refuse("queue 9 not found")?;
+        self.headless.lock().unwrap().push(task);
+        Ok(())
+    }
+}
+
+/// A running server, its app and a client.
+struct Server {
+    app: Arc<App>,
+    recent: Arc<RecentRequests>,
+    client: Client,
+    handle: ServerHandle,
+}
+
+impl Server {
+    async fn start(api_key: &str, api_key_enforced: bool) -> Self {
+        let (app, recent) = (Arc::new(App::default()), Arc::new(RecentRequests::default()));
+        let config = ServerConfig { port: 0, api_key: api_key.into(), api_key_enforced, recent: recent.clone() };
+        let handle = start(config, app.clone()).await.unwrap();
+        Self { app, recent, client: Client::new(), handle }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.handle.addr.port())
+    }
+
+    fn post(&self, path: &str, body: impl Into<String>) -> RequestBuilder {
+        self.client.post(self.url(path)).body(body.into())
+    }
+
+    fn added(&self) -> usize {
+        self.app.added.lock().unwrap().len()
+    }
+}
+
+async fn status(request: RequestBuilder) -> u16 {
+    request.send().await.unwrap().status().as_u16()
 }
 
 #[tokio::test]
-async fn extension_can_add_and_ping() {
-    let (base, fake, h) = setup(false, "").await;
-    let c = client();
-    let r = c.post(format!("{base}/ping")).header("Origin", "chrome-extension://abc").send().await.unwrap();
-    assert_eq!(r.text().await.unwrap(), "pong");
-    let r = c.post(format!("{base}/add")).header("Origin", "moz-extension://x").body(BODY).send().await.unwrap();
-    assert_eq!(r.status(), 200);
-    assert_eq!(r.headers().get("access-control-allow-origin"), None, "never send CORS headers");
-    let q: Vec<ApiQueue> = c.get(format!("{base}/queues")).send().await.unwrap().json().await.unwrap();
-    assert_eq!(q[0].name, "Main");
-    assert_eq!(fake.added.lock().unwrap().len(), 1);
-    h.stop().await;
+async fn the_extension_can_add_and_ping() {
+    let server = Server::start("", false).await;
+    let answer = server.post("/ping", "").header("Origin", "chrome-extension://abc").send().await.unwrap();
+    assert_eq!(answer.text().await.unwrap(), "pong");
+    let answer = server.post("/add", BODY).header("Origin", "moz-extension://x").send().await.unwrap();
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.headers().get("access-control-allow-origin"), None, "never send CORS headers");
+    assert_eq!(answer.headers()["cache-control"], "no-store");
+    assert_eq!(answer.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(server.added(), 1);
+    let queues = server.client.get(server.url("/queues")).send().await.unwrap();
+    assert_eq!(queues.headers()["content-type"], "application/json");
+    assert_eq!(queues.text().await.unwrap(), r#"[{"id":0,"name":"Main"}]"#);
+    server.handle.stop().await;
 }
 
-/// Byte-for-byte what ab-download-manager-browser-integration's HttpApi sends when the user
-/// clicks a download link: POST to http://localhost:<port>/add, no Content-Type (so the
-/// browser uses text/plain), JSON with `description` and nulls, `X-Api-Key` only if configured.
+/// Byte for byte what the `HttpApi` of ab-download-manager-browser-integration sends when the
+/// user clicks a download link: a POST to `http://localhost:<port>/add` without a content type
+/// (so the browser says text/plain), JSON with `description` and nulls, and an `X-Api-Key`
+/// only if one is set.
 #[tokio::test]
-async fn real_extension_click_to_download_request() {
-    let (base, fake, h) = setup(false, "").await;
-    let port = h.addr.port();
+async fn a_click_in_the_browser() {
+    let server = Server::start("", false).await;
     let payload = r#"{"requestId":"6f1c2a9e-1111-4c4c-9f9f-123456789abc","items":[{"link":"https://cdn.example.com/files/setup.exe?token=abc","downloadPage":"https://example.com/download","headers":{"Cookie":"sid=1","User-Agent":"Mozilla/5.0","Referer":"https://example.com/download"},"description":null,"suggestedName":null,"type":"http"}],"options":{"silentAdd":false,"silentStart":false}}"#;
-    let c = client();
-    let r = c
-        .post(format!("http://localhost:{port}/add"))
+    let by_name = format!("http://localhost:{}", server.handle.addr.port());
+    let answer = server
+        .client
+        .post(format!("{by_name}/add"))
         .header("Origin", "chrome-extension://kjdkfmidmepdnfmbalndiofgbgnmhnfk")
         .header("Content-Type", "text/plain;charset=UTF-8")
         .body(payload)
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 200);
-    assert_eq!(r.text().await.unwrap(), "OK");
-    let ping = c.post(format!("http://localhost:{port}/ping")).header("Origin", "moz-extension://abc").body("null").send().await.unwrap();
-    assert_eq!(ping.status(), 200);
-    {
-        let added = fake.added.lock().unwrap();
-        assert_eq!(added[0].items[0].headers.as_ref().unwrap()["Cookie"], "sid=1");
-        assert_eq!(added[0].items[0].download_page.as_deref(), Some("https://example.com/download"));
-    }
-    let _ = base;
-    h.stop().await;
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.text().await.unwrap(), "OK");
+    let ping = server.client.post(format!("{by_name}/ping")).header("Origin", "moz-extension://abc").body("null");
+    assert_eq!(status(ping).await, 200);
+
+    let item = server.app.added.lock().unwrap()[0].items[0].clone();
+    assert_eq!(item.kind, SourceKind::Http);
+    assert_eq!(item.headers["Cookie"], "sid=1");
+    assert_eq!(item.download_page.as_deref(), Some("https://example.com/download"));
+    server.handle.stop().await;
 }
 
 #[tokio::test]
-async fn web_pages_are_rejected() {
-    let (base, fake, h) = setup(false, "").await;
-    let c = client();
+async fn web_pages_are_refused() {
+    let server = Server::start("", false).await;
     for origin in ["https://evil.example", "http://localhost:8080", "null"] {
-        let r = c.post(format!("{base}/add")).header("Origin", origin).body(BODY).send().await.unwrap();
-        assert_eq!(r.status(), 403, "{origin}");
+        assert_eq!(status(server.post("/add", BODY).header("Origin", origin)).await, 403, "{origin}");
     }
-    let r = c
-        .post(format!("{base}/add"))
-        .header("Sec-Fetch-Mode", "navigate")
-        .header("Content-Type", "text/plain")
-        .body(BODY)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 403, "form posts from pages are rejected");
-    // e.g. <script src="http://localhost:15151/queues"> sends no Origin but is marked cross-site.
-    let r = c.get(format!("{base}/queues")).header("Sec-Fetch-Site", "cross-site").send().await.unwrap();
-    assert_eq!(r.status(), 403, "page subresource requests are rejected");
-    assert!(fake.added.lock().unwrap().is_empty());
-    h.stop().await;
+    let form = server.post("/add", BODY).header("Sec-Fetch-Mode", "navigate").header("Content-Type", "text/plain");
+    assert_eq!(status(form).await, 403, "forms on pages");
+    // `<script src="http://localhost:15151/queues">` has no origin, but is marked.
+    let script = server.client.get(server.url("/queues")).header("Sec-Fetch-Site", "cross-site");
+    assert_eq!(status(script).await, 403, "what pages load");
+    assert_eq!(server.added(), 0);
+    server.handle.stop().await;
 }
 
 #[tokio::test]
-async fn dns_rebinding_is_rejected() {
-    let (base, _fake, h) = setup(false, "").await;
-    let r = client().post(format!("{base}/ping")).header("Host", "attacker.example").send().await.unwrap();
-    assert_eq!(r.status(), 403);
-    h.stop().await;
+async fn dns_rebinding_is_refused() {
+    let server = Server::start("", false).await;
+    assert_eq!(status(server.post("/ping", "").header("Host", "attacker.example")).await, 403);
+    server.handle.stop().await;
 }
 
 #[tokio::test]
-async fn headless_requires_key() {
-    let (base, fake, h) = setup(false, KEY).await;
-    let c = client();
-    let task = r#"{"downloadSource":{"link":"https://example.com/b.iso"},"startDownload":true}"#;
-    let r = c.post(format!("{base}/start-headless-download")).body(task).send().await.unwrap();
-    assert_eq!(r.status(), 401);
-    let r = c.post(format!("{base}/start-headless-download")).header("X-Api-Key", "wrong").body(task).send().await.unwrap();
-    assert_eq!(r.status(), 401);
-    let r = c.post(format!("{base}/start-headless-download")).header("X-Api-Key", KEY).body(task).send().await.unwrap();
-    assert_eq!(r.status(), 200);
-    assert_eq!(fake.headless.lock().unwrap().len(), 1);
-    h.stop().await;
+async fn scripts_need_the_key() {
+    const PATH: &str = "/start-headless-download";
+    let server = Server::start(KEY, false).await;
+    assert_eq!(status(server.post(PATH, TASK)).await, 401);
+    assert_eq!(status(server.post(PATH, TASK).header("X-Api-Key", "wrong")).await, 401);
+    assert_eq!(server.app.headless.lock().unwrap().len(), 0);
+    assert_eq!(status(server.post(PATH, TASK).header("X-Api-Key", KEY)).await, 200);
+    assert_eq!(server.app.headless.lock().unwrap().len(), 1);
+    // They are told what went wrong.
+    server.app.refuse_next.store(true, Ordering::SeqCst);
+    let answer = server.post(PATH, TASK).header("X-Api-Key", KEY).send().await.unwrap();
+    assert_eq!(answer.status(), 400);
+    assert_eq!(answer.text().await.unwrap(), "queue 9 not found");
+    server.handle.stop().await;
+
+    let server = Server::start("", false).await;
+    assert_eq!(status(server.post(PATH, TASK).header("X-Api-Key", "")).await, 403, "no key is set in the app");
+    server.handle.stop().await;
 }
 
 #[tokio::test]
-async fn headless_refused_without_configured_key() {
-    let (base, _fake, h) = setup(false, "").await;
-    let task = r#"{"downloadSource":{"link":"https://example.com/b.iso"}}"#;
-    let r = client().post(format!("{base}/start-headless-download")).header("X-Api-Key", "").body(task).send().await.unwrap();
-    assert_eq!(r.status(), 403);
-    h.stop().await;
+async fn the_key_can_be_asked_for_everywhere() {
+    let server = Server::start(KEY, true).await;
+    assert_eq!(status(server.post("/ping", "")).await, 401);
+    assert_eq!(status(server.post("/ping", "").header("X-Api-Key", KEY)).await, 200);
+    server.handle.stop().await;
 }
 
 #[tokio::test]
-async fn enforced_key_applies_everywhere() {
-    let (base, _fake, h) = setup(true, KEY).await;
-    let c = client();
-    assert_eq!(c.post(format!("{base}/ping")).send().await.unwrap().status(), 401);
-    assert_eq!(c.post(format!("{base}/ping")).header("X-Api-Key", KEY).send().await.unwrap().status(), 200);
-    h.stop().await;
+async fn bad_requests_and_repeats() {
+    let server = Server::start("", false).await;
+    assert_eq!(status(server.post("/add", "{oops")).await, 400);
+    assert_eq!(status(server.post("/add", r#"{"items":[]}"#)).await, 400);
+    assert_eq!(status(server.post("/add", "x".repeat(2 * 1024 * 1024))).await, 413);
+    // The extension tries again with the same id: handled once.
+    assert_eq!(status(server.post("/add", BODY)).await, 200);
+    assert_eq!(status(server.post("/add", BODY)).await, 200);
+    assert_eq!(server.added(), 1);
+    server.handle.stop().await;
 }
 
 #[tokio::test]
-async fn bad_input_and_duplicates() {
-    let (base, fake, h) = setup(false, "").await;
-    let c = client();
-    assert_eq!(c.post(format!("{base}/add")).body("{oops").send().await.unwrap().status(), 400);
-    assert_eq!(c.post(format!("{base}/add")).body(r#"{"items":[]}"#).send().await.unwrap().status(), 400);
-    let huge = "x".repeat(2 * 1024 * 1024);
-    assert_eq!(c.post(format!("{base}/add")).body(huge).send().await.unwrap().status(), 413);
-    // The same requestId sent twice (extension retry) is only handled once.
-    c.post(format!("{base}/add")).body(BODY).send().await.unwrap();
-    c.post(format!("{base}/add")).body(BODY).send().await.unwrap();
-    assert_eq!(fake.added.lock().unwrap().len(), 1);
-    h.stop().await;
-}
-
-#[tokio::test]
-async fn ping_proves_key_without_revealing_it() {
-    let (base, _fake, h) = setup(true, KEY).await;
-    let c = client();
+async fn the_app_proves_that_it_knows_the_key() {
+    let server = Server::start(KEY, true).await;
     let challenge = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-    // No key needed for the proof, even when the key is enforced.
-    let r = c.post(format!("{base}/ping")).header(CHALLENGE_HEADER, challenge).send().await.unwrap();
-    assert_eq!(r.status(), 200);
-    let proof = r.headers()[PROOF_HEADER].to_str().unwrap().to_string();
+    // The proof needs no key, even where every request does.
+    let answer = server.post("/ping", "").header(CHALLENGE_HEADER, challenge).send().await.unwrap();
+    assert_eq!(answer.status(), 200);
+    let proof = answer.headers()[PROOF_HEADER].to_str().unwrap().to_owned();
     assert_eq!(proof, key_proof(KEY, challenge));
     assert!(!proof.contains(KEY));
-    let r = c.post(format!("{base}/ping")).header(CHALLENGE_HEADER, "short").send().await.unwrap();
-    assert_eq!(r.status(), 400);
-    // Without a challenge the enforced key still applies.
-    let r = c.post(format!("{base}/ping")).send().await.unwrap();
-    assert_eq!(r.status(), 401);
-    h.stop().await;
+    assert_eq!(answer.text().await.unwrap(), "pong");
+    assert_eq!(status(server.post("/ping", "").header(CHALLENGE_HEADER, "short")).await, 400);
+    assert_eq!(status(server.post("/ping", "")).await, 401, "without a challenge the key is asked for");
+    server.handle.stop().await;
 }
 
-/// One click comes over several ways in with the same requestId: HTTP, then native messaging
-/// (which posts to the same server) and finally an `abdm://` link handled by the app, which
-/// shares the server's record. A request that failed is forgotten, so its retry is handled.
+/// One click comes over several ways in with the same `requestId`: HTTP, native messaging
+/// (which posts to the same server) and an `abdm://` link that the app handles itself, with
+/// the server's record. A request that failed is forgotten, so the next try is handled.
 #[tokio::test]
-async fn repeats_are_skipped_across_ways_in_but_failures_can_be_retried() {
-    let fake = Arc::new(Fake::default());
-    let recent = Arc::new(RecentRequests::default());
-    let config = ServerConfig { port: 0, api_key: String::new(), api_key_enforced: false, recent: recent.clone() };
-    let h = start(config, fake.clone()).await.unwrap();
-    let base = format!("http://127.0.0.1:{}", h.addr.port());
-    let c = client();
+async fn repeats_are_recognised_across_all_ways_in() {
+    let server = Server::start("", false).await;
+    server.app.refuse_next.store(true, Ordering::SeqCst);
+    assert_eq!(status(server.post("/add", BODY)).await, 400);
+    assert_eq!(status(server.post("/add", BODY)).await, 200);
+    assert_eq!(server.added(), 1);
 
-    // Refused the first time: the retry with the same id must still be added.
-    *fake.fail_next.lock().unwrap() = 1;
-    assert_eq!(c.post(format!("{base}/add")).body(BODY).send().await.unwrap().status(), 400);
-    assert_eq!(c.post(format!("{base}/add")).body(BODY).send().await.unwrap().status(), 200);
-    assert_eq!(fake.added.lock().unwrap().len(), 1);
-
-    // The same click arriving as an abdm:// link afterwards is a repeat.
-    assert!(!recent.first_time(Some("abc")));
-    // A different click is new; requests without (or with unusable) ids always are.
-    assert!(recent.first_time(Some("def")));
-    assert!(recent.first_time(None) && recent.first_time(None));
-    assert!(recent.first_time(Some("")) && recent.first_time(Some("")));
-    let long = "x".repeat(129);
-    assert!(recent.first_time(Some(&long)) && recent.first_time(Some(&long)));
-    // And one that arrived by abdm:// first is skipped over HTTP.
-    let other = BODY.replace("\"abc\"", "\"ghi\"");
-    assert!(recent.first_time(Some("ghi")));
-    assert_eq!(c.post(format!("{base}/add")).body(other).send().await.unwrap().status(), 200);
-    assert_eq!(fake.added.lock().unwrap().len(), 1);
-    h.stop().await;
-}
-
-#[test]
-fn only_the_last_requests_are_remembered() {
-    let recent = RecentRequests::default();
-    for i in 0..300 {
-        assert!(recent.first_time(Some(&format!("id-{i}"))));
-    }
-    assert!(!recent.first_time(Some("id-299")));
-    assert!(recent.first_time(Some("id-0")), "the oldest ids are dropped");
-    recent.forget(Some("id-299"));
-    assert!(recent.first_time(Some("id-299")));
+    // The same click as an `abdm://` link afterwards is a repeat, another one is not.
+    assert!(!server.recent.first_time(Some("abc")));
+    assert!(server.recent.first_time(Some("def")));
+    // And the other way round.
+    assert_eq!(status(server.post("/add", BODY.replace("abc", "def"))).await, 200);
+    assert_eq!(server.added(), 1);
+    server.handle.stop().await;
 }

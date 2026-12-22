@@ -1,179 +1,111 @@
-//! Dragging a finished file out of the "Download Completed" window into another app, the
-//! way Explorer does it.
+//! Dragging a finished file out of its window into another program, as out of Explorer.
 
+use slint::platform::{PointerEventButton, WindowEvent};
+use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slint::{LogicalPosition, Window};
 use std::path::Path;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::IDataObject;
+use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, OleInitialize, OleUninitialize};
+use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName, SHDoDragDrop};
+use windows::core::{HSTRING, Result};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
 
-/// Let the user drop `path` somewhere; returns when the mouse button is up again. Copies
-/// the file, or moves it when Shift is down (as AB Download Manager does).
-pub fn out(window: &slint::Window, path: &Path) {
-    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use slint::winit_030::WinitWindowAccessor;
-    let hwnd = window.with_winit_window(|w| match w.window_handle().map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
-        _ => 0,
-    });
-    if let Some(hwnd) = hwnd.filter(|h| *h != 0) {
-        if !imp::drag(hwnd, path) {
-            tracing::warn!("could not start dragging the file");
-        }
+/// Let the user drop a file somewhere, while the mouse button is down. It is copied, or moved if
+/// Shift is held. Returns when the button is up.
+pub(super) fn out(window: &Window, file: &Path) {
+    if let Err(e) = drag(window, file) {
+        tracing::warn!("{} could not be dragged: {e}", file.display());
     }
-    // Windows kept the button's release for the drag: tell the window, or it would think
-    // the button is still down.
-    let position = slint::LogicalPosition::new(-1.0, -1.0);
-    let button = slint::platform::PointerEventButton::Left;
-    window.dispatch_event(slint::platform::WindowEvent::PointerReleased { position, button });
-    window.dispatch_event(slint::platform::WindowEvent::PointerExited);
+    // Windows kept the release of the button for itself. Without it, the window would take the
+    // button for still pressed.
+    let position = LogicalPosition::new(-1.0, -1.0);
+    window.dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+    window.dispatch_event(WindowEvent::PointerExited);
 }
 
-#[cfg(windows)]
-mod imp {
-    use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
-    use std::ptr::{null, null_mut};
-    use windows_sys::core::{GUID, HRESULT};
-    use windows_sys::Win32::System::Ole::{OleInitialize, OleUninitialize, DROPEFFECT_COPY, DROPEFFECT_MOVE};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
-    use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
-    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHBindToParent, SHDoDragDrop};
+fn drag(window: &Window, file: &Path) -> Result<()> {
+    let handle = window.window_handle();
+    let Ok(RawWindowHandle::Win32(handle)) = handle.window_handle().map(|handle| handle.as_raw()) else { return Ok(()) };
+    let _ole = Ole::start()?;
+    let data = file_data(file)?;
+    // SAFETY: only asks for the state of a key.
+    let is_shift_down = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
+    let allowed = if is_shift_down { DROPEFFECT_MOVE } else { DROPEFFECT_COPY };
+    // SAFETY: the window belongs to this thread and lives. Without a source of our own the shell
+    // uses its usual one.
+    unsafe { SHDoDragDrop(Some(HWND(handle.hwnd.get() as *mut _)), &data, None, allowed) }?;
+    Ok(())
+}
 
-    const IID_IDATAOBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_c000_000000000046);
-    const IID_ISHELLFOLDER: GUID = GUID::from_u128(0x000214e6_0000_0000_c000_000000000046);
-
-    /// OLE is on for this thread while this lives.
-    pub struct Ole(());
-
-    impl Ole {
-        pub fn new() -> Option<Self> {
-            // SAFETY: balanced by OleUninitialize in Drop when it succeeded.
-            (unsafe { OleInitialize(null()) } >= 0).then_some(Self(()))
-        }
-    }
-
-    impl Drop for Ole {
-        fn drop(&mut self) {
-            // SAFETY: see `new`.
-            unsafe { OleUninitialize() }
-        }
-    }
-
-    /// The start of every COM object's function table.
-    #[repr(C)]
-    struct UnknownVtbl {
-        query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-        release: unsafe extern "system" fn(*mut c_void) -> u32,
-    }
-
-    /// `IShellFolder::GetUIObjectOf`.
-    type GetUiObjectOf = unsafe extern "system" fn(
-        *mut c_void,
-        *mut c_void,
-        u32,
-        *const *const ITEMIDLIST,
-        *const GUID,
-        *mut u32,
-        *mut *mut c_void,
-    ) -> HRESULT;
-    /// Its place in the function table: after IUnknown's three and seven of its own.
-    const GET_UI_OBJECT_OF: usize = 10;
-
-    /// A COM object we own one reference of.
-    pub struct Com(pub *mut c_void);
-
-    impl Drop for Com {
-        fn drop(&mut self) {
-            // SAFETY: a live COM object: its first field points to its function table, which
-            // starts with IUnknown's three functions.
-            unsafe {
-                let vtbl = *(self.0 as *mut *const UnknownVtbl);
-                ((*vtbl).release)(self.0);
-            }
-        }
-    }
-
-    /// The `IDataObject` that stands for a file: the one Explorer itself uses, so every app
-    /// that takes files from Explorer takes this one.
-    pub fn file_data(path: &Path) -> Option<Com> {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        // SAFETY: `wide` ends with 0. `child` points into `item`, which is freed after its
-        // last use. The folder's table is that of IShellFolder, which was asked for.
-        // Objects are only used when the call that made them reports success.
-        unsafe {
-            let item = ILCreateFromPathW(wide.as_ptr());
-            if item.is_null() {
-                return None;
-            }
-            let (mut folder, mut child) = (null_mut(), null_mut());
-            let mut object = null_mut();
-            let mut hr = SHBindToParent(item, &IID_ISHELLFOLDER, &mut folder, &mut child);
-            if hr >= 0 && !folder.is_null() {
-                let folder = Com(folder);
-                let vtbl = *(folder.0 as *mut *const *const c_void);
-                let get: GetUiObjectOf = std::mem::transmute(*vtbl.add(GET_UI_OBJECT_OF));
-                let children = [child.cast_const()];
-                hr = get(folder.0, null_mut(), 1, children.as_ptr(), &IID_IDATAOBJECT, null_mut(), &mut object);
-            }
-            ILFree(item);
-            (hr >= 0 && !object.is_null()).then_some(Com(object))
-        }
-    }
-
-    pub fn drag(hwnd: isize, path: &Path) -> bool {
-        let Some(_ole) = Ole::new() else { return false };
-        let Some(data) = file_data(path) else { return false };
-        // SAFETY: `hwnd` is a live window of this thread and `data` a live object; without a
-        // drop source of our own the shell uses its standard one. Blocks until the drop.
-        unsafe {
-            let shift = GetKeyState(i32::from(VK_SHIFT)) < 0;
-            let allowed = if shift { DROPEFFECT_MOVE } else { DROPEFFECT_COPY };
-            let mut done = 0;
-            SHDoDragDrop(hwnd as _, data.0, null_mut(), allowed, &mut done) >= 0
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use windows_sys::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL};
-        use windows_sys::Win32::System::Ole::{ReleaseStgMedium, CF_HDROP};
-        use windows_sys::Win32::UI::Shell::DragQueryFileW;
-
-        /// What other apps ask a dropped object for: the list of files.
-        #[test]
-        fn a_dragged_file_arrives_as_that_file() {
-            let _ole = Ole::new().unwrap();
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("Ünïcode name (1).txt");
-            std::fs::write(&path, b"x").unwrap();
-            let data = file_data(&path).unwrap();
-            let format =
-                FORMATETC { cfFormat: CF_HDROP, ptd: null_mut(), dwAspect: DVASPECT_CONTENT, lindex: -1, tymed: TYMED_HGLOBAL as u32 };
-            type GetData = unsafe extern "system" fn(*mut c_void, *const FORMATETC, *mut STGMEDIUM) -> HRESULT;
-            // SAFETY: GetData is the fourth function of IDataObject; the medium it fills is
-            // released below.
-            let got = unsafe {
-                let vtbl = *(data.0 as *mut *const *const c_void);
-                let get_data: GetData = std::mem::transmute(*vtbl.add(3));
-                let mut medium: STGMEDIUM = std::mem::zeroed();
-                assert!(get_data(data.0, &format, &mut medium) >= 0);
-                let drop = medium.u.hGlobal as _;
-                assert_eq!(DragQueryFileW(drop, u32::MAX, null_mut(), 0), 1);
-                let mut buf = [0u16; 1024];
-                let n = DragQueryFileW(drop, 0, buf.as_mut_ptr(), buf.len() as u32) as usize;
-                ReleaseStgMedium(&mut medium);
-                String::from_utf16(&buf[..n]).unwrap()
-            };
-            // The temp folder may be given in its short (8.3) form.
-            assert_eq!(std::fs::canonicalize(got).unwrap(), std::fs::canonicalize(&path).unwrap());
-            assert!(file_data(&dir.path().join("missing.txt")).is_none());
-        }
+/// What a file is for other programs: the same that they get from Explorer.
+fn file_data(file: &Path) -> Result<IDataObject> {
+    // SAFETY: the path lives during the call, and COM is ready on this thread.
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(file), None)?;
+        item.BindToHandler(None, &BHID_DataObject)
     }
 }
 
-#[cfg(not(windows))]
-mod imp {
-    pub fn drag(_: isize, _: &std::path::Path) -> bool {
-        false
+/// OLE, which dragging needs, is ready on this thread as long as this lives.
+struct Ole;
+
+impl Ole {
+    fn start() -> Result<Self> {
+        // SAFETY: it is ended again in `drop`, but only if it was started here.
+        unsafe { OleInitialize(None) }.map(|()| Self)
+    }
+}
+
+impl Drop for Ole {
+    fn drop(&mut self) {
+        // SAFETY: this value only exists if OLE was started.
+        unsafe { OleUninitialize() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    use windows::Win32::System::Ole::{CF_HDROP, ReleaseStgMedium};
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    /// What other programs ask a dropped object for: the list of files.
+    fn files_in(data: &IDataObject) -> Vec<String> {
+        let format = FORMATETC {
+            cfFormat: CF_HDROP.0,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        // SAFETY: a list of files comes as such a handle. It is given back when the names are read.
+        unsafe {
+            let mut medium = data.GetData(&raw const format).unwrap();
+            let files = HDROP(medium.u.hGlobal.0);
+            let names = (0..DragQueryFileW(files, u32::MAX, None))
+                .map(|index| {
+                    let mut name = [0; 1024];
+                    let length = DragQueryFileW(files, index, Some(&mut name)) as usize;
+                    String::from_utf16(&name[..length]).unwrap()
+                })
+                .collect();
+            ReleaseStgMedium(&raw mut medium);
+            names
+        }
+    }
+
+    #[test]
+    fn a_dragged_file_arrives_as_that_file() {
+        let _ole = Ole::start().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("Ünïcode name (1).txt");
+        std::fs::write(&file, b"x").unwrap();
+        let files = files_in(&file_data(&file).unwrap());
+        assert_eq!(files.len(), 1);
+        // The folder may be given in its short form.
+        assert_eq!(std::fs::canonicalize(&files[0]).unwrap(), std::fs::canonicalize(&file).unwrap());
+        assert!(file_data(&folder.path().join("missing.txt")).is_err());
     }
 }

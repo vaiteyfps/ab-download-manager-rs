@@ -1,0 +1,21 @@
+// What a download is doing, and the colour that says so.
+import { Theme } from "look.slint";
+
+export enum DownloadState {
+    // Added, but never started.
+    waiting,
+    paused,
+    // In a queue that is running.
+    queued,
+    running,
+    // Received; it is being converted, scanned or extracted.
+    busy,
+    done,
+    failed,
+}
+
+export global States {
+    public pure function tint(state: DownloadState) -> color {
+        state == DownloadState.running ? Theme.accent-ink : state == DownloadState.done ? Theme.good : state == DownloadState.failed ? Theme.bad : state == DownloadState.busy ? Theme.busy : state == DownloadState.queued ? Theme.info : Theme.muted
+    }
+}

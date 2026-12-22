@@ -1,30 +1,39 @@
-//! `abdm-core`: the download engine of AB Download Manager (Rust edition).
+//! The download engine of AB Download Manager RS.
 //!
-//! * Multi-connection segmented HTTP(S) downloads with dynamic part splitting
-//!   (a connection that finishes early takes over half of the largest remaining part).
-//! * Pause / resume that survives restarts (part state is persisted atomically).
-//! * Global and per-download speed limits (token bucket).
-//! * Queues with a configurable number of concurrent downloads.
-//! * Defensive by default: only `http`/`https` links, sanitized file names that can
-//!   never escape the destination folder, validated request headers, bounded
-//!   redirects, TLS via rustls, optional SHA-256/SHA-512 checksum verification.
+//! * Files over several connections, with parts that are split again while they are downloaded,
+//!   so that every connection stays busy until the end.
+//! * Video streams (HLS), and video sites through yt-dlp.
+//! * Pausing and going on, also after a crash or a power cut.
+//! * Speed limits for each download and for all together, on a schedule if wanted.
+//! * Queues that run a few downloads at a time, by hand or on a schedule.
+//! * Careful with everything that comes from outside: only `http` and `https` links, file names
+//!   that can never leave their folder, checked request headers, a virus scan of what was
+//!   downloaded, and nothing on the disk is ever replaced.
+//!
+//! [`DownloadManager`] is the way in.
 
+#![warn(missing_docs)]
+
+mod checksum;
 pub mod error;
 pub mod extract;
 pub mod filename;
+mod files;
 pub mod hls;
 pub mod http;
-mod job;
 pub mod manager;
 pub mod media;
 pub mod model;
+mod progress;
+mod retry;
 pub mod scan;
 pub mod speed;
-pub mod split;
 pub mod storage;
+mod sync;
 pub mod sys;
+mod transfer;
 pub mod update;
 
-pub use error::{Error, Result};
+pub use error::{Error, FailureKind, Result};
 pub use manager::{DownloadManager, ManagerEvent};
 pub use model::*;

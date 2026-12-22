@@ -1,0 +1,92 @@
+//! Opening files that were downloaded. The paths always come from the engine, never from a
+//! window.
+
+use crate::app::app;
+use abdm_core::extract::ExtractResult;
+use abdm_core::scan::ScanResult;
+use abdm_core::{DownloadId, DownloadItem, DownloadStatus};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use tauri_plugin_opener::OpenerExt;
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
+use windows_sys::Win32::UI::Shell::{OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO, SHOpenWithDialog};
+
+/// Why a file cannot be opened, for the user.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum OpenError {
+    #[error("The download is no longer in the list.")]
+    Unknown,
+    #[error("The download is not finished yet.")]
+    Unfinished,
+    #[error("Microsoft Defender found a threat in this file.")]
+    Threat,
+    #[error("The file is no longer in its folder. It was moved, renamed or deleted.")]
+    Gone,
+    #[error("The extracted files are no longer there.")]
+    ExtractedGone,
+    #[error("Windows could not open it: {0}")]
+    Windows(#[from] tauri_plugin_opener::Error),
+}
+
+fn item(id: DownloadId) -> Result<DownloadItem, OpenError> {
+    app().manager.item(id).ok_or(OpenError::Unknown)
+}
+
+/// The path of a finished file that may be opened.
+pub(crate) fn finished(id: DownloadId) -> Result<PathBuf, OpenError> {
+    let item = item(id)?;
+    let path = item.final_path();
+    match item.status {
+        _ if matches!(item.scan, Some(ScanResult::Threat(_))) => Err(OpenError::Threat),
+        DownloadStatus::Completed if path.exists() => Ok(path),
+        DownloadStatus::Completed => Err(OpenError::Gone),
+        _ => Err(OpenError::Unfinished),
+    }
+}
+
+/// Open a finished file with its usual program.
+pub(crate) fn open(id: DownloadId) -> Result<(), OpenError> {
+    open_path(&finished(id)?)
+}
+
+/// Let the user choose the program for a finished file. Returns when that is done.
+pub(crate) fn open_with(id: DownloadId) -> Result<(), OpenError> {
+    let file: Vec<u16> = finished(id)?.as_os_str().encode_wide().chain([0]).collect();
+    let info = OPENASINFO { pcszFile: file.as_ptr(), pcszClass: ptr::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC };
+    // SAFETY: COM is set up for this thread, and ended again if that was done here. `info` and
+    // the 0-terminated path live until the call returns.
+    unsafe {
+        let com = CoInitializeEx(ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
+        SHOpenWithDialog(ptr::null_mut(), &raw const info);
+        if com >= 0 {
+            CoUninitialize();
+        }
+    }
+    Ok(())
+}
+
+/// Show a download in its folder: the file, what there is of it so far, or just the folder.
+pub(crate) fn show_in_folder(id: DownloadId) -> Result<(), OpenError> {
+    let item = item(id)?;
+    match [item.final_path(), item.temp_path()].iter().find(|path| path.exists()) {
+        Some(path) => reveal(path),
+        None => open_path(&item.folder),
+    }
+}
+
+/// Show what an archive was extracted to.
+pub(crate) fn show_extracted(id: DownloadId) -> Result<(), OpenError> {
+    match item(id)?.extracted {
+        Some(ExtractResult::Extracted(path)) if path.exists() => reveal(&path),
+        _ => Err(OpenError::ExtractedGone),
+    }
+}
+
+fn open_path(path: &Path) -> Result<(), OpenError> {
+    Ok(app().handle.opener().open_path(path.to_string_lossy(), None::<&str>)?)
+}
+
+fn reveal(path: &Path) -> Result<(), OpenError> {
+    Ok(app().handle.opener().reveal_item_in_dir(path)?)
+}

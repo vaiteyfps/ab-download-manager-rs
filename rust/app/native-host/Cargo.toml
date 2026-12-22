@@ -3,21 +3,25 @@ name = "abdm-native-host"
 description = "Native-messaging host: lets the browser extension reach (and start) AB Download Manager RS"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
 abdm-core.workspace = true
+# Only the helpers for the API key, not the server. A workspace dependency cannot say that.
+abdm-integration = { path = "../../crates/abdm-integration", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-hex.workspace = true
-rand.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 abdm-integration.workspace = true
-tokio.workspace = true
 tempfile.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
-hex.workspace = true
-rand.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

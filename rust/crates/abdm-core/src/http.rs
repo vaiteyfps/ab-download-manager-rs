@@ -1,76 +1,70 @@
-//! HTTP client setup, request building and probing.
+//! The HTTP client, the requests of a download, and asking a server about a link.
 
 use crate::model::{ProbeInfo, ProxyMode, ProxySettings};
-use crate::{filename, Error, Result};
+use crate::{Error, Result, filename};
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
+use reqwest::{Client, RequestBuilder, Response};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::time::Duration;
+use url::Url;
 
-pub const DEFAULT_USER_AGENT: &str = concat!("ABDownloadManager-rs/", env!("CARGO_PKG_VERSION"));
+/// How the app introduces itself, unless a browser's name is to be sent.
+const USER_AGENT: &str = concat!("ABDownloadManager-rs/", env!("CARGO_PKG_VERSION"));
 
-/// Headers callers may not set: the engine manages them, or they would break framing.
-const FORBIDDEN_HEADERS: &[&str] = &[
-    "host",
-    "range",
-    "content-length",
-    "transfer-encoding",
-    "connection",
-    "keep-alive",
-    "upgrade",
-    "te",
-    "trailer",
+const MAX_REDIRECTS: usize = 10;
+
+/// Headers that callers may not set: the engine manages them, or they would break the request.
+const MANAGED_HEADERS: [&str; 14] = [
     "accept-encoding",
+    "connection",
+    "content-length",
+    "expect",
+    "host",
+    "if-range",
+    "keep-alive",
     "proxy-authorization",
     "proxy-connection",
-    "if-range",
-    "expect",
+    "range",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
 ];
 
-pub fn build_client(proxy: &ProxySettings) -> Result<reqwest::Client> {
-    let mut b = reqwest::Client::builder()
-        // At most 10 redirects, never from https down to http (that would let anyone on the
-        // network swap the file and read cookies). reqwest drops Authorization/Cookie headers
-        // when a redirect goes to another host, so credentials are not leaked to third parties.
+// ------------------------------------------------------------------ client
+
+/// The client for all requests, which connects through `proxy`.
+pub fn build_client(proxy: &ProxySettings) -> Result<Client> {
+    let builder = Client::builder()
+        .user_agent(USER_AGENT)
         .redirect(redirect_policy())
-        // HTTP/2 would carry every "connection" of a download over a single real one, so
-        // more connections would not make it faster. (The original app does this too.)
+        // HTTP/2 would carry every "connection" of a download over a single real one, so more
+        // connections would not make it faster. (The original app does this too.)
         .http1_only()
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(60))
-        .min_tls_version(reqwest::tls::Version::TLS_1_2)
-        .https_only(false)
         .tcp_keepalive(Duration::from_secs(30))
         .pool_idle_timeout(Duration::from_secs(30));
-    match proxy.mode {
-        // reqwest reads HTTP(S)_PROXY and the Windows Internet Settings proxy by default.
-        ProxyMode::System => {}
-        ProxyMode::None => b = b.no_proxy(),
-        ProxyMode::Manual => b = b.proxy(manual_proxy(proxy)?),
-    }
-    Ok(b.build()?)
+    let builder = match proxy.mode {
+        // The client reads the settings of Windows and the environment by itself.
+        ProxyMode::System => builder,
+        ProxyMode::None => builder.no_proxy(),
+        ProxyMode::Manual => builder.proxy(manual_proxy(proxy)?),
+    };
+    Ok(builder.build()?)
 }
 
-fn manual_proxy(p: &ProxySettings) -> Result<reqwest::Proxy> {
-    let url = url::Url::parse(&p.url).map_err(|e| Error::InvalidProxy(e.to_string()))?;
-    if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h") || url.host_str().is_none() {
-        return Err(Error::InvalidProxy("use http://, https://, socks5:// or socks5h:// with a host".into()));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(Error::InvalidProxy("put the user name and password in their own fields".into()));
-    }
-    let mut proxy = reqwest::Proxy::all(url.as_str()).map_err(|e| Error::InvalidProxy(e.to_string()))?;
-    if !p.username.is_empty() {
-        proxy = proxy.basic_auth(&p.username, &p.password);
-    }
-    Ok(proxy)
-}
-
+/// Follow a few redirects, but never from https down to http: anyone on the network could then
+/// swap the file and read cookies. (The client itself drops cookies and credentials when a
+/// redirect leads to another host.)
 fn redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
-        let downgrade = attempt.previous().iter().any(|u| u.scheme() == "https") && attempt.url().scheme() == "http";
-        if downgrade {
+        let was_secure = attempt.previous().iter().any(|url| url.scheme() == "https");
+        if was_secure && attempt.url().scheme() == "http" {
             attempt.error("refused redirect from https to insecure http")
-        } else if attempt.previous().len() > 10 {
+        } else if attempt.previous().len() > MAX_REDIRECTS {
             attempt.error("too many redirects")
         } else {
             attempt.follow()
@@ -78,12 +72,25 @@ fn redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-/// Accept only absolute `http`/`https` links with a host.
-pub fn validate_link(link: &str) -> Result<url::Url> {
-    let url = url::Url::parse(link.trim()).map_err(|e| Error::InvalidLink(format!("{link:?}: {e}")))?;
-    match url.scheme() {
-        "http" | "https" => {}
-        s => return Err(Error::InvalidLink(format!("unsupported scheme {s:?}; only http and https are allowed"))),
+fn manual_proxy(settings: &ProxySettings) -> Result<reqwest::Proxy> {
+    let url = Url::parse(&settings.url).map_err(|e| Error::InvalidProxy(e.to_string()))?;
+    if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h") || url.host_str().is_none() {
+        return Err(Error::InvalidProxy("use http://, https://, socks5:// or socks5h:// with a host".into()));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Error::InvalidProxy("put the user name and password in their own fields".into()));
+    }
+    let proxy = reqwest::Proxy::all(url).map_err(|e| Error::InvalidProxy(e.to_string()))?;
+    Ok(if settings.username.is_empty() { proxy } else { proxy.basic_auth(&settings.username, &settings.password) })
+}
+
+// ------------------------------------------------------------------ requests
+
+/// Accept only complete `http` and `https` links.
+pub(crate) fn validate_link(link: &str) -> Result<Url> {
+    let url = Url::parse(link.trim()).map_err(|e| Error::InvalidLink(format!("{link:?}: {e}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(Error::InvalidLink(format!("unsupported scheme {:?}; only http and https are allowed", url.scheme())));
     }
     if url.host_str().is_none_or(str::is_empty) {
         return Err(Error::InvalidLink("link has no host".into()));
@@ -91,227 +98,294 @@ pub fn validate_link(link: &str) -> Result<url::Url> {
     Ok(url)
 }
 
-/// Validate user/extension supplied headers and drop ones the engine controls.
-pub fn sanitize_headers(headers: &BTreeMap<String, String>) -> Result<HeaderMap> {
-    let mut map = HeaderMap::new();
-    for (k, v) in headers {
-        let name = HeaderName::from_bytes(k.trim().as_bytes()).map_err(|_| Error::InvalidHeader(k.clone()))?;
-        if FORBIDDEN_HEADERS.contains(&name.as_str()) || name.as_str().starts_with("proxy-") {
-            continue;
-        }
-        // HeaderValue rejects CR/LF, which blocks header injection.
-        let value = HeaderValue::from_str(v.trim()).map_err(|_| Error::InvalidHeader(k.clone()))?;
-        map.append(name, value);
-    }
-    Ok(map)
+/// Headers that carry credentials: they are encrypted on the disk, only go to the host they
+/// are meant for, and are forgotten once a download finishes.
+pub fn is_secret_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(name.as_str(), "cookie" | "authorization" | "proxy-authorization")
+        || ["token", "api-key", "secret"].iter().any(|word| name.contains(word))
 }
 
-/// Everything needed to send a request for one download.
-#[derive(Debug, Clone)]
-pub struct RequestSpec {
-    pub url: url::Url,
-    pub headers: HeaderMap,
-    pub username: Option<String>,
-    pub password: Option<String>,
+/// Everything needed to send the requests of one download.
+#[derive(Clone)]
+pub(crate) struct RequestSpec {
+    /// The address to ask for.
+    pub(crate) url: Url,
+    headers: HeaderMap,
+    /// User name and password.
+    sign_in: Option<(String, Option<String>)>,
+}
+
+impl fmt::Debug for RequestSpec {
+    /// Cookies and passwords do not belong in a log.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestSpec").field("host", &self.url.host_str()).finish_non_exhaustive()
+    }
 }
 
 impl RequestSpec {
-    pub fn new(
-        link: &str,
-        headers: &BTreeMap<String, String>,
-        username: Option<&str>,
-        password: Option<&str>,
-        user_agent: Option<&str>,
-        referer: Option<&str>,
-    ) -> Result<Self> {
+    /// Checks the link and the headers; headers that the engine manages itself are left out.
+    pub(crate) fn new(link: &str, headers: &BTreeMap<String, String>) -> Result<Self> {
         let url = validate_link(link)?;
-        let mut headers = sanitize_headers(headers)?;
-        if !headers.contains_key(header::USER_AGENT) {
-            let ua = user_agent.filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_USER_AGENT);
-            headers.insert(header::USER_AGENT, HeaderValue::from_str(ua).map_err(|_| Error::InvalidHeader("User-Agent".into()))?);
+        let mut checked = HeaderMap::new();
+        for (name, value) in headers {
+            let invalid = || Error::InvalidHeader(name.clone());
+            let name = HeaderName::from_bytes(name.trim().as_bytes()).map_err(|_| invalid())?;
+            if MANAGED_HEADERS.contains(&name.as_str()) || name.as_str().starts_with("proxy-") {
+                continue;
+            }
+            // Line breaks, which could smuggle in another header, are not valid in a value.
+            let value = HeaderValue::from_str(value.trim()).map_err(|_| invalid())?;
+            checked.append(name, value);
         }
-        if let Some(r) = referer.filter(|r| validate_link(r).is_ok()) {
-            if !headers.contains_key(header::REFERER) {
-                if let Ok(v) = HeaderValue::from_str(r) {
-                    headers.insert(header::REFERER, v);
-                }
+        // Byte ranges must mean the file itself, never a compressed form of it.
+        checked.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        Ok(Self { url, headers: checked, sign_in: None })
+    }
+
+    /// Sign in to the server.
+    pub(crate) fn sign_in(mut self, username: Option<&str>, password: Option<&str>) -> Self {
+        self.sign_in = username.filter(|u| !u.is_empty()).map(|u| (u.to_owned(), password.map(str::to_owned)));
+        self
+    }
+
+    /// The browser's name to send, unless the headers have one already.
+    pub(crate) fn user_agent(mut self, name: Option<&str>) -> Result<Self> {
+        if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+            let value = HeaderValue::from_str(name).map_err(|_| Error::InvalidHeader("User-Agent".into()))?;
+            self.headers.entry(header::USER_AGENT).or_insert(value);
+        }
+        Ok(self)
+    }
+
+    /// The page the link was on, unless the headers have one already.
+    pub(crate) fn referer(mut self, page: Option<&str>) -> Self {
+        if let Some(value) = page.filter(|p| validate_link(p).is_ok()).and_then(|p| HeaderValue::from_str(p).ok()) {
+            self.headers.entry(header::REFERER).or_insert(value);
+        }
+        self
+    }
+
+    /// The same request for another address. Cookies and the sign-in only go along if it is on
+    /// the same server.
+    pub(crate) fn for_url(&self, url: &Url) -> Self {
+        let same_server = self.url.host_str() == url.host_str() && self.url.port_or_known_default() == url.port_or_known_default();
+        let mut other = Self { url: url.clone(), headers: self.headers.clone(), sign_in: self.sign_in.clone() };
+        if !same_server {
+            other.sign_in = None;
+            for name in self.headers.keys().filter(|name| is_secret_header(name.as_str())) {
+                other.headers.remove(name);
             }
         }
-        // Ranges must refer to the raw bytes, never to a compressed representation.
-        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-        Ok(Self { url, headers, username: username.filter(|u| !u.is_empty()).map(str::to_owned), password: password.map(str::to_owned) })
+        other
     }
 
-    /// Ranged GET that only succeeds with 206 if the file is still the same version
-    /// (`If-Range` with the strong ETag, else Last-Modified). A changed file yields 200.
-    pub fn get_if_range(&self, client: &reqwest::Client, range: (u64, Option<u64>), validator: Option<&str>) -> reqwest::RequestBuilder {
-        let req = self.get(client, Some(range));
-        match validator.and_then(|v| HeaderValue::from_str(v).ok()) {
-            Some(v) => req.header(header::IF_RANGE, v),
-            None => req,
+    /// Ask for the whole file.
+    pub(crate) fn get(&self, client: &Client) -> RequestBuilder {
+        let request = client.get(self.url.clone()).headers(self.headers.clone());
+        match &self.sign_in {
+            Some((username, password)) => request.basic_auth(username, password.as_ref()),
+            None => request,
         }
     }
 
-    /// GET request; `range` is `(from, Some(to))`, `(from, None)` for open-ended, or `None`.
-    pub fn get(&self, client: &reqwest::Client, range: Option<(u64, Option<u64>)>) -> reqwest::RequestBuilder {
-        let mut req = client.get(self.url.clone()).headers(self.headers.clone());
-        if let Some(user) = &self.username {
-            req = req.basic_auth(user, self.password.as_deref());
-        }
-        if let Some((from, to)) = range {
-            let v = match to {
-                Some(to) => format!("bytes={from}-{to}"),
-                None => format!("bytes={from}-"),
-            };
-            req = req.header(header::RANGE, v);
-        }
-        req
+    /// Ask for the bytes from `from` to `to` (inclusive), or to the end.
+    pub(crate) fn get_range(&self, client: &Client, from: u64, to: Option<u64>) -> RequestBuilder {
+        let to = to.map_or_default(|to| to.to_string());
+        self.get(client).header(header::RANGE, format!("bytes={from}-{to}"))
     }
 }
 
-/// Parsed `Content-Range: bytes a-b/total` (or `bytes */total`).
-#[derive(Debug, PartialEq, Eq)]
-pub struct ContentRange {
-    pub range: Option<(u64, u64)>,
-    pub total: Option<u64>,
-}
-
-pub fn parse_content_range(v: &str) -> Option<ContentRange> {
-    let rest = v.trim().strip_prefix("bytes")?.trim_start();
-    let (range, total) = rest.split_once('/')?;
-    let total = match total.trim() {
-        "*" => None,
-        t => Some(t.parse().ok()?),
-    };
-    let range = match range.trim() {
-        "*" => None,
-        r => {
-            let (a, b) = r.split_once('-')?;
-            let (a, b): (u64, u64) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
-            if b < a {
-                return None;
-            }
-            Some((a, b))
-        }
-    };
-    Some(ContentRange { range, total })
-}
-
-/// Headers that carry credentials: encrypted on disk and dropped once a download finishes.
-pub fn is_secret_header(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    matches!(n.as_str(), "cookie" | "authorization" | "proxy-authorization")
-        || n.contains("token")
-        || n.contains("api-key")
-        || n.contains("secret")
-}
-
-/// The value to send in `If-Range`: a strong ETag, else Last-Modified (weak ETags are not allowed there).
-pub fn if_range_validator(etag: Option<&str>, last_modified: Option<&str>) -> Option<String> {
-    match etag {
-        Some(e) if !e.starts_with("W/") && e.starts_with('"') => Some(e.to_string()),
-        _ => last_modified.map(str::to_string),
-    }
-}
-
-/// `scheme://host[:port]/path` without credentials, query or fragment (they may hold tokens).
-pub fn redacted_url(u: &str) -> Option<String> {
-    let mut url = url::Url::parse(u).ok()?;
+/// `scheme://host[:port]/path`, without credentials, query and fragment (they may hold
+/// secrets).
+pub(crate) fn redacted_url(url: &str) -> Option<String> {
+    let mut url = Url::parse(url).ok()?;
     let _ = url.set_username("");
     let _ = url.set_password(None);
     url.set_query(None);
     url.set_fragment(None);
-    Some(url.to_string())
+    Some(url.into())
 }
 
-fn header_str(h: &HeaderMap, name: header::HeaderName) -> Option<String> {
-    h.get(name).and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+// ------------------------------------------------------------------ answers
+
+/// Which bytes of how many the server sends (`Content-Range`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContentRange {
+    /// The first and the last byte (inclusive).
+    pub(crate) range: Option<(u64, u64)>,
+    /// The size of the whole file.
+    pub(crate) total: Option<u64>,
 }
 
-/// Ask the server about a link (size, resumability, name) without downloading the body.
-pub async fn probe(client: &reqwest::Client, spec: &RequestSpec) -> Result<ProbeInfo> {
-    let resp = spec.get(client, Some((0, None))).send().await?;
-    let status = resp.status().as_u16();
-    let headers = resp.headers().clone();
-    let final_url = resp.url().to_string();
-    drop(resp); // closes the body without reading it
+impl ContentRange {
+    /// From the headers of an answer.
+    pub(crate) fn of(headers: &HeaderMap) -> Option<Self> {
+        Self::parse(text(headers, &header::CONTENT_RANGE)?)
+    }
 
-    let cr = header_str(&headers, header::CONTENT_RANGE).and_then(|v| parse_content_range(&v));
-    let (content_length, resume_support) = match status {
-        206 => {
-            let cr = cr.ok_or(Error::RangeMismatch)?;
-            (cr.total, cr.range.is_some_and(|(a, _)| a == 0) && cr.total.is_some())
+    /// `bytes <from>-<to>/<total>`; `*` stands for what the server does not know.
+    fn parse(value: &str) -> Option<Self> {
+        let known = |text: &str| -> Option<Option<u64>> { if text == "*" { Some(None) } else { text.parse().ok().map(Some) } };
+        let (range, total) = value.strip_prefix("bytes")?.split_once('/')?;
+        let range = match range.trim() {
+            "*" => None,
+            range => {
+                let (from, to) = range.split_once('-')?;
+                let (from, to) = (from.trim().parse().ok()?, to.trim().parse().ok()?);
+                Some((from, to)).filter(|(from, to)| from <= to).map(Some)?
+            }
+        };
+        Some(Self { range, total: known(total.trim())? })
+    }
+}
+
+/// The text of a header, if it has one.
+fn text<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok().map(str::trim).filter(|text| !text.is_empty())
+}
+
+/// Read a whole answer into memory; `None` if it is larger than `max` bytes.
+pub(crate) async fn read_limited(mut response: Response, max: usize) -> Result<Option<Vec<u8>>> {
+    if response.content_length().is_some_and(|length| length > max as u64) {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > max {
+            return Ok(None);
         }
-        // An empty file cannot satisfy `bytes=0-`.
-        416 => match cr {
-            Some(ContentRange { total: Some(0), .. }) => (Some(0), true),
-            _ => return Err(Error::HttpStatus(416)),
-        },
-        200..=299 => (header_str(&headers, header::CONTENT_LENGTH).and_then(|v| v.parse().ok()), false),
-        _ => return Err(Error::HttpStatus(status)),
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
+}
+
+/// Ask the server about a link (size, name, whether it can continue a download) without
+/// downloading the file.
+pub(crate) async fn probe(client: &Client, request: &RequestSpec) -> Result<ProbeInfo> {
+    let response = request.get_range(client, 0, None).send().await?;
+    let status = response.status();
+    let headers = response.headers();
+    let range = ContentRange::of(headers);
+    let (content_length, resume_support) = match status.as_u16() {
+        206 => {
+            let ContentRange { range, total } = range.ok_or(Error::RangeMismatch)?;
+            (total, total.is_some() && range.is_some_and(|(from, _)| from == 0))
+        }
+        // An empty file has no byte 0 to send.
+        416 if range.and_then(|r| r.total) == Some(0) => (Some(0), true),
+        _ if status.is_success() => (text(headers, &header::CONTENT_LENGTH).and_then(|length| length.parse().ok()), false),
+        other => return Err(Error::HttpStatus(other)),
     };
-    let suggested_name = filename::choose_name(header_str(&headers, header::CONTENT_DISPOSITION).as_deref(), &final_url, spec.url.as_str());
+    let owned = |name| text(headers, &name).map(str::to_owned);
+    let final_url = response.url().as_str();
     Ok(ProbeInfo {
-        final_url,
-        suggested_name,
+        suggested_name: filename::choose_name(text(headers, &header::CONTENT_DISPOSITION), final_url, request.url.as_str()),
+        final_url: final_url.to_owned(),
         content_length,
         resume_support,
-        etag: header_str(&headers, header::ETAG),
-        last_modified: header_str(&headers, header::LAST_MODIFIED),
-        content_type: header_str(&headers, header::CONTENT_TYPE),
+        etag: owned(header::ETAG),
+        last_modified: owned(header::LAST_MODIFIED),
+        content_type: owned(header::CONTENT_TYPE),
         hls: None,
     })
+}
+
+impl ProbeInfo {
+    /// What to send in `If-Range`, so that every connection gets the same version of the file:
+    /// the version mark, or the time of the last change (weak marks are not allowed there).
+    pub(crate) fn validator(&self) -> Option<HeaderValue> {
+        let strong = self.etag.as_deref().filter(|etag| etag.starts_with('"'));
+        HeaderValue::from_str(strong.or(self.last_modified.as_deref())?).ok()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn proxy_settings_are_validated() {
-        let mk = |url: &str| ProxySettings { mode: ProxyMode::Manual, url: url.into(), ..Default::default() };
-        assert!(build_client(&mk("socks5h://127.0.0.1:9050")).is_ok());
-        assert!(build_client(&mk("http://proxy.local:8080")).is_ok());
-        assert!(build_client(&mk("ftp://x:1")).is_err());
-        assert!(build_client(&mk("http://user:pw@proxy:1")).is_err());
-        assert!(build_client(&mk("not a url")).is_err());
-        assert!(build_client(&ProxySettings { mode: ProxyMode::None, ..Default::default() }).is_ok());
+    fn headers(list: &[(&str, &str)]) -> BTreeMap<String, String> {
+        list.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect()
     }
 
     #[test]
-    fn links() {
+    fn proxies_are_checked() {
+        let manual = |url: &str| ProxySettings { mode: ProxyMode::Manual, url: url.into(), ..ProxySettings::default() };
+        assert!(build_client(&manual("socks5h://127.0.0.1:9050")).is_ok());
+        assert!(build_client(&manual("http://proxy.local:8080")).is_ok());
+        assert!(build_client(&manual("ftp://x:1")).is_err());
+        assert!(build_client(&manual("http://user:pw@proxy:1")).is_err());
+        assert!(build_client(&manual("not a url")).is_err());
+        assert!(build_client(&ProxySettings { mode: ProxyMode::None, ..ProxySettings::default() }).is_ok());
+    }
+
+    #[test]
+    fn links_are_checked() {
         assert!(validate_link("https://example.com/a.zip").is_ok());
-        assert!(validate_link("http://127.0.0.1:8080/x").is_ok());
-        assert!(validate_link("file:///etc/passwd").is_err());
-        assert!(validate_link("javascript:alert(1)").is_err());
-        assert!(validate_link("ftp://x/y").is_err());
-        assert!(validate_link("not a url").is_err());
+        assert!(validate_link(" http://127.0.0.1:8080/x ").is_ok());
+        for bad in ["file:///etc/passwd", "javascript:alert(1)", "ftp://x/y", "not a url", ""] {
+            assert!(validate_link(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
-    fn headers_are_validated_and_filtered() {
-        let mut h = BTreeMap::new();
-        h.insert("Cookie".into(), "a=b".into());
-        h.insert("Range".into(), "bytes=5-".into());
-        h.insert("Host".into(), "evil".into());
-        let m = sanitize_headers(&h).unwrap();
-        assert_eq!(m.len(), 1);
-        assert!(m.contains_key("cookie"));
-
-        let mut bad = BTreeMap::new();
-        bad.insert("X-Test".into(), "a\r\nInjected: 1".into());
-        assert!(sanitize_headers(&bad).is_err());
-        let mut bad_name = BTreeMap::new();
-        bad_name.insert("Bad Name".into(), "1".into());
-        assert!(sanitize_headers(&bad_name).is_err());
+    fn headers_are_checked() {
+        let request = RequestSpec::new("https://x.com/", &headers(&[("Cookie", "a=b"), ("Range", "bytes=5-"), ("Host", "evil")])).unwrap();
+        let mut names: Vec<_> = request.headers.keys().map(HeaderName::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["accept-encoding", "cookie"]);
+        assert!(RequestSpec::new("https://x.com/", &headers(&[("X-Test", "a\r\nInjected: 1")])).is_err());
+        assert!(RequestSpec::new("https://x.com/", &headers(&[("Bad Name", "1")])).is_err());
     }
 
     #[test]
-    fn content_range() {
-        assert_eq!(parse_content_range("bytes 0-99/1000"), Some(ContentRange { range: Some((0, 99)), total: Some(1000) }));
-        assert_eq!(parse_content_range("bytes 5-9/*"), Some(ContentRange { range: Some((5, 9)), total: None }));
-        assert_eq!(parse_content_range("bytes */0"), Some(ContentRange { range: None, total: Some(0) }));
-        assert_eq!(parse_content_range("bytes 9-5/10"), None);
-        assert_eq!(parse_content_range("items 0-1/2"), None);
+    fn secrets_stay_on_their_server_and_out_of_logs() {
+        let request = RequestSpec::new("https://cdn.example.com/v/a.m3u8", &headers(&[("Cookie", "session=1"), ("X-Custom", "ok")]))
+            .unwrap()
+            .sign_in(Some("user"), Some("hunter2"));
+        let same = request.for_url(&Url::parse("https://cdn.example.com:443/v/1.ts").unwrap());
+        assert!(same.sign_in.is_some() && same.headers.contains_key("cookie"));
+        let other = request.for_url(&Url::parse("https://evil.example.net/1.ts").unwrap());
+        assert!(other.sign_in.is_none() && !other.headers.contains_key("cookie") && other.headers.contains_key("x-custom"));
+        let log = format!("{request:?}");
+        assert!(!log.contains("hunter2") && !log.contains("session"), "{log}");
+    }
+
+    #[test]
+    fn own_headers_win() {
+        let own = headers(&[("User-Agent", "Mine"), ("Referer", "https://mine.example/")]);
+        let request =
+            RequestSpec::new("https://x.com/", &own).unwrap().user_agent(Some("Other")).unwrap().referer(Some("https://other.example/"));
+        assert_eq!(request.headers[header::USER_AGENT], "Mine");
+        assert_eq!(request.headers[header::REFERER], "https://mine.example/");
+        let request = RequestSpec::new("https://x.com/", &BTreeMap::new()).unwrap().referer(Some("file:///c:/page.html"));
+        assert!(!request.headers.contains_key(header::REFERER));
+    }
+
+    #[test]
+    fn content_ranges() {
+        let parse = |value| ContentRange::parse(value).map(|r| (r.range, r.total));
+        assert_eq!(parse("bytes 0-99/1000"), Some((Some((0, 99)), Some(1000))));
+        assert_eq!(parse("bytes 5-9/*"), Some((Some((5, 9)), None)));
+        assert_eq!(parse("bytes */0"), Some((None, Some(0))));
+        for bad in ["bytes 9-5/10", "items 0-1/2", "bytes 0-1", "bytes a-b/c", ""] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_strong_marks_guard_a_range() {
+        let info = |etag: &str| ProbeInfo {
+            final_url: String::new(),
+            suggested_name: String::new(),
+            content_length: None,
+            resume_support: true,
+            etag: Some(etag.into()),
+            last_modified: Some("Tue, 22 Dec 2026 10:00:00 GMT".into()),
+            content_type: None,
+            hls: None,
+        };
+        assert_eq!(info("\"v1\"").validator().unwrap(), "\"v1\"");
+        assert_eq!(info("W/\"v1\"").validator().unwrap(), "Tue, 22 Dec 2026 10:00:00 GMT");
     }
 }

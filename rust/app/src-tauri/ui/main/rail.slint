@@ -1,0 +1,155 @@
+// The rail at the left: the ways to look at the downloads, and the other pages.
+import { Theme, Motion } from "../look.slint";
+import { Glyph, Icon } from "../glyphs.slint";
+import { Pressable } from "../controls.slint";
+import { Shell, Page, Downloads, Shelf, Menus, MenuKind } from "model.slint";
+
+component RailItem inherits Pressable {
+    in property <string> text;
+    in property <Glyph> glyph;
+    in property <bool> selected;
+    width: 72px;
+    height: 62px;
+    label: root.text;
+    ring-radius: 14px;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    Rectangle {
+        y: 5px;
+        width: 50px;
+        height: 32px;
+        border-radius: 16px;
+        background: root.selected ? transparent : root.pressed ? Theme.press : root.has-hover ? Theme.hover : transparent;
+        animate background { duration: Motion.quick; }
+        Icon {
+            glyph: root.glyph;
+            size: 20px;
+            y: (parent.height - self.height) / 2 + (root.pressed ? 1px : 0px);
+            tint: root.selected ? Theme.accent-ink : root.has-hover ? Theme.text : Theme.muted;
+        }
+    }
+    Text {
+        y: 40px;
+        text: root.text;
+        font-size: 11px;
+        font-weight: root.selected ? 600 : 500;
+        color: root.selected ? Theme.text : root.has-hover ? Theme.text : Theme.muted;
+        animate color { duration: Motion.quick; }
+    }
+}
+
+export component Rail inherits Rectangle {
+    property <length> top: 92px;
+    property <length> step: 66px;
+    property <length> bottom: root.height - 3 * root.step - 10px;
+    // Where the light behind the selected item is.
+    property <length> lit: Shell.page == Page.settings ? root.bottom + root.step : Shell.page == Page.schedule ? root.bottom : root.top + root.step * (Downloads.shelf == Shelf.all ? 0 : Downloads.shelf == Shelf.active ? 1 : Downloads.shelf == Shelf.done ? 2 : 3);
+
+    function show(shelf: Shelf) {
+        Shell.page = Page.downloads;
+        Downloads.show-shelf(shelf);
+    }
+
+    width: 84px;
+    background: Theme.panel.with-alpha(0.72);
+    accessible-role: tab-list;
+    accessible-label: "Views";
+    WindowMoveArea { height: 84px; y: 0; }
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        background: Theme.line;
+    }
+    Rectangle {
+        y: 20px;
+        width: 44px;
+        height: 44px;
+        border-radius: 14px;
+        background: Theme.gradient;
+        drop-shadow-color: Theme.accent.with-alpha(0.5);
+        drop-shadow-blur: 18px;
+        drop-shadow-offset-y: 4px;
+        Icon {
+            glyph: Glyph.download;
+            size: 24px;
+            tint: #ffffff;
+        }
+    }
+
+    // The light glides to what was chosen.
+    Rectangle {
+        y: root.lit;
+        height: root.step;
+        animate y {
+            duration: 420ms;
+            easing: spring(0.18);
+        }
+        Rectangle {
+            y: 5px;
+            width: 50px;
+            height: 32px;
+            border-radius: 16px;
+            background: Theme.accent.with-alpha(Theme.dark ? 0.24 : 0.14);
+        }
+        Rectangle {
+            x: 0;
+            y: 9px;
+            width: 4px;
+            height: 24px;
+            border-radius: 2px;
+            background: Theme.gradient;
+        }
+    }
+
+    RailItem {
+        y: root.top;
+        text: "All";
+        glyph: Glyph.inbox;
+        selected: Shell.page == Page.downloads && Downloads.shelf == Shelf.all;
+        clicked => { root.show(Shelf.all); }
+    }
+    RailItem {
+        y: root.top + root.step;
+        text: "Active";
+        glyph: Glyph.download;
+        selected: Shell.page == Page.downloads && Downloads.shelf == Shelf.active;
+        clicked => { root.show(Shelf.active); }
+    }
+    RailItem {
+        y: root.top + 2 * root.step;
+        text: "Done";
+        glyph: Glyph.check-circle;
+        selected: Shell.page == Page.downloads && Downloads.shelf == Shelf.done;
+        clicked => { root.show(Shelf.done); }
+    }
+    RailItem {
+        y: root.top + 3 * root.step;
+        text: "Queues";
+        glyph: Glyph.layers;
+        selected: Shell.page == Page.downloads && Downloads.shelf == Shelf.queues;
+        clicked => { root.show(Shelf.queues); }
+    }
+    RailItem {
+        y: root.bottom;
+        text: "Schedule";
+        glyph: Glyph.calendar;
+        selected: Shell.page == Page.schedule;
+        clicked => { Shell.page = Page.schedule; }
+    }
+    RailItem {
+        y: root.bottom + root.step;
+        text: "Settings";
+        glyph: Glyph.settings;
+        selected: Shell.page == Page.settings;
+        clicked => { Shell.page = Page.settings; }
+    }
+    more := RailItem {
+        y: root.bottom + 2 * root.step;
+        text: "More";
+        glyph: Glyph.more;
+        clicked => {
+            Menus.at = { x: root.width - 6px, y: root.height - 12px };
+            Menus.open(MenuKind.more);
+        }
+    }
+}

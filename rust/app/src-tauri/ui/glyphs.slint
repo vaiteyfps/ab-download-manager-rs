@@ -1,0 +1,97 @@
+// The app's icons. Rust draws each one once per size ("glyphs.rs") and keeps the picture, so
+// showing an icon never means drawing its outlines again.
+import { Theme } from "look.slint";
+
+// One value for each file in icons/.
+@rust-attr(derive(Eq, Hash))
+export enum Glyph {
+    none,
+    alert,
+    archive,
+    box-open,
+    calendar,
+    check,
+    check-circle,
+    chevron-down,
+    chevron-left,
+    chevron-right,
+    chevron-up,
+    clipboard,
+    clock,
+    close,
+    copy,
+    document,
+    download,
+    file,
+    film,
+    folder,
+    gauge,
+    globe,
+    inbox,
+    info,
+    key,
+    layers,
+    link,
+    list,
+    list-play,
+    list-stop,
+    monitor,
+    moon,
+    more,
+    music,
+    open,
+    pause,
+    picture,
+    play,
+    plus,
+    power,
+    program,
+    refresh,
+    search,
+    settings,
+    sliders,
+    sparkle,
+    sun,
+    tag,
+    trash,
+    trash-done,
+    video,
+    // The drawings of the original app (icons/abdm), for the windows in its look.
+    compact-archive,
+    compact-check,
+    compact-chevron-down,
+    compact-chevron-up,
+    compact-clipboard,
+    compact-cross,
+    compact-document,
+    compact-drag,
+    compact-file,
+    compact-folder,
+    compact-info,
+    compact-music,
+    compact-pause,
+    compact-picture,
+    compact-program,
+    compact-question,
+    compact-queue,
+    compact-refresh,
+    compact-resume,
+    compact-settings,
+    compact-video,
+}
+
+export global Glyphs {
+    // The icon in black, `size` physical pixels wide and high.
+    pure callback image(glyph: Glyph, size: int) -> image;
+}
+
+export component Icon inherits Image {
+    in property <Glyph> glyph;
+    in property <length> size: 16px;
+    in property <brush> tint: Theme.text;
+    width: root.size;
+    height: root.size;
+    source: Glyphs.image(root.glyph, round(root.size / 1phx));
+    colorize: root.tint;
+    accessible-role: none;
+}

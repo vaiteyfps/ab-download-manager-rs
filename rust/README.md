@@ -11,8 +11,9 @@ updater and installer.
 |---|---|
 | `crates/abdm-core` | Download engine: segmented multi-connection HTTP(S), dynamic part splitting, crash-safe resume, speed limits, queues, checksum verification |
 | `crates/abdm-integration` | Local HTTP API on `127.0.0.1:15151`, wire-compatible with the official browser extension |
-| `app/src-tauri` | Desktop app: tray, notifications, browser registration; `src/ui` + `ui/*.slint` are the windows |
+| `app/src-tauri` | The desktop app: `src/ui` and `ui/*.slint` are the windows, the rest of `src` is what runs without one (tray, clipboard, browser API, updates, registry) |
 | `app/native-host` | Native-messaging host: lets the extension start the app when it is closed |
+| `tools/abdm-release` | Signs an installer for the updater |
 
 ## Build and run (Windows)
 
@@ -20,14 +21,14 @@ Needs Rust (stable, MSVC) and the Visual Studio C++ Build Tools. No WebView2 is 
 
 ```powershell
 cd rust
-cargo test --workspace          # engine + API tests
-cargo run -p abdm-app           # run the desktop app (debug)
+powershell -ExecutionPolicy Bypass -File check.ps1            # every check: format, lints, tests, docs, known holes
+cargo run -p abdm-app                                         # run the desktop app (debug)
 cargo install tauri-cli --version "^2" --locked
 powershell -ExecutionPolicy Bypass -File build-installer.ps1   # per-user setup .exe in target/release/bundle/nsis
 ```
 
 Only one program can own port 15151: quit the original AB Download Manager before running
-this one, or change the port in Settings → Browser integration (and in the extension).
+this one, or change the port in Settings → Browser (and in the extension).
 
 To try the UI next to the installed app, build a sandboxed copy. It has its own data folder,
 registers nothing with Windows or the browsers, opens no port and never updates itself; on
@@ -46,7 +47,7 @@ cargo build --release -p abdm-app --features tauri/custom-protocol
 The official extension ([ab-download-manager-browser-integration](https://github.com/amir1376/ab-download-manager-browser-integration))
 works unchanged while the app is running: click-to-download, link grabbing and the context
 menu all go through `POST /add`, `/ping` and `/queues`. Paste the app's API key into the
-extension's options if you turn on "Require the API key for every request".
+extension's options if you turn on "Ask for the API key every time".
 
 When the app is closed, the extension falls back to native messaging: the browser starts
 `abdm-native-host.exe` (registered per user for Chrome, Edge, Brave, Chromium and Firefox as
@@ -110,7 +111,8 @@ Compared to the original:
   Defender's own protected folders, never via `PATH`; no window, no admin rights). A file with a
   threat is not marked finished; the download fails with the threat's name, and Defender's own
   policy decides about quarantine. If Defender is not available the download still finishes,
-  marked "not scanned" with the reason.
+  marked "not scanned" with the reason; that a scan did not work is never mistaken for a threat, or
+  the other way round.
 * **Crash-safe**: state files are written atomically (temp file + fsync + rename) and the
   previous version is kept as `.bak`; a damaged file is set aside and the backup used, so the app
   always starts. Received bytes are flushed to disk before the progress that describes them is
@@ -123,7 +125,8 @@ Compared to the original:
   `rsa` crate; FFmpeg is installed only if it matches its published SHA-256. Both are hashed
   again before every use, so a changed program is refused. yt-dlp runs with `--ignore-config`,
   no plugins, no cookies from browsers, only the one video asked for, and inside a Windows job
-  object so pausing stops it and every program it started.
+  object so pausing stops it and every program it started. The address of a proxy, which can hold
+  a password, is not on its command line, where other programs could read it.
 * **Archives**: extracted with Windows' own `tar.exe` into a new folder next to the archive
   (never over existing files). The listing is checked first and archives with absolute paths,
   `..` or drive letters are refused; links that come out of an archive are deleted, free space
@@ -138,50 +141,32 @@ Compared to the original:
 
 ## Features
 
-Engine, queues, persistence, speed limits, checksums, browser-extension HTTP API and native
-messaging, desktop UI (list, filters, categories, queues, details, add/batch-add, settings,
-context menu, drag-and-drop links), proxy (Windows settings / none / manual HTTP or SOCKS5),
-category sub-folders, system tray with close-to-tray, notifications, start with Windows,
-per-user installer.
+**Downloads**: several connections per file, with parts that are split again so that all of them
+stay busy; pause and go on, also after a crash or a power cut; speed limits for each download and
+for all together; checksums; a virus scan; archives that are extracted when they are finished.
+Links come from the browser extension, the clipboard, `abdm://` links or by hand, one or many.
 
-**Video streams (HLS, `.m3u8`)**: master playlists (pick the quality in the New download dialog,
-or "Best available"), MPEG-TS and fragmented MP4 (`#EXT-X-MAP`), byte ranges, AES-128
-encryption, separate audio renditions (saved as "name (audio).ext"), multi-connection segment
-downloads, pause/resume that keeps finished segments, ETA from average segment size. Links
-from the browser extension's stream detection are accepted too.
+**Folders for each kind of file**: downloads go into folders like `Downloads\Compressed`,
+`Documents`, `Music`, `Video`, `Programs` and `Images`, by their file type, as in IDM and the
+original app. The folders are created if they are not there yet. Settings → Folders turns this
+off, changes the categories and their file types, and lets a category use any other folder. The
+"Add download" window can remember the folder you choose for the category of a file.
 
-**Queues**: pausing a download in a running queue takes it out of that run, and the queue goes on
-with the next one; starting it, or the queue, again brings it back. "Stop all" stops the queues
-too.
+**The main window** has a rail (All, Active, Done, Queues, Schedule, Settings, More) and a strip
+that grows while something downloads: it shows the speed of all downloads together, how long
+they still take, and a graph of the last minute. Chips choose a file type or a queue, and the
+search looks at names, addresses and folders. Each download is a card with its progress and its
+buttons. The details of a download (address, folder, parts, connections, speed limit, queue, virus
+scan, why it failed and what to do about it) open beside the list. Several downloads can be
+selected and started, paused, moved to a queue or deleted together.
 
-**Queue scheduler**: each queue can start and/or stop at a set local time on chosen days
-(Edit queue). A stop time earlier than the start time is treated as the next morning, so
-"23:00 to 06:30 on Friday" stops on Saturday morning. The app must be running (the tray is fine;
-"Start with Windows" keeps it running).
+Everything moves smoothly, and nothing moves while nothing happens. If "Animation effects" are off
+in the settings of Windows, they are off here too. Light and dark can follow Windows. All of it
+works with the keyboard (arrows, Home, End, Page up and down, Enter, Alt+Enter for the details,
+Space, Delete, Ctrl+A, C, F, N) and with screen readers.
 
-**`abdm://` links** (same format as the original): `abdm://add?data=<JSON>` or
-`abdm://add?b64=true&data=<base64 JSON>`, where the JSON is the extension's add request
-(`{"items":[{"link":"https://..."}]}` or a bare list of items). Registered per user on start
-(Settings → General can turn it off); a registration owned by another installed program is
-left alone.
-
-**Auto-update**: checks the GitHub releases of the configured repository (default
-`vaiteyfps/ab-download-manager-rs`) a minute after start and every 12 hours, shows a banner and
-a notification, and on "Install and restart" pauses downloads, runs the verified installer in
-passive mode and restarts. While the repository is private, the app needs a read-only
-fine-grained GitHub token (Contents: read, this repository only) in Settings → General.
-
-**When all downloads finish**: the status bar can put the PC to sleep, hibernate or shut it
-down after the last download finishes (one-shot: it resets afterwards). A 60-second countdown
-opens in the window first; Cancel or Esc stops it, and it is also dropped if a new download
-starts meanwhile. Shutdown is the normal kind, so programs with unsaved work can still stop it.
-Settings → General can also play a sound when everything has finished. While downloads run the
-app keeps Windows from going to sleep on its own (Settings → Downloads).
-
-**Video sites (yt-dlp)**: paste a YouTube, Vimeo, X, Reddit or other video page into New
-download and pick a quality (best, 2160p … 360p, audio, or MP3). The first time, "Set up" fetches
-yt-dlp and FFmpeg (about 115 MB, verified as described under Security); Settings → Video sites
-shows their versions, can keep yt-dlp up to date (at most once a day) and can remove them.
+**Settings** count at once; there is nothing to save. What cannot be used, like a port that does
+not exist, is said right beside it and changes nothing.
 
 **Download windows (like AB Download Manager)**: clicking a download link in the browser opens
 a compact "Add download" window in ABDM's own look and size: the link (with a paste button),
@@ -195,8 +180,8 @@ resume support; speed limit, completion window, what to do when all downloads fi
 progress bar in ABDM's colours, and Part Info with each piece and the connections at work.
 Pause asks first when a download cannot resume; Close only closes the window. For a video page
 the settings button offers its qualities; several links at once open a list to pick from.
-Settings → General turns each window off. Cookies the browser sent are only used for the
-address they came with: edit the address and they are dropped.
+Cookies the browser sent are only used for the address they came with: edit the address and they
+are dropped.
 
 When a download finishes, ABDM's **"Download Completed"** window pops up, also when the progress
 window was closed: the file with its type and size, Open (hold it down, or right-click, to
@@ -206,51 +191,64 @@ download fails, ABDM's **"Download Error"** window explains what happened and wh
 Copy and Try Again or Restart Download (while the progress window is open, its red "?" opens it).
 Both stay on top but never take the keyboard, so a key you are pressing cannot open a file.
 Downloads a queue started by itself, more than five windows at once, and anything that ends
-during a full-screen game or presentation get a Windows notification instead.
+during a full-screen game or presentation get a Windows notification instead. Settings → General
+turns each of these windows off.
 
-**Restart download** (right-click menu) throws away what was downloaded and starts again, for a
-file that changed on the server or arrived damaged.
+**Video streams (HLS, `.m3u8`)**: master playlists (pick the quality when you add them), MPEG-TS
+and fragmented MP4 (`#EXT-X-MAP`), byte ranges, AES-128 encryption, separate audio (saved as
+"name (audio).ext"), several pieces at a time, and pausing without losing finished pieces. Links
+from the browser extension's stream detection are accepted too.
+
+**Video sites (yt-dlp)**: paste a YouTube, Vimeo, X, Reddit or other video page into "Add download"
+and pick a quality (best, 2160p to 360p, audio, or MP3). The first time, "Set up" fetches yt-dlp
+and FFmpeg (about 120 MB, verified as described under Security); Settings → Video sites shows their
+versions, can keep yt-dlp up to date (at most once a day) and can remove them.
+
+**Queues and their schedule**: a queue runs a few downloads at a time. Pausing a download in a
+running queue takes it out of that run, and the queue goes on with the next one; starting it, or
+the queue, again brings it back. "Pause all" stops the queues too. On the Schedule page, each
+queue can start and stop at a set time on chosen days. A stop time earlier than the start is the
+next morning, so "23:00 to 06:30 on Friday" stops on Saturday morning. The app has to run for
+this; the notification area is enough.
+
+**Speed limit**: one for all downloads together, and rules with another limit for chosen days and
+hours (for example 1 MB/s on weekdays from 09:00 to 18:00). The first rule that applies counts.
+
+**When all downloads finish** (More menu, or a progress window), the PC can sleep, hibernate or
+shut down, once: the choice is gone afterwards. A countdown of a minute shows first and can be
+stopped, and it is dropped if a new download starts meanwhile. Shutting down is the normal kind,
+so programs with unsaved work can still stop it. While downloads run, the app keeps Windows from
+going to sleep on its own.
+
+**Copied links**: when you copy a link to a file or a video page in another program, a small
+window at the bottom right offers to download it, for 12 seconds and without taking the keyboard.
+"Don't offer again" or Settings → General turns it off.
+
+**`abdm://` links** (same format as the original): `abdm://add?data=<JSON>` or
+`abdm://add?b64=true&data=<base64 JSON>`, where the JSON is the extension's add request
+(`{"items":[{"link":"https://..."}]}` or a bare list of items). They are registered for the user
+when the app starts (Settings → General can turn it off); a registration of another installed
+program is left alone.
+
+**Updates**: the app looks at the GitHub releases of the configured repository (default
+`vaiteyfps/ab-download-manager-rs`) a minute after its start and every 12 hours, and shows a
+banner and a notification. "Install and restart" pauses the downloads, runs the verified
+installer and starts the new version. While the repository is private, the app needs a read-only
+fine-grained GitHub token (Contents: read, this repository only) in Settings → Updates and about.
 
 **Connections**: every connection is a real one of its own (HTTP/1.1, as in the original;
 HTTP/2 would put them all on one). If a server allows only a few and refuses the rest, the
 download goes on with the ones it does allow.
 
-**Memory**: the windows are native (Slint, software-rendered), so the app needs about 20 MB
-with the main window open and about 7 MB in the notification area, where WebView2 used about
-200 MB. Every window is created when it opens and freed when it closes; the main window comes
-back as you left it (view, filters, search, selection and size).
-
-**Look**: bold and dark-first, with a violet-to-cyan accent. The main window has an icon rail
-(All, Active, Done, Queues, Schedule, Settings, More), a slim status strip that grows into a
-live panel with the total speed and a graph of the last minute while something downloads,
-filter chips (file types, or the queues in the Queues view), and
-downloads as cards with thick animated progress bars and Pause/Resume and folder buttons.
-Selection, progress, the rail and view changes are animated; nothing animates while idle.
-Light and dark themes can follow Windows; "Add download" and the progress window use ABDM's
-own colours (and title bar) in both. Keyboard: arrows, Home/End, Enter, Space,
-Delete, Ctrl+A/C/N. Screen readers can use every control.
-
-**Copied links**: when you copy a download link or a video page while the app is
-in the background, a small popup at the bottom right offers to download it (12 seconds, paused
-while the mouse is over it). "Don't offer again" or Settings → General turns it off.
-
-**Speed schedule**: Settings → Downloads can set a different total speed limit for chosen days
-and hours (for example 1 MB/s on weekdays 09:00–18:00); the first matching rule wins, and the
-status bar shows the limit in force.
-
-**Extract when done**: archives (zip, 7z, rar, tar and friends) can be extracted automatically
-when they finish (Settings → Downloads, or per download in New download), optionally deleting
-the archive afterwards. "Extracted files" in the details opens the folder.
-
-**Duplicate warning**: New download and batch add warn when a link was downloaded before and say
-whether the file is still there; in batch add those links start unticked.
-
-**Search**: the search box matches names, links and folders.
+**Memory**: the windows are native (Slint, drawn on the CPU). Every window is created when it
+opens and freed when it closes; the main window comes back as you left it. A release build needs
+about 23 MB of private memory with the main window open and 9 MB in the notification area
+(Windows 11, a 4K screen at 150 %), and no processor time while nothing happens.
 
 ### Publishing an update
 
 ```powershell
-# once: create the signing key (DPAPI-encrypted in %USERPROFILE%.abdm-rs-release)
+# once: create the signing key (DPAPI-encrypted in %USERPROFILE%\.abdm-rs-release)
 cargo run -p abdm-release -- keygen   # put the printed public key in app/src-tauri/src/updater.rs
 # each release: bump "version" in app/src-tauri/tauri.conf.json and Cargo.toml, commit, push, then
 powershell -ExecutionPolicy Bypass -File build-installer.ps1 -Notes "What changed" -Publish

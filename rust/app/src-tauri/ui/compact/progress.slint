@@ -1,0 +1,523 @@
+// The progress of one download: how far it is, its options, and the pieces of its file.
+import { Motion } from "../look.slint";
+import { Glyph, Icon } from "../glyphs.slint";
+import { DownloadState } from "../state.slint";
+import { Tone, InfoRow, PieceState, Piece, PieceRow } from "model.slint";
+import { Compact } from "theme.slint";
+import { Press } from "press.slint";
+import { Button, IconButton, FlatButton } from "button.slint";
+import { Field } from "field.slint";
+import { Tick, Select } from "choice.slint";
+import { Scroll, ListView } from "scroll.slint";
+import { CompactWindow, Arriving, Unrolling, Sheet, OptionRow } from "frame.slint";
+
+enum Tab {
+    info,
+    settings,
+}
+
+component TabHead inherits Press {
+    in property <string> text;
+    in property <Glyph> glyph;
+    in property <bool> selected;
+    label: root.text;
+    horizontal-stretch: 0;
+    height: 29px;
+    width: content.preferred-width;
+    accessible-role: tab;
+    accessible-item-selected: root.selected;
+    content := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 4px;
+        opacity: root.selected ? 1 : root.has-hover ? 0.9 : 0.75;
+        animate opacity { duration: Motion.quick; }
+        Icon {
+            glyph: root.glyph;
+            tint: Compact.text;
+            cross-axis-self-alignment: center;
+        }
+        Text {
+            text: root.text;
+            color: Compact.text;
+            vertical-alignment: center;
+        }
+    }
+    if root.focused: Rectangle {
+        x: 12px;
+        y: root.height - 3px;
+        width: root.width - 24px;
+        height: 1px;
+        background: Compact.blue;
+    }
+}
+
+component InfoLine inherits Rectangle {
+    in property <InfoRow> info;
+    height: 19px;
+    accessible-role: text;
+    accessible-label: root.info.title + ": " + root.info.text;
+    Text {
+        x: 0;
+        y: 2px;
+        width: root.width * 0.3;
+        height: 17px;
+        text: root.info.title + ":";
+        color: Compact.text.with-alpha(0.75);
+        overflow: elide;
+        accessible-role: none;
+    }
+    Text {
+        x: root.width * 0.3;
+        y: 2px;
+        width: root.width * 0.7;
+        height: 17px;
+        text: root.info.text;
+        color: Compact.ink(root.info.tone);
+        overflow: elide;
+        accessible-role: none;
+    }
+}
+
+component ProgressBar inherits Rectangle {
+    // 0 to 1, or below 0 while nobody knows how much there will be.
+    in property <float> value;
+    in property <DownloadState> state;
+    property <bool> is-searching: root.value < 0 && (root.state == DownloadState.running || root.state == DownloadState.busy);
+    property <float> shown: clamp(root.value, 0, 1);
+    animate shown {
+        duration: Compact.glide;
+        easing: ease-out;
+    }
+    property <color> tint: root.state == DownloadState.busy ? Compact.busy : root.state == DownloadState.done ? Compact.good : root.state == DownloadState.failed ? Compact.bad : Compact.caution;
+    property <brush> fill: root.state == DownloadState.running ? Compact.gradient : @linear-gradient(90deg, root.tint 0%, root.tint.darker(0.4) 100%);
+
+    height: 14px;
+    border-radius: 6px;
+    background: Compact.text.with-alpha(0.1);
+    clip: true;
+    accessible-role: progress-indicator;
+    accessible-value: root.value < 0 ? "" : round(root.value * 100) + "%";
+
+    if !root.is-searching: Rectangle {
+        // Its right end is only round where the bar's own end is.
+        property <length> end-radius: max(0px, 6px - (root.width - self.width));
+        x: 0;
+        width: root.width * root.shown;
+        border-top-left-radius: 6px;
+        border-bottom-left-radius: 6px;
+        border-top-right-radius: self.end-radius;
+        border-bottom-right-radius: self.end-radius;
+        background: root.fill;
+        if root.shown >= 1: Arriving {
+            x: parent.width - self.width - 1px;
+            y: 1px;
+            width: 12px;
+            height: 12px;
+            Rectangle {
+                border-radius: 6px;
+                background: Compact.text;
+                Icon {
+                    glyph: Glyph.compact-check;
+                    size: 10px;
+                    tint: Compact.background;
+                }
+            }
+        }
+    }
+    if root.is-searching: Rectangle {
+        // A stripe that grows out of the left end and runs into the right one.
+        property <float> phase: Motion.wave(2s);
+        property <float> length: self.phase < 0.25 ? self.phase * 3 : 1 - self.phase;
+        x: Motion.calm ? 0px : root.width * self.phase * (1 - self.length);
+        width: root.width * (Motion.calm ? 1 : self.phase * self.length);
+        background: root.fill;
+        opacity: Motion.calm ? 0.4 : 1;
+    }
+}
+
+component Cell inherits Text {
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+// A row of the table, or its header.
+component TableRow inherits Rectangle {
+    in property <string> number;
+    in property <string> status;
+    in property <string> received;
+    in property <string> size;
+    in property <color> ink: Compact.text;
+    height: 18px;
+    Cell {
+        x: 15px;
+        width: 22px;
+        text: root.number;
+        color: root.ink;
+    }
+    Cell {
+        x: 39px;
+        width: 88px;
+        text: root.status;
+        color: root.ink;
+    }
+    Cell {
+        x: 142px;
+        width: 76px;
+        text: root.received;
+        color: root.ink;
+    }
+    Cell {
+        x: 236px;
+        width: 76px;
+        text: root.size;
+        color: root.ink;
+    }
+}
+
+component PieceTable inherits Rectangle {
+    in property <[Piece]> pieces;
+    in property <[PieceRow]> rows;
+    // Shows while there are no rows.
+    in property <string> note;
+    border-radius: 6px;
+    background: Compact.surface;
+    VerticalLayout {
+        // The file from its first byte to its last one.
+        strip := Rectangle {
+            height: 8px;
+            border-top-left-radius: 6px;
+            border-top-right-radius: 6px;
+            background: Compact.text.with-alpha(0.145);
+            clip: true;
+            for piece in root.pieces: Rectangle {
+                x: strip.width * piece.from;
+                width: max(0px, strip.width * (piece.current - piece.from));
+                background: (piece.state == PieceState.receiving ? #00ff00 : piece.state == PieceState.connecting ? #ffff00 : piece.state == PieceState.finished ? #00ffff : piece.state == PieceState.disconnected ? #ff0000 : #0000ff).with-alpha(0.5);
+                animate width {
+                    duration: Compact.glide;
+                    easing: ease-out;
+                }
+            }
+        }
+        header := TableRow {
+            height: 25px;
+            ink: Compact.text.with-alpha(0.75);
+            number: "#";
+            status: "Status";
+            received: "Downloaded";
+            size: "Total";
+            for x in [128px, 221px, 314px]: Rectangle {
+                x: x;
+                y: 4px;
+                width: 1px;
+                height: parent.height - 8px;
+                background: Compact.line;
+            }
+        }
+        ListView {
+            bar-above: header.height;
+            for piece in root.rows: TableRow {
+                number: piece.number;
+                status: piece.state == PieceState.receiving ? "Receiving Data" : piece.state == PieceState.connecting ? "Send Get" : piece.state == PieceState.disconnected ? "Disconnected" : piece.state == PieceState.finished ? "Completed" : "IDLE";
+                received: piece.received;
+                size: piece.size;
+            }
+        }
+    }
+    if root.rows.length == 0: Text {
+        x: 16px;
+        y: strip.height + header.height;
+        width: root.width - 32px;
+        height: root.height - self.y;
+        text: root.note;
+        color: Compact.text.with-alpha(0.6);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+export component ProgressWindow inherits CompactWindow {
+    in property <string> caption: "Download";
+    in property <[InfoRow]> info;
+    // 0 to 1, or below 0 while nobody knows how much there will be.
+    in property <float> progress;
+    in property <DownloadState> state;
+    in property <[Piece]> pieces;
+    // Those that somebody works on, or worked on.
+    in property <[PieceRow]> piece-rows;
+    // Why there are none.
+    in property <string> no-pieces;
+    in property <bool> running;
+    in property <bool> can-toggle: true;
+    // The server cannot go on with it: what is there is lost when it is paused.
+    in property <bool> loses-progress;
+    // Why it failed, in a few words.
+    in property <string> problem;
+
+    in-out property <bool> limited;
+    in-out property <string> limit;
+    in property <string> limit-problem;
+    in-out property <bool> show-completed: true;
+    in property <[string]> when-done-options;
+    in-out property <int> when-done;
+
+    callback toggle();
+    callback explain();
+    callback dismiss();
+    callback limit-changed();
+    callback show-completed-changed();
+    callback when-done-chosen();
+
+    property <Tab> tab: Tab.info;
+    property <bool> show-pieces;
+    property <length> unrolled: root.show-pieces ? 150px : 0px;
+    animate unrolled {
+        duration: Motion.normal;
+        easing: ease-out;
+    }
+
+    title: root.caption;
+    width: 450px;
+    // The window makes room for the pieces at once, and they unroll into it. So the native window
+    // changes its size only once.
+    height: 251px + (root.show-pieces || root.unrolled > 0px ? 150px : 0px);
+    escaped => { root.dismiss(); }
+
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 8px;
+        alignment: start;
+        Rectangle {
+            height: 181px;
+            border-radius: 6px;
+            background: Compact.surface;
+            // The open tab is one with what is under it.
+            Rectangle {
+                x: 9px + (root.tab == Tab.info ? info-head.x : settings-head.x);
+                y: 1px;
+                width: root.tab == Tab.info ? info-head.width : settings-head.width;
+                height: 30px;
+                border-top-left-radius: 6px;
+                border-top-right-radius: 6px;
+                background: Compact.background;
+                animate x, width {
+                    duration: Motion.normal;
+                    easing: ease-out;
+                }
+            }
+            Rectangle {
+                x: 9px;
+                y: 1px;
+                height: 29px;
+                info-head := TabHead {
+                    x: 0;
+                    text: "Info";
+                    glyph: Glyph.compact-info;
+                    selected: root.tab == Tab.info;
+                    clicked => { root.tab = Tab.info; }
+                }
+                settings-head := TabHead {
+                    x: info-head.width;
+                    text: "Settings";
+                    glyph: Glyph.compact-settings;
+                    selected: root.tab == Tab.settings;
+                    clicked => { root.tab = Tab.settings; }
+                }
+            }
+            Rectangle {
+                x: 1px;
+                y: 30px;
+                width: parent.width - 2px;
+                height: 150px;
+                border-bottom-left-radius: 5px;
+                border-bottom-right-radius: 5px;
+                background: Compact.background;
+                clip: true;
+                if root.tab == Tab.info: Arriving {
+                    from-x: -12px;
+                    Scroll {
+                        VerticalLayout {
+                            alignment: start;
+                            padding: 16px;
+                            padding-top: 8px;
+                            padding-bottom: 6px;
+                            for info in root.info: InfoLine { info: info; }
+                        }
+                    }
+                }
+                if root.tab == Tab.settings: Arriving {
+                    from-x: 12px;
+                    Scroll {
+                        VerticalLayout {
+                            alignment: start;
+                            padding-right: 12px;
+                            OptionRow {
+                                title: "Speed limit";
+                                hint: "Speed limit for this download";
+                                Tick {
+                                    label: "Speed limit";
+                                    checked <=> root.limited;
+                                    toggled => { root.limit-changed(); }
+                                }
+                            }
+                            Unrolling {
+                                open: root.limited;
+                                HorizontalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    padding-bottom: 8px;
+                                    spacing: 6px;
+                                    cross-axis-alignment: center;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: root.limit-problem;
+                                        color: Compact.bad;
+                                        font-size: Compact.small;
+                                        wrap: word-wrap;
+                                    }
+                                    Field {
+                                        width: 120px;
+                                        height: 26px;
+                                        label: "Speed limit in KB/s";
+                                        placeholder: "500";
+                                        kind: InputType.number;
+                                        text <=> root.limit;
+                                        edited => {
+                                            typing.start();
+                                            typing.restart();
+                                        }
+                                        accepted => {
+                                            typing.stop();
+                                            root.limit-changed();
+                                        }
+                                    }
+                                    Text {
+                                        text: "KB/s";
+                                        color: Compact.text;
+                                    }
+                                }
+                            }
+                            OptionRow {
+                                title: "Show Completion Dialog";
+                                hint: "Show the \"Download Completed\" window when a download finishes";
+                                Tick {
+                                    label: "Show the \"Download Completed\" window when a download finishes";
+                                    checked <=> root.show-completed;
+                                    toggled => { root.show-completed-changed(); }
+                                }
+                            }
+                            OptionRow {
+                                title: "When all downloads finish";
+                                Select {
+                                    width: 140px;
+                                    label: "When all downloads finish";
+                                    options: root.when-done-options;
+                                    current <=> root.when-done;
+                                    chosen => { root.when-done-chosen(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ProgressBar {
+            value: root.progress;
+            state: root.state;
+        }
+        HorizontalLayout {
+            FlatButton {
+                text: "Part Info";
+                glyph: root.show-pieces ? Glyph.compact-chevron-up : Glyph.compact-chevron-down;
+                clicked => { root.show-pieces = !root.show-pieces; }
+            }
+            if root.problem != "": HorizontalLayout {
+                padding-left: 8px;
+                cross-axis-alignment: center;
+                Arriving {
+                    width: 28px;
+                    height: 28px;
+                    IconButton {
+                        glyph: Glyph.compact-question;
+                        tint: Compact.bad;
+                        label: root.problem;
+                        hint: root.problem;
+                        clicked => { root.explain(); }
+                    }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            toggle-button := FlatButton {
+                text: root.running ? "Pause" : "Resume";
+                glyph: root.running ? Glyph.compact-pause : Glyph.compact-resume;
+                enabled: root.can-toggle;
+                ink: root.loses-progress ? Compact.bad : Compact.text;
+                clicked => {
+                    if (root.loses-progress) {
+                        warning.show();
+                    } else {
+                        root.toggle();
+                    }
+                }
+            }
+            FlatButton {
+                text: "Close";
+                clicked => { root.dismiss(); }
+            }
+        }
+        if root.unrolled > 0px: Rectangle {
+            height: 142px;
+            Rectangle {
+                y: 0;
+                height: root.unrolled - 8px;
+                clip: true;
+                PieceTable {
+                    y: 0;
+                    height: 142px;
+                    pieces: root.pieces;
+                    rows: root.piece-rows;
+                    note: root.no-pieces;
+                }
+            }
+        }
+    }
+
+    typing := Timer {
+        interval: 600ms;
+        running: false;
+        triggered => {
+            self.stop();
+            root.limit-changed();
+        }
+    }
+
+    warning := PopupWindow {
+        close-policy: close-on-click-outside;
+        x: root.width - self.width - 16px;
+        y: max(4px, toggle-button.absolute-position.y - self.height - 4px);
+        width: 170px;
+        Sheet {
+            title: "Warning";
+            VerticalLayout {
+                padding: 14px;
+                spacing: 8px;
+                Text {
+                    text: "This download cannot be resumed. If you stop it now, it will start again from the beginning.";
+                    color: Compact.text;
+                    wrap: word-wrap;
+                }
+                Button {
+                    text: "Stop anyway";
+                    ink: Compact.bad;
+                    clicked => {
+                        root.toggle();
+                        warning.close();
+                    }
+                }
+            }
+        }
+    }
+}

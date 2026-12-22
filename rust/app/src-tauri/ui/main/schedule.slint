@@ -1,0 +1,225 @@
+// Queues, and when each of them starts and stops by itself.
+import { Theme, Motion } from "../look.slint";
+import { Glyph, Icon } from "../glyphs.slint";
+import { Pressable, Button, ButtonKind, Field, Switch, Stepper, Days, Notice, NoticeKind, Scroll, Panel, Divider } from "../controls.slint";
+import { Queues, QueueRow } from "model.slint";
+
+component QueueButton inherits Pressable {
+    in property <QueueRow> queue;
+    height: 66px;
+    label: root.queue.name;
+    ring-radius: Theme.radius-card;
+    accessible-role: tab;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.queue.selected;
+    Rectangle {
+        border-radius: Theme.radius-card;
+        background: root.queue.selected ? Theme.surface.mix(Theme.accent, Theme.dark ? 0.8 : 0.9) : root.has-hover ? Theme.surface-2 : Theme.surface;
+        border-width: 1px;
+        border-color: root.queue.selected ? Theme.accent-ink.with-alpha(0.8) : root.has-hover ? Theme.line-2 : Theme.line;
+        animate background, border-color { duration: Motion.quick; }
+    }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 13px;
+        cross-axis-alignment: center;
+        Rectangle {
+            width: 38px;
+            height: 38px;
+            border-radius: 12px;
+            background: (root.queue.running ? Theme.good : Theme.accent).with-alpha(0.15);
+            Icon {
+                glyph: root.queue.running ? Glyph.list-play : Glyph.layers;
+                size: 20px;
+                tint: root.queue.running ? Theme.good : Theme.accent-ink;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text {
+                text: root.queue.name;
+                color: Theme.text;
+                font-size: Theme.strong;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Text {
+                text: root.queue.files + "  ·  " + root.queue.plan;
+                color: Theme.muted;
+                font-size: Theme.small;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+component Line inherits Rectangle {
+    in property <string> title;
+    in property <string> hint;
+    in property <bool> first;
+    if !root.first: Divider { y: 0; }
+    HorizontalLayout {
+        padding: 13px;
+        padding-left: 18px;
+        padding-right: 18px;
+        spacing: 14px;
+        cross-axis-alignment: center;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            min-height: 36px;
+            Text {
+                text: root.title;
+                color: Theme.text;
+                font-size: Theme.body;
+                font-weight: 500;
+            }
+            if root.hint != "": Text {
+                text: root.hint;
+                color: Theme.faint;
+                font-size: Theme.small;
+                wrap: word-wrap;
+            }
+        }
+        @children
+    }
+}
+
+export component SchedulePage inherits Rectangle {
+    HorizontalLayout {
+        padding-left: 24px;
+        spacing: 8px;
+        VerticalLayout {
+            width: 288px;
+            spacing: 10px;
+            Scroll {
+                VerticalLayout {
+                    padding-right: 12px;
+                    spacing: 8px;
+                    alignment: start;
+                    for queue[i] in Queues.rows: QueueButton {
+                        queue: queue;
+                        clicked => { Queues.choose(i); }
+                    }
+                    HorizontalLayout {
+                        padding-top: 6px;
+                        alignment: start;
+                        Button {
+                            text: "New queue";
+                            glyph: Glyph.plus;
+                            clicked => { Queues.add(); }
+                        }
+                    }
+                }
+            }
+        }
+        Scroll {
+            VerticalLayout {
+                // Room for the light around the buttons.
+                padding-left: 14px;
+                padding-right: 24px;
+                padding-bottom: 28px;
+                spacing: 14px;
+                alignment: start;
+                Panel {
+                    VerticalLayout {
+                        Line {
+                            first: true;
+                            title: "Name";
+                            Field {
+                                width: 290px;
+                                label: "Name of the queue";
+                                value: Queues.name;
+                                entered(text) => { Queues.rename(text); }
+                            }
+                        }
+                        Line {
+                            title: "Downloads at the same time";
+                            Stepper {
+                                label: "Downloads at the same time";
+                                value: Queues.at-once;
+                                maximum: 32;
+                                changed-to(count) => { Queues.set-at-once(count); }
+                            }
+                        }
+                    }
+                }
+                Panel {
+                    VerticalLayout {
+                        Line {
+                            first: true;
+                            title: "Start by itself";
+                            hint: "The queue starts at this time on the days below.";
+                            if Queues.starts: Field {
+                                width: 84px;
+                                label: "Start time";
+                                value: Queues.start-time;
+                                entered(text) => { Queues.set-start-time(text); }
+                            }
+                            Switch {
+                                label: "Start by itself";
+                                checked: Queues.starts;
+                                toggled(on) => { Queues.set-starts(on); }
+                            }
+                        }
+                        Line {
+                            title: "Stop by itself";
+                            hint: "A time earlier than the start means the next morning.";
+                            if Queues.stops: Field {
+                                width: 84px;
+                                label: "Stop time";
+                                value: Queues.stop-time;
+                                entered(text) => { Queues.set-stop-time(text); }
+                            }
+                            Switch {
+                                label: "Stop by itself";
+                                checked: Queues.stops;
+                                toggled(on) => { Queues.set-stops(on); }
+                            }
+                        }
+                        if Queues.starts || Queues.stops: Rectangle {
+                            Divider { y: 0; }
+                            VerticalLayout {
+                                padding: 16px;
+                                padding-left: 18px;
+                                Days {
+                                    days: Queues.days;
+                                    toggled(day) => { Queues.toggle-day(day); }
+                                }
+                            }
+                        }
+                    }
+                }
+                if Queues.problem != "": Notice {
+                    text: Queues.problem;
+                    kind: NoticeKind.bad;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Button {
+                        text: Queues.running ? "Stop now" : "Start now";
+                        glyph: Queues.running ? Glyph.list-stop : Glyph.list-play;
+                        kind: Queues.running ? ButtonKind.plain : ButtonKind.primary;
+                        clicked => {
+                            if (Queues.running) {
+                                Queues.stop();
+                            } else {
+                                Queues.start();
+                            }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    if !Queues.is-main: Button {
+                        text: "Delete queue";
+                        glyph: Glyph.trash;
+                        kind: ButtonKind.quiet;
+                        clicked => { Queues.delete(); }
+                    }
+                }
+            }
+        }
+    }
+}

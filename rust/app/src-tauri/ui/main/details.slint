@@ -1,0 +1,374 @@
+// Everything about one download, in a panel that glides in from the right. It follows the
+// selection.
+import { Theme, Motion } from "../look.slint";
+import { Glyph, Icon } from "../glyphs.slint";
+import { KindTile } from "../kinds.slint";
+import { DownloadState, States } from "../state.slint";
+import { Pressable, Button, ButtonKind, IconButton, Field, Stepper, Bar, Scroll } from "../controls.slint";
+import { Details, Fact, PartRow, Shell, Command } from "model.slint";
+
+component FactRow inherits HorizontalLayout {
+    in property <Fact> fact;
+    spacing: 8px;
+    padding-top: 7px;
+    padding-bottom: 7px;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 1px;
+        Text {
+            text: root.fact.title;
+            color: Theme.faint;
+            font-size: 11px;
+        }
+        Text {
+            text: root.fact.text;
+            color: root.fact.bad ? Theme.bad : root.fact.good ? Theme.good : Theme.text;
+            font-size: Theme.small;
+            wrap: word-wrap;
+        }
+    }
+    if root.fact.command != Command.none: IconButton {
+        size: 30px;
+        glyph: root.fact.glyph;
+        label: root.fact.hint;
+        cross-axis-self-alignment: center;
+        clicked => { Shell.run(root.fact.command, 0); }
+    }
+}
+
+// The parts of the file, and how far each of them is.
+component Parts inherits Rectangle {
+    height: 14px;
+    border-radius: 4px;
+    background: Theme.surface-3;
+    clip: true;
+    accessible-role: none;
+    for part in Details.parts: Rectangle {
+        x: part.from * root.width;
+        width: max(1px, (part.to - part.from) * root.width - 1px);
+        background: part.busy ? Theme.accent.with-alpha(0.22) : transparent;
+        Rectangle {
+            x: 0;
+            width: part.to > part.from ? parent.width * clamp((part.current - part.from) / (part.to - part.from), 0, 1) : 0px;
+            background: part.busy ? Theme.accent : Theme.accent-2.with-alpha(0.75);
+            animate width {
+                duration: 480ms;
+                easing: ease-out;
+            }
+        }
+    }
+}
+
+component QueuePicker inherits Pressable {
+    height: 36px;
+    label: "Queue";
+    accessible-role: combobox;
+    accessible-value: Details.queues[Details.queue];
+    ring-radius: Theme.radius;
+    clicked => { popup.show(); }
+    Rectangle {
+        border-radius: Theme.radius;
+        background: Theme.surface-2;
+        border-width: 1px;
+        border-color: root.has-hover ? Theme.accent.with-alpha(0.5) : Theme.line-2;
+        animate border-color { duration: Motion.quick; }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 8px;
+        cross-axis-alignment: center;
+        Text {
+            text: Details.queues[Details.queue];
+            horizontal-stretch: 1;
+            color: Theme.text;
+            font-size: Theme.body;
+            overflow: elide;
+        }
+        Icon {
+            glyph: Glyph.chevron-down;
+            tint: Theme.muted;
+        }
+    }
+    popup := PopupWindow {
+        y: root.height + 4px;
+        width: root.width;
+        Rectangle {
+            border-radius: 12px;
+            background: Theme.floating;
+            border-width: 1px;
+            border-color: Theme.line-2;
+            VerticalLayout {
+                padding: 5px;
+                for name[i] in Details.queues: Pressable {
+                    height: 34px;
+                    label: name;
+                    Rectangle {
+                        border-radius: 8px;
+                        background: parent.has-hover ? Theme.hover : transparent;
+                    }
+                    clicked => {
+                        Details.set-queue(i);
+                        popup.close();
+                    }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        cross-axis-alignment: center;
+                        Text {
+                            text: name;
+                            horizontal-stretch: 1;
+                            color: Theme.text;
+                            font-size: Theme.body;
+                            overflow: elide;
+                        }
+                        if i == Details.queue: Icon {
+                            glyph: Glyph.check;
+                            tint: Theme.accent-ink;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component Label inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    vertical-alignment: center;
+}
+
+export component DetailsPanel inherits Rectangle {
+    out property <length> panel-width: 372px;
+    property <bool> open: Details.open;
+    property <float> here: root.open ? 1 : 0;
+    animate here {
+        duration: 340ms;
+        easing: cubic-bezier(0.2, 0.9, 0.3, 1);
+    }
+    visible: root.here > 0;
+    width: root.panel-width + 14px;
+    Rectangle {
+        x: 0px + (1 - root.here) * (root.width + 30px);
+        y: 10px;
+        width: root.panel-width;
+        height: root.height - 24px;
+        border-radius: 20px;
+        background: Theme.floating;
+        border-width: 1px;
+        border-color: Theme.line-2;
+        drop-shadow-color: Theme.shadow;
+        drop-shadow-blur: 36px;
+        drop-shadow-offset-x: -4px;
+        drop-shadow-offset-y: 10px;
+        accessible-role: groupbox;
+        accessible-label: "Details of " + Details.row.name;
+        TouchArea { scroll-event(event) => { accept } }
+        VerticalLayout {
+            HorizontalLayout {
+                padding: 18px;
+                padding-right: 12px;
+                padding-bottom: 12px;
+                spacing: 14px;
+                KindTile {
+                    kind: Details.row.kind;
+                    size: 52px;
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 3px;
+                    Text {
+                        text: Details.row.name;
+                        color: Theme.text;
+                        font-size: Theme.strong;
+                        font-weight: 600;
+                        wrap: char-wrap;
+                        overflow: elide;
+                        max-lines: 2;
+                    }
+                    Text {
+                        text: Details.row.status;
+                        color: States.tint(Details.row.state);
+                        font-size: Theme.small;
+                        font-weight: 600;
+                    }
+                }
+                IconButton {
+                    glyph: Glyph.close;
+                    glyph-size: 12px;
+                    size: 32px;
+                    label: "Close";
+                    clicked => { Details.close(); }
+                }
+            }
+            Scroll {
+                VerticalLayout {
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    padding-bottom: 14px;
+                    alignment: start;
+                    spacing: 12px;
+                    if Details.row.state != DownloadState.done: VerticalLayout {
+                        spacing: 9px;
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: Details.row.percent != "" ? Details.row.percent : "Size unknown";
+                                color: Theme.text;
+                                font-family: Theme.display-font;
+                                font-size: Details.row.percent != "" ? 28px : 18px;
+                                font-weight: 700;
+                            }
+                            VerticalLayout {
+                                alignment: end;
+                                Text {
+                                    text: Details.row.rate;
+                                    horizontal-alignment: right;
+                                    color: Theme.accent-2;
+                                    font-size: Theme.body;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: Details.left;
+                                    horizontal-alignment: right;
+                                    color: Theme.muted;
+                                    font-size: Theme.small;
+                                }
+                            }
+                        }
+                        Bar {
+                            value: Details.row.progress;
+                            state: Details.row.state;
+                        }
+                        if Details.parts.length > 1: Parts { }
+                        if Details.connections-text != "": Text {
+                            text: Details.connections-text;
+                            color: Theme.faint;
+                            font-size: Theme.small;
+                        }
+                    }
+                    if Details.problem != "": Rectangle {
+                        border-radius: 12px;
+                        background: Theme.bad.with-alpha(0.1);
+                        border-width: 1px;
+                        border-color: Theme.bad.with-alpha(0.3);
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            Text {
+                                text: Details.problem;
+                                color: Theme.text;
+                                font-size: Theme.small;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: Details.advice;
+                                color: Theme.muted;
+                                font-size: Theme.small;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                    if Details.editable: VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            cross-axis-alignment: center;
+                            Label {
+                                text: "Connections";
+                                horizontal-stretch: 1;
+                            }
+                            Stepper {
+                                label: "Connections";
+                                value: Details.connections;
+                                maximum: 32;
+                                changed-to(count) => { Details.set-connections(count); }
+                            }
+                        }
+                        HorizontalLayout {
+                            cross-axis-alignment: center;
+                            Label {
+                                text: "Speed limit";
+                                horizontal-stretch: 1;
+                            }
+                            Field {
+                                width: 150px;
+                                number: true;
+                                label: "Speed limit";
+                                placeholder: "none";
+                                unit: "KB/s";
+                                value: Details.limit;
+                                wrong: Details.limit-problem != "";
+                                entered(text) => { Details.set-limit(text); }
+                            }
+                        }
+                        if Details.queues.length > 1: HorizontalLayout {
+                            cross-axis-alignment: center;
+                            Label {
+                                text: "Queue";
+                                horizontal-stretch: 1;
+                            }
+                            QueuePicker { width: 150px; }
+                        }
+                    }
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.line;
+                    }
+                    VerticalLayout {
+                        for fact in Details.facts: FactRow { fact: fact; }
+                    }
+                }
+            }
+            Rectangle {
+                height: 64px;
+                Rectangle {
+                    y: 0;
+                    height: 1px;
+                    background: Theme.line;
+                }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 12px;
+                    spacing: 6px;
+                    cross-axis-alignment: center;
+                    if Details.can-open: Button {
+                        text: "Open";
+                        glyph: Glyph.open;
+                        kind: ButtonKind.primary;
+                        clicked => { Shell.run(Command.open, 0); }
+                    }
+                    if Details.can-start: Button {
+                        text: Details.row.state == DownloadState.failed ? "Try again" : Details.row.state == DownloadState.waiting ? "Start" : "Resume";
+                        glyph: Glyph.play;
+                        kind: ButtonKind.primary;
+                        clicked => { Shell.run(Command.resume, 0); }
+                    }
+                    if Details.can-pause: Button {
+                        text: "Pause";
+                        glyph: Glyph.pause;
+                        clicked => { Shell.run(Command.pause, 0); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    if Details.can-restart: IconButton {
+                        glyph: Glyph.refresh;
+                        label: "Start over";
+                        clicked => { Shell.run(Command.restart, 0); }
+                    }
+                    IconButton {
+                        glyph: Glyph.folder;
+                        label: "Show in folder";
+                        clicked => { Shell.run(Command.show-in-folder, 0); }
+                    }
+                    IconButton {
+                        glyph: Glyph.trash;
+                        label: "Delete";
+                        hover-tint: Theme.bad;
+                        clicked => { Shell.run(Command.delete, 0); }
+                    }
+                }
+            }
+        }
+    }
+}

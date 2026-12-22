@@ -1,0 +1,215 @@
+// "Add downloads": the links to choose from when there are several.
+import { Motion } from "../look.slint";
+import { Glyph, Icon } from "../glyphs.slint";
+import { Tone, LinkRow, Destination } from "model.slint";
+import { Compact } from "theme.slint";
+import { Press } from "press.slint";
+import { Button } from "button.slint";
+import { Field, FieldButton } from "field.slint";
+import { TickBox, Select } from "choice.slint";
+import { ListView } from "scroll.slint";
+import { CompactWindow, Arriving, Footer } from "frame.slint";
+
+component LinkLine inherits Press {
+    in property <LinkRow> link;
+    height: 44px;
+    label: root.link.name;
+    background: root.pressed ? Compact.press : root.has-hover || root.focused ? Compact.hover : transparent;
+    animate background { duration: Motion.quick; }
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: root.link.chosen;
+    accessible-description: root.link.link;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 22px;
+        spacing: 12px;
+        cross-axis-alignment: center;
+        TickBox {
+            checked: root.link.chosen;
+            lit: root.has-hover;
+            focused: root.focused;
+        }
+        Icon {
+            glyph: Compact.glyph(root.link.kind);
+            size: 20px;
+            tint: Compact.text;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 1px;
+            opacity: root.link.chosen ? 1 : 0.6;
+            animate opacity { duration: Motion.quick; }
+            Text {
+                text: root.link.name;
+                color: Compact.text;
+                overflow: elide;
+            }
+            Text {
+                text: root.link.link;
+                color: Compact.text.with-alpha(0.6);
+                font-size: Compact.small;
+                overflow: elide;
+            }
+        }
+        if root.link.known: Text {
+            horizontal-stretch: 0;
+            text: "Already in your list";
+            color: Compact.ink(Tone.caution);
+            font-size: Compact.small;
+        }
+    }
+}
+
+component FormLabel inherits Text {
+    width: 64px;
+    color: Compact.text.with-alpha(0.75);
+    vertical-alignment: center;
+}
+
+export component BatchWindow inherits CompactWindow {
+    in property <bool> on-top;
+    in property <[LinkRow]> links;
+    in property <int> chosen-count;
+    // The settings have folders for the types of files.
+    in property <bool> can-sort: true;
+    in-out property <Destination> destination;
+    in-out property <string> folder;
+    in property <[string]> queues;
+    in-out property <int> queue;
+    in property <string> problem;
+    in property <bool> can-add: true;
+
+    callback toggle(index: int);
+    callback choose-all(chosen: bool);
+    callback browse();
+    callback add();
+    callback download();
+    callback cancel();
+
+    title: "Add downloads";
+    always-on-top: root.on-top;
+    width: 640px;
+    height: 520px;
+    escaped => { root.cancel(); }
+
+    VerticalLayout {
+        VerticalLayout {
+            vertical-stretch: 1;
+            padding: 16px;
+            padding-top: 10px;
+            padding-bottom: 12px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.links.length + " links · " + root.chosen-count + " selected";
+                    color: Compact.text;
+                    font-size: Compact.heading;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Button {
+                    text: "Select all";
+                    side: 16px;
+                    clicked => { root.choose-all(true); }
+                }
+                Button {
+                    text: "Select none";
+                    side: 16px;
+                    clicked => { root.choose-all(false); }
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Compact.line;
+                background: Compact.field;
+                ListView {
+                    x: 1px;
+                    y: 1px;
+                    width: parent.width - 2px;
+                    height: parent.height - 2px;
+                    for link[index] in root.links: LinkLine {
+                        link: link;
+                        clicked => { root.toggle(index); }
+                    }
+                }
+            }
+            HorizontalLayout {
+                height: 32px;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                FormLabel { text: "Save to"; }
+                if root.can-sort: Select {
+                    width: 130px;
+                    label: "Save to";
+                    options: ["Sort by type", "One folder"];
+                    current: root.destination == Destination.by-type ? 0 : 1;
+                    chosen => { root.destination = self.current == 0 ? Destination.by-type : Destination.one-folder; }
+                }
+                if root.can-sort && root.destination == Destination.by-type: Text {
+                    horizontal-stretch: 1;
+                    text: "Videos go to the Video folder, music to the Music folder, and so on.";
+                    color: Compact.text.with-alpha(0.6);
+                    font-size: Compact.small;
+                    overflow: elide;
+                }
+                if !root.can-sort || root.destination == Destination.one-folder: Arriving {
+                    horizontal-stretch: 1;
+                    from-x: -8px;
+                    Field {
+                        label: "Location";
+                        text <=> root.folder;
+                        has-buttons: true;
+                        FieldButton {
+                            glyph: Glyph.compact-folder;
+                            label: "Choose a folder";
+                            clicked => { root.browse(); }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                cross-axis-alignment: center;
+                FormLabel { text: "Queue"; }
+                Select {
+                    width: 130px;
+                    label: "Queue";
+                    options: root.queues;
+                    current <=> root.queue;
+                }
+            }
+            if root.problem != "": Text {
+                text: root.problem;
+                color: Compact.bad;
+                font-size: Compact.small;
+                wrap: word-wrap;
+                max-height: 56px;
+                overflow: elide;
+            }
+        }
+        Footer {
+            Button {
+                text: "Add to list";
+                enabled: root.can-add && root.chosen-count > 0;
+                clicked => { root.add(); }
+            }
+            Button {
+                text: "Download " + root.chosen-count;
+                primary: true;
+                enabled: root.can-add && root.chosen-count > 0;
+                clicked => { root.download(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "Cancel";
+                clicked => { root.cancel(); }
+            }
+        }
+    }
+}

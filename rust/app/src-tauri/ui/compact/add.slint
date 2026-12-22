@@ -1,0 +1,515 @@
+// "Add download": what a link leads to, and where the file goes.
+import { Glyph, Icon } from "../glyphs.slint";
+import { FileKind } from "../kinds.slint";
+import { Tone, Lookup, ResumeSupport, FolderRow } from "model.slint";
+import { Compact } from "theme.slint";
+import { Press } from "press.slint";
+import { Button, IconButton, LinkButton } from "button.slint";
+import { Field, FieldButton } from "field.slint";
+import { Tick, Select } from "choice.slint";
+import { Scroll, ListView } from "scroll.slint";
+import { CompactWindow, Line, Arriving, Dropping, Unrolling, Sheet, OptionRow, HintBox, Spinner } from "frame.slint";
+
+// The type and the size of the file, and under them whether the server can go on with it.
+component LinkFacts inherits Rectangle {
+    in property <Lookup> lookup;
+    in property <FileKind> kind;
+    in property <string> size;
+    in property <ResumeSupport> resume;
+    property <bool> can-resume: root.resume == ResumeSupport.yes;
+
+    preferred-width: row.preferred-width;
+    height: 42px;
+    row := HorizontalLayout {
+        x: (root.width - self.width) / 2;
+        y: 17px;
+        width: self.preferred-width;
+        height: 16px;
+        spacing: 8px;
+        if root.lookup == Lookup.running: Spinner { label: "Checking the link"; }
+        if root.lookup != Lookup.running: Icon {
+            glyph: root.lookup == Lookup.found ? Compact.glyph(root.kind) : Glyph.compact-question;
+            tint: Compact.text;
+        }
+        if root.lookup == Lookup.found: Text {
+            text: root.size;
+            color: Compact.text;
+            font-size: Compact.small;
+            vertical-alignment: center;
+        }
+    }
+    Line { y: 41px; }
+    if root.resume != ResumeSupport.unknown: Rectangle {
+        y: 36px;
+        width: 18px;
+        height: 11px;
+        background: Compact.background;
+        accessible-role: text;
+        accessible-label: root.can-resume ? "Can resume" : "Cannot resume";
+        Arriving {
+            Icon {
+                glyph: root.can-resume ? Glyph.compact-check : Glyph.compact-cross;
+                size: 10px;
+                tint: root.can-resume ? Compact.good : Compact.bad;
+            }
+        }
+    }
+}
+
+// The line under the name. What does not fit shows when the mouse rests on it.
+component NoteLine inherits Arriving {
+    in property <string> text;
+    in property <Tone> tone;
+    in property <bool> offers-setup;
+    callback set-up();
+
+    from-y: -4px;
+    HorizontalLayout {
+        padding-left: 4px;
+        padding-top: 2px;
+        spacing: 6px;
+        words := Text {
+            horizontal-stretch: 1;
+            text: root.text;
+            color: root.tone == Tone.plain ? Compact.text.with-alpha(0.7) : Compact.ink(root.tone);
+            font-size: Compact.small;
+            overflow: elide;
+            if words.preferred-width > words.width: Tooltip {
+                HintBox { text: root.text; }
+            }
+        }
+        if root.offers-setup: LinkButton {
+            text: "Set up video downloads";
+            clicked => { root.set-up(); }
+        }
+    }
+}
+
+component FolderList inherits Dropping {
+    in property <[FolderRow]> folders;
+    callback chosen(path: string);
+    Rectangle {
+        border-radius: 6px;
+        background: Compact.surface;
+        ListView {
+            bar-thickness: 6px;
+            for folder in root.folders: Press {
+                height: 21px;
+                label: folder.path;
+                background: self.has-hover || self.focused ? Compact.hover : transparent;
+                accessible-role: list-item;
+                clicked => { root.chosen(folder.path); }
+                Text {
+                    x: 4px;
+                    width: parent.width - 18px;
+                    vertical-alignment: center;
+                    text: folder.text;
+                    color: Compact.text;
+                    font-size: Compact.small;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}
+
+component QueueSheet inherits Sheet {
+    in property <[string]> queues;
+    callback chosen(index: int);
+    callback none-chosen();
+
+    title: "Choose Queue to add";
+    title-size: Compact.heading;
+    VerticalLayout {
+        padding: 8px;
+        spacing: 8px;
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Compact.text.with-alpha(0.05);
+            ListView {
+                bar-thickness: 6px;
+                for queue[index] in root.queues: Press {
+                    height: 28px;
+                    label: queue;
+                    background: self.has-hover || self.focused ? Compact.hover : transparent;
+                    accessible-role: list-item;
+                    clicked => { root.chosen(index); }
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 8px;
+                        cross-axis-alignment: center;
+                        Icon {
+                            glyph: Glyph.compact-queue;
+                            tint: Compact.text;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: queue;
+                            color: Compact.text;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            Button {
+                text: "Without Queue";
+                clicked => { root.none-chosen(); }
+            }
+        }
+    }
+}
+
+// A small field in the options.
+component OptionField inherits Field {
+    width: 120px;
+    height: 26px;
+}
+
+export component AddWindow inherits CompactWindow {
+    in property <bool> on-top;
+
+    in-out property <string> link;
+    in-out property <string> folder;
+    in-out property <string> name;
+    in property <[FolderRow]> folders;
+    in property <[string]> queues;
+
+    // What is known about the link.
+    in property <Lookup> lookup;
+    in property <FileKind> kind;
+    in property <string> size;
+    in property <ResumeSupport> resume;
+    in property <string> note;
+    in property <Tone> note-tone;
+    // Videos on web pages need programs that are not there yet.
+    in property <bool> offers-setup;
+
+    // The category whose files can go to the chosen folder from now on; empty when there is
+    // nothing to remember.
+    in property <string> category;
+    in-out property <bool> remember-folder;
+
+    // The options of this download.
+    in property <[string]> qualities;
+    in-out property <int> quality;
+    in property <bool> can-extract;
+    in-out property <bool> extract;
+    in-out property <bool> limited;
+    in-out property <string> limit: "500";
+    in-out property <string> connections;
+    in property <bool> can-sign-in: true;
+    in-out property <string> user;
+    in-out property <string> password;
+    in property <bool> can-check: true;
+    in-out property <string> checksum;
+
+    in property <bool> can-add: true;
+
+    callback link-edited();
+    callback folder-edited();
+    callback name-edited();
+    callback quality-chosen();
+    callback sign-in-edited();
+    callback paste();
+    callback browse();
+    callback look-again();
+    callback set-up();
+    callback download();
+    // Put it on the list without starting it.
+    callback add-to-queue(index: int);
+    callback add-without-queue();
+    callback cancel();
+
+    title: "Add download";
+    always-on-top: root.on-top;
+    min-width: 500px;
+    preferred-width: 500px;
+    preferred-height: 186px;
+    // There is room for one line under the name. A second one needs a little more.
+    min-height: root.note != "" && root.category != "" ? 200px : 186px;
+    forward-focus: link-field;
+    escaped => { root.cancel(); }
+
+    VerticalLayout {
+        padding: 32px;
+        padding-top: 8px;
+        padding-bottom: 16px;
+        link-field := Field {
+            label: "Download link";
+            text <=> root.link;
+            has-buttons: true;
+            edited => { root.link-edited(); }
+            accepted => { root.download(); }
+            FieldButton {
+                glyph: Glyph.compact-clipboard;
+                label: "Paste the link";
+                clicked => { root.paste(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 24px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                padding-top: 9px;
+                folder-field := Field {
+                    label: "Location";
+                    text <=> root.folder;
+                    has-buttons: true;
+                    edited => { root.folder-edited(); }
+                    accepted => { root.download(); }
+                    FieldButton {
+                        glyph: Glyph.compact-folder;
+                        label: "Choose a folder";
+                        clicked => { root.browse(); }
+                    }
+                    FieldButton {
+                        glyph: Glyph.compact-chevron-down;
+                        label: "Recent folders";
+                        clicked => { folder-list.show(); }
+                    }
+                }
+                Rectangle { height: 9px; }
+                Field {
+                    label: "Name";
+                    text <=> root.name;
+                    edited => { root.name-edited(); }
+                    accepted => { root.download(); }
+                }
+                Rectangle {
+                    height: root.note != "" ? 15px : 0px;
+                    if root.note != "": NoteLine {
+                        text: root.note;
+                        tone: root.note-tone;
+                        offers-setup: root.offers-setup;
+                        set-up => { root.set-up(); }
+                    }
+                }
+                Rectangle {
+                    height: root.category != "" ? 15px : 0px;
+                    if root.category != "": Arriving {
+                        from-y: -4px;
+                        HorizontalLayout {
+                            alignment: start;
+                            padding-left: 4px;
+                            padding-top: 3px;
+                            Tick {
+                                text: "Remember this folder for " + root.category;
+                                checked <=> root.remember-folder;
+                            }
+                        }
+                    }
+                }
+            }
+            // The facts are level with the folder, the buttons with the name.
+            VerticalLayout {
+                alignment: start;
+                spacing: 8px;
+                LinkFacts {
+                    min-width: 62px;
+                    lookup: root.lookup;
+                    kind: root.kind;
+                    size: root.size;
+                    resume: root.resume;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 6px;
+                    IconButton {
+                        glyph: Glyph.compact-refresh;
+                        label: "Refresh";
+                        clicked => { root.look-again(); }
+                    }
+                    IconButton {
+                        glyph: Glyph.compact-settings;
+                        label: "Settings";
+                        attention: root.qualities.length > 0 || root.offers-setup;
+                        clicked => { options.show(); }
+                    }
+                }
+            }
+        }
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            spacing: 8px;
+            Button {
+                text: "Add";
+                enabled: root.can-add;
+                clicked => { queue-list.show(); }
+            }
+            Button {
+                text: "Download";
+                primary: true;
+                enabled: root.can-add;
+                clicked => { root.download(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "Cancel";
+                clicked => { root.cancel(); }
+            }
+        }
+    }
+
+    // What an entry of these does comes before `close()`: nothing after it is carried out.
+    folder-list := PopupWindow {
+        close-policy: close-on-click-outside;
+        x: folder-field.absolute-position.x;
+        y: folder-field.absolute-position.y + folder-field.height + 2px;
+        width: folder-field.width;
+        height: min(root.height - self.y - 4px, root.folders.length * 21px + 2px);
+        FolderList {
+            folders: root.folders;
+            chosen(path) => {
+                root.folder = path;
+                root.folder-edited();
+                folder-list.close();
+            }
+        }
+    }
+    queue-list := PopupWindow {
+        close-policy: close-on-click-outside;
+        x: 32px;
+        y: max(4px, root.height - self.height - 52px);
+        width: 250px;
+        height: min(root.height - 8px, 210px);
+        QueueSheet {
+            queues: root.queues;
+            chosen(index) => {
+                root.add-to-queue(index);
+                queue-list.close();
+            }
+            none-chosen => {
+                root.add-without-queue();
+                queue-list.close();
+            }
+        }
+    }
+    options := PopupWindow {
+        close-policy: close-on-click-outside;
+        x: root.width - self.width - 8px;
+        y: 4px;
+        width: 300px;
+        height: root.height - 8px;
+        Sheet {
+            title: "Extra Config";
+            Scroll {
+                bar-thickness: 6px;
+                VerticalLayout {
+                    alignment: start;
+                    if root.qualities.length > 0: OptionRow {
+                        title: "Quality";
+                        Select {
+                            width: 150px;
+                            label: "Quality";
+                            options: root.qualities;
+                            current <=> root.quality;
+                            chosen => { root.quality-chosen(); }
+                        }
+                    }
+                    if root.qualities.length > 0: Line { }
+                    if root.can-extract: OptionRow {
+                        title: "Extract";
+                        hint: "Extract the archive when it finishes";
+                        Tick {
+                            label: "Extract the archive when it finishes";
+                            checked <=> root.extract;
+                        }
+                    }
+                    if root.can-extract: Line { }
+                    if root.offers-setup: OptionRow {
+                        title: "Video downloads";
+                        hint: "Needed to save videos from web pages";
+                        Button {
+                            text: "Set up";
+                            side: 12px;
+                            clicked => {
+                                root.set-up();
+                                options.close();
+                            }
+                        }
+                    }
+                    if root.offers-setup: Line { }
+                    OptionRow {
+                        title: "Speed limit";
+                        hint: "Speed limit for this download";
+                        Tick {
+                            label: "Speed limit";
+                            checked <=> root.limited;
+                        }
+                    }
+                    Unrolling {
+                        open: root.limited;
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            padding-bottom: 8px;
+                            spacing: 6px;
+                            alignment: end;
+                            cross-axis-alignment: center;
+                            OptionField {
+                                label: "Speed limit in KB/s";
+                                placeholder: "500";
+                                kind: InputType.number;
+                                text <=> root.limit;
+                            }
+                            Text {
+                                text: "KB/s";
+                                color: Compact.text;
+                            }
+                        }
+                    }
+                    Line { }
+                    OptionRow {
+                        title: "Connections";
+                        hint: "How many connections download this file; empty for the default";
+                        OptionField {
+                            width: 70px;
+                            label: "Connections";
+                            placeholder: "Default";
+                            kind: InputType.number;
+                            text <=> root.connections;
+                        }
+                    }
+                    if root.can-sign-in: Line { }
+                    if root.can-sign-in: OptionRow {
+                        title: "User name";
+                        hint: "If the server asks for one";
+                        OptionField {
+                            label: "User name";
+                            placeholder: "";
+                            text <=> root.user;
+                            edited => { root.sign-in-edited(); }
+                        }
+                    }
+                    if root.can-sign-in: Line { }
+                    if root.can-sign-in: OptionRow {
+                        title: "Password";
+                        OptionField {
+                            label: "Password";
+                            placeholder: "";
+                            kind: InputType.password;
+                            text <=> root.password;
+                            edited => { root.sign-in-edited(); }
+                        }
+                    }
+                    if root.can-check: Line { }
+                    if root.can-check: OptionRow {
+                        title: "Checksum";
+                        hint: "SHA-256 or SHA-512, to check the finished file";
+                        OptionField {
+                            label: "Checksum";
+                            placeholder: "";
+                            text <=> root.checksum;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

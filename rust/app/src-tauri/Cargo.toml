@@ -1,36 +1,54 @@
 [package]
 name = "abdm-app"
-description = "AB Download Manager (Rust edition) desktop app"
+description = "AB Download Manager RS, the desktop app"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
-slint-build = "1.19.1"
+slint-build.workspace = true
+tauri-build.workspace = true
 
 [dependencies]
 abdm-core = { workspace = true, features = ["media"] }
 abdm-integration.workspace = true
-tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-notification = "2"
-tauri-plugin-opener = "2"
-tauri-plugin-single-instance = "2"
-tokio.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-reqwest.workspace = true
-url.workspace = true
 base64.workspace = true
+reqwest.workspace = true
+rfd.workspace = true
+serde_json.workspace = true
+slint.workspace = true
+tauri.workspace = true
+tauri-plugin-notification.workspace = true
+tauri-plugin-opener.workspace = true
+tauri-plugin-single-instance.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-# The windows: native, drawn by Slint's software renderer (no web view, a few MB).
-slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "compat-1-2", "software-renderer-path", "unstable-winit-030", "accessibility", "raw-window-handle-06"] }
-rfd = "0.18"
-
-[target.'cfg(windows)'.dependencies]
+url.workspace = true
+# Only where the interfaces of COM are needed.
+windows = { workspace = true, features = ["Win32_System_Com", "Win32_System_Ole", "Win32_UI_Shell"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 winreg.workspace = true
-windows-sys = { workspace = true, features = ["Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_UI_HiDpi", "Win32_System_Registry", "Win32_Graphics_Dwm", "Win32_System_Ole", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell_Common", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+windows = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_System_Com_StructuredStorage"] }
+
+[lints]
+workspace = true

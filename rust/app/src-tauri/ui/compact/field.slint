@@ -1,0 +1,140 @@
+import { Motion } from "../look.slint";
+import { Glyph, Icon } from "../glyphs.slint";
+import { Compact } from "theme.slint";
+import { Press } from "press.slint";
+
+// One line of text to type in. Buttons can stand at its end (`FieldButton`).
+export component Field inherits Rectangle {
+    in-out property <string> text;
+    in property <string> label;
+    in property <string> placeholder: root.label;
+    in property <InputType> kind: InputType.text;
+    in property <bool> has-buttons;
+    in property <bool> enabled: true;
+    callback edited();
+    callback accepted();
+    property <bool> is-secret: root.kind == InputType.password;
+
+    height: 32px;
+    min-width: 40px;
+    border-radius: 6px;
+    background: Compact.field;
+    border-width: 1px;
+    border-color: input.has-focus ? Compact.blue : Compact.line;
+    animate border-color { duration: Motion.quick; }
+    opacity: root.enabled ? 1 : 0.5;
+    forward-focus: input;
+    accessible-role: text-input;
+    accessible-label: root.label;
+    accessible-value <=> root.text;
+    accessible-placeholder-text: root.placeholder;
+    accessible-enabled: root.enabled;
+
+    HorizontalLayout {
+        Rectangle {
+            horizontal-stretch: 1;
+            TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: MouseCursor.text;
+                clicked => { input.focus(); }
+            }
+            Text {
+                x: 8px;
+                width: parent.width - 16px;
+                text: root.text == "" && input.preedit-text == "" ? root.placeholder : "";
+                vertical-alignment: center;
+                color: Compact.text.with-alpha(0.5);
+                overflow: elide;
+                accessible-role: none;
+            }
+            ContextMenuArea {
+                x: 8px;
+                width: parent.width - 16px;
+                enabled: root.enabled;
+                Menu {
+                    MenuItem {
+                        title: "Cut";
+                        enabled: input.has-selection && !root.is-secret;
+                        activated => { input.cut(); }
+                    }
+                    MenuItem {
+                        title: "Copy";
+                        enabled: input.has-selection && !root.is-secret;
+                        activated => { input.copy(); }
+                    }
+                    MenuItem {
+                        title: "Paste";
+                        activated => { input.paste(); }
+                    }
+                    MenuSeparator { }
+                    MenuItem {
+                        title: "Select All";
+                        enabled: root.text != "";
+                        activated => { input.select-all(); }
+                    }
+                }
+                Rectangle {
+                    clip: true;
+                    input := TextInput {
+                        // Moves with the cursor when the text is wider than the field.
+                        property <length> shift;
+                        x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.shift));
+                        width: max(parent.width - self.text-cursor-width, self.preferred-width);
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text <=> root.text;
+                        enabled: root.enabled;
+                        input-type: root.kind;
+                        color: Compact.text;
+                        selection-background-color: Compact.blue.with-alpha(0.45);
+                        selection-foreground-color: Compact.dark ? #ffffff : #000000;
+                        accessible-role: none;
+                        cursor-position-changed(at) => {
+                            // Before the first layout there is no room yet to keep the cursor in.
+                            if (!self.has-focus || parent.width <= 0px) {
+                                return;
+                            }
+                            if (at.x + self.shift < 0px) {
+                                self.shift = -at.x;
+                            } else if (at.x + self.shift > parent.width - self.text-cursor-width) {
+                                self.shift = parent.width - at.x - self.text-cursor-width;
+                            }
+                        }
+                        edited => { root.edited(); }
+                        accepted => { root.accepted(); }
+                    }
+                }
+            }
+        }
+        // Parts the text from the buttons while somebody types here.
+        if root.has-buttons: Rectangle {
+            width: 1px;
+            Rectangle {
+                y: 1px;
+                height: parent.height - 2px;
+                background: input.has-focus ? Compact.line : transparent;
+                animate background { duration: Motion.quick; }
+            }
+        }
+        @children
+    }
+}
+
+// A button with an icon at the end of a field.
+export component FieldButton inherits Press {
+    in property <Glyph> glyph;
+    width: 32px;
+    Rectangle {
+        x: 3px;
+        y: 3px;
+        width: root.width - 6px;
+        height: root.height - 6px;
+        border-radius: 4px;
+        background: root.pressed ? Compact.press : root.has-hover || root.focused ? Compact.hover : transparent;
+        animate background { duration: Motion.quick; }
+    }
+    Icon {
+        glyph: root.glyph;
+        tint: Compact.text;
+    }
+}

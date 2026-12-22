@@ -1,0 +1,128 @@
+// The main window. What it shows comes from the globals in model.slint.
+import { Theme } from "../look.slint";
+import { Glyph } from "../glyphs.slint";
+import { Shell, Page, Menus, MenuKind, Downloads, Command, Details } from "model.slint";
+import { TitleBar } from "frame.slint";
+import { Rail } from "rail.slint";
+import { DownloadsPage } from "downloads.slint";
+import { SchedulePage } from "schedule.slint";
+import { SettingsPage } from "settings.slint";
+import { DetailsPanel } from "details.slint";
+import { MenuLayer, DialogLayer, ToastLayer } from "overlays.slint";
+
+// A page comes in with a small movement.
+component Arriving inherits Rectangle {
+    property <float> here: 0;
+    animate here {
+        duration: 260ms;
+        easing: ease-out;
+    }
+    init => { root.here = 1; }
+    Rectangle {
+        y: (1 - root.here) * 12px;
+        opacity: root.here;
+        @children
+    }
+}
+
+export component MainWindow inherits Window {
+    in property <string> note;
+
+    title: "AB Download Manager" + root.note;
+    icon: @image-url("../icons/logo.svg");
+    min-width: 940px;
+    min-height: 580px;
+    preferred-width: 1180px;
+    preferred-height: 740px;
+    background: Theme.window;
+    default-font-family: Theme.text-font;
+    default-font-size: Theme.body;
+
+    public function show-row(row: int) { downloads.show-row(row); }
+    public function focus-list() { downloads.focus-list(); }
+    public function focus-search() {
+        Shell.page = Page.downloads;
+        title-bar.search();
+    }
+
+    Image {
+        x: 0;
+        y: 0;
+        width: self.source.width * 1phx;
+        height: self.source.height * 1phx;
+        source: Shell.light-above;
+        accessible-role: none;
+    }
+    Image {
+        x: parent.width - self.width;
+        y: parent.height - self.height;
+        width: self.source.width * 1phx;
+        height: self.source.height * 1phx;
+        source: Shell.light-below;
+        accessible-role: none;
+    }
+    FocusScope {
+        capture-key-pressed(event) => {
+            if (event.modifiers.control && (event.text == "f" || event.text == "F")) {
+                root.focus-search();
+                return accept;
+            }
+            if (event.modifiers.control && (event.text == "n" || event.text == "N")) {
+                Shell.run(Command.add, 0);
+                return accept;
+            }
+            if (event.modifiers.control && event.text == ",") {
+                Shell.page = Page.settings;
+                return accept;
+            }
+            reject
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Escape && Details.open) {
+                Details.close();
+                return accept;
+            }
+            if (event.text == Key.Escape && Shell.page != Page.downloads) {
+                Shell.page = Page.downloads;
+                return accept;
+            }
+            reject
+        }
+        HorizontalLayout {
+            Rail { }
+            VerticalLayout {
+                title-bar := TitleBar { }
+                Rectangle {
+                    vertical-stretch: 1;
+                    // This page stays: its list keeps its place while another page is shown.
+                    downloads := DownloadsPage { visible: Shell.page == Page.downloads; }
+                    if Shell.page == Page.schedule: Arriving {
+                        SchedulePage { }
+                    }
+                    if Shell.page == Page.settings: Arriving {
+                        SettingsPage { }
+                    }
+                    if Shell.page == Page.downloads: DetailsPanel {
+                        x: parent.width - self.width;
+                        height: parent.height;
+                    }
+                }
+            }
+        }
+    }
+    MenuLayer {
+        closed => {
+            if (Shell.page == Page.downloads) {
+                downloads.focus-list();
+            }
+        }
+    }
+    DialogLayer {
+        closed => {
+            if (Shell.page == Page.downloads) {
+                downloads.focus-list();
+            }
+        }
+    }
+    ToastLayer { }
+}

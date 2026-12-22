@@ -1,4 +1,4 @@
-//! Publisher tool for signed updates.
+//! The publisher's tool for signed updates.
 //!
 //! ```text
 //! abdm-release keygen [--key FILE]       create the signing key (once)
@@ -6,116 +6,155 @@
 //! abdm-release sign --installer FILE --version X.Y.Z [--notes TEXT] [--out latest.json] [--key FILE]
 //! abdm-release check [--repo OWNER/NAME] [--current X.Y.Z]   verify the live release (token: ABDM_UPDATE_TOKEN)
 //! ```
-//!
-//! The private key is stored encrypted with Windows DPAPI for the current user, so the file
-//! is useless on another account or PC. Back it up with `keygen`'s printed instructions in
-//! mind: without it, no further updates can be published to installed copies.
 
-use abdm_core::update::{current_target, sign_manifest, ReleasePayload, APP_ID};
-use ed25519_dalek::SigningKey;
+mod signing_key;
+
+use abdm_core::http::build_client;
+use abdm_core::update::{self, APP_ID, ReleasePayload, Source, current_target, sign_manifest, verify_manifest};
+use abdm_core::{DEFAULT_UPDATE_REPO, ProxySettings};
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::error::Error;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{env, fs};
 
-fn default_key() -> PathBuf {
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default();
-    home.join(".abdm-rs-release").join("update-signing.key")
-}
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
-}
-
-fn load_key(path: &Path) -> Result<SigningKey, String> {
-    let stored = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let plain = abdm_core::sys::unprotect(stored.trim());
-    if plain.is_empty() {
-        return Err("cannot decrypt the signing key (wrong Windows account?)".into());
-    }
-    let seed: [u8; 32] = hex::decode(plain.trim()).ok().and_then(|b| b.try_into().ok()).ok_or("corrupt signing key")?;
-    Ok(SigningKey::from_bytes(&seed))
-}
-
-fn run() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let key_path = arg(&args, "--key").map(PathBuf::from).unwrap_or_else(default_key);
-    match args.first().map(String::as_str) {
-        Some("keygen") => {
-            if let Some(dir) = key_path.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            }
-            let mut seed = [0u8; 32];
-            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
-            let key = SigningKey::from_bytes(&seed);
-            let protected = abdm_core::sys::protect(&hex::encode(key.to_bytes()));
-            if !protected.starts_with("dpapi:") && cfg!(windows) {
-                return Err("DPAPI encryption failed".into());
-            }
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&key_path)
-                .map_err(|e| format!("{}: {e} (a key already exists? it is never overwritten)", key_path.display()))?;
-            f.write_all(protected.as_bytes()).map_err(|e| e.to_string())?;
-            println!("signing key: {}", key_path.display());
-            println!("public key:  {}", hex::encode(key.verifying_key().to_bytes()));
-            Ok(())
-        }
-        Some("pubkey") => {
-            println!("{}", hex::encode(load_key(&key_path)?.verifying_key().to_bytes()));
-            Ok(())
-        }
-        Some("sign") => {
-            let installer = PathBuf::from(arg(&args, "--installer").ok_or("--installer is required")?);
-            let version = arg(&args, "--version").ok_or("--version is required")?;
-            let notes = arg(&args, "--notes").unwrap_or_default();
-            let out = PathBuf::from(arg(&args, "--out").unwrap_or_else(|| "latest.json".into()));
-            let key = load_key(&key_path)?;
-            let bytes = std::fs::read(&installer).map_err(|e| format!("{}: {e}", installer.display()))?;
-            let file = installer.file_name().and_then(|n| n.to_str()).ok_or("bad installer name")?.to_string();
-            let payload = ReleasePayload {
-                app: APP_ID.into(),
-                version,
-                target: current_target().into(),
-                file,
-                size: bytes.len() as u64,
-                sha256: hex::encode(Sha256::digest(&bytes)),
-                notes,
-                pub_date: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
-            };
-            let manifest = sign_manifest(&payload, &key);
-            // Refuse to write something the app would reject.
-            abdm_core::update::verify_manifest(manifest.as_bytes(), &key.verifying_key()).map_err(|e| e.to_string())?;
-            std::fs::write(&out, manifest).map_err(|e| e.to_string())?;
-            println!("signed {} {} -> {}", payload.file, payload.version, out.display());
-            Ok(())
-        }
-        Some("check") => {
-            // Run the same check the app does against a live release.
-            let repo = arg(&args, "--repo").unwrap_or_else(|| abdm_core::DEFAULT_UPDATE_REPO.into());
-            let current = arg(&args, "--current").unwrap_or_else(|| "0.0.0".into());
-            let token = std::env::var("ABDM_UPDATE_TOKEN").unwrap_or_default();
-            let key = load_key(&key_path)?.verifying_key();
-            let source = abdm_core::update::Source::github(&repo, &token).map_err(|e| e.to_string())?;
-            let client = abdm_core::http::build_client(&Default::default()).map_err(|e| e.to_string())?;
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-            match rt.block_on(abdm_core::update::check(&client, &source, &current, &key)).map_err(|e| e.to_string())? {
-                Some(i) => println!("update available: {} ({}, {} bytes)", i.version, i.file, i.size),
-                None => println!("no newer version than {current}"),
-            }
-            Ok(())
-        }
-        _ => Err("usage: abdm-release keygen | pubkey | sign --installer FILE --version X.Y.Z [--notes TEXT] [--out FILE] | check [--repo O/N] [--current X.Y.Z] (token in ABDM_UPDATE_TOKEN)".into()),
-    }
-}
+const USAGE: &str = "usage: abdm-release keygen | pubkey | sign --installer FILE --version X.Y.Z [--notes TEXT] [--out FILE] | check [--repo O/N] [--current X.Y.Z] (token in ABDM_UPDATE_TOKEN)";
 
 fn main() -> ExitCode {
-    match run() {
+    match run(&Arguments(env::args().skip(1).collect())) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn run(arguments: &Arguments) -> Result<()> {
+    let key_file = arguments.value("--key").map_or_else(signing_key::default_file, PathBuf::from);
+    match arguments.command() {
+        Some("keygen") => create_key(&key_file),
+        Some("pubkey") => print_public_key(&key_file),
+        Some("sign") => sign(arguments, &key_file),
+        Some("check") => check(arguments, &key_file),
+        _ => Err(USAGE.into()),
+    }
+}
+
+/// The command line: a command, and options with one value each.
+struct Arguments(Vec<String>);
+
+impl Arguments {
+    fn command(&self) -> Option<&str> {
+        self.0.first().map(String::as_str)
+    }
+
+    fn value(&self, option: &str) -> Option<&str> {
+        let mut arguments = self.0.iter();
+        arguments.find(|argument| *argument == option)?;
+        arguments.next().map(String::as_str)
+    }
+
+    fn required(&self, option: &str) -> Result<&str> {
+        self.value(option).ok_or_else(|| format!("{option} is required").into())
+    }
+}
+
+fn create_key(key_file: &Path) -> Result<()> {
+    let key = signing_key::create(key_file)?;
+    println!("signing key: {}", key_file.display());
+    println!("public key:  {}", hex::encode(key.verifying_key().to_bytes()));
+    Ok(())
+}
+
+fn print_public_key(key_file: &Path) -> Result<()> {
+    println!("{}", hex::encode(signing_key::load(key_file)?.verifying_key().to_bytes()));
+    Ok(())
+}
+
+/// Write the signed manifest for an installer.
+fn sign(arguments: &Arguments, key_file: &Path) -> Result<()> {
+    let installer = Path::new(arguments.required("--installer")?);
+    let version = arguments.required("--version")?;
+    let output = arguments.value("--out").unwrap_or("latest.json");
+    let key = signing_key::load(key_file)?;
+    let bytes = fs::read(installer).map_err(|e| format!("{}: {e}", installer.display()))?;
+    let payload = ReleasePayload {
+        app: APP_ID.into(),
+        version: version.into(),
+        target: current_target().into(),
+        file: installer.file_name().and_then(OsStr::to_str).ok_or("bad installer name")?.into(),
+        size: bytes.len() as u64,
+        sha256: hex::encode(Sha256::digest(&bytes)),
+        notes: arguments.value("--notes").unwrap_or_default().into(),
+        pub_date: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs()),
+    };
+    let manifest = sign_manifest(&payload, &key);
+    // What the app would refuse must not be published.
+    verify_manifest(manifest.as_bytes(), &key.verifying_key())?;
+    fs::write(output, manifest)?;
+    println!("signed {} {} -> {output}", payload.file, payload.version);
+    Ok(())
+}
+
+/// Look for an update like the app does, to see that a published release works.
+fn check(arguments: &Arguments, key_file: &Path) -> Result<()> {
+    let repo = arguments.value("--repo").unwrap_or(DEFAULT_UPDATE_REPO);
+    let current = arguments.value("--current").unwrap_or("0.0.0");
+    let token = env::var("ABDM_UPDATE_TOKEN").unwrap_or_default();
+    let key = signing_key::load(key_file)?.verifying_key();
+    let source = Source::github(repo, &token)?;
+    let client = build_client(&ProxySettings::default())?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    match runtime.block_on(update::check(&client, &source, current, &key))? {
+        Some(update) => println!("update available: {} ({}, {} bytes)", update.version, update.file, update.size),
+        None => println!("no newer version than {current}"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arguments(list: &[&str]) -> Arguments {
+        Arguments(list.iter().map(|&argument| argument.to_owned()).collect())
+    }
+
+    #[test]
+    fn command_lines() {
+        let given = arguments(&["sign", "--version", "1.2.3", "--notes"]);
+        assert_eq!(given.command(), Some("sign"));
+        assert_eq!((given.value("--version"), given.value("--notes"), given.value("--out")), (Some("1.2.3"), None, None));
+        assert_eq!(given.required("--installer").unwrap_err().to_string(), "--installer is required");
+        assert_eq!(run(&arguments(&[])).unwrap_err().to_string(), USAGE);
+        assert_eq!(run(&arguments(&["publish"])).unwrap_err().to_string(), USAGE);
+    }
+
+    #[test]
+    fn a_signed_release_is_one_the_app_accepts() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name).to_str().unwrap().to_owned();
+        let (key, installer, manifest) = (path("test.key"), path("App-1.2.3-setup.exe"), path("latest.json"));
+        fs::write(&installer, b"installer").unwrap();
+        run(&arguments(&["keygen", "--key", &key])).unwrap();
+        let sign = |version: &str| {
+            run(&arguments(&["sign", "--installer", &installer, "--version", version, "--notes", "New", "--out", &manifest, "--key", &key]))
+        };
+        sign("1.2.3").unwrap();
+
+        let public_key = signing_key::load(Path::new(&key)).unwrap().verifying_key();
+        let payload = verify_manifest(&fs::read(&manifest).unwrap(), &public_key).unwrap();
+        assert_eq!((payload.file.as_str(), payload.size), ("App-1.2.3-setup.exe", 9));
+        assert_eq!((payload.version.as_str(), payload.notes.as_str()), ("1.2.3", "New"));
+        assert_eq!(payload.sha256, hex::encode(Sha256::digest(b"installer")));
+
+        fs::remove_file(&manifest).unwrap();
+        assert!(sign("one").is_err());
+        assert!(!Path::new(&manifest).exists(), "a manifest that the app would refuse is not written");
     }
 }
