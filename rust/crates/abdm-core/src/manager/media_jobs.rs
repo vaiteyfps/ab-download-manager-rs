@@ -42,69 +42,63 @@ impl DownloadManager {
         Some(url.to_string())
     }
 
-    pub(super) fn add_media(self: &Arc<Self>, req: NewDownload) -> Result<DownloadId> {
+    pub(super) fn insert_media(&self, req: NewDownload) -> Result<DownloadId> {
         let link = http::validate_link(&req.link)?.to_string();
         let format = req.media_format.unwrap_or_default();
         let title = req.media_title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "video".into());
         let name_is_fixed = req.name.as_deref().is_some_and(|n| !n.trim().is_empty());
         let raw_name = if name_is_fixed { req.name.clone().unwrap_or_default() } else { format!("{title}.{}", format.likely_extension()) };
-        let id = {
-            let mut inner = self.lock();
-            let queue_id = req.queue_id.unwrap_or(MAIN_QUEUE_ID);
-            if !inner.queues.contains_key(&queue_id) {
-                return Err(Error::QueueNotFound(queue_id));
-            }
-            let name = sanitize_file_name(&raw_name);
-            let folder = match &req.folder {
-                Some(f) => validate_folder(f)?,
-                None => inner.settings.auto_folder_for(&name),
-            };
-            let name = unique_name(&folder, &name, &|n| name_taken(&inner, &folder, n, None));
-            let id = inner.next_id;
-            inner.next_id += 1;
-            let item = DownloadItem {
-                id,
-                link,
-                headers: BTreeMap::new(),
-                username: None,
-                password: None,
-                download_page: None,
-                user_agent: None,
-                folder,
-                name,
-                name_is_fixed,
-                auto_folder: req.folder.is_none(),
-                kind: DownloadKind::Media,
-                hls_variant: None,
-                hls_progress: None,
-                content_length: None,
-                resume_support: Some(true),
-                server_etag: None,
-                server_last_modified: None,
-                date_added: now_millis(),
-                start_time: None,
-                last_try: None,
-                complete_time: None,
-                status: DownloadStatus::Added,
-                error: None,
-                connections: None,
-                speed_limit: req.speed_limit,
-                checksum: None,
-                queue_id,
-                scan: None,
-                media: Some(MediaItem { format, title, downloaded: 0, total: None }),
-                extract: Some(false),
-                extracted: None,
-            };
-            inner.items.insert(id, item);
-            inner.queues.get_mut(&queue_id).expect("checked").items.push(id);
-            id
-        };
-        self.save_lists()?;
-        self.emit(ManagerEvent::Changed(id));
-        if req.start {
-            self.start(id)?;
+        let mut inner = self.lock();
+        let queue_id = req.queue_id.unwrap_or(MAIN_QUEUE_ID);
+        if !inner.queues.contains_key(&queue_id) {
+            return Err(Error::QueueNotFound(queue_id));
         }
+        let name = sanitize_file_name(&raw_name);
+        let folder = match &req.folder {
+            Some(f) => validate_folder(f)?,
+            None => inner.settings.auto_folder_for(&name),
+        };
+        let name = unique_name(&folder, &name, &|n| name_taken(&inner, &folder, n, None));
+        let id = inner.next_id;
+        inner.next_id += 1;
+        let item = DownloadItem {
+            id,
+            link,
+            headers: BTreeMap::new(),
+            username: None,
+            password: None,
+            download_page: None,
+            user_agent: None,
+            folder,
+            name,
+            name_is_fixed,
+            auto_folder: req.folder.is_none(),
+            kind: DownloadKind::Media,
+            hls_variant: None,
+            hls_progress: None,
+            content_length: None,
+            resume_support: Some(true),
+            server_etag: None,
+            server_last_modified: None,
+            date_added: now_millis(),
+            start_time: None,
+            last_try: None,
+            complete_time: None,
+            status: DownloadStatus::Added,
+            error: None,
+            error_code: None,
+            received: false,
+            connections: None,
+            speed_limit: req.speed_limit,
+            checksum: None,
+            queue_id,
+            scan: None,
+            media: Some(MediaItem { format, title, downloaded: 0, total: None }),
+            extract: Some(false),
+            extracted: None,
+        };
+        inner.items.insert(id, item);
+        inner.queues.get_mut(&queue_id).expect("checked").items.push(id);
         Ok(id)
     }
 

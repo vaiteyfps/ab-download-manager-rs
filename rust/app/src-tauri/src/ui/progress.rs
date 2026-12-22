@@ -1,5 +1,6 @@
 //! A download's progress window, in AB Download Manager's look: Info and Settings tabs, the
-//! progress bar and Part Info; when the download finishes it offers Open and Folder.
+//! progress bar and Part Info. The "Download Completed" window (`ended`) takes over when the
+//! download finishes.
 
 use super::{fmt, manager, shared, InfoRow, PartLine, PartRow, ProgressWindow};
 use crate::PowerAction;
@@ -17,11 +18,8 @@ thread_local! {
     static OPEN: RefCell<HashMap<DownloadId, ProgressWindow>> = RefCell::default();
 }
 
-fn set_open_list() {
-    let ids: Vec<DownloadId> = OPEN.with(|o| o.borrow().keys().copied().collect());
-    if let Ok(mut v) = super::PROGRESS_OPEN.lock() {
-        *v = ids;
-    }
+pub fn is_open(id: DownloadId) -> bool {
+    OPEN.with(|o| o.borrow().contains_key(&id))
 }
 
 fn get(id: DownloadId) -> Option<ProgressWindow> {
@@ -32,13 +30,14 @@ fn get(id: DownloadId) -> Option<ProgressWindow> {
 pub fn open(id: DownloadId) {
     if let Some(w) = get(id) {
         super::show_front(w.window());
-        super::abdm_title_bar(w.window());
+        super::abdm_title_bar(&w);
         return;
     }
     if OPEN.with(|o| o.borrow().len()) >= MAX_OPEN {
         return;
     }
-    let Some(s) = manager().get(id) else { return };
+    // A small file may be there already: its "Download Completed" window is on the way.
+    let Some(s) = manager().get(id).filter(|s| s.status != DownloadStatus::Completed) else { return };
     let w = match ProgressWindow::new() {
         Ok(w) => w,
         Err(e) => {
@@ -52,23 +51,17 @@ pub fn open(id: DownloadId) {
     w.set_when_done(crate::when_done(super::app()).index());
     w.set_limit_on(s.speed_limit > 0);
     w.set_limit_kb(shared(if s.speed_limit > 0 { (s.speed_limit / 1024).to_string() } else { "500".into() }));
-    if s.status == DownloadStatus::Completed && !s.extracting {
-        fill_done(&w, &s);
-    } else {
-        fill(&w, &s);
-    }
+    fill(&w, &s);
     wire(&w, id);
     // ABDM's window is 450 wide, 290 high with its title bar.
     super::place(w.window(), 450.0, w.get_content_height() + 34.0);
     OPEN.with(|o| o.borrow_mut().insert(id, w.clone_strong()));
-    set_open_list();
     super::show_front(w.window());
-    super::abdm_title_bar(w.window());
+    super::abdm_title_bar(&w);
 }
 
-fn close(id: DownloadId) {
+pub fn close(id: DownloadId) {
     let w = OPEN.with(|o| o.borrow_mut().remove(&id));
-    set_open_list();
     if let Some(w) = w {
         let _ = w.hide();
         super::later(move || drop(w));
@@ -79,7 +72,7 @@ pub fn retheme() {
     let all: Vec<ProgressWindow> = OPEN.with(|o| o.borrow().values().map(|w| w.clone_strong()).collect());
     for w in all {
         super::themed(&w);
-        super::abdm_title_bar(w.window());
+        super::abdm_title_bar(&w);
     }
 }
 
@@ -96,18 +89,8 @@ pub fn changed(snaps: &[DownloadSnapshot], removed: &[DownloadId]) {
     }
     for s in snaps {
         let Some(w) = get(s.id) else { continue };
-        if s.status == DownloadStatus::Completed && !s.extracting && !w.get_done() {
-            if manager().settings().app.complete_window {
-                fill_done(&w, s);
-                super::show_front(w.window());
-                super::abdm_title_bar(w.window());
-            } else {
-                close(s.id);
-            }
-            continue;
-        }
-        if w.get_done() {
-            fill_done(&w, s);
+        if s.status == DownloadStatus::Completed {
+            close(s.id);
         } else {
             fill(&w, s);
         }
@@ -230,6 +213,7 @@ fn fill(w: &ProgressWindow, s: &DownloadSnapshot) {
     });
     w.set_toggle_text(shared(if running { "Pause" } else { "Resume" }));
     w.set_can_toggle(s.status != DownloadStatus::Completed && !busy);
+    w.set_error_title(shared(if s.status == DownloadStatus::Error { super::ended::error_title(s) } else { "" }));
     // Pausing would lose what was downloaded: ask first, as ABDM does.
     w.set_toggle_warn(running && s.resume_support == Some(false));
     let kinds = part_kinds(s);
@@ -253,22 +237,6 @@ fn fill(w: &ProgressWindow, s: &DownloadSnapshot) {
     w.set_lines(ModelRc::new(VecModel::from(lines)));
 }
 
-fn fill_done(w: &ProgressWindow, s: &DownloadSnapshot) {
-    w.set_done(true);
-    w.set_window_title(shared(title(s)));
-    let mut rows = vec![
-        row("Name", s.name.as_str(), 0),
-        row("Status", status(s), 0),
-        row("Size", fmt::size(s.content_length.unwrap_or(s.downloaded)), 0),
-    ];
-    results(s, &mut rows);
-    w.set_info(ModelRc::new(VecModel::from(rows)));
-    w.set_progress(1.0);
-    w.set_indeterminate(false);
-    w.set_bar_kind(1);
-    w.set_can_open(!matches!(s.scan, Some(ScanResult::Threat(_))));
-}
-
 fn wire(w: &ProgressWindow, id: DownloadId) {
     w.window().on_close_requested(move || {
         close(id);
@@ -280,6 +248,11 @@ fn wire(w: &ProgressWindow, id: DownloadId) {
         let r = if s.status == DownloadStatus::Downloading { mgr.pause(id) } else { mgr.start(id) };
         if let Err(e) = r {
             super::dialogs::message("Cannot do that", &e.to_string());
+        }
+    });
+    w.on_show_error(move || {
+        if let Some(s) = manager().get(id) {
+            super::ended::show_error(&s);
         }
     });
     w.on_limit_apply(move || {
@@ -302,14 +275,7 @@ fn wire(w: &ProgressWindow, id: DownloadId) {
     });
     w.on_show_complete_changed(set_complete_window);
     w.on_when_done_chosen(|i| crate::set_when_done(super::app(), PowerAction::from_index(i)));
-    w.on_open(move || match crate::open_file(super::app(), id) {
-        Ok(()) => close(id),
-        Err(e) => super::dialogs::message("Cannot open the file", &e),
-    });
-    w.on_open_folder(move || match crate::show_in_folder(super::app(), id) {
-        Ok(()) => close(id),
-        Err(e) => super::dialogs::message("Cannot open the folder", &e),
-    });
+
     // Close only closes the window; the download goes on.
     w.on_close_window(move || close(id));
 }

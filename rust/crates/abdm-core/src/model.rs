@@ -102,6 +102,13 @@ pub struct DownloadItem {
     pub status: DownloadStatus,
     #[serde(default)]
     pub error: Option<String>,
+    /// What kind of failure `error` is (see `Error::code`).
+    #[serde(default)]
+    pub error_code: Option<String>,
+    /// Every byte is there and the file has its final name; only the virus scan and
+    /// extracting are left. If the app is closed right then, it goes on from here.
+    #[serde(default)]
+    pub received: bool,
 
     #[serde(default)]
     pub connections: Option<u32>,
@@ -588,6 +595,11 @@ pub struct DownloadSnapshot {
     pub link: String,
     pub status: DownloadStatus,
     pub error: Option<String>,
+    pub error_code: Option<String>,
+    /// Waiting for its turn in a running queue.
+    pub queued: bool,
+    /// Started by a queue (not by the user) the last time.
+    pub by_queue: bool,
     pub content_length: Option<u64>,
     pub downloaded: u64,
     /// Bytes per second, averaged over the last few seconds.

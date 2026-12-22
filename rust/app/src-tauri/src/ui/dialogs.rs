@@ -57,6 +57,23 @@ pub fn message(title: &str, text: &str) {
     }
 }
 
+/// Ask before something that cannot be undone; `yes` runs on OK.
+pub fn confirm(title: &str, text: &str, yes: impl FnOnce() + 'static) {
+    let dialog = rfd::AsyncMessageDialog::new()
+        .set_title(title)
+        .set_description(text)
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::OkCancel);
+    let shown = dialog.show();
+    if let Err(e) = slint::spawn_local(async move {
+        if shown.await == rfd::MessageDialogResult::Ok {
+            yes();
+        }
+    }) {
+        tracing::warn!("{title}: {text} ({e})");
+    }
+}
+
 // ------------------------------------------------------------------ delete
 
 pub fn delete_open(ids: Vec<DownloadId>) {
@@ -189,8 +206,8 @@ fn props_close(id: DownloadId) {
 
 fn fill_props(w: &PropertiesWindow, s: &DownloadSnapshot) {
     w.set_name(shared(s.name.as_str()));
-    w.set_state(fmt::state_of(s, false));
-    w.set_status_text(shared(fmt::status_text(s, false)));
+    w.set_state(fmt::state_of(s));
+    w.set_status_text(shared(fmt::status_text(s)));
     w.set_size_text(shared(match s.content_length {
         Some(t) => format!("{} ({} downloaded)", fmt::bytes(t), fmt::bytes(s.downloaded.min(t))),
         None if s.downloaded > 0 => format!("{} downloaded", fmt::bytes(s.downloaded)),
@@ -279,7 +296,7 @@ pub fn clip_show(offer: crate::clipboard::Offer) {
     let w = match existing {
         Some(w) => w,
         None => {
-            let Ok(w) = ClipWindow::new() else { return };
+            let Ok(w) = super::create(super::Kind::Offer, ClipWindow::new) else { return };
             super::themed(&w);
             w.on_download(|| {
                 clip_close();

@@ -94,7 +94,8 @@ pub fn state(app: &AppHandle) -> tauri::State<'_, AppState> {
 
 // ------------------------------------------------------------------ files (paths come from the manager, never from a window)
 
-pub fn open_file(app: &AppHandle, id: DownloadId) -> CmdResult<()> {
+/// The path of a finished file, if it may be opened.
+pub fn finished_file(app: &AppHandle, id: DownloadId) -> CmdResult<PathBuf> {
     let item = state(app).manager.item(id).ok_or("download not found")?;
     if item.status != DownloadStatus::Completed {
         return Err("the download is not finished yet".into());
@@ -102,7 +103,15 @@ pub fn open_file(app: &AppHandle, id: DownloadId) -> CmdResult<()> {
     if matches!(item.scan, Some(abdm_core::scan::ScanResult::Threat(_))) {
         return Err("Microsoft Defender found a threat in this file".into());
     }
-    app.opener().open_path(item.final_path().to_string_lossy(), None::<&str>).map_err(err)
+    let path = item.final_path();
+    if !path.exists() {
+        return Err("The file is no longer in its folder. It was moved, renamed or deleted.".into());
+    }
+    Ok(path)
+}
+
+pub fn open_file(app: &AppHandle, id: DownloadId) -> CmdResult<()> {
+    app.opener().open_path(finished_file(app, id)?.to_string_lossy(), None::<&str>).map_err(err)
 }
 
 pub fn show_in_folder(app: &AppHandle, id: DownloadId) -> CmdResult<()> {
@@ -241,20 +250,20 @@ impl IntegrationHandler for Handler {
                 return Err("no supported links".into());
             }
             if req.options.silent_add {
-                for i in items {
-                    self.manager
-                        .add(NewDownload {
-                            link: i.link,
-                            headers: i.headers,
-                            download_page: i.download_page,
-                            name: i.suggested_name,
-                            start: req.options.silent_start,
-                            kind: kind_of(&i.kind),
-                            ..Default::default()
-                        })
-                        .map_err(err)?;
-                }
-                return Ok(());
+                let requests = items
+                    .into_iter()
+                    .map(|i| NewDownload {
+                        link: i.link,
+                        headers: i.headers,
+                        download_page: i.download_page,
+                        name: i.suggested_name,
+                        start: req.options.silent_start,
+                        kind: kind_of(&i.kind),
+                        ..Default::default()
+                    })
+                    .collect();
+                let added: Result<Vec<_>, _> = self.manager.add_all(requests).into_iter().collect();
+                return added.map(|_| ()).map_err(err);
             }
             // Let the user review the links: "Download File Info" for one, a list for more.
             deliver_incoming(&self.app, items);
@@ -414,37 +423,41 @@ fn sync_native_host(manager: &DownloadManager) {
     }
 }
 
-/// Desktop notification when a download that was running finishes or fails.
-fn notify_transitions(
-    app: &AppHandle,
-    manager: &DownloadManager,
-    last: &mut HashMap<DownloadId, DownloadStatus>,
-    snaps: &[DownloadSnapshot],
-) {
-    let prefs = manager.settings().app;
-    for s in snaps {
-        let prev = last.insert(s.id, s.status);
-        if prev != Some(DownloadStatus::Downloading) || prev == Some(s.status) {
-            continue;
-        }
-        let (title, body) = match s.status {
-            // The "Download complete" window already says so.
-            DownloadStatus::Completed if prefs.notify_on_complete && !ui::has_progress_window(s.id) => {
-                ("Download complete", s.name.clone())
-            }
-            DownloadStatus::Error if prefs.notify_on_error => {
-                let title = if matches!(s.scan, Some(abdm_core::scan::ScanResult::Threat(_))) {
-                    "Threat found in download"
-                } else {
-                    "Download failed"
-                };
-                (title, format!("{}: {}", s.name, s.error.clone().unwrap_or_default()))
-            }
-            _ => continue,
-        };
-        if let Err(e) = app.notification().builder().title(title).body(body).show() {
+/// A Windows notification.
+pub fn notify(title: &str, body: &str) {
+    let (title, body) = (title.to_string(), body.to_string());
+    tauri::async_runtime::spawn_blocking(move || {
+        let shown = ui::app().notification().builder().title(title).body(body).show();
+        if let Err(e) = shown {
             tracing::debug!("notification failed: {e}");
         }
+    });
+}
+
+/// Finds the downloads that just finished or failed. Updates come in batches, so a small
+/// file may never have been seen running: what counts is that this attempt was not over yet
+/// the last time.
+struct Endings(HashMap<DownloadId, (DownloadStatus, i64)>);
+
+impl Endings {
+    fn new(now: &[DownloadSnapshot]) -> Self {
+        Self(now.iter().map(|s| (s.id, (s.status, s.last_try))).collect())
+    }
+
+    fn update(&mut self, snaps: &[DownloadSnapshot]) -> Vec<DownloadSnapshot> {
+        snaps
+            .iter()
+            .filter(|s| {
+                let now = (s.status, s.last_try);
+                let before = self.0.insert(s.id, now);
+                matches!(s.status, DownloadStatus::Completed | DownloadStatus::Error) && before != Some(now)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn removed(&mut self, id: DownloadId) {
+        self.0.remove(&id);
     }
 }
 
@@ -532,7 +545,7 @@ fn forward_events(app: AppHandle, manager: Arc<DownloadManager>) {
         let mut removed = BTreeSet::new();
         let mut queues = false;
         let mut settings = false;
-        let mut last_status: HashMap<DownloadId, DownloadStatus> = manager.list().into_iter().map(|s| (s.id, s.status)).collect();
+        let mut endings = Endings::new(&manager.list());
         let mut tick = tokio::time::interval(Duration::from_millis(300));
         loop {
             tokio::select! {
@@ -553,10 +566,11 @@ fn forward_events(app: AppHandle, manager: Arc<DownloadManager>) {
                     if !changed.is_empty() || !removed.is_empty() {
                         let snaps: Vec<_> = changed.iter().filter_map(|id| manager.get(*id)).collect();
                         changed.clear();
-                        notify_transitions(&app, &manager, &mut last_status, &snaps);
+                        let ended = endings.update(&snaps);
                         for id in &removed {
-                            last_status.remove(id);
+                            endings.removed(*id);
                         }
+                        ui::downloads_ended(ended);
                         ui::downloads_changed(snaps, std::mem::take(&mut removed).into_iter().collect());
                     }
                     if std::mem::take(&mut queues) {
@@ -655,9 +669,74 @@ fn main() {
         });
 }
 
+/// A plain download for tests.
+#[cfg(test)]
+fn test_snapshot() -> DownloadSnapshot {
+    DownloadSnapshot {
+        id: 1,
+        name: "file.zip".into(),
+        folder: "C:\\Downloads".into(),
+        link: "https://example.com/file.zip".into(),
+        status: DownloadStatus::Added,
+        error: None,
+        error_code: None,
+        queued: false,
+        by_queue: false,
+        content_length: Some(100),
+        downloaded: 0,
+        speed: 0,
+        eta_seconds: None,
+        resume_support: None,
+        connections: 8,
+        active_connections: 0,
+        speed_limit: 0,
+        queue_id: 0,
+        date_added: 1,
+        complete_time: None,
+        last_try: 1,
+        kind: DownloadKind::Http,
+        segments: None,
+        parts: Vec::new(),
+        parts_busy: Vec::new(),
+        scan: None,
+        scanning: false,
+        extracting: false,
+        extract: false,
+        extracted: None,
+        media_format: None,
+        processing: false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_ending_is_noticed_once() {
+        let mut s = test_snapshot();
+        s.status = DownloadStatus::Completed;
+        // Finished before this start of the app: old news.
+        let mut e = Endings::new(std::slice::from_ref(&s));
+        assert!(e.update(std::slice::from_ref(&s)).is_empty());
+        // A small file that was added and finished between two updates.
+        s.id = 2;
+        assert_eq!(e.update(std::slice::from_ref(&s)).len(), 1);
+        assert!(e.update(std::slice::from_ref(&s)).is_empty());
+        // Running, then failed.
+        s.id = 3;
+        s.status = DownloadStatus::Downloading;
+        assert!(e.update(std::slice::from_ref(&s)).is_empty());
+        s.status = DownloadStatus::Error;
+        assert_eq!(e.update(std::slice::from_ref(&s)).len(), 1);
+        // Tried again, and failed again before the next update.
+        s.last_try += 5;
+        assert_eq!(e.update(std::slice::from_ref(&s)).len(), 1);
+        assert!(e.update(std::slice::from_ref(&s)).is_empty());
+        // Paused is not an ending.
+        s.status = DownloadStatus::Paused;
+        assert!(e.update(std::slice::from_ref(&s)).is_empty());
+    }
 
     #[test]
     fn launch_argument_kinds() {

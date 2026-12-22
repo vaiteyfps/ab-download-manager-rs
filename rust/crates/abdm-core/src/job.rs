@@ -99,49 +99,80 @@ pub(crate) struct TransferContext {
     pub min_free_space: Option<u64>,
 }
 
+/// A connection that gave up because the server would not serve it. Many servers allow only
+/// a few connections per visitor: the others finish the file, this one's part included.
+struct Refused {
+    error: Error,
+    /// No connection received anything during all of its attempts: the server is not busy
+    /// with the others, it is not answering at all.
+    stalled: bool,
+}
+
 /// Download every incomplete part. Returns `Err(Cancelled)` when paused.
 pub(crate) async fn transfer(ctx: Arc<TransferContext>, shared: Arc<JobShared>) -> Result<()> {
     let workers = if ctx.resumable { ctx.connections.max(1) } else { 1 };
     let stop_all = ctx.cancel.child_token();
-    let mut set = tokio::task::JoinSet::new();
-    for _ in 0..workers {
-        let (ctx, shared, stop) = (ctx.clone(), shared.clone(), stop_all.clone());
-        set.spawn(async move { worker(&ctx, &shared, &stop).await });
-    }
-    let mut first_error: Option<Error> = None;
-    while let Some(res) = set.join_next().await {
-        let res = res.unwrap_or_else(|e| Err(Error::Storage(format!("worker crashed: {e}"))));
-        if let Err(e) = res {
-            if !matches!(e, Error::Cancelled) && first_error.is_none() {
-                first_error = Some(e);
-                stop_all.cancel();
+    loop {
+        let before = shared.downloaded();
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..workers {
+            let (ctx, shared, stop) = (ctx.clone(), shared.clone(), stop_all.clone());
+            set.spawn(async move { worker(&ctx, &shared, &stop).await });
+        }
+        let mut first_error: Option<Error> = None;
+        let mut refused: Option<Refused> = None;
+        while let Some(res) = set.join_next().await {
+            match res.unwrap_or_else(|e| Err(Error::Storage(format!("worker crashed: {e}")))) {
+                Ok(None) | Err(Error::Cancelled) => {}
+                Ok(Some(r)) => {
+                    tracing::debug!("one connection fewer ({} left): {}", set.len(), r.error);
+                    refused = Some(r);
+                }
+                Err(e) if first_error.is_none() => {
+                    first_error = Some(e);
+                    stop_all.cancel();
+                }
+                Err(_) => {}
             }
         }
-    }
-    if let Some(e) = first_error {
-        return Err(e);
-    }
-    if ctx.cancel.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-    if shared.lock().iter().all(Slot::done) {
-        Ok(())
-    } else {
-        Err(Error::Storage("transfer ended with incomplete parts".into()))
+        if let Some(e) = first_error {
+            return Err(e);
+        }
+        if ctx.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if shared.lock().iter().all(Slot::done) {
+            return Ok(());
+        }
+        match refused {
+            // The last connection was turned away too, but the server did send data before
+            // that: give it a moment and connect again. (Every such round needs progress.)
+            Some(r) if !r.stalled && shared.downloaded() > before => {
+                tokio::select! {
+                    _ = stop_all.cancelled() => return Err(Error::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
+            Some(r) => return Err(r.error),
+            None => return Err(Error::Storage("transfer ended with incomplete parts".into())),
+        }
     }
 }
 
-async fn worker(ctx: &TransferContext, shared: &JobShared, stop: &CancellationToken) -> Result<()> {
+async fn worker(ctx: &TransferContext, shared: &JobShared, stop: &CancellationToken) -> Result<Option<Refused>> {
     loop {
         if stop.is_cancelled() {
             return Err(Error::Cancelled);
         }
         let Some(idx) = claim(ctx, shared) else {
-            return Ok(());
+            return Ok(None);
         };
         let res = download_with_retries(ctx, shared, stop, idx).await;
+        // Free the part again: if it is not finished, another connection takes it over.
         shared.lock()[idx].assigned = false;
-        res?;
+        if let Some(refused) = res? {
+            return Ok(Some(refused));
+        }
     }
 }
 
@@ -170,30 +201,45 @@ fn claim(ctx: &TransferContext, shared: &JobShared) -> Option<usize> {
     Some(slots.len() - 1)
 }
 
-async fn download_with_retries(ctx: &TransferContext, shared: &JobShared, stop: &CancellationToken, idx: usize) -> Result<()> {
+/// Download one part, trying again after passing errors. `Ok(Some)`: this connection was
+/// turned away and should leave the work to the others.
+async fn download_with_retries(ctx: &TransferContext, shared: &JobShared, stop: &CancellationToken, idx: usize) -> Result<Option<Refused>> {
+    /// Failures in a row before a connection makes way for the ones that do get data.
+    const LEAVE_AFTER: u32 = 3;
     let mut failures = 0u32;
+    // What all connections together had received when this row of failures began.
+    let mut total_before = 0u64;
     loop {
         let before = shared.lock()[idx].part.current;
-        match download_part(ctx, shared, stop, idx).await {
-            Ok(()) => return Ok(()),
+        let error = match download_part(ctx, shared, stop, idx).await {
+            Ok(()) => return Ok(None),
             Err(Error::Cancelled) => return Err(Error::Cancelled),
-            Err(e) if e.is_transient() => {
-                // Progress since the last failure resets the budget: only stalls count.
-                if shared.lock()[idx].part.current > before {
-                    failures = 0;
-                }
-                failures += 1;
-                if failures > ctx.max_retries {
-                    return Err(e);
-                }
-                let backoff = Duration::from_millis((500u64 << failures.min(6)).min(30_000));
-                tracing::debug!(part = idx, attempt = failures, error = %e, "retrying part after {backoff:?}");
-                tokio::select! {
-                    _ = stop.cancelled() => return Err(Error::Cancelled),
-                    _ = tokio::time::sleep(backoff) => {}
-                }
-            }
-            Err(e) => return Err(e),
+            Err(e) => e,
+        };
+        // Progress since the last failure resets the budget: only stalls count.
+        if shared.lock()[idx].part.current > before {
+            failures = 0;
+        }
+        if failures == 0 {
+            total_before = shared.downloaded();
+        }
+        failures += 1;
+        let others_work = shared.downloaded() > total_before;
+        let limit = ctx.resumable && error.may_be_connection_limit();
+        if !error.is_transient() {
+            return if limit { Ok(Some(Refused { error, stalled: false })) } else { Err(error) };
+        }
+        if limit && ((others_work && failures >= LEAVE_AFTER) || failures > ctx.max_retries) {
+            return Ok(Some(Refused { error, stalled: !others_work }));
+        }
+        if failures > ctx.max_retries {
+            return Err(error);
+        }
+        let backoff = Duration::from_millis((500u64 << failures.min(6)).min(30_000));
+        tracing::debug!(part = idx, attempt = failures, error = %error, "retrying part after {backoff:?}");
+        tokio::select! {
+            _ = stop.cancelled() => return Err(Error::Cancelled),
+            _ = tokio::time::sleep(backoff) => {}
         }
     }
 }

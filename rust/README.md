@@ -130,6 +130,7 @@ Compared to the original:
   is watched while extracting, and extracted files get Mark-of-the-Web and the virus scan.
 * **Clipboard**: only the text format is read, at most 4,096 characters, and nothing is added
   without a click on the popup; the popup never takes focus from the app you are typing in.
+  What password managers mark as private is not looked at.
 * Desktop UI: native windows with no web view, so there is no script engine, no HTML and no
   IPC surface to attack (Tauri has no windows and no capabilities; its CSP denies
   everything). Opening files and folders goes by download id and refuses files the virus
@@ -148,6 +149,10 @@ or "Best available"), MPEG-TS and fragmented MP4 (`#EXT-X-MAP`), byte ranges, AE
 encryption, separate audio renditions (saved as "name (audio).ext"), multi-connection segment
 downloads, pause/resume that keeps finished segments, ETA from average segment size. Links
 from the browser extension's stream detection are accepted too.
+
+**Queues**: pausing a download in a running queue takes it out of that run, and the queue goes on
+with the next one; starting it, or the queue, again brings it back. "Stop all" stops the queues
+too.
 
 **Queue scheduler**: each queue can start and/or stop at a set local time on chosen days
 (Edit queue). A stop time earlier than the start time is treated as the next morning, so
@@ -188,11 +193,28 @@ a queue (or none) without starting; Esc cancels. A started download gets ABDM's 
 (titled "39%-name"): Info and Settings tabs (name, status, size, downloaded, speed, time left,
 resume support; speed limit, completion window, what to do when all downloads finish), the
 progress bar in ABDM's colours, and Part Info with each piece and the connections at work.
-Pause asks first when a download cannot resume; Close only closes the window. When it finishes,
-the same window offers Open and Folder. For a video page the settings button offers its
-qualities; several links at once open a list to pick from. Settings → General turns each
-window off. Cookies the browser sent are only used for the address they came with: edit the
-address and they are dropped.
+Pause asks first when a download cannot resume; Close only closes the window. For a video page
+the settings button offers its qualities; several links at once open a list to pick from.
+Settings → General turns each window off. Cookies the browser sent are only used for the
+address they came with: edit the address and they are dropped.
+
+When a download finishes, ABDM's **"Download Completed"** window pops up, also when the progress
+window was closed: the file with its type and size, Open (hold it down, or right-click, to
+choose the program), Open Folder, a grip to drag the file into another app (Shift moves it
+instead of copying), and Close. It also says what the virus scan and extracting did. When a
+download fails, ABDM's **"Download Error"** window explains what happened and what to do, with
+Copy and Try Again or Restart Download (while the progress window is open, its red "?" opens it).
+Both stay on top but never take the keyboard, so a key
+you are pressing cannot open a file. Downloads a queue started by itself, more than five windows
+at once, and anything that ends during a full-screen game or presentation get a Windows
+notification instead.
+
+**Restart download** (right-click menu) throws away what was downloaded and starts again, for a
+file that changed on the server or arrived damaged.
+
+**Connections**: every connection is a real one of its own (HTTP/1.1, as in the original;
+HTTP/2 would put them all on one). If a server allows only a few and refuses the rest, the
+download goes on with the ones it does allow.
 
 **Memory**: the windows are native (Slint, software-rendered), so the app needs about 20 MB
 with the main window open and about 7 MB in the notification area, where WebView2 used about

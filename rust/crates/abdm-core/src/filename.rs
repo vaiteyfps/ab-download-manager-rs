@@ -209,7 +209,7 @@ pub fn sanitize_file_name(raw: &str) -> String {
             '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
             c if c.is_control() => '_',
             // Unicode bidi overrides can disguise extensions (e.g. "exe.txt" shown reversed).
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' => '_',
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}' => '_',
             c => c,
         })
         .collect();
@@ -233,10 +233,13 @@ pub fn sanitize_file_name(raw: &str) -> String {
 
 fn is_windows_reserved(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && matches!(stem.as_bytes()[3], b'0'..=b'9' | 0xB9 | 0xB2 | 0xB3))
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    // Windows reads the small ¹ ² ³ as digits here too.
+    let number = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")).unwrap_or_default();
+    let mut chars = number.chars();
+    matches!((chars.next(), chars.next()), (Some('0'..='9' | '¹' | '²' | '³'), None))
 }
 
 /// Files Windows Explorer reads by itself when a folder is opened: a downloaded
@@ -339,6 +342,10 @@ mod tests {
         assert_eq!(sanitize_file_name("CON"), "_CON");
         assert_eq!(sanitize_file_name("nul.txt"), "_nul.txt");
         assert_eq!(sanitize_file_name("com1.log"), "_com1.log");
+        assert_eq!(sanitize_file_name("COM¹.txt"), "_COM¹.txt");
+        assert_eq!(sanitize_file_name("lpt³"), "_lpt³");
+        assert_eq!(sanitize_file_name("COM12.txt"), "COM12.txt");
+        assert_eq!(sanitize_file_name("a\u{061C}b.txt"), "a_b.txt");
         assert_eq!(sanitize_file_name("console.txt"), "console.txt");
         assert_eq!(sanitize_file_name("a<b>c:d\"e|f?g*h"), "a_b_c_d_e_f_g_h");
         assert_eq!(sanitize_file_name("tab\there\n.txt"), "tab_here_.txt");

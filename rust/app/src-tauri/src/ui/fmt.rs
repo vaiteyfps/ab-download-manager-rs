@@ -96,14 +96,14 @@ fn plural(n: i64, unit: &str) -> String {
 }
 
 /// 0 paused / added, 1 downloading, 2 done, 3 failed, 4 busy (scan, extract, convert), 5 queued.
-pub fn state_of(s: &DownloadSnapshot, queued: bool) -> i32 {
+pub fn state_of(s: &DownloadSnapshot) -> i32 {
     match s.status {
         DownloadStatus::Downloading if s.scanning || s.extracting || s.processing => 4,
         DownloadStatus::Downloading => 1,
         DownloadStatus::Completed if s.extracting => 4,
         DownloadStatus::Completed => 2,
         DownloadStatus::Error => 3,
-        _ if queued => 5,
+        _ if s.queued => 5,
         _ => 0,
     }
 }
@@ -123,7 +123,7 @@ pub fn progress_of(s: &DownloadSnapshot) -> f32 {
 }
 
 /// The Status column: "45.2%", "Complete", "Paused"...
-pub fn status_text(s: &DownloadSnapshot, queued: bool) -> String {
+pub fn status_text(s: &DownloadSnapshot) -> String {
     match s.status {
         DownloadStatus::Downloading if s.scanning => "Scanning for viruses…".into(),
         DownloadStatus::Downloading if s.extracting => "Extracting…".into(),
@@ -136,7 +136,7 @@ pub fn status_text(s: &DownloadSnapshot, queued: bool) -> String {
         DownloadStatus::Completed => "Complete".into(),
         DownloadStatus::Error if matches!(s.scan, Some(abdm_core::scan::ScanResult::Threat(_))) => "Threat found".into(),
         DownloadStatus::Error => "Error".into(),
-        _ if queued => "Queued".into(),
+        _ if s.queued => "Queued".into(),
         DownloadStatus::Added => "Waiting".into(),
         DownloadStatus::Paused => match progress_of(s) {
             p if p > 0.0 => format!("Paused {:.1}%", p * 100.0),
@@ -201,6 +201,17 @@ pub fn resume_text(r: Option<bool>) -> &'static str {
         Some(false) => "No",
         None => "Unknown",
     }
+}
+
+/// A long text (a link) with its middle left out, at most `max` characters.
+pub fn middle(t: &str, max: usize) -> String {
+    let n = t.chars().count();
+    if n <= max {
+        return t.to_string();
+    }
+    let end = (max - 1) / 3;
+    let start = max - 1 - end;
+    t.chars().take(start).chain(std::iter::once('…')).chain(t.chars().skip(n - end)).collect()
 }
 
 /// A plain number from a text field, or `None` when it is not one.
@@ -296,6 +307,8 @@ mod tests {
         assert_eq!(parse_hhmm("24:00"), None);
         assert_eq!(number(""), Some(0));
         assert_eq!(number("12a"), None);
+        assert_eq!(middle("https://a.bc/é", 20), "https://a.bc/é");
+        assert_eq!(middle("0123456789é123456789", 10), "012345…789");
     }
 
     #[test]

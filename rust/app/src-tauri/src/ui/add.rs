@@ -65,7 +65,7 @@ pub fn retheme() {
         if let Ok(m) = m.try_borrow() {
             for i in m.values() {
                 super::themed(&i.win);
-                super::abdm_title_bar(i.win.window());
+                super::abdm_title_bar(&i.win);
             }
         }
     });
@@ -191,7 +191,7 @@ pub fn open(item: IncomingItem, on_top: bool) {
     // ABDM's window is 500 × 220 with its title bar.
     super::place(win.window(), 500.0, 220.0);
     super::show_front(win.window());
-    super::abdm_title_bar(win.window());
+    super::abdm_title_bar(&win);
     probe(key);
 }
 
@@ -780,14 +780,10 @@ fn wire_batch(win: &BatchWindow) {
             }
             let (ids, _) = queue_list();
             let queue = ids.get(b.win.get_queue().max(0) as usize).copied();
-            let mgr = manager();
-            let mut errors = Vec::new();
-            let mut first = None;
-            for (row, it) in b.rows.iter().zip(&b.items) {
-                if !row.checked {
-                    continue;
-                }
-                let r = mgr.add(NewDownload {
+            let chosen: Vec<&IncomingItem> = b.rows.iter().zip(&b.items).filter(|(row, _)| row.checked).map(|(_, it)| it).collect();
+            let requests = chosen
+                .iter()
+                .map(|it| NewDownload {
                     link: it.link.clone(),
                     headers: it.headers.clone(),
                     download_page: it.download_page.clone(),
@@ -797,7 +793,11 @@ fn wire_batch(win: &BatchWindow) {
                     start,
                     kind: crate::kind_of(&it.kind),
                     ..Default::default()
-                });
+                })
+                .collect();
+            let mut errors = Vec::new();
+            let mut first = None;
+            for (r, it) in manager().add_all(requests).into_iter().zip(&chosen) {
                 match r {
                     Ok(id) => {
                         first.get_or_insert(id);

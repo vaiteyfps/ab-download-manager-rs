@@ -48,6 +48,7 @@ export global AbdmIcons {
     out property <image> refresh: @image-url("icons/abdm/refresh.svg");
     out property <image> question: @image-url("icons/abdm/question_mark.svg");
     out property <image> queue: @image-url("icons/abdm/queue.svg");
+    out property <image> drag: @image-url("icons/abdm/drag_and_drop.svg");
     // File types, by the index the Rust side passes (`kind`).
     out property <[image]> kinds: [
         @image-url("icons/abdm/file.svg"),
@@ -214,7 +215,20 @@ export component AButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <color> text-color: Abdm.text;
     in property <length> padding-x: 24px;
+    // Holding the button down (or right-clicking it) does something else than a click.
+    in property <bool> has-long-press;
     callback clicked;
+    callback long-pressed;
+    property <bool> was-long;
+
+    Timer {
+        interval: 500ms;
+        running: root.has-long-press && ta.pressed && !root.was-long;
+        triggered => {
+            root.was-long = true;
+            root.long-pressed();
+        }
+    }
 
     min-width: label.preferred-width + 2 * root.padding-x + 2px;
     preferred-width: self.min-width;
@@ -264,7 +278,19 @@ export component AButton inherits Rectangle {
         }
         ta := TouchArea {
             enabled: root.enabled;
-            clicked => { root.clicked(); }
+            clicked => {
+                if !root.was-long {
+                    root.clicked();
+                }
+            }
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down {
+                    root.was-long = false;
+                    if e.button == PointerEventButton.right && root.has-long-press {
+                        root.long-pressed();
+                    }
+                }
+            }
         }
     }
 }
@@ -278,6 +304,7 @@ export component AIconButton inherits Rectangle {
     in property <bool> attention;
     in property <bool> enabled: true;
     in property <color> tint: Abdm.text;
+    out property <bool> hovered: ta.has-hover;
     callback clicked;
 
     width: 28px;
@@ -1163,6 +1190,395 @@ export component FileInfoWindow inherits Window {
     }
 }
 
+// ------------------------------------------------------------------ finished
+
+// A line of text that slides through when it is too long for its place (a few times, then
+// it rests, cut off with "…"; pointing at it starts it again).
+component Marquee inherits Rectangle {
+    in property <string> text;
+    height: 16px;
+    // As wide as there is room for, not as wide as the text.
+    min-width: 0px;
+    preferred-width: 0px;
+    horizontal-stretch: 1;
+    clip: true;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    property <length> gap: self.width / 3;
+    property <length> span: measure.preferred-width + root.gap;
+    property <bool> overflows: measure.preferred-width > root.width;
+    property <bool> moving;
+    property <duration> since;
+    // ABDM's marquee: 1.2 seconds of rest, then 30 pixels a second.
+    property <duration> rest: 1200ms;
+    property <duration> round: root.rest + root.span / 30px * 1s;
+    property <length> offset: root.moving ? max(0ms, mod(animation-tick() - root.since, root.round) - root.rest) / 1s * 30px : 0px;
+
+    function restart() {
+        root.since = animation-tick();
+        root.moving = root.overflows;
+    }
+    init => { root.restart(); }
+    changed overflows => { root.restart(); }
+    changed text => { root.restart(); }
+    Timer {
+        interval: root.round * 3;
+        running: root.moving;
+        triggered => { root.moving = false; }
+    }
+    measure := Text {
+        visible: false;
+        text: root.text;
+        font-size: Abdm.base;
+        accessible-role: none;
+    }
+    if !root.moving: Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        font-size: Abdm.base;
+        color: Abdm.text;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    if root.moving: Text {
+        x: -root.offset;
+        width: measure.preferred-width;
+        height: 100%;
+        text: root.text;
+        font-size: Abdm.base;
+        color: Abdm.text;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    if root.moving: Text {
+        x: root.span - root.offset;
+        width: measure.preferred-width;
+        height: 100%;
+        text: root.text;
+        font-size: Abdm.base;
+        color: Abdm.text;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    ta := TouchArea {
+        changed has-hover => {
+            if self.has-hover && !root.moving {
+                root.restart();
+            }
+        }
+    }
+}
+
+// The bar with the buttons at the bottom of ABDM's dialogs.
+component DialogFooter inherits VerticalLayout {
+    Rectangle {
+        height: 1px;
+        background: Abdm.text.with-alpha(0.15);
+    }
+    Rectangle {
+        background: Abdm.surface.with-alpha(0.5);
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 8px;
+            @children
+        }
+    }
+}
+
+// ABDM's "Download Completed" window: 450 x 160 with its title bar.
+export component CompletedWindow inherits Window {
+    title: root.window-title;
+    icon: Icons.logo;
+    always-on-top: true;
+    width: 450px;
+    height: 126px;
+    background: Abdm.background;
+    default-font-family: "Segoe UI";
+    default-font-size: 12px;
+
+    in property <string> window-title: "Download Completed";
+    in property <string> name;
+    in property <string> size;
+    // File type icon, see AbdmIcons.kinds.
+    in property <int> kind;
+    // The virus scan and extract results, when there are any. note-kind: 0 normal,
+    // 1 success, 2 error; note-link: a click shows the extracted files.
+    in property <string> note;
+    in property <int> note-kind;
+    in property <bool> note-link;
+
+    callback open();
+    callback open-with();
+    callback open-folder();
+    callback open-extracted();
+    // The user started dragging the file out of the window.
+    callback drag-file();
+    callback close-window();
+
+    VerticalLayout {
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 16px;
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                spacing: 4px;
+                HorizontalLayout {
+                    alignment: center;
+                    Image {
+                        source: AbdmIcons.kinds[root.kind];
+                        width: 24px;
+                        height: 24px;
+                        colorize: Abdm.text;
+                    }
+                }
+                Text {
+                    text: root.size;
+                    font-size: Abdm.base;
+                    color: Abdm.text;
+                    horizontal-alignment: center;
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 4px;
+                    Image {
+                        source: AbdmIcons.check;
+                        width: 24px;
+                        height: 24px;
+                        colorize: Abdm.success;
+                    }
+                    Text {
+                        text: "Download Completed";
+                        font-size: Abdm.lg;
+                        font-weight: 700;
+                        color: Abdm.success;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle { height: 8px; }
+                Marquee {
+                    text: root.name;
+                }
+                if root.note != "": Text {
+                    height: 15px;
+                    text: root.note;
+                    font-size: Abdm.sm;
+                    color: root.note-kind == 1 ? Abdm.success : root.note-kind == 2 ? Abdm.error : Abdm.text.with-alpha(0.75);
+                    vertical-alignment: bottom;
+                    overflow: elide;
+                    if root.note-link: TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-extracted(); }
+                    }
+                }
+            }
+        }
+        Rectangle { vertical-stretch: 1; }
+        DialogFooter {
+            AButton {
+                text: "Open";
+                has-long-press: true;
+                clicked => { root.open(); }
+                long-pressed => { root.open-with(); }
+            }
+            AButton {
+                text: "Open Folder";
+                clicked => { root.open-folder(); }
+            }
+            grip := Rectangle {
+                horizontal-stretch: 0;
+                width: 28px;
+                height: 28px;
+                border-radius: 10px;
+                background: Abdm.line;
+                accessible-role: image;
+                accessible-label: "Drag the file to another app";
+                property <bool> dragged;
+                Rectangle {
+                    x: 1px;
+                    y: 1px;
+                    width: parent.width - 2px;
+                    height: parent.height - 2px;
+                    border-radius: 9px;
+                    background: Abdm.surface;
+                    Rectangle {
+                        border-radius: 9px;
+                        background: grip-ta.pressed ? Abdm.press : grip-ta.has-hover ? Abdm.hover : transparent;
+                    }
+                }
+                Image {
+                    source: AbdmIcons.drag;
+                    width: 16px;
+                    height: 16px;
+                    colorize: Abdm.text;
+                }
+                grip-ta := TouchArea {
+                    mouse-cursor: grab;
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down {
+                            grip.dragged = false;
+                        }
+                    }
+                    moved => {
+                        if self.pressed && !grip.dragged && (abs(self.mouse-x - self.pressed-x) > 4px || abs(self.mouse-y - self.pressed-y) > 4px) {
+                            grip.dragged = true;
+                            root.drag-file();
+                        }
+                    }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            AButton {
+                text: "Close";
+                clicked => { root.close-window(); }
+            }
+        }
+    }
+
+    // What the grip is for (ABDM shows this as a tooltip).
+    if grip-ta.has-hover && !grip-ta.pressed: Rectangle {
+        x: min(root.width - self.width - 8px, grip.absolute-position.x);
+        y: grip.absolute-position.y - self.height - 10px;
+        width: tip.preferred-width + 16px;
+        height: 22px;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Abdm.line;
+        background: Abdm.surface;
+        tip := Text {
+            text: "Drag the file to another app";
+            font-size: Abdm.sm;
+            color: Abdm.text;
+        }
+    }
+}
+
+// ABDM's "Download Error" window: 400 x 300 with its title bar.
+export component DownloadErrorWindow inherits Window {
+    title: "Download Error";
+    icon: Icons.logo;
+    always-on-top: true;
+    width: 400px;
+    height: 266px;
+    background: Abdm.background;
+    default-font-family: "Segoe UI";
+    default-font-size: 12px;
+
+    in property <string> heading;
+    in property <string> link;
+    in property <string> description;
+    in property <string> suggestion;
+    // What to do about it: "Try Again" or "Restart Download"; empty for nothing.
+    in property <string> action;
+
+    callback act();
+    callback copy();
+    callback close-window();
+
+    VerticalLayout {
+        VerticalLayout {
+            vertical-stretch: 1;
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 8px;
+            HorizontalLayout {
+                vertical-stretch: 0;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 16px;
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    Image {
+                        source: AbdmIcons.info;
+                        width: 32px;
+                        height: 32px;
+                        colorize: Abdm.error;
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 4px;
+                    Text {
+                        text: root.heading;
+                        font-size: Abdm.lg;
+                        font-weight: 700;
+                        color: Abdm.text;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.link;
+                        font-size: Abdm.base;
+                        color: Abdm.text.with-alpha(0.8);
+                        overflow: elide;
+                    }
+                }
+            }
+            Rectangle {
+                height: 1px;
+                background: Abdm.line;
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    alignment: start;
+                    padding-left: 8px;
+                    padding-right: 14px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    Text {
+                        text: root.description;
+                        font-size: Abdm.base;
+                        color: Abdm.text;
+                        wrap: word-wrap;
+                    }
+                    Rectangle { height: 8px; }
+                    Text {
+                        text: "Suggestion:";
+                        font-size: Abdm.lg;
+                        font-weight: 700;
+                        color: Abdm.success;
+                    }
+                    Rectangle { height: 2px; }
+                    Text {
+                        text: root.suggestion;
+                        font-size: Abdm.base;
+                        color: Abdm.text;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+        DialogFooter {
+            if root.action != "": AButton {
+                text: root.action;
+                clicked => { root.act(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            AButton {
+                text: "Copy";
+                clicked => { root.copy(); }
+            }
+            AButton {
+                text: "OK";
+                clicked => { root.close-window(); }
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------ progress
 
 // One piece of the file. kind: 0 idle, 1 receiving, 2 connecting, 3 finished, 4 disconnected.
@@ -1276,23 +1692,22 @@ export component ProgressWindow inherits Window {
     in property <bool> can-toggle: true;
     // Pausing would lose the progress (no resume support): ask first.
     in property <bool> toggle-warn;
+    // Why the download failed ("Access Denied"), if it did: the "?" next to Part Info.
+    in property <string> error-title;
     in-out property <int> tab;
     in-out property <bool> limit-on;
     in-out property <string> limit-kb;
     in property <string> limit-error;
     in-out property <bool> show-complete: true;
     in-out property <int> when-done;
-    in property <bool> done;
-    in property <bool> can-open: true;
     out property <length> content-height: body.preferred-height;
 
     callback toggle();
+    callback show-error();
     callback close-window();
     callback limit-apply();
     callback show-complete-changed(bool);
     callback when-done-chosen(int);
-    callback open();
-    callback open-folder();
 
     body := VerticalLayout {
         padding-left: 16px;
@@ -1363,7 +1778,7 @@ export component ProgressWindow inherits Window {
                     if root.tab == 1: ScrollView {
                         VerticalLayout {
                             padding-right: 12px;
-                            if !root.done: ConfigRow {
+                            ConfigRow {
                                 title: "Speed limit";
                                 description: "Speed limit for this download";
                                 VerticalLayout {
@@ -1375,7 +1790,7 @@ export component ProgressWindow inherits Window {
                                     }
                                 }
                             }
-                            if !root.done && root.limit-on: HorizontalLayout {
+                            if root.limit-on: HorizontalLayout {
                                 padding-left: 16px;
                                 padding-right: 16px;
                                 padding-bottom: 8px;
@@ -1412,12 +1827,12 @@ export component ProgressWindow inherits Window {
                                 }
                             }
                             ConfigRow {
-                                title: "Completion window";
-                                description: "Keep this window open when a download finishes";
+                                title: "Show Completion Dialog";
+                                description: "Show the \"Download Completed\" window when a download finishes";
                                 VerticalLayout {
                                     alignment: center;
                                     ACheck {
-                                        label: "Keep this window open when a download finishes";
+                                        label: "Show the \"Download Completed\" window when a download finishes";
                                         checked <=> root.show-complete;
                                         toggled(on) => { root.show-complete-changed(on); }
                                     }
@@ -1453,15 +1868,40 @@ export component ProgressWindow inherits Window {
             height: 8px;
         }
         HorizontalLayout {
-            if !root.done: PageButton {
+            PageButton {
                 icon: root.show-parts ? AbdmIcons.up : AbdmIcons.down;
                 text: "Part Info";
                 clicked => { root.show-parts = !root.show-parts; }
             }
+            if root.error-title != "": VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                padding-left: 8px;
+                error-button := AIconButton {
+                    icon: AbdmIcons.question;
+                    label: root.error-title;
+                    tint: Abdm.error;
+                    clicked => { root.show-error(); }
+                    if self.hovered: Rectangle {
+                        y: -self.height - 6px;
+                        width: error-tip.preferred-width + 16px;
+                        height: 22px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Abdm.line;
+                        background: Abdm.surface;
+                        error-tip := Text {
+                            text: root.error-title;
+                            font-size: Abdm.sm;
+                            color: Abdm.text;
+                        }
+                    }
+                }
+            }
             Rectangle {
                 horizontal-stretch: 1;
             }
-            if !root.done: PageButton {
+            PageButton {
                 icon: root.toggle-text == "Pause" ? AbdmIcons.pause : AbdmIcons.resume;
                 text: root.toggle-text;
                 enabled: root.can-toggle;
@@ -1474,28 +1914,17 @@ export component ProgressWindow inherits Window {
                     }
                 }
             }
-            if !root.done: PageButton {
+            PageButton {
                 has-icon: false;
                 text: "Close";
                 clicked => { root.close-window(); }
-            }
-            if root.done: PageButton {
-                icon: AbdmIcons.file;
-                text: "Open";
-                enabled: root.can-open;
-                clicked => { root.open(); }
-            }
-            if root.done: PageButton {
-                icon: AbdmIcons.folder;
-                text: "Folder";
-                clicked => { root.open-folder(); }
             }
         }
         Rectangle {
             height: 8px;
         }
         // Part Info: the file piece by piece, then the pieces still downloading.
-        if root.show-parts && !root.done: VerticalLayout {
+        if root.show-parts: VerticalLayout {
             height: 150px;
             Rectangle {
                 vertical-stretch: 1;
@@ -1558,7 +1987,7 @@ export component ProgressWindow inherits Window {
         x: root.width - self.width - 16px;
         y: max(4px, self.toggle-btn-y - self.height - 4px);
         width: 170px;
-        property <length> toggle-btn-y: root.height - 8px - 32px - (root.show-parts && !root.done ? 150px : 0px);
+        property <length> toggle-btn-y: root.height - 8px - 32px - (root.show-parts ? 150px : 0px);
         OptionFrame {
             title: "Warning";
             VerticalLayout {

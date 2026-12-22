@@ -162,6 +162,14 @@ fn resolve(base: &Url, uri: &str) -> Result<Url> {
     validate_link(u.as_str()).map_err(|_| hls_err(format!("unsupported URL in playlist: {}", u.scheme())))
 }
 
+/// A range (length, start) from a playlist, whose end must be a real position too.
+fn valid_range(len: u64, off: u64) -> Result<(u64, u64)> {
+    match off.checked_add(len) {
+        Some(end) if end <= i64::MAX as u64 => Ok((len, off)),
+        _ => Err(hls_err("invalid byte range")),
+    }
+}
+
 fn parse_range(s: &str) -> Option<(u64, Option<u64>)> {
     let (len, off) = match s.split_once('@') {
         Some((l, o)) => (l.trim().parse().ok()?, Some(o.trim().parse().ok()?)),
@@ -234,7 +242,8 @@ pub fn parse(text: &str, base: &Url) -> Result<Playlist> {
                 "EXT-X-MAP" => {
                     let a = attributes(value);
                     let uri = resolve(base, a.get("URI").ok_or_else(|| hls_err("EXT-X-MAP without URI"))?)?;
-                    let range = a.get("BYTERANGE").and_then(|r| parse_range(r)).map(|(len, off)| (len, off.unwrap_or(0)));
+                    let range = a.get("BYTERANGE").and_then(|r| parse_range(r));
+                    let range = range.map(|(len, off)| valid_range(len, off.unwrap_or(0))).transpose()?;
                     media.maps.push(Map { uri, range, key: key.clone() });
                     map = Some(media.maps.len() - 1);
                 }
@@ -267,14 +276,14 @@ pub fn parse(text: &str, base: &Url) -> Result<Playlist> {
         }
         let uri = resolve(base, line)?;
         let range = match range.take() {
-            Some((len, Some(off))) => Some((len, off)),
-            Some((len, None)) => Some((len, *last_range_end.get(&uri).unwrap_or(&0))),
+            Some((len, Some(off))) => Some(valid_range(len, off)?),
+            Some((len, None)) => Some(valid_range(len, *last_range_end.get(&uri).unwrap_or(&0))?),
             None => None,
         };
         if let Some((len, off)) = range {
             last_range_end.insert(uri.clone(), off + len);
         }
-        let seg_seq = seq + media.segments.len() as u64;
+        let seg_seq = seq.wrapping_add(media.segments.len() as u64);
         media.segments.push(Segment { uri, duration: duration.take().unwrap_or(0.0), seq: seg_seq, key: key.clone(), range, map });
     }
     if !variants.is_empty() {
@@ -697,15 +706,25 @@ async fn load_key(
         return Ok(*k);
     }
     let spec = scoped(&ctx.spec, &key.uri);
-    let resp = tokio::select! {
-        _ = stop.cancelled() => return Err(Error::Cancelled),
-        r = spec.get(&ctx.client, None).send() => r?,
+    let load = async {
+        let mut resp = spec.get(&ctx.client, None).send().await?;
+        if !resp.status().is_success() {
+            return Err(Error::HttpStatus(resp.status().as_u16()));
+        }
+        // A key is 16 bytes: do not let a server send anything longer into memory.
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            body.extend_from_slice(&chunk);
+            if body.len() > 16 {
+                break;
+            }
+        }
+        <[u8; 16]>::try_from(body.as_slice()).map_err(|_| hls_err("invalid encryption key (expected 16 bytes)"))
     };
-    if !resp.status().is_success() {
-        return Err(Error::HttpStatus(resp.status().as_u16()));
-    }
-    let body = resp.bytes().await?;
-    let k: [u8; 16] = body.as_ref().try_into().map_err(|_| hls_err("invalid encryption key (expected 16 bytes)"))?;
+    let k = tokio::select! {
+        _ = stop.cancelled() => return Err(Error::Cancelled),
+        k = load => k?,
+    };
     cache.insert(key.uri.clone(), k);
     Ok(k)
 }
@@ -769,6 +788,21 @@ mod tests {
         assert!(has_muxed_audio(&variants[0], &audio));
         assert!(!has_muxed_audio(&variants[1], &audio));
         assert_eq!(variant_label(&variants[1]), "1080p (5000 kbps)");
+    }
+
+    #[test]
+    fn impossible_ranges_are_refused() {
+        let max = u64::MAX;
+        for bad in [
+            format!("#EXTM3U\n#EXTINF:1,\n#EXT-X-BYTERANGE:2@{max}\na.ts\n"),
+            format!("#EXTM3U\n#EXTINF:1,\n#EXT-X-BYTERANGE:{max}@{max}\na.ts\n"),
+            format!("#EXTM3U\n#EXTINF:1,\n#EXT-X-BYTERANGE:9@0\na.ts\n#EXTINF:1,\n#EXT-X-BYTERANGE:{max}\na.ts\n"),
+            format!("#EXTM3U\n#EXT-X-MAP:URI=\"i.mp4\",BYTERANGE=\"5@{max}\"\n#EXTINF:1,\na.ts\n"),
+        ] {
+            assert!(parse(&bad, &base()).is_err(), "{bad}");
+        }
+        // A huge sequence number is allowed (it only goes round).
+        assert!(parse(&format!("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{max}\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n"), &base()).is_ok());
     }
 
     #[test]

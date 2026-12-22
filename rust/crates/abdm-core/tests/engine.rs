@@ -21,6 +21,17 @@ struct Srv {
     version: AtomicUsize,
     /// Body bytes sent for requests marked `?resumed`.
     resumed_bytes: std::sync::atomic::AtomicU64,
+    /// Transfers being sent right now, and how many were refused for `?max=<n>`.
+    active: Arc<AtomicUsize>,
+    refused: AtomicUsize,
+}
+
+/// Counts a transfer for as long as its body is being sent.
+struct Sending(Arc<AtomicUsize>);
+impl Drop for Sending {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn test_data(len: usize) -> Vec<u8> {
@@ -71,6 +82,17 @@ async fn serve(State(s): State<Arc<Srv>>, Query(q): Query<HashMap<String, String
         }
         _ => (StatusCode::OK, 0, total - 1),
     };
+    // Like many file hosts: at most `max` connections, the others are refused with `code`.
+    let mut sending = None;
+    if let (Some(max), Some((_, Some(_)))) = (q.get("max").and_then(|m| m.parse::<usize>().ok()), range) {
+        let now = s.active.fetch_add(1, Ordering::SeqCst) + 1;
+        sending = Some(Sending(s.active.clone()));
+        if now > max {
+            s.refused.fetch_add(1, Ordering::SeqCst);
+            let code = q.get("code").and_then(|c| c.parse::<u16>().ok()).unwrap_or(503);
+            return Response::builder().status(code).body(Body::empty()).unwrap();
+        }
+    }
     if !no_len {
         b = b.header(header::CONTENT_LENGTH, end - start + 1);
     }
@@ -80,29 +102,41 @@ async fn serve(State(s): State<Arc<Srv>>, Query(q): Query<HashMap<String, String
         s.resumed_bytes.fetch_add(body.len() as u64, Ordering::SeqCst);
     }
     let flaky = s.flaky_every > 0 && n % s.flaky_every == 0 && status == StatusCode::PARTIAL_CONTENT && body.len() > 64 * 1024;
-    let stream = async_stream(body, slow, flaky);
+    let stream = async_stream(body, slow, flaky, sending);
     b.status(status).body(Body::from_stream(stream)).unwrap()
 }
 
-fn async_stream(body: Vec<u8>, slow: bool, flaky: bool) -> impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> {
+fn async_stream(
+    body: Vec<u8>,
+    slow: bool,
+    flaky: bool,
+    sending: Option<Sending>,
+) -> impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> {
     let chunk = 16 * 1024;
     let chunks: Vec<Vec<u8>> = body.chunks(chunk).map(<[u8]>::to_vec).collect();
     let fail_at = if flaky { chunks.len() / 2 } else { usize::MAX };
-    futures_util::stream::unfold((chunks.into_iter().enumerate(), slow, fail_at), |(mut it, slow, fail_at)| async move {
+    futures_util::stream::unfold((chunks.into_iter().enumerate(), slow, fail_at, sending), |(mut it, slow, fail_at, sending)| async move {
         let (i, c) = it.next()?;
         if slow {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         if i == fail_at {
-            return Some((Err(std::io::Error::other("injected failure")), (it, slow, fail_at)));
+            return Some((Err(std::io::Error::other("injected failure")), (it, slow, fail_at, sending)));
         }
-        Some((Ok(c), (it, slow, fail_at)))
+        Some((Ok(c), (it, slow, fail_at, sending)))
     })
 }
 
 async fn start_server(data: Vec<u8>, flaky_every: usize) -> (String, Arc<Srv>) {
-    let srv =
-        Arc::new(Srv { data, requests: AtomicUsize::new(0), flaky_every, version: AtomicUsize::new(1), resumed_bytes: Default::default() });
+    let srv = Arc::new(Srv {
+        data,
+        requests: AtomicUsize::new(0),
+        flaky_every,
+        version: AtomicUsize::new(1),
+        resumed_bytes: Default::default(),
+        active: Arc::default(),
+        refused: AtomicUsize::new(0),
+    });
     let app = Router::new().route("/files/{name}", get(serve)).with_state(srv.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -681,4 +715,177 @@ async fn crash_mid_download_resumes_instead_of_restarting() {
     assert_eq!(std::fs::read(copy.path().join("crash.bin")).unwrap(), data);
     let fetched = srv.resumed_bytes.load(Ordering::SeqCst);
     assert!(fetched <= total - before.downloaded, "fetched {fetched} bytes again, only {} were missing", total - before.downloaded);
+}
+
+/// A running queue of `n` slow downloads, one at a time; returns their ids.
+async fn slow_queue(m: &Arc<DownloadManager>, base: &str, dir: &std::path::Path, n: usize) -> Vec<u64> {
+    m.update_queue(abdm_core::MAIN_QUEUE_ID, "Main", 1).unwrap();
+    let ids: Vec<u64> = (0..n)
+        .map(|i| {
+            let mut d = new(format!("{base}/files/q{i}.bin"), dir);
+            d.start = false;
+            d.speed_limit = 100 * 1024;
+            m.add(d).unwrap()
+        })
+        .collect();
+    m.start_queue(abdm_core::MAIN_QUEUE_ID).unwrap();
+    wait_until(|| m.get(ids[0]).is_some_and(|s| s.downloaded > 0)).await;
+    ids
+}
+
+async fn wait_until(mut ok: impl FnMut() -> bool) {
+    for _ in 0..400 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out");
+}
+
+fn status(m: &Arc<DownloadManager>, id: u64) -> DownloadStatus {
+    m.get(id).unwrap().status
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pausing_in_a_running_queue_moves_on_to_the_next_one() {
+    let (base, _srv) = start_server(test_data(2 * 1024 * 1024), 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let ids = slow_queue(&m, &base, dir.path(), 3).await;
+    m.pause(ids[0]).unwrap();
+    wait_until(|| status(&m, ids[1]) == DownloadStatus::Downloading).await;
+    assert_eq!(status(&m, ids[0]), DownloadStatus::Paused, "the paused one must stay paused");
+    assert!(m.queues()[0].active, "the queue goes on with the others");
+    // One that is still waiting can be taken out of the run too.
+    m.pause(ids[2]).unwrap();
+    m.pause(ids[1]).unwrap();
+    wait_until(|| !m.queues()[0].active).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for id in &ids {
+        assert_eq!(status(&m, *id), DownloadStatus::Paused);
+    }
+    // Starting the queue again takes them all back in.
+    m.start_queue(abdm_core::MAIN_QUEUE_ID).unwrap();
+    wait_until(|| status(&m, ids[0]) == DownloadStatus::Downloading).await;
+    m.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_from_a_running_queue_really_stops_it() {
+    let (base, srv) = start_server(test_data(2 * 1024 * 1024), 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let ids = slow_queue(&m, &base, dir.path(), 1).await;
+    m.remove(ids[0], true).await.unwrap();
+    assert!(m.get(ids[0]).is_none());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = srv.requests.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(srv.requests.load(Ordering::SeqCst), before, "nothing may go on in the background");
+    assert!(!dir.path().join("q0.bin.abdm-part").exists() && !dir.path().join("q0.bin").exists());
+    assert!(m.is_idle());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_all_stops_a_running_queue() {
+    let (base, _srv) = start_server(test_data(2 * 1024 * 1024), 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let ids = slow_queue(&m, &base, dir.path(), 2).await;
+    m.pause_all();
+    wait_until(|| m.is_idle()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(m.is_idle());
+    assert!(ids.iter().all(|i| status(&m, *i) != DownloadStatus::Downloading));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_stops_a_running_queue() {
+    let (base, _srv) = start_server(test_data(2 * 1024 * 1024), 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    slow_queue(&m, &base, dir.path(), 2).await;
+    m.shutdown().await;
+    assert!(m.is_idle(), "nothing may start again while the app closes");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(m.is_idle());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_extra_connections_do_not_fail_the_download() {
+    let data = test_data(3 * 1024 * 1024 + 7);
+    for code in [403, 429, 503] {
+        let (base, srv) = start_server(data.clone(), 0).await;
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(dir.path()).await;
+        let mut s = m.settings();
+        s.max_retries = 0;
+        m.update_settings(s).unwrap();
+        let id = m.add(new(format!("{base}/files/l.bin?max=2&slow=1&code={code}"), dir.path())).unwrap();
+        wait_for(&m, id, DownloadStatus::Completed).await;
+        assert!(srv.refused.load(Ordering::SeqCst) > 0, "the server did refuse some ({code})");
+        assert_eq!(std::fs::read(dir.path().join("l.bin")).unwrap(), data);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_refuses_every_connection_still_fails() {
+    let (base, _srv) = start_server(test_data(1024 * 1024), 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let id = m.add(new(format!("{base}/files/f.bin?max=0&code=403"), dir.path())).unwrap();
+    let s = wait_for(&m, id, DownloadStatus::Error).await;
+    assert!(s.error.unwrap().contains("403"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_file_can_be_downloaded_again_from_the_start() {
+    let data = test_data(2 * 1024 * 1024);
+    let (base, srv) = start_server(data.clone(), 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let mut d = new(format!("{base}/files/v.bin?versioned=1"), dir.path());
+    d.speed_limit = 400 * 1024;
+    let id = m.add(d).unwrap();
+    wait_until(|| m.get(id).is_some_and(|s| s.downloaded > 0)).await;
+    m.pause(id).unwrap();
+    wait_for(&m, id, DownloadStatus::Paused).await;
+    srv.version.fetch_add(1, Ordering::SeqCst);
+    m.start(id).unwrap();
+    let s = wait_for(&m, id, DownloadStatus::Error).await;
+    assert_eq!(s.error_code.as_deref(), Some("changed"));
+    // Trying again cannot help...
+    m.start(id).unwrap();
+    assert_eq!(wait_for(&m, id, DownloadStatus::Error).await.error_code.as_deref(), Some("changed"));
+    // ...starting over does.
+    m.set_speed_limit(id, 0).unwrap();
+    m.restart(id).await.unwrap();
+    let s = wait_for(&m, id, DownloadStatus::Completed).await;
+    assert_eq!((s.error, s.error_code), (None, None));
+    assert_eq!(std::fs::read(dir.path().join("v.bin")).unwrap(), data);
+    assert!(m.restart(id).await.is_err(), "a finished file is not thrown away");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_links_are_added_together() {
+    let data = test_data(20_000);
+    let (base, _srv) = start_server(data, 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let mut rx = m.subscribe();
+    let mut reqs: Vec<_> = (0..40).map(|i| new(format!("{base}/files/n{i}.bin"), dir.path())).collect();
+    reqs.insert(3, new("ftp://example.com/x".into(), dir.path()));
+    let r = m.add_all(reqs);
+    assert_eq!(r.iter().filter(|r| r.is_ok()).count(), 40);
+    assert!(r[3].is_err(), "a bad link does not stop the others");
+    for id in r.into_iter().flatten() {
+        wait_for(&m, id, DownloadStatus::Completed).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut all_done = 0;
+    while let Ok(e) = rx.try_recv() {
+        all_done += usize::from(e == ManagerEvent::AllDone);
+    }
+    assert_eq!(all_done, 1);
 }

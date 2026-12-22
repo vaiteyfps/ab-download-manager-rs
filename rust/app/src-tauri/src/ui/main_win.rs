@@ -272,10 +272,6 @@ impl Main {
         self.ui().set_theme_choice(theme);
     }
 
-    fn queued(&self) -> HashSet<DownloadId> {
-        self.queues.iter().filter(|q| q.active).flat_map(|q| q.items.iter().copied()).collect()
-    }
-
     fn category_of(&self, s: &DownloadSnapshot) -> Option<String> {
         self.settings.category_of(&s.name).map(|c| c.name.clone())
     }
@@ -329,13 +325,12 @@ impl Main {
     /// alone, so only what changed is redrawn.
     fn refresh(&mut self) {
         let filter = view(|v| v.filter.clone());
-        let queued = self.queued();
         let mut ids: Vec<DownloadId> = self.all.values().filter(|s| self.matches(s, &filter) && self.searched(s)).map(|s| s.id).collect();
         self.sort(&mut ids);
         // Keep the model's rows where possible (same length → update in place).
         for (i, id) in ids.iter().enumerate() {
             let s = &self.all[id];
-            let row = self.row_of(s, queued.contains(id));
+            let row = self.row_of(s);
             if i < self.rows.row_count() {
                 if self.rows.row_data(i).as_ref() != Some(&row) {
                     self.rows.set_row_data(i, row);
@@ -349,18 +344,18 @@ impl Main {
         }
         self.order = ids;
         self.refresh_chips();
-        self.refresh_actions(&queued);
+        self.refresh_actions();
     }
 
-    fn row_of(&self, s: &DownloadSnapshot, queued: bool) -> DlRow {
+    fn row_of(&self, s: &DownloadSnapshot) -> DlRow {
         let running = s.status == DownloadStatus::Downloading;
         DlRow {
             id: s.id as i32,
             icon: if s.media_format.is_some() && !s.name.contains('.') { icons::video() } else { icons::for_name(&s.name) },
             name: shared(s.name.as_str()),
             size: shared(fmt::size_text(s)),
-            status: shared(fmt::status_text(s, queued)),
-            state: fmt::state_of(s, queued),
+            status: shared(fmt::status_text(s)),
+            state: fmt::state_of(s),
             progress: if s.status == DownloadStatus::Completed { 1.0 } else { fmt::progress_of(s) },
             eta: shared(if running { s.eta_seconds.map(fmt::eta).unwrap_or_default() } else { String::new() }),
             rate: shared(if running { fmt::speed(s.speed) } else { String::new() }),
@@ -447,19 +442,20 @@ impl Main {
         self.queues.iter().find(|q| q.id == id).or_else(|| self.queues.first())
     }
 
-    fn refresh_actions(&mut self, queued: &HashSet<DownloadId>) {
+    fn refresh_actions(&mut self) {
         let sel: Vec<&DownloadSnapshot> = self.selected.iter().filter_map(|id| self.all.get(id)).collect();
         let w = self.ui();
         w.set_sel_count(sel.len() as i32);
         w.set_can_resume(sel.iter().any(|s| matches!(s.status, DownloadStatus::Added | DownloadStatus::Paused | DownloadStatus::Error)));
-        w.set_can_stop(sel.iter().any(|s| s.status == DownloadStatus::Downloading || queued.contains(&s.id)));
+        w.set_can_stop(sel.iter().any(|s| s.status == DownloadStatus::Downloading || s.queued));
+        w.set_can_restart(sel.iter().copied().any(restartable));
         w.set_sel_done(sel.iter().any(|s| s.status == DownloadStatus::Completed));
         w.set_sel_extracted(sel.len() == 1 && matches!(sel[0].extracted, Some(abdm_core::extract::ExtractResult::Extracted(_))));
         let running: Vec<&DownloadSnapshot> = self.all.values().filter(|s| s.status == DownloadStatus::Downloading).collect();
-        let waiting = queued.iter().filter(|id| self.all.get(id).is_some_and(|s| s.status != DownloadStatus::Downloading)).count();
+        let waiting = self.all.values().filter(|s| s.queued).count();
         let done = self.all.values().filter(|s| s.status == DownloadStatus::Completed).count();
         let failed = self.all.values().filter(|s| s.status == DownloadStatus::Error).count();
-        w.set_any_running(!running.is_empty() || !queued.is_empty());
+        w.set_any_running(!running.is_empty() || waiting > 0);
         w.set_has_done(done > 0);
         w.set_has_items(!self.all.is_empty());
         w.set_searching(!self.search.is_empty());
@@ -533,7 +529,6 @@ impl Main {
 
     fn set_selection(&mut self, ids: HashSet<DownloadId>) {
         self.selected = ids;
-        let queued = self.queued();
         for (i, id) in self.order.iter().enumerate() {
             if let Some(mut r) = self.rows.row_data(i) {
                 let sel = self.selected.contains(id);
@@ -543,7 +538,7 @@ impl Main {
                 }
             }
         }
-        self.refresh_actions(&queued);
+        self.refresh_actions();
     }
 }
 
@@ -726,7 +721,31 @@ fn activate(id: DownloadId) {
     }
 }
 
-fn resume(ids: &[DownloadId]) {
+/// Something was downloaded, or it failed: starting over makes a difference.
+fn restartable(s: &DownloadSnapshot) -> bool {
+    s.status == DownloadStatus::Error || (s.status != DownloadStatus::Completed && s.downloaded > 0)
+}
+
+/// Download these again from the beginning.
+pub fn restart(ids: Vec<DownloadId>) {
+    super::run(
+        async move {
+            let mgr = manager();
+            let mut started = Vec::new();
+            for id in ids {
+                match mgr.restart(id).await {
+                    Ok(()) => started.push(id),
+                    Err(e) => tracing::warn!("restart {id}: {e}"),
+                }
+            }
+            started
+        },
+        |started| resume(&started),
+    );
+}
+
+/// Start these, each with its progress window (when the settings say so).
+pub fn resume(ids: &[DownloadId]) {
     let mgr = manager();
     let show = mgr.settings().app.progress_window;
     let mut opened = 0;
@@ -836,6 +855,17 @@ fn action(a: &str) {
             with(|m| m.ui().set_update_version(shared("")));
         }
         "about" => super::dialogs::about_open(),
+        "restart" => {
+            let chosen: Vec<DownloadSnapshot> = sel.iter().filter_map(|id| mgr.get(*id)).filter(restartable).collect();
+            let ids: Vec<DownloadId> = chosen.iter().map(|s| s.id).collect();
+            let lost: u64 = chosen.iter().filter(|s| !super::ended::needs_restart(s)).map(|s| s.downloaded).sum();
+            if lost == 0 {
+                restart(ids);
+            } else {
+                let text = format!("This deletes the {} downloaded so far and starts again from the beginning.", fmt::size(lost));
+                super::dialogs::confirm("Restart Download", &text, move || restart(ids));
+            }
+        }
         "redownload" => {
             for id in sel.into_iter().take(8) {
                 if let Some(item) = mgr.item(id) {

@@ -9,9 +9,9 @@ use crate::speed::SpeedLimiter;
 use crate::split::initial_parts;
 use crate::storage::Storage;
 use crate::{Error, Result};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -54,7 +54,21 @@ struct Inner {
     running: HashMap<DownloadId, Running>,
     /// Progress of downloads that are not running (for display).
     saved_parts: HashMap<DownloadId, Vec<Part>>,
+    /// Downloads the user paused: a running queue leaves them alone until the user starts
+    /// them, or the queue, again.
+    held: HashSet<DownloadId>,
+    /// Downloads whose last start came from a queue.
+    by_queue: HashSet<DownloadId>,
     next_id: DownloadId,
+}
+
+impl Inner {
+    /// Would a queue start this download when it is its turn?
+    fn can_wait(&self, id: DownloadId) -> bool {
+        !self.held.contains(&id)
+            && !self.running.contains_key(&id)
+            && self.items.get(&id).is_some_and(|i| matches!(i.status, DownloadStatus::Added | DownloadStatus::Paused))
+    }
 }
 
 pub struct DownloadManager {
@@ -64,6 +78,11 @@ pub struct DownloadManager {
     inner: Mutex<Inner>,
     /// Serializes writes of downloads.json/queues.json so a stale snapshot never wins.
     save_lock: Mutex<()>,
+    /// A background save of the lists is waiting to run.
+    save_queued: AtomicBool,
+    /// Held while a download's progress file is written or deleted. Taken before `inner`,
+    /// so the windows never wait for the disk.
+    parts_lock: Mutex<()>,
     events: broadcast::Sender<ManagerEvent>,
     /// Runtime captured at `open`, so methods can be called from any thread (e.g. a UI thread).
     rt: tokio::runtime::Handle,
@@ -73,6 +92,8 @@ pub struct DownloadManager {
     scan_slots: tokio::sync::Semaphore,
     /// A download completed since the manager was last idle.
     completed_since_idle: AtomicBool,
+    /// Downloads being added that start in a moment: until then this is not "all done".
+    starting: AtomicUsize,
     /// A background save of download progress is running.
     persisting: AtomicBool,
     /// yt-dlp and FFmpeg for video sites.
@@ -129,13 +150,25 @@ impl DownloadManager {
             storage,
             client: std::sync::RwLock::new(http::build_client(&settings.proxy)?),
             global_limiter: Arc::new(SpeedLimiter::new(settings.global_speed_limit)),
-            inner: Mutex::new(Inner { settings, items, queues, running: HashMap::new(), saved_parts, next_id }),
+            inner: Mutex::new(Inner {
+                settings,
+                items,
+                queues,
+                running: HashMap::new(),
+                saved_parts,
+                held: HashSet::new(),
+                by_queue: HashSet::new(),
+                next_id,
+            }),
             save_lock: Mutex::new(()),
+            save_queued: AtomicBool::new(false),
+            parts_lock: Mutex::new(()),
             events,
             rt: tokio::runtime::Handle::current(),
             scanner: std::sync::RwLock::new(Scanner::defender()),
             scan_slots: tokio::sync::Semaphore::new(2),
             completed_since_idle: AtomicBool::new(false),
+            starting: AtomicUsize::new(0),
             persisting: AtomicBool::new(false),
             #[cfg(feature = "media")]
             media_tools,
@@ -176,7 +209,28 @@ impl DownloadManager {
     /// Nothing is downloading and no queue is waiting to start more.
     pub fn is_idle(&self) -> bool {
         let inner = self.lock();
-        inner.running.is_empty() && !inner.queues.values().any(|q| q.active)
+        inner.running.is_empty() && !inner.queues.values().any(|q| q.active) && self.starting.load(Ordering::SeqCst) == 0
+    }
+
+    /// Say so when everything is finished. `finished`: the last download ended by itself
+    /// (a pause does not count).
+    fn announce_idle(&self, finished: bool) {
+        if self.is_idle() && self.completed_since_idle.swap(false, Ordering::SeqCst) && finished {
+            self.emit(ManagerEvent::AllDone);
+        }
+    }
+
+    /// Run `add`, which starts downloads when `start` is set, without counting the moment
+    /// before they start as "everything is finished".
+    fn while_starting<T>(&self, start: bool, add: impl FnOnce() -> T) -> T {
+        if !start {
+            return add();
+        }
+        self.starting.fetch_add(1, Ordering::SeqCst);
+        let result = add();
+        self.starting.fetch_sub(1, Ordering::SeqCst);
+        self.announce_idle(true);
+        result
     }
 
     fn save_lists(&self) -> Result<()> {
@@ -193,6 +247,25 @@ impl DownloadManager {
         if let Err(e) = self.save_lists() {
             tracing::error!("failed to save download list: {e}");
         }
+    }
+
+    /// Save the lists right away, but on a background thread: the caller (often the window
+    /// the user just clicked in) does not wait for the disk. Changes made meanwhile are
+    /// saved together.
+    fn save_soon(self: &Arc<Self>) {
+        if self.save_queued.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let m = self.clone();
+        self.rt.spawn_blocking(move || {
+            // Before the snapshot is taken: any later change asks for another save.
+            m.save_queued.store(false, Ordering::SeqCst);
+            m.save_lists_logged();
+        });
+    }
+
+    fn lock_parts(&self) -> MutexGuard<'_, ()> {
+        self.parts_lock.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn save_settings(&self) -> Result<()> {
@@ -321,8 +394,41 @@ impl DownloadManager {
     // ---------------------------------------------------------------- add / control
 
     pub fn add(self: &Arc<Self>, req: NewDownload) -> Result<DownloadId> {
+        let start = req.start;
+        self.while_starting(start, || {
+            let id = self.insert(req)?;
+            self.save_lists()?;
+            self.emit(ManagerEvent::Changed(id));
+            if start {
+                self.start(id)?;
+            }
+            Ok(id)
+        })
+    }
+
+    /// Add many downloads with a single save (hundreds of links at once).
+    pub fn add_all(self: &Arc<Self>, reqs: Vec<NewDownload>) -> Vec<Result<DownloadId>> {
+        self.while_starting(reqs.iter().any(|r| r.start), || {
+            let added: Vec<(bool, Result<DownloadId>)> = reqs.into_iter().map(|r| (r.start, self.insert(r))).collect();
+            self.save_lists_logged();
+            added
+                .into_iter()
+                .map(|(start, r)| {
+                    let id = r?;
+                    self.emit(ManagerEvent::Changed(id));
+                    if start {
+                        self.start(id)?;
+                    }
+                    Ok(id)
+                })
+                .collect()
+        })
+    }
+
+    /// Check a request and put it on the list (not saved or started yet).
+    fn insert(&self, req: NewDownload) -> Result<DownloadId> {
         if req.kind == Some(DownloadKind::Media) || req.media_format.is_some() {
-            return self.add_media(req);
+            return self.insert_media(req);
         }
         // Validates scheme, header names/values and the referer before anything is stored.
         RequestSpec::new(&req.link, &req.headers, req.username.as_deref(), req.password.as_deref(), req.user_agent.as_deref(), None)?;
@@ -338,76 +444,84 @@ impl DownloadManager {
         if kind == DownloadKind::Hls && req.checksum.is_some() {
             return Err(Error::InvalidArgument("checksums are not supported for video streams".into()));
         }
-        let link = http::validate_link(&req.link)?.to_string();
-        let id = {
-            let mut inner = self.lock();
-            let auto_folder = req.folder.is_none();
-            let queue_id = req.queue_id.unwrap_or(MAIN_QUEUE_ID);
-            if !inner.queues.contains_key(&queue_id) {
-                return Err(Error::QueueNotFound(queue_id));
-            }
-            let name_is_fixed = req.name.as_deref().is_some_and(|n| !n.trim().is_empty());
-            let raw_name =
-                req.name.clone().filter(|n| !n.trim().is_empty()).or_else(|| crate::filename::from_url(&link)).unwrap_or_default();
-            let name = sanitize_file_name(&raw_name);
-            let folder = match &req.folder {
-                Some(f) => validate_folder(f)?,
-                None => inner.settings.auto_folder_for(&name),
-            };
-            let name = unique_name(&folder, &name, &|n| name_taken(&inner, &folder, n, None));
-            let id = inner.next_id;
-            inner.next_id += 1;
-            let item = DownloadItem {
-                id,
-                link,
-                headers: req.headers.clone(),
-                username: req.username.clone().filter(|u| !u.is_empty()),
-                password: req.password.clone().filter(|p| !p.is_empty()),
-                download_page: req.download_page.clone().filter(|p| http::validate_link(p).is_ok()),
-                user_agent: req.user_agent.clone(),
-                folder,
-                name,
-                name_is_fixed,
-                auto_folder,
-                kind,
-                hls_variant,
-                hls_progress: None,
-                content_length: req.content_length,
-                resume_support: None,
-                server_etag: None,
-                server_last_modified: None,
-                date_added: now_millis(),
-                start_time: None,
-                last_try: None,
-                complete_time: None,
-                status: DownloadStatus::Added,
-                error: None,
-                connections: req.connections.map(|c| c.clamp(1, MAX_CONNECTIONS)),
-                speed_limit: req.speed_limit,
-                checksum: req.checksum.clone(),
-                queue_id,
-                scan: None,
-                media: None,
-                extract: req.extract,
-                extracted: None,
-            };
-            inner.items.insert(id, item);
-            inner.queues.get_mut(&queue_id).expect("checked").items.push(id);
-            id
-        };
-        self.save_lists()?;
-        self.emit(ManagerEvent::Changed(id));
-        if req.start {
-            self.start(id)?;
+        let mut inner = self.lock();
+        let auto_folder = req.folder.is_none();
+        let queue_id = req.queue_id.unwrap_or(MAIN_QUEUE_ID);
+        if !inner.queues.contains_key(&queue_id) {
+            return Err(Error::QueueNotFound(queue_id));
         }
+        let name_is_fixed = req.name.as_deref().is_some_and(|n| !n.trim().is_empty());
+        let raw_name = req.name.clone().filter(|n| !n.trim().is_empty()).or_else(|| crate::filename::from_url(&link)).unwrap_or_default();
+        let name = sanitize_file_name(&raw_name);
+        let folder = match &req.folder {
+            Some(f) => validate_folder(f)?,
+            None => inner.settings.auto_folder_for(&name),
+        };
+        let name = unique_name(&folder, &name, &|n| name_taken(&inner, &folder, n, None));
+        let id = inner.next_id;
+        inner.next_id += 1;
+        let item = DownloadItem {
+            id,
+            link,
+            headers: req.headers,
+            username: req.username.filter(|u| !u.is_empty()),
+            password: req.password.filter(|p| !p.is_empty()),
+            download_page: req.download_page.filter(|p| http::validate_link(p).is_ok()),
+            user_agent: req.user_agent,
+            folder,
+            name,
+            name_is_fixed,
+            auto_folder,
+            kind,
+            hls_variant,
+            hls_progress: None,
+            content_length: req.content_length,
+            resume_support: None,
+            server_etag: None,
+            server_last_modified: None,
+            date_added: now_millis(),
+            start_time: None,
+            last_try: None,
+            complete_time: None,
+            status: DownloadStatus::Added,
+            error: None,
+            error_code: None,
+            received: false,
+            connections: req.connections.map(|c| c.clamp(1, MAX_CONNECTIONS)),
+            speed_limit: req.speed_limit,
+            checksum: req.checksum,
+            queue_id,
+            scan: None,
+            media: None,
+            extract: req.extract,
+            extracted: None,
+        };
+        inner.items.insert(id, item);
+        inner.queues.get_mut(&queue_id).expect("checked").items.push(id);
         Ok(id)
     }
 
     pub fn start(self: &Arc<Self>, id: DownloadId) -> Result<()> {
+        self.start_for(id, None)
+    }
+
+    /// Start a download for the user, or for a queue whose turn it is.
+    fn start_for(self: &Arc<Self>, id: DownloadId, queue: Option<QueueId>) -> Result<()> {
         {
             let mut inner = self.lock();
-            if inner.running.contains_key(&id) {
-                return Ok(());
+            if let Some(q) = queue {
+                // Checked again under this lock: the user may have paused it, or stopped the
+                // queue, since the queue picked it.
+                if !inner.can_wait(id) || !inner.queues.get(&q).is_some_and(|q| q.active) {
+                    return Ok(());
+                }
+                inner.by_queue.insert(id);
+            } else {
+                inner.held.remove(&id);
+                if inner.running.contains_key(&id) {
+                    return Ok(());
+                }
+                inner.by_queue.remove(&id);
             }
             let item = inner.items.get_mut(&id).ok_or(Error::NotFound(id))?;
             if item.status == DownloadStatus::Completed && item.final_path().exists() {
@@ -415,6 +529,7 @@ impl DownloadManager {
             }
             item.status = DownloadStatus::Downloading;
             item.error = None;
+            item.error_code = None;
             item.complete_time = None;
             item.scan = None;
             item.start_time.get_or_insert_with(now_millis);
@@ -428,24 +543,70 @@ impl DownloadManager {
                 r.handle = Some(handle);
             }
         }
-        self.save_lists_logged();
+        self.save_soon();
         self.emit(ManagerEvent::Changed(id));
         Ok(())
     }
 
-    pub fn pause(&self, id: DownloadId) -> Result<()> {
-        let mut inner = self.lock();
-        if let Some(r) = inner.running.get(&id) {
-            r.cancel.cancel();
-            return Ok(());
+    pub fn pause(self: &Arc<Self>, id: DownloadId) -> Result<()> {
+        {
+            let mut inner = self.lock();
+            let item = inner.items.get_mut(&id).ok_or(Error::NotFound(id))?;
+            if item.status == DownloadStatus::Added {
+                item.status = DownloadStatus::Paused;
+            }
+            inner.held.insert(id);
+            if let Some(r) = inner.running.get(&id) {
+                // The job reports the change once it has stopped.
+                r.cancel.cancel();
+                return Ok(());
+            }
         }
-        let item = inner.items.get_mut(&id).ok_or(Error::NotFound(id))?;
-        if item.status == DownloadStatus::Added {
-            item.status = DownloadStatus::Paused;
+        self.save_soon();
+        self.emit(ManagerEvent::Changed(id));
+        Ok(())
+    }
+
+    /// Throw away what was downloaded so far and download the file again from the start (it
+    /// changed on the server, or what arrived was damaged).
+    pub async fn restart(self: &Arc<Self>, id: DownloadId) -> Result<()> {
+        self.hold(id)?;
+        self.stop_and_wait(id).await;
+        let item = {
+            let _parts = self.lock_parts();
+            let mut inner = self.lock();
+            if inner.running.contains_key(&id) {
+                return Err(Error::InvalidArgument("the download is still busy; try again in a moment".into()));
+            }
+            inner.saved_parts.remove(&id);
+            let item = inner.items.get_mut(&id).ok_or(Error::NotFound(id))?;
+            if item.status == DownloadStatus::Completed {
+                return Err(Error::InvalidArgument("the download is finished".into()));
+            }
+            let before = item.clone();
+            item.content_length = None;
+            item.server_etag = None;
+            item.server_last_modified = None;
+            item.hls_progress = None;
+            item.received = false;
+            if let Some(m) = item.media.as_mut() {
+                (m.downloaded, m.total) = (0, None);
+            }
             drop(inner);
-            self.save_lists_logged();
-            self.emit(ManagerEvent::Changed(id));
+            let _ = self.storage.delete_parts(id);
+            before
+        };
+        remove_partial_files(&item);
+        self.start(id)
+    }
+
+    /// Keep the queues from starting this download.
+    fn hold(&self, id: DownloadId) -> Result<()> {
+        let mut inner = self.lock();
+        if !inner.items.contains_key(&id) {
+            return Err(Error::NotFound(id));
         }
+        inner.held.insert(id);
         Ok(())
     }
 
@@ -467,34 +628,41 @@ impl DownloadManager {
     }
 
     /// Remove a download. With `delete_file`, its partial or finished file is deleted too.
-    pub async fn remove(&self, id: DownloadId, delete_file: bool) -> Result<()> {
-        if !self.lock().items.contains_key(&id) {
-            return Err(Error::NotFound(id));
-        }
+    pub async fn remove(self: &Arc<Self>, id: DownloadId, delete_file: bool) -> Result<()> {
+        self.hold(id)?;
         self.stop_and_wait(id).await;
         let item = {
-            let mut inner = self.lock();
-            inner.running.remove(&id);
-            inner.saved_parts.remove(&id);
-            for q in inner.queues.values_mut() {
-                q.items.retain(|x| *x != id);
-            }
-            inner.items.remove(&id).ok_or(Error::NotFound(id))?
+            let _parts = self.lock_parts();
+            let item = {
+                let mut inner = self.lock();
+                if let Some(r) = inner.running.remove(&id) {
+                    // It did not stop in time, or was started meanwhile: it must not go on
+                    // without being on the list.
+                    r.cancel.cancel();
+                }
+                inner.saved_parts.remove(&id);
+                inner.held.remove(&id);
+                inner.by_queue.remove(&id);
+                for q in inner.queues.values_mut() {
+                    q.items.retain(|x| *x != id);
+                }
+                inner.items.remove(&id).ok_or(Error::NotFound(id))?
+            };
+            let _ = self.storage.delete_parts(id);
+            item
         };
-        let _ = self.storage.delete_parts(id);
-        remove_if_exists(&item.temp_path());
-        let _ = std::fs::remove_dir_all(hls_work_dir(&item));
-        let _ = std::fs::remove_dir_all(media_work_dir(&item));
-        let _ = std::fs::remove_dir_all(crate::extract::work_dir(&item.folder, item.id));
-        if delete_file && item.status == DownloadStatus::Completed {
+        remove_partial_files(&item);
+        // The whole file is there too when a threat was found in it or it was being checked.
+        if delete_file && (item.status == DownloadStatus::Completed || item.received) {
             remove_if_exists(&item.final_path());
         }
         self.save_lists()?;
         self.emit(ManagerEvent::Removed(id));
+        self.queue_tick(item.queue_id);
         Ok(())
     }
 
-    pub fn set_speed_limit(&self, id: DownloadId, bytes_per_sec: u64) -> Result<()> {
+    pub fn set_speed_limit(self: &Arc<Self>, id: DownloadId, bytes_per_sec: u64) -> Result<()> {
         {
             let mut inner = self.lock();
             let item = inner.items.get_mut(&id).ok_or(Error::NotFound(id))?;
@@ -503,35 +671,50 @@ impl DownloadManager {
                 r.limiter.set_rate(bytes_per_sec);
             }
         }
-        self.save_lists_logged();
+        self.save_soon();
         self.emit(ManagerEvent::Changed(id));
         Ok(())
     }
 
     /// Change the connection count; applies the next time the download starts.
-    pub fn set_connections(&self, id: DownloadId, connections: u32) -> Result<()> {
+    pub fn set_connections(self: &Arc<Self>, id: DownloadId, connections: u32) -> Result<()> {
         {
             let mut inner = self.lock();
             let item = inner.items.get_mut(&id).ok_or(Error::NotFound(id))?;
             item.connections = Some(connections.clamp(1, MAX_CONNECTIONS));
         }
-        self.save_lists_logged();
+        self.save_soon();
         self.emit(ManagerEvent::Changed(id));
         Ok(())
     }
 
+    /// Stop every download and every queue.
     pub fn pause_all(&self) {
-        for r in self.lock().running.values() {
-            r.cancel.cancel();
+        let waiting: Vec<DownloadId> = {
+            let mut inner = self.lock();
+            // Queues first, or they would start the next download as soon as one stops.
+            let mut waiting = Vec::new();
+            for q in inner.queues.values_mut().filter(|q| q.active) {
+                q.active = false;
+                waiting.extend(q.items.iter().copied());
+            }
+            for r in inner.running.values() {
+                r.cancel.cancel();
+            }
+            waiting
+        };
+        self.emit(ManagerEvent::QueuesChanged);
+        for id in waiting {
+            self.emit(ManagerEvent::Changed(id));
         }
     }
 
     /// Pause everything, wait for jobs to save their state, and stop.
     pub async fn shutdown(&self) {
+        self.pause_all();
+        // All of them are stopping already; wait for each to save its progress.
         let ids: Vec<_> = self.lock().running.keys().copied().collect();
-        for id in ids {
-            self.stop_and_wait(id).await;
-        }
+        futures_util::future::join_all(ids.into_iter().map(|id| self.stop_and_wait(id))).await;
         self.save_lists_logged();
     }
 
@@ -657,26 +840,50 @@ impl DownloadManager {
     }
 
     pub fn start_queue(self: &Arc<Self>, id: QueueId) -> Result<()> {
-        self.lock().queues.get_mut(&id).ok_or(Error::QueueNotFound(id))?.active = true;
+        let items = {
+            let mut inner = self.lock();
+            let q = inner.queues.get_mut(&id).ok_or(Error::QueueNotFound(id))?;
+            q.active = true;
+            let items = q.items.clone();
+            // Starting the queue takes the ones that were paused before back in.
+            for i in &items {
+                inner.held.remove(i);
+            }
+            items
+        };
         self.emit(ManagerEvent::QueuesChanged);
         self.queue_tick(id);
+        self.emit_waiting(&items);
         Ok(())
     }
 
     pub fn stop_queue(&self, id: QueueId) -> Result<()> {
-        {
+        let items = {
             let mut inner = self.lock();
             let q = inner.queues.get_mut(&id).ok_or(Error::QueueNotFound(id))?;
             q.active = false;
-            let ids = q.items.clone();
-            for i in ids {
-                if let Some(r) = inner.running.get(&i) {
+            let items = q.items.clone();
+            for i in &items {
+                if let Some(r) = inner.running.get(i) {
                     r.cancel.cancel();
                 }
             }
-        }
+            items
+        };
         self.emit(ManagerEvent::QueuesChanged);
+        self.emit_waiting(&items);
         Ok(())
+    }
+
+    /// A queue started or stopped: its waiting downloads look different now.
+    fn emit_waiting(&self, items: &[DownloadId]) {
+        let waiting: Vec<DownloadId> = {
+            let inner = self.lock();
+            items.iter().copied().filter(|i| inner.can_wait(*i)).collect()
+        };
+        for id in waiting {
+            self.emit(ManagerEvent::Changed(id));
+        }
     }
 
     /// Start waiting downloads of an active queue up to its concurrency limit.
@@ -691,15 +898,7 @@ impl DownloadManager {
             }
             let running = q.items.iter().filter(|i| inner.running.contains_key(i)).count();
             let free = (q.max_concurrent as usize).saturating_sub(running);
-            let waiting: Vec<_> = q
-                .items
-                .iter()
-                .copied()
-                .filter(|i| {
-                    !inner.running.contains_key(i)
-                        && inner.items.get(i).is_some_and(|it| matches!(it.status, DownloadStatus::Added | DownloadStatus::Paused))
-                })
-                .collect();
+            let waiting: Vec<_> = q.items.iter().copied().filter(|i| inner.can_wait(*i)).collect();
             if running == 0 && waiting.is_empty() {
                 inner.queues.get_mut(&id).expect("exists").active = false;
                 drop(inner);
@@ -709,7 +908,7 @@ impl DownloadManager {
             waiting.into_iter().take(free).collect()
         };
         for i in to_start {
-            if let Err(e) = self.start(i) {
+            if let Err(e) = self.start_for(i, Some(id)) {
                 tracing::warn!("queue {id}: could not start download {i}: {e}");
             }
         }
@@ -728,22 +927,30 @@ impl DownloadManager {
             }
         }
         let queue_id = {
-            let mut inner = self.lock();
-            let running = inner.running.remove(&id);
-            if !inner.items.contains_key(&id) {
-                return;
+            // The progress is on the disk before the download can be started again, and a
+            // periodic save that is under way cannot put an older state over it. The disk
+            // work happens before `inner` is locked, so nobody else waits for it.
+            let _parts = self.lock_parts();
+            let parts = {
+                let inner = self.lock();
+                if !inner.items.contains_key(&id) {
+                    return;
+                }
+                inner.running.get(&id).map(|r| r.shared.parts()).unwrap_or_default()
+            };
+            if result.is_ok() {
+                let _ = self.storage.delete_parts(id);
+            } else if !parts.is_empty() {
+                if let Err(e) = self.storage.save_parts(id, &parts) {
+                    tracing::error!("failed to save progress of {id}: {e}");
+                }
             }
-            match (&result, &running) {
-                (Ok(()), _) => {
-                    inner.saved_parts.remove(&id);
-                }
-                (Err(_), Some(r)) => {
-                    let parts = r.shared.parts();
-                    if !parts.is_empty() {
-                        inner.saved_parts.insert(id, parts);
-                    }
-                }
-                _ => {}
+            let mut inner = self.lock();
+            inner.running.remove(&id);
+            if result.is_ok() {
+                inner.saved_parts.remove(&id);
+            } else if !parts.is_empty() {
+                inner.saved_parts.insert(id, parts);
             }
             let Some(item) = inner.items.get_mut(&id) else {
                 return;
@@ -753,22 +960,15 @@ impl DownloadManager {
                     item.status = DownloadStatus::Completed;
                     item.complete_time = Some(now_millis());
                     item.error = None;
+                    item.error_code = None;
+                    item.received = false;
                 }
                 Err(Error::Cancelled) => item.status = DownloadStatus::Paused,
                 Err(e) => {
                     tracing::warn!("download {id} failed: {e}");
                     item.status = DownloadStatus::Error;
                     item.error = Some(e.to_string());
-                }
-            }
-            if result.is_ok() {
-                let _ = self.storage.delete_parts(id);
-            } else if let Some(r) = running {
-                let parts = r.shared.parts();
-                if !parts.is_empty() {
-                    if let Err(e) = self.storage.save_parts(id, &parts) {
-                        tracing::error!("failed to save progress of {id}: {e}");
-                    }
+                    item.error_code = Some(e.code().into());
                 }
             }
             item.queue_id
@@ -777,12 +977,10 @@ impl DownloadManager {
         if result.is_ok() {
             self.completed_since_idle.store(true, Ordering::SeqCst);
         }
-        self.save_lists_logged();
+        self.save_soon();
         self.emit(ManagerEvent::Changed(id));
         self.queue_tick(queue_id);
-        if finished && self.is_idle() && self.completed_since_idle.swap(false, Ordering::SeqCst) {
-            self.emit(ManagerEvent::AllDone);
-        }
+        self.announce_idle(finished);
     }
 
     async fn execute(self: Arc<Self>, id: DownloadId) -> Result<()> {
@@ -806,6 +1004,16 @@ impl DownloadManager {
         )?;
         if item.kind == DownloadKind::Hls {
             return self.execute_hls(id, item, settings, cancel, shared, limiter, spec).await;
+        }
+        if item.received {
+            // Everything had arrived when the app was closed: only the checks are left.
+            let size = std::fs::metadata(item.final_path()).map(|m| m.len()).ok();
+            if size.is_some() && size == item.content_length {
+                return self.check_and_extract(id, &item, &settings, &shared, &cancel, &item.link).await;
+            }
+            if let Some(it) = self.lock().items.get_mut(&id) {
+                it.received = false;
+            }
         }
 
         let client = self.client();
@@ -851,7 +1059,7 @@ impl DownloadManager {
             }
             it.clone()
         };
-        self.save_lists_logged();
+        self.save_soon();
         self.emit(ManagerEvent::Changed(id));
         temp = item.temp_path();
 
@@ -934,17 +1142,35 @@ impl DownloadManager {
                 Err(e) => return Err(e.into()),
             }
         }
-        let final_path = item.folder.join(&final_name);
-        if let Some(it) = self.lock().items.get_mut(&id) {
+        let item = {
+            let mut inner = self.lock();
+            let it = inner.items.get_mut(&id).ok_or(Error::NotFound(id))?;
             it.name = final_name;
+            it.content_length = Some(written);
+            it.received = true;
             // The download is done: don't keep session cookies or passwords on disk.
             it.password = None;
             it.headers.retain(|k, _| !http::is_secret_header(k));
-        }
-        self.scan_files(id, &settings, &shared, std::slice::from_ref(&final_path)).await?;
-        let finished_name = final_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if settings.extracts(item.extract, &finished_name) {
-            self.extract_archive(id, &settings, &shared, &final_path, &cancel, &info.final_url, item.download_page.as_deref()).await;
+            it.clone()
+        };
+        self.save_soon();
+        self.check_and_extract(id, &item, &settings, &shared, &cancel, &info.final_url).await
+    }
+
+    /// The last steps, once the whole file is in its place: the virus scan and extracting.
+    async fn check_and_extract(
+        &self,
+        id: DownloadId,
+        item: &DownloadItem,
+        settings: &Settings,
+        shared: &JobShared,
+        cancel: &CancellationToken,
+        url: &str,
+    ) -> Result<()> {
+        let path = item.final_path();
+        self.scan_files(id, settings, shared, std::slice::from_ref(&path)).await?;
+        if settings.extracts(item.extract, &item.name) {
+            self.extract_archive(id, settings, shared, &path, cancel, url, item.download_page.as_deref()).await;
         }
         Ok(())
     }
@@ -958,7 +1184,7 @@ fn sync_file(path: &Path) -> std::io::Result<()> {
 /// Builds without the `media` feature (the browser helper, tools) refuse video sites.
 #[cfg(not(feature = "media"))]
 impl DownloadManager {
-    fn add_media(self: &Arc<Self>, _req: NewDownload) -> Result<DownloadId> {
+    fn insert_media(&self, _req: NewDownload) -> Result<DownloadId> {
         Err(Error::Media("this build has no video-site support".into()))
     }
     async fn execute_media(
@@ -1068,7 +1294,7 @@ impl DownloadManager {
             }
             it.clone()
         };
-        self.save_lists_logged();
+        self.save_soon();
         self.emit(ManagerEvent::Changed(id));
         std::fs::create_dir_all(&item.folder)?;
         // `hls_work_dir` depends only on folder + id, so moving folders above is safe.
@@ -1285,6 +1511,14 @@ fn hls_work_dir(item: &DownloadItem) -> PathBuf {
     item.folder.join(format!(".abdm-hls-{}", item.id))
 }
 
+/// Delete everything an unfinished download left in its folder.
+fn remove_partial_files(item: &DownloadItem) {
+    remove_if_exists(&item.temp_path());
+    let _ = std::fs::remove_dir_all(hls_work_dir(item));
+    let _ = std::fs::remove_dir_all(media_work_dir(item));
+    let _ = std::fs::remove_dir_all(crate::extract::work_dir(&item.folder, item.id));
+}
+
 fn name_taken(inner: &Inner, folder: &Path, name: &str, except: Option<DownloadId>) -> bool {
     inner.items.values().any(|i| Some(i.id) != except && i.folder == folder && i.name.eq_ignore_ascii_case(name))
 }
@@ -1382,6 +1616,9 @@ fn snapshot(inner: &Inner, item: &DownloadItem) -> DownloadSnapshot {
         link: item.link.clone(),
         status: item.status,
         error: item.error.clone(),
+        error_code: item.error_code.clone(),
+        queued: inner.can_wait(item.id) && inner.queues.get(&item.queue_id).is_some_and(|q| q.active),
+        by_queue: inner.by_queue.contains(&item.id),
         content_length,
         kind: item.kind,
         segments: if item.status == DownloadStatus::Completed { None } else { segments },
@@ -1473,8 +1710,9 @@ async fn ticker(weak: Weak<DownloadManager>) {
                     }
                     // Only while that same run is still going: a finished, paused or restarted
                     // download has already saved newer progress itself.
-                    let inner = m2.lock();
-                    if inner.running.get(&id).is_some_and(|r| Arc::ptr_eq(&r.shared, &shared)) {
+                    let _parts = m2.lock_parts();
+                    let current = m2.lock().running.get(&id).is_some_and(|r| Arc::ptr_eq(&r.shared, &shared));
+                    if current {
                         if let Err(e) = m2.storage.save_parts(id, &parts) {
                             tracing::warn!("could not save progress of {id}: {e}");
                         }

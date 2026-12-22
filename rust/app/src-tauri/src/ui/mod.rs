@@ -9,6 +9,8 @@ slint::include_modules!();
 
 mod add;
 mod dialogs;
+mod drag;
+mod ended;
 mod fmt;
 mod icons;
 mod main_win;
@@ -19,15 +21,43 @@ use crate::{IncomingItem, PowerAction};
 use abdm_core::{DownloadId, DownloadManager, DownloadSnapshot, Queue, Settings, SpeedLimitNow};
 use slint::language::ColorScheme;
 use slint::ComponentHandle;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::cell::Cell;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tauri::AppHandle;
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
-/// Downloads that have a progress window open (asked from other threads).
-static PROGRESS_OPEN: Mutex<Vec<DownloadId>> = Mutex::new(Vec::new());
 
-fn app() -> &'static AppHandle {
+/// How a window comes up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// In front, ready to type into.
+    Normal,
+    /// In front, but the keyboard stays with the app the user is in: a key pressed there
+    /// at that moment must not click a button here.
+    Quiet,
+    /// Quiet, and not on the taskbar.
+    Offer,
+}
+
+thread_local! {
+    /// The kind of the window that is being created (see `create`).
+    static NEW_WINDOW: Cell<Kind> = const { Cell::new(Kind::Normal) };
+}
+
+/// Create a window of this kind.
+fn create<T: ComponentHandle>(kind: Kind, new: impl FnOnce() -> Result<T, slint::PlatformError>) -> Result<T, slint::PlatformError> {
+    NEW_WINDOW.set(kind);
+    let w = new();
+    if let Ok(w) = &w {
+        // The options of the native window are read when it is first asked for.
+        let _ = w.window();
+    }
+    NEW_WINDOW.set(Kind::Normal);
+    w
+}
+
+pub fn app() -> &'static AppHandle {
     APP.get().expect("the UI was started")
 }
 
@@ -106,7 +136,24 @@ fn title_bar(w: &slint::Window) {
 
 /// The title bar of the windows in AB Download Manager's look ("Add download", progress):
 /// the same colour as the window, as in ABDM (Windows 11; older Windows keep their own).
-fn abdm_title_bar(w: &slint::Window) {
+fn abdm_title_bar<T: ComponentHandle + 'static>(w: &T) {
+    if !paint_title_bar(w.window()) {
+        // A new window: Windows creates it a moment after `show()`.
+        title_bar_soon(w.as_weak(), 20);
+    }
+}
+
+fn title_bar_soon<T: ComponentHandle + 'static>(w: slint::Weak<T>, tries: u32) {
+    let wait = if tries == 20 { Duration::ZERO } else { Duration::from_millis(15) };
+    slint::Timer::single_shot(wait, move || {
+        if w.upgrade().is_some_and(|w| !paint_title_bar(w.window())) && tries > 1 {
+            title_bar_soon(w, tries - 1);
+        }
+    });
+}
+
+/// False when the native window does not exist yet.
+fn paint_title_bar(w: &slint::Window) -> bool {
     use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use slint::winit_030::WinitWindowAccessor;
     title_bar(w);
@@ -121,7 +168,8 @@ fn abdm_title_bar(w: &slint::Window) {
                 imp::caption_colours(h.hwnd.get(), dark);
             }
         }
-    });
+    })
+    .is_some()
 }
 
 /// Show a window (or bring it back) in front of the others.
@@ -138,11 +186,27 @@ fn show_front(w: &slint::Window) {
     });
 }
 
+/// Show a window that was created as `Kind::Quiet`, without taking the keyboard.
+fn show_quietly<T: ComponentHandle + 'static>(w: &T) -> bool {
+    if let Err(e) = w.window().show() {
+        tracing::warn!("could not show a window: {e}");
+        return false;
+    }
+    abdm_title_bar(w);
+    true
+}
+
 /// Where a new window goes: centred on the screen the mouse is on (where the user just
 /// clicked), a little above the middle.
 fn place(w: &slint::Window, logical_w: f32, logical_h: f32) {
+    place_shifted(w, logical_w, logical_h, 0);
+}
+
+/// `place`, moved down and right a little for each of the `n` windows already there.
+fn place_shifted(w: &slint::Window, logical_w: f32, logical_h: f32, n: usize) {
     if let Some((x, y)) = imp::centre_on_cursor_screen(logical_w, logical_h) {
-        w.set_position(slint::PhysicalPosition::new(x, y));
+        let d = n as i32 * 32;
+        w.set_position(slint::PhysicalPosition::new(x + d, y + d));
     }
 }
 
@@ -178,6 +242,7 @@ fn retheme_all() {
     main_win::retheme();
     add::retheme();
     progress::retheme();
+    ended::retheme();
     dialogs::retheme();
     options::retheme();
 }
@@ -205,17 +270,13 @@ pub fn start(app: AppHandle) {
                 // The title bar matches the app's look from the start: the native
                 // window does not exist yet when `show()` returns.
                 let attrs = attrs.with_theme(winit_theme());
-                // The frameless clipboard offer pops up without taking the keyboard from
-                // the app the user is in, and stays off the taskbar.
-                if attrs.decorations {
-                    return attrs;
-                }
+                let kind = NEW_WINDOW.get();
                 #[cfg(windows)]
                 let attrs = {
                     use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
-                    attrs.with_skip_taskbar(true)
+                    attrs.with_skip_taskbar(kind == Kind::Offer)
                 };
-                attrs.with_active(false)
+                attrs.with_active(kind == Kind::Normal)
             })
             .select();
         let ok = selected.is_ok();
@@ -304,8 +365,16 @@ pub fn downloads_changed(snaps: Vec<DownloadSnapshot>, removed: Vec<DownloadId>)
     post(move || {
         main_win::changed(&snaps, &removed);
         progress::changed(&snaps, &removed);
+        ended::changed(&snaps, &removed);
         dialogs::props_changed(&snaps, &removed);
     });
+}
+
+/// These downloads just finished or failed.
+pub fn downloads_ended(snaps: Vec<DownloadSnapshot>) {
+    if !snaps.is_empty() {
+        post(move || ended::ended(&snaps));
+    }
 }
 
 pub fn queues_changed(queues: Vec<Queue>) {
@@ -320,10 +389,6 @@ pub fn settings_changed(s: Settings) {
         retheme_all();
         main_win::settings(&s);
     });
-}
-
-pub fn has_progress_window(id: DownloadId) -> bool {
-    PROGRESS_OPEN.lock().map(|v| v.contains(&id)).unwrap_or(false)
 }
 
 pub fn update_available(version: String) {
@@ -383,6 +448,42 @@ mod imp {
         Some((r - w - gap, b - h - gap))
     }
 
+    /// A game has the whole screen to itself, or a presentation is on: nothing should pop
+    /// up. (Windows' "busy" is not enough: that is any window without a title bar and
+    /// taskbar, a browser after F11 for example, and there the popup is welcome.)
+    pub fn full_screen() -> bool {
+        use windows_sys::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
+        let mut state = 0;
+        // SAFETY: fills one value we own.
+        let ok = unsafe { SHQueryUserNotificationState(&mut state) } >= 0;
+        ok && matches!(state, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
+    }
+
+    /// Windows' "How do you want to open this file?".
+    pub fn open_with(path: std::path::PathBuf) {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+        use windows_sys::Win32::UI::Shell::{SHOpenWithDialog, OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO};
+        // It waits for the user's choice, so not on the thread that draws the windows.
+        let spawned = std::thread::Builder::new().name("open-with".into()).spawn(move || {
+            let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let info =
+                OPENASINFO { pcszFile: file.as_ptr(), pcszClass: std::ptr::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC };
+            // SAFETY: COM is set up for this new thread and ended again; `info` and the
+            // 0-terminated path live until the call returns.
+            unsafe {
+                let com = CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as _);
+                SHOpenWithDialog(std::ptr::null_mut(), &info);
+                if com >= 0 {
+                    CoUninitialize();
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!("open with: {e}");
+        }
+    }
+
     /// Whether Windows apps use the dark look (Settings → Personalisation → Colours).
     pub fn system_dark() -> Option<bool> {
         use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -430,6 +531,10 @@ mod imp {
     pub fn corner_of_cursor_screen(_: f32, _: f32) -> Option<(i32, i32)> {
         None
     }
+    pub fn full_screen() -> bool {
+        false
+    }
+    pub fn open_with(_: std::path::PathBuf) {}
     pub fn system_dark() -> Option<bool> {
         None
     }

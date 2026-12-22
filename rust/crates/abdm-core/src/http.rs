@@ -32,6 +32,9 @@ pub fn build_client(proxy: &ProxySettings) -> Result<reqwest::Client> {
         // network swap the file and read cookies). reqwest drops Authorization/Cookie headers
         // when a redirect goes to another host, so credentials are not leaked to third parties.
         .redirect(redirect_policy())
+        // HTTP/2 would carry every "connection" of a download over a single real one, so
+        // more connections would not make it faster. (The original app does this too.)
+        .http1_only()
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(60))
         .min_tls_version(reqwest::tls::Version::TLS_1_2)

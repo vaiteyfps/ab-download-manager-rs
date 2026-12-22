@@ -33,6 +33,7 @@ export global MainUi {
     in property <int> sel-count;
     in property <bool> can-resume;
     in property <bool> can-stop;
+    in property <bool> can-restart;
     in property <bool> sel-done;
     in property <bool> sel-extracted;
     in property <bool> any-running;
@@ -158,6 +159,11 @@ export component DownloadMenu inherits ContextMenuArea {
             title: "Stop";
             enabled: MainUi.can-stop;
             activated => { MainUi.action("stop"); }
+        }
+        MenuItem {
+            title: "Restart download";
+            enabled: MainUi.can-restart;
+            activated => { MainUi.action("restart"); }
         }
         MenuItem {
             title: "Download again";

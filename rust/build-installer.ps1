@@ -12,7 +12,8 @@ $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path 
 $version = ((Get-Content (Join-Path $root "app\src-tauri\tauri.conf.json") -Raw | ConvertFrom-Json).version)
 
 # The browser host ships next to the app; Tauri expects it named with the target triple.
-cargo build --release -p abdm-native-host -p abdm-release
+# --locked: exactly the library versions in Cargo.lock.
+cargo build --release --locked -p abdm-native-host -p abdm-release
 if ($LASTEXITCODE) { throw "native host build failed" }
 $triple = ((rustc -vV) | Select-String "^host: (.+)$").Matches[0].Groups[1].Value
 $bin = Join-Path $root "app\src-tauri\binaries"

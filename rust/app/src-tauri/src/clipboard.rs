@@ -9,6 +9,8 @@ use tauri::{AppHandle, Manager};
 
 /// Longest clipboard text that is looked at (a link, not a document).
 const MAX_TEXT: usize = 4096;
+/// Longest text read for "Add links from the clipboard": thousands of links.
+const MAX_LIST: usize = 512 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
@@ -91,7 +93,7 @@ pub fn spawn(app: AppHandle) {
                 if app_is_in_front() {
                     continue;
                 }
-                let Some(text) = read_text() else { continue };
+                let Some(text) = read_text(MAX_TEXT, false) else { continue };
                 let extensions: Vec<String> = settings.categories.iter().flat_map(|c| c.extensions.iter().cloned()).collect();
                 let Some(offer) = candidate(&text, &extensions) else { continue };
                 let clip = app.state::<ClipState>();
@@ -169,10 +171,30 @@ fn open_clipboard() -> bool {
     false
 }
 
-/// The clipboard's text, if it holds short text. Tries a few times: another program may
-/// have the clipboard open for a moment.
+/// Whether the program that copied asked others not to look (password managers do).
 #[cfg(windows)]
-fn read_text() -> Option<String> {
+fn is_private() -> bool {
+    use windows_sys::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
+    ["ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore"].iter().any(|name| {
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: a 0-terminated name; returns 0 on failure, which is no format.
+        unsafe {
+            let format = RegisterClipboardFormatW(wide.as_ptr());
+            format != 0 && IsClipboardFormatAvailable(format) != 0
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn is_private() -> bool {
+    false
+}
+
+/// The clipboard's text, up to `max` characters. `asked`: the user asked for it, so a
+/// longer text is cut off; the watcher ignores those, and everything marked as private.
+/// Tries a few times: another program may have the clipboard open for a moment.
+#[cfg(windows)]
+fn read_text(max: usize, asked: bool) -> Option<String> {
     use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable};
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     const CF_UNICODETEXT: u32 = 13;
@@ -183,16 +205,15 @@ fn read_text() -> Option<String> {
             return None;
         }
         let mut text = None;
-        let h = GetClipboardData(CF_UNICODETEXT);
+        let h = if asked || !is_private() { GetClipboardData(CF_UNICODETEXT) } else { std::ptr::null_mut() };
         if !h.is_null() {
             let size = GlobalSize(h as _) / 2;
             let p = GlobalLock(h as _) as *const u16;
             if !p.is_null() {
-                let max = size.min(MAX_TEXT + 1);
-                let slice = std::slice::from_raw_parts(p, max);
-                let len = slice.iter().position(|&c| c == 0).unwrap_or(max);
-                if len <= MAX_TEXT {
-                    text = Some(String::from_utf16_lossy(&slice[..len]));
+                let slice = std::slice::from_raw_parts(p, size.min(max + 1));
+                let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                if len <= max || asked {
+                    text = Some(String::from_utf16_lossy(&slice[..len.min(max)]));
                 }
                 GlobalUnlock(h as _);
             }
@@ -203,13 +224,18 @@ fn read_text() -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn read_text() -> Option<String> {
+fn read_text(_: usize, _: bool) -> Option<String> {
     None
 }
 
-/// Any text, up to a few links' worth (Add links from the clipboard).
+/// The text to look for links in (Add links from the clipboard).
 pub fn read_any() -> Option<String> {
-    read_text()
+    let mut text = read_text(MAX_LIST, true)?;
+    if text.len() >= MAX_LIST {
+        // Cut off: the last link may be only half there.
+        text.truncate(text.rfind(char::is_whitespace).unwrap_or(0));
+    }
+    Some(text)
 }
 
 #[cfg(windows)]
