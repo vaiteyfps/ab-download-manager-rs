@@ -203,8 +203,18 @@ async fn encrypted_stream_from_master_playlist_is_byte_exact() {
     let hosts = srv.cookie_hosts.lock().unwrap().clone();
     assert!(hosts.iter().any(|h| h == "127.0.0.1"), "cookie sent to the playlist's host");
     assert!(!hosts.iter().any(|h| h == "localhost"), "cookie leaked to another host: {hosts:?}");
-    let stored = std::fs::read_to_string(dir.path().join("data").join("downloads.json")).unwrap_or_default();
-    assert!(!stored.contains("session=secret"));
+    // Saved in the background: wait until the finished state is on the disk.
+    let path = dir.path().join("data").join("downloads.json");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let stored = loop {
+        let list: Vec<serde_json::Value> = std::fs::read(&path).map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or_default();
+        if let Some(item) = list.into_iter().find(|i| i["status"] == "Completed") {
+            break item;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the finished state was never saved");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert_eq!(stored["headers"], serde_json::json!({}), "the cookie is not left on disk");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

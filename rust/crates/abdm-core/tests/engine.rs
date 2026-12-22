@@ -19,8 +19,8 @@ struct Srv {
     flaky_every: usize,
     /// Current file version, exposed as ETag `"v<n>"` when `?versioned` is set.
     version: AtomicUsize,
-    /// Body bytes sent for requests marked `?resumed`.
-    resumed_bytes: std::sync::atomic::AtomicU64,
+    /// The byte ranges asked for by requests marked `?resumed`.
+    resumed_ranges: std::sync::Mutex<Vec<(u64, u64)>>,
     /// Transfers being sent right now, and how many were refused for `?max=<n>`.
     active: Arc<AtomicUsize>,
     refused: AtomicUsize,
@@ -97,9 +97,9 @@ async fn serve(State(s): State<Arc<Srv>>, Query(q): Query<HashMap<String, String
         b = b.header(header::CONTENT_LENGTH, end - start + 1);
     }
     let body = s.data[start as usize..=end as usize].to_vec();
-    // Only transfers (exact ranges); the link check asks for "0-" and hangs up after the headers.
-    if q.contains_key("resumed") && matches!(range, Some((_, Some(_)))) {
-        s.resumed_bytes.fetch_add(body.len() as u64, Ordering::SeqCst);
+    // Not the link check: that asks for "0-" and hangs up after the headers.
+    if q.contains_key("resumed") && !matches!(range, Some((_, None))) {
+        s.resumed_ranges.lock().unwrap().push((start, end));
     }
     let flaky = s.flaky_every > 0 && n % s.flaky_every == 0 && status == StatusCode::PARTIAL_CONTENT && body.len() > 64 * 1024;
     let stream = async_stream(body, slow, flaky, sending);
@@ -133,7 +133,7 @@ async fn start_server(data: Vec<u8>, flaky_every: usize) -> (String, Arc<Srv>) {
         requests: AtomicUsize::new(0),
         flaky_every,
         version: AtomicUsize::new(1),
-        resumed_bytes: Default::default(),
+        resumed_ranges: Default::default(),
         active: Arc::default(),
         refused: AtomicUsize::new(0),
     });
@@ -142,6 +142,33 @@ async fn start_server(data: Vec<u8>, flaky_every: usize) -> (String, Arc<Srv>) {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (format!("http://{addr}"), srv)
+}
+
+/// A file the app saved. It saves in the background and swaps the new version in, so the
+/// file can be missing for an instant (the app itself would use the backup copy then).
+async fn saved_file(path: &std::path::Path) -> Vec<u8> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match std::fs::read(path) {
+            Ok(b) => return b,
+            Err(e) => assert!(tokio::time::Instant::now() < deadline, "{}: {e}", path.display()),
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The entry of a finished download in the saved list, once it is saved as finished.
+async fn saved_as_completed(data: &std::path::Path, id: u64) -> serde_json::Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let list: Vec<serde_json::Value> =
+            serde_json::from_slice(&saved_file(&data.join("downloads.json")).await).expect("never half-written");
+        if let Some(item) = list.into_iter().find(|i| i["id"] == id && i["status"] == "Completed") {
+            return item;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the finished state was never saved");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 async fn wait_for(m: &Arc<DownloadManager>, id: u64, want: DownloadStatus) -> abdm_core::DownloadSnapshot {
@@ -425,8 +452,9 @@ async fn secrets_are_dropped_after_completion_and_file_is_marked() {
     assert!(item.password.is_none());
     assert!(!item.headers.contains_key("Cookie"));
     assert!(item.headers.contains_key("Accept-Language"));
-    let saved = std::fs::read_to_string(dir.path().join("data").join("downloads.json")).unwrap();
-    assert!(!saved.contains("session=abc") && !saved.contains("hunter2"), "secrets not left on disk");
+    let saved = saved_as_completed(&dir.path().join("data"), id).await;
+    assert!(saved["password"].is_null(), "not even encrypted: {}", saved["password"]);
+    assert_eq!(saved["headers"], serde_json::json!({"Accept-Language": "en"}), "the cookie is not left on disk");
     if cfg!(windows) {
         let motw = std::fs::read_to_string(dir.path().join("c.bin:Zone.Identifier")).expect("Mark-of-the-Web written");
         assert!(motw.contains("ZoneId=3"));
@@ -666,8 +694,11 @@ async fn crash_mid_download_resumes_instead_of_restarting() {
     let (base, srv) = start_server(data.clone(), 0).await;
     let dir = tempfile::tempdir().unwrap();
     let m = manager(dir.path()).await;
-    let mut d = new(format!("{base}/files/crash.bin?slow=1"), dir.path());
+    let mut d = new(format!("{base}/files/crash.bin"), dir.path());
     d.connections = Some(2);
+    // About 15 seconds, so that it is still running when its progress is saved (every two
+    // seconds, or later on a busy disk). The test goes on as soon as that has happened.
+    d.speed_limit = 200 * 1024;
     let id = m.add(d).unwrap();
 
     // Wait until progress has been saved at least once while the download is still running.
@@ -692,13 +723,14 @@ async fn crash_mid_download_resumes_instead_of_restarting() {
     let copy = tempfile::tempdir().unwrap();
     let data2 = copy.path().join("data");
     std::fs::create_dir_all(data2.join("parts")).unwrap();
-    std::fs::copy(&parts_file, data2.join("parts").join(format!("{id}.json"))).unwrap();
-    let mut list: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.path().join("data").join("downloads.json")).unwrap()).unwrap();
+    let saved_parts = saved_file(&parts_file).await;
+    std::fs::write(data2.join("parts").join(format!("{id}.json")), &saved_parts).unwrap();
+    let mut list: serde_json::Value = serde_json::from_slice(&saved_file(&dir.path().join("data").join("downloads.json")).await).unwrap();
     for item in list.as_array_mut().unwrap() {
         item["folder"] = serde_json::json!(copy.path());
         // Mark the resumed requests so the server can count what they fetch.
-        item["link"] = serde_json::json!(format!("{}&resumed=1", item["link"].as_str().unwrap()));
+        item["link"] = serde_json::json!(format!("{}?resumed=1", item["link"].as_str().unwrap()));
+        item["speed_limit"] = serde_json::json!(0);
     }
     std::fs::write(data2.join("downloads.json"), serde_json::to_vec(&list).unwrap()).unwrap();
     std::fs::copy(dir.path().join("crash.bin.abdm-part"), copy.path().join("crash.bin.abdm-part")).unwrap();
@@ -713,8 +745,15 @@ async fn crash_mid_download_resumes_instead_of_restarting() {
     m2.start(id).unwrap();
     wait_for(&m2, id, DownloadStatus::Completed).await;
     assert_eq!(std::fs::read(copy.path().join("crash.bin")).unwrap(), data);
-    let fetched = srv.resumed_bytes.load(Ordering::SeqCst);
-    assert!(fetched <= total - before.downloaded, "fetched {fetched} bytes again, only {} were missing", total - before.downloaded);
+    // Nothing that had arrived before the crash is asked for again.
+    let saved_parts: Vec<abdm_core::Part> = serde_json::from_slice(&saved_parts).unwrap();
+    let asked = srv.resumed_ranges.lock().unwrap().clone();
+    assert!(!asked.is_empty());
+    for (a, z) in asked {
+        for p in saved_parts.iter().filter(|p| p.downloaded() > 0) {
+            assert!(z < p.from || a >= p.current, "asked for {a}-{z}, but {}-{} was already there", p.from, p.current - 1);
+        }
+    }
 }
 
 /// A running queue of `n` slow downloads, one at a time; returns their ids.
