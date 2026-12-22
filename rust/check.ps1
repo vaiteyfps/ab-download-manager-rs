@@ -9,6 +9,8 @@ $everything = @("--locked", "--workspace", "--features", "abdm-core/media")
 $checks = [ordered]@{
     "Format"               = { cargo fmt --all --check }
     "Lints"                = { cargo clippy @everything --all-targets "--" -D warnings }
+    # The small programs are built on their own, without the part for video sites.
+    "Lints, small ones"    = { cargo clippy --locked -p abdm-native-host -p abdm-release --all-targets "--" -D warnings }
     "Tests"                = { cargo test @everything --no-fail-fast }
     "Documentation"        = { $env:RUSTDOCFLAGS = "-D warnings"; cargo doc @everything --no-deps --document-private-items }
     "Known security holes" = { cargo audit }

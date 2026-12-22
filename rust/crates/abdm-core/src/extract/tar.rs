@@ -17,6 +17,7 @@ const MAX_LISTING: usize = 32 * 1024 * 1024;
 const MAX_ERRORS: usize = 64 * 1024;
 const LIST_TIMEOUT: Duration = Duration::from_mins(2);
 const EXTRACT_TIMEOUT: Duration = Duration::from_hours(2);
+#[cfg(feature = "media")]
 const PICK_TIMEOUT: Duration = Duration::from_mins(10);
 const SPACE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -58,6 +59,7 @@ pub(super) async fn extract(archive: &Path, into: &Path, min_free_space: u64, ca
 
 /// Extract only some files of an archive that we chose ourselves. `files` are their names in it;
 /// the first `depth` folders of these are left out in the folder `into`.
+#[cfg(feature = "media")]
 pub(crate) async fn pick(archive: &Path, files: &[String], depth: usize, into: &Path) -> Result<(), String> {
     let mut tar = Tar::start(archive, Task::Pick { files, depth, into })?;
     if let Ok(result) = tokio::time::timeout(PICK_TIMEOUT, tar.finish()).await {
@@ -72,7 +74,12 @@ pub(crate) async fn pick(archive: &Path, files: &[String], depth: usize, into: &
 enum Task<'a> {
     List,
     ExtractInto(&'a Path),
-    Pick { files: &'a [String], depth: usize, into: &'a Path },
+    #[cfg(feature = "media")]
+    Pick {
+        files: &'a [String],
+        depth: usize,
+        into: &'a Path,
+    },
 }
 
 /// A running `tar.exe`. It is ended when this is dropped.
@@ -113,6 +120,7 @@ fn command(task: Task<'_>) -> Result<Command, String> {
     match task {
         Task::List => command.args(["-tf", "-"]).current_dir(&system).stdout(Stdio::piped()),
         Task::ExtractInto(folder) => command.args(["-xf", "-"]).current_dir(folder).stdout(Stdio::null()),
+        #[cfg(feature = "media")]
         Task::Pick { files, depth, into } => {
             command.args(["-xf", "-", "--strip-components", &depth.to_string()]).args(files).current_dir(into).stdout(Stdio::null())
         }
@@ -214,12 +222,16 @@ mod tests {
         assert_eq!(list.as_std().get_program(), system.join("tar.exe"));
         assert_eq!(list.as_std().get_current_dir(), Some(system.as_path()));
         let empty = Path::new("empty");
-        let extract = command(Task::ExtractInto(empty)).unwrap();
-        let pick = command(Task::Pick { files: &["a/b".into()], depth: 1, into: empty }).unwrap();
-        for command in [&extract, &pick] {
+        let into_a_folder = [
+            Task::ExtractInto(empty),
+            #[cfg(feature = "media")]
+            Task::Pick { files: &["a/b".into()], depth: 1, into: empty },
+        ]
+        .map(|task| command(task).unwrap());
+        for command in &into_a_folder {
             assert_eq!(command.as_std().get_current_dir(), Some(empty));
         }
-        for command in [list, extract, pick] {
+        for command in std::iter::once(&list).chain(&into_a_folder) {
             let path = command.as_std().get_envs().find(|(name, _)| *name == "PATH");
             assert_eq!(path.unwrap().1, Some(system.as_os_str()));
         }

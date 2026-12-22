@@ -18,7 +18,9 @@ mod tar;
 
 pub(crate) use extraction::{Extraction, work_dir};
 pub use names::is_archive;
-pub(crate) use tar::{list, pick};
+pub(crate) use tar::list;
+#[cfg(feature = "media")]
+pub(crate) use tar::pick;
 
 use crate::files::{self, Origin};
 use serde::{Deserialize, Serialize};
