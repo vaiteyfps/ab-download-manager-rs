@@ -489,9 +489,6 @@ export component DownloadsPage inherits Rectangle {
     property <int> settled;
 
     public function focus-list() { keys.focus(); }
-    // The first row in view, or -1 at the top of the list.
-    public pure function first-row() -> int { rows.content-y < 0px ? floor(-rows.content-y / 88px) : -1 }
-    public function scroll-by(by: int) { rows.content-y = min(0px, rows.content-y - by * 88px); }
     public function show-row(row: int) {
         let top = row * 88px;
         if (row >= 0 && top < -rows.content-y) {

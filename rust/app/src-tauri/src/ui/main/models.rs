@@ -4,8 +4,9 @@ use slint::{Model, VecModel};
 use std::collections::HashSet;
 use std::hash::Hash;
 
-/// More rows than this are not moved one by one.
-const MAX_MOVES: usize = 24;
+/// If more rows than this have come, gone or moved, the list is made anew. Otherwise they are changed one
+/// by one, and the view stays where it is: a click hits what is under the mouse.
+const MAX_STEPS: usize = 24;
 
 /// Bring a list that a window shows up to date. Only what changed is drawn again.
 pub(super) fn update<T: Clone + PartialEq + 'static>(shown: &VecModel<T>, items: Vec<T>) {
@@ -29,8 +30,7 @@ pub(super) fn update_rows<K: Copy + Eq + Hash, T: Clone + PartialEq + 'static>(
     new_keys: Vec<K>,
     items: Vec<T>,
 ) {
-    let moves = new_keys.iter().zip(keys.iter()).filter(|(new, old)| new != old).count();
-    if keys.is_empty() || new_keys.is_empty() || moves > MAX_MOVES + new_keys.len().abs_diff(keys.len()) {
+    if keys.is_empty() || new_keys.is_empty() || steps(keys, &new_keys) > MAX_STEPS {
         shown.set_vec(items);
         *keys = new_keys;
         return;
@@ -56,9 +56,50 @@ pub(super) fn update_rows<K: Copy + Eq + Hash, T: Clone + PartialEq + 'static>(
     }
 }
 
+/// How many rows have come, gone or moved between the old order and the new one.
+fn steps<K: Copy + Eq + Hash>(old: &[K], new: &[K]) -> usize {
+    if old == new {
+        return 0;
+    }
+    let (before, after): (HashSet<K>, HashSet<K>) = (old.iter().copied().collect(), new.iter().copied().collect());
+    let gone = old.iter().filter(|key| !after.contains(key)).count();
+    // The rows that are still there, without those that were found further up already.
+    let mut rest = old.iter().filter(|key| after.contains(key)).peekable();
+    let mut moved: HashSet<K> = HashSet::new();
+    let mut come = 0;
+    for key in new {
+        while rest.next_if(|next| moved.contains(next)).is_some() {}
+        if rest.next_if_eq(&key).is_some() {
+            continue;
+        }
+        if before.contains(key) {
+            moved.insert(*key);
+        } else {
+            come += 1;
+        }
+    }
+    gone + come + moved.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_has_changed_counts() {
+        let long: Vec<u64> = (0..5000).collect();
+        let with = |change: fn(&mut Vec<u64>)| {
+            let mut new = long.clone();
+            change(&mut new);
+            steps(&long, &new)
+        };
+        assert_eq!(steps(&long, &long), 0);
+        assert_eq!(with(|new| new.insert(0, 9999)), 1, "a new download at the top does not change the others");
+        assert_eq!(with(|new| new.retain(|key| *key != 7)), 1);
+        assert_eq!(with(|new| new.rotate_right(1)), 1, "the last one has moved to the top");
+        assert_eq!(with(|new| new.swap(3, 4)), 1);
+        assert!(with(|new| new.reverse()) > 24);
+    }
 
     #[test]
     fn rows_move_with_what_they_belong_to() {

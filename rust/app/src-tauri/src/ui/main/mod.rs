@@ -29,7 +29,7 @@ use crate::power::PowerAction;
 use crate::sandbox;
 use crate::updater::UpdateState;
 use abdm_core::{DownloadId, DownloadSnapshot, Queue, Settings, SpeedLimitNow};
-use list::{Keys, List, SortBy, View, shift};
+use list::{Keys, List, SortBy, View};
 use live::{Speeds, Totals};
 use menus::next_entry;
 use models::update_rows;
@@ -42,9 +42,6 @@ use std::time::Duration;
 
 /// The size of the window when it opens for the first time, in logical pixels.
 const SIZE: (f32, f32) = (1180.0, 740.0);
-
-/// So many rows, from the first one in view on, say whether the list has moved.
-const ROWS_IN_VIEW: usize = 5;
 
 /// What stays the same when the window is closed and opened again.
 #[derive(Default)]
@@ -113,10 +110,8 @@ pub(super) fn show() {
 
 pub(super) fn downloads_changed(changed: Vec<DownloadSnapshot>, removed: &[DownloadId]) {
     with(|main| {
-        let in_view = main.in_view();
         main.list.borrow_mut().downloads_changed(changed, removed);
         main.show_list();
-        main.keep_in_view(&in_view);
         main.show_live();
         main.show_details();
     });
@@ -380,23 +375,6 @@ impl Main {
         let row = self.touched.get().and_then(|id| self.list.borrow().row_of(id));
         if let Some(row) = row {
             self.change_list(|list| press(list, row));
-        }
-    }
-
-    /// Some of the downloads that the user has scrolled down to, with their rows. None at the top of the
-    /// list, where the newest downloads are to be seen as they come in.
-    fn in_view(&self) -> Vec<(DownloadId, usize)> {
-        let Ok(first) = usize::try_from(self.window.invoke_first_row()) else { return Vec::new() };
-        let list = self.list.borrow();
-        (first..first + ROWS_IN_VIEW).filter_map(|row| Some((list.at(row)?, row))).collect()
-    }
-
-    /// Scroll along with these downloads. Otherwise a click would hit another one, whenever a download came
-    /// in or left above them.
-    fn keep_in_view(&self, before: &[(DownloadId, usize)]) {
-        let by = shift(before, |id| self.list.borrow().row_of(id));
-        if by != 0 {
-            self.window.invoke_scroll_by(i32::try_from(by).unwrap_or(0));
         }
     }
 

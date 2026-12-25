@@ -449,15 +449,6 @@ fn today() -> Day {
     (now.year, now.month, now.day)
 }
 
-/// By how many rows the downloads in view have moved when the list changed. `before` says in which row each
-/// of them was, `now` where it is. What most of them say counts, because some may have moved themselves.
-pub(super) fn shift(before: &[(DownloadId, usize)], now: impl Fn(DownloadId) -> Option<usize>) -> isize {
-    let moves: Vec<isize> = before.iter().filter_map(|(id, row)| now(*id)?.checked_signed_diff(*row)).collect();
-    let votes = |by: &isize| moves.iter().filter(|other| *other == by).count();
-    // Among equals it is the last one, which is the first one in view.
-    moves.iter().rev().copied().max_by_key(votes).unwrap_or(0)
-}
-
 pub(super) fn kind_glyph(kind: FileKind) -> Glyph {
     match kind {
         FileKind::Archive => Glyph::Archive,
@@ -569,21 +560,6 @@ mod tests {
         list.day = (1999, 12, 31);
         list.arrange();
         assert_ne!(list.rows()[0].1.date, "Today");
-    }
-
-    #[test]
-    fn the_downloads_in_view_say_how_far_the_list_has_moved() {
-        let now = |order: &[DownloadId]| {
-            let order = order.to_vec();
-            move |id| order.iter().position(|other| *other == id)
-        };
-        let before = [(7, 3), (6, 4), (5, 5), (4, 6), (3, 7)];
-        assert_eq!(shift(&before, now(&[9, 8, 1, 7, 6, 5, 4, 3])), 0);
-        assert_eq!(shift(&before, now(&[10, 9, 8, 1, 7, 6, 5, 4, 3])), 1, "one came in above");
-        assert_eq!(shift(&before, now(&[6, 9, 8, 1, 7, 5, 4, 3])), 0, "one went to the top, and most of the others stay");
-        assert_eq!(shift(&before, now(&[1, 7, 6, 5, 4, 3])), -2, "two above are gone");
-        assert_eq!(shift(&before[..2], now(&[6, 9, 8, 1, 7])), 1, "the first one in view decides");
-        assert_eq!(shift(&before, now(&[1])), 0);
     }
 
     #[test]
