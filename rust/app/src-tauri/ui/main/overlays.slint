@@ -328,7 +328,7 @@ export component ToastLayer inherits Rectangle {
     visible: root.up > 0.01;
     Rectangle {
         y: root.height - (self.height + 20px) * root.up;
-        width: min(content.min-width, root.width - 80px);
+        width: min(content.preferred-width, root.width - 80px);
         height: 46px;
         border-radius: 23px;
         background: Theme.dark ? #262c3d : #1c2136;

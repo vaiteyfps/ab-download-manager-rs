@@ -52,9 +52,17 @@ export component Button inherits Press {
         frame: root.primary ? (root.enabled ? Compact.gradient : Compact.gradient-dim) : root.focused ? Compact.blue : Compact.line;
         face: Compact.background;
         wash: root.primary ? Compact.gradient-wash : root.enabled ? Compact.surface : Compact.surface.with-alpha(0.5);
-        // The keyboard does not show on a frame with a gradient.
-        lit: root.has-hover || (root.primary && root.focused);
+        lit: root.has-hover;
         pressed: root.pressed;
+    }
+    if root.primary && root.focused: Rectangle {
+        x: 3px;
+        y: 3px;
+        width: root.width - 6px;
+        height: root.height - 6px;
+        border-radius: 7px;
+        border-width: 1px;
+        border-color: Compact.text;
     }
     words := Text {
         text: root.text;
@@ -122,7 +130,7 @@ export component FlatButton inherits Press {
 // Words that act like a link.
 export component LinkButton inherits Press {
     in property <string> text;
-    in property <color> ink: Compact.blue;
+    in property <color> ink: Compact.link;
 
     label: root.text;
     cursor: MouseCursor.pointer;

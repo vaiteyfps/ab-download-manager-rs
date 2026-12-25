@@ -28,7 +28,7 @@ export component Button inherits Pressable {
 
     face := Rectangle {
         border-radius: root.height / 2;
-        background: !root.filled ? (root.pressed ? Theme.press : root.has-hover ? Theme.hover : root.kind == ButtonKind.plain ? Theme.hover.with-alpha(0.025) : transparent) : !root.enabled ? Theme.surface-3 : root.kind == ButtonKind.danger ? Theme.bad : Theme.gradient;
+        background: !root.filled ? (root.pressed ? Theme.press : root.has-hover ? Theme.hover : root.kind == ButtonKind.plain ? Theme.hover.with-alpha(0.025) : transparent) : !root.enabled ? Theme.surface-3 : root.kind == ButtonKind.danger ? Theme.fill-bad : Theme.gradient;
         border-width: root.kind == ButtonKind.plain ? 1px : 0px;
         border-color: root.has-hover ? Theme.accent.with-alpha(0.7) : Theme.line-2;
         drop-shadow-color: !root.filled || !root.enabled ? transparent : (root.kind == ButtonKind.danger ? Theme.bad : Theme.accent).with-alpha(root.has-hover && !root.pressed ? 0.55 : 0.28);

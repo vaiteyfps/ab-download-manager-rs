@@ -18,10 +18,12 @@ export global Compact {
     out property <color> press: text.with-alpha(0.14);
 
     out property <color> blue: #4791bf;
+    // The blue as text.
+    out property <color> link: dark ? #4f9bca : #2a6a93;
     out property <color> violet: #b85dff;
-    out property <color> good: #14a600;
+    out property <color> good: dark ? #14a600 : #0d6b00;
     out property <color> caution: #ffbe56;
-    out property <color> bad: #ff5757;
+    out property <color> bad: dark ? #ff5757 : #c22626;
     out property <color> busy: #2f77d4;
 
     out property <brush> gradient: @linear-gradient(90deg, blue 0%, violet 100%);
@@ -31,7 +33,7 @@ export global Compact {
     out property <brush> sheet: @linear-gradient(135deg, surface 0%, background 100%);
     out property <CaptionColors> caption: {
         text: text,
-        away: text.with-alpha(0.5),
+        away: text.with-alpha(0.65),
         hover: hover,
         window: background,
     };
@@ -45,7 +47,7 @@ export global Compact {
 
     public pure function ink(tone: Tone) -> color {
         // The original's yellow is hard to read on the light background.
-        tone == Tone.good ? root.good : tone == Tone.caution ? (root.dark ? root.caution : #a86a00) : tone == Tone.bad ? root.bad : root.text
+        tone == Tone.good ? root.good : tone == Tone.caution ? (root.dark ? root.caution : #8a5500) : tone == Tone.bad ? root.bad : root.text
     }
 
     public pure function glyph(kind: FileKind) -> Glyph {

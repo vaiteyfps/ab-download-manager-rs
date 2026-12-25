@@ -27,10 +27,15 @@ export component Bar inherits Rectangle {
         background: Theme.surface-3;
     }
     fill := Rectangle {
+        // While nobody knows how much is left, a stripe comes out of the left end and goes into the
+        // right one. Without motion it fills the bar, dimmed.
+        property <bool> is-searching: root.unknown && root.moving;
+        property <length> stripe: (root.phase * 1.35 - 0.35) * root.width;
         visible: self.width > 0px;
-        x: root.unknown && root.moving ? (root.phase * 1.35 - 0.35) * root.width : 0px;
+        opacity: self.is-searching && Motion.calm ? 0.4 : 1;
+        x: self.is-searching && !Motion.calm ? max(0px, self.stripe) : 0px;
         // Half a pixel is the smallest step that can be seen.
-        width: root.unknown ? (root.moving ? root.width * 0.35 : 0px) : root.shown == 0 ? 0px : max(root.height, round(root.width * root.shown / 0.5px) * 0.5px);
+        width: root.unknown ? (!root.moving ? 0px : Motion.calm ? root.width : max(0px, min(root.width, self.stripe + root.width * 0.35) - max(0px, self.stripe))) : root.shown == 0 ? 0px : max(root.height, round(root.width * root.shown / 0.5px) * 0.5px);
         height: root.height;
         border-radius: root.height / 2;
         background: root.state == DownloadState.running ? Theme.gradient : root.state == DownloadState.busy ? Theme.busy : root.state == DownloadState.done ? Theme.good : root.state == DownloadState.failed ? Theme.bad : root.state == DownloadState.queued ? Theme.info.with-alpha(0.8) : Theme.faint;

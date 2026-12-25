@@ -48,7 +48,7 @@ component LinkLine inherits Press {
             }
             Text {
                 text: root.link.link;
-                color: Compact.text.with-alpha(0.6);
+                color: Compact.text.with-alpha(0.75);
                 font-size: Compact.small;
                 overflow: elide;
             }
@@ -154,7 +154,7 @@ export component BatchWindow inherits CompactWindow {
                 if root.can-sort && root.destination == Destination.by-type: Text {
                     horizontal-stretch: 1;
                     text: "Videos go to the Video folder, music to the Music folder, and so on.";
-                    color: Compact.text.with-alpha(0.6);
+                    color: Compact.text.with-alpha(0.75);
                     font-size: Compact.small;
                     overflow: elide;
                 }

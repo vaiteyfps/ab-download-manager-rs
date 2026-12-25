@@ -17,20 +17,22 @@ export global Theme {
 
     out property <color> text: dark ? #f4f5fa : #0f1222;
     out property <color> muted: dark ? #a5abbe : #535a70;
-    out property <color> faint: dark ? #767c92 : #7d839a;
+    out property <color> faint: dark ? #82889e : #666d84;
 
     out property <color> accent: dark ? #8b5cf6 : #6d28d9;
-    out property <color> accent-2: dark ? #22d3ee : #0891b2;
+    out property <color> accent-2: dark ? #22d3ee : #0e7490;
     // The accent as text or a line icon on a surface.
     out property <color> accent-ink: dark ? #a98bfa : #6d28d9;
     out property <color> on-accent: #ffffff;
     out property <brush> gradient: @linear-gradient(120deg, accent 0%, accent-2 100%);
+    // Behind white words.
+    out property <color> fill-bad: #e11d48;
     out property <color> accent-soft: accent.with-alpha(dark ? 0.16 : 0.1);
 
-    out property <color> good: dark ? #34d399 : #059669;
+    out property <color> good: dark ? #34d399 : #047857;
     out property <color> caution: dark ? #fbbf24 : #b45309;
-    out property <color> bad: dark ? #fb7185 : #e11d48;
-    out property <color> info: dark ? #38bdf8 : #0284c7;
+    out property <color> bad: dark ? #fb7185 : #d41a43;
+    out property <color> info: dark ? #38bdf8 : #0369a1;
     out property <color> busy: dark ? #c084fc : #9333ea;
 
     out property <color> hover: dark ? #ffffff0f : #1018280d;
@@ -48,6 +50,8 @@ export global Theme {
     out property <length> title: 22px;
     out property <string> text-font: "Segoe UI Variable Text";
     out property <string> display-font: "Segoe UI Variable Display";
+    // All its digits are equally wide, so a number that changes stands still.
+    out property <string> number-font: "Segoe UI";
 }
 
 export global Motion {

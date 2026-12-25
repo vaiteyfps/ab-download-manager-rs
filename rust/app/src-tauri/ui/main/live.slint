@@ -40,10 +40,11 @@ component Graph inherits Rectangle {
     }
     // It moves a few pixels a second. More steps than this cannot be seen.
     property <float> head: floor(root.glide * 30) / 30;
-    // Room for the glow at the top and for the dot at the right.
+    // Room for the glow at the top, and for the dot at the right and at the bottom.
     property <length> above: 14px;
+    property <length> below: 8px;
     property <length> beside: 16px;
-    property <length> plot: root.height - root.above;
+    property <length> plot: root.height - root.above - root.below;
 
     // Its colours are solid: where two parts of the window are painted again at the same time
     // and overlap, Slint fills a path twice.
@@ -174,7 +175,7 @@ component Running inherits HorizontalLayout {
                 number := Text {
                     text: root.speed < 100 ? root.speed.to-fixed(1) : root.speed.to-fixed(0);
                     color: Theme.text;
-                    font-family: Theme.display-font;
+                    font-family: Theme.number-font;
                     font-size: 44px;
                     font-weight: 700;
                 }
