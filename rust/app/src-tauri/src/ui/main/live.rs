@@ -127,7 +127,7 @@ impl Totals {
     /// How much of the running downloads is there, from 0 to 1. `None` while nobody knows how much
     /// there will be.
     pub(super) fn progress(&self) -> Option<f64> {
-        (self.size > 0).then(|| self.received as f64 / self.size as f64)
+        (self.size > 0).then_some(self.received as f64 / self.size as f64)
     }
 
     /// Whether there is nothing left to do.
