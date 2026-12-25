@@ -35,6 +35,9 @@ thread_local! {
     static OPEN: RefCell<Vec<Rc<Dialog>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// What becomes of a download when it is on the list.
+type Finish = Box<dyn FnOnce(NewDownload) -> NewDownload>;
+
 struct Dialog {
     window: AddWindow,
     source: Incoming,
@@ -47,6 +50,10 @@ struct Dialog {
     qualities: RefCell<Vec<Quality>>,
     note: RefCell<(Tone, String)>,
     already_there: RefCell<Option<String>>,
+    /// Why the download was not added.
+    problem: RefCell<String>,
+    /// What the user has chosen while nobody knew yet what the link leads to.
+    waiting: RefCell<Option<Finish>>,
     /// The link that was looked at last.
     looked_at: RefCell<String>,
     /// Goes up with each look. What an older one brings does not count any more.
@@ -102,6 +109,8 @@ impl Dialog {
             qualities: RefCell::default(),
             note: RefCell::default(),
             already_there: RefCell::default(),
+            problem: RefCell::default(),
+            waiting: RefCell::default(),
             looked_at: RefCell::new(source.link.clone()),
             look: Cell::default(),
             typing: Timer::default(),
@@ -119,6 +128,7 @@ impl Dialog {
         window.on_name_edited(calling(self, |dialog| {
             dialog.name.borrow_mut().edit(&dialog.window.get_name());
             dialog.follow_name();
+            dialog.stop_complaining();
         }));
         window.on_folder_edited(calling(self, |dialog| dialog.choose_folder()));
         window.on_quality_chosen(calling(self, |dialog| dialog.follow_quality()));
@@ -142,7 +152,7 @@ impl Dialog {
         window.on_add_to_queue(move |index| {
             let Some(dialog) = dialog.upgrade() else { return };
             let queue_id = usize::try_from(index).ok().and_then(|index| dialog.queues.get(index)).copied();
-            dialog.add(|request| NewDownload { queue_id, ..request });
+            dialog.add(move |request| NewDownload { queue_id, ..request });
         });
         window.on_cancel(calling(self, Self::close));
         let close = calling(self, Self::close);
@@ -217,6 +227,7 @@ impl Dialog {
     fn choose_folder(&self) {
         self.folder.borrow_mut().choose(&self.window.get_folder());
         self.offer_to_remember();
+        self.stop_complaining();
     }
 
     /// Offer to remember a folder that is not the one for this category.
@@ -276,6 +287,8 @@ impl Dialog {
         self.found.take();
         self.qualities.take();
         self.already_there.take();
+        self.problem.take();
+        self.waiting.take();
         self.window.set_lookup(Lookup::Nothing);
         self.window.set_size(SharedString::new());
         self.window.set_resume(ResumeSupport::Unknown);
@@ -313,24 +326,53 @@ impl Dialog {
         options.add_to(NewDownload { kind: request.kind.filter(|kind| *kind == DownloadKind::Hls), ..request })
     }
 
-    fn show_answer(&self, answer: Result<Found, Failure>) {
+    /// Show what the link leads to, and do what the user has chosen meanwhile. If nothing was found,
+    /// the user has to choose again.
+    fn show_answer(self: &Rc<Self>, answer: Result<Found, Failure>) {
+        let waiting = self.stop_waiting();
         match answer {
-            Ok(found) => self.show_found(found),
-            Err(failure) => {
-                self.window.set_lookup(Lookup::Nothing);
-                match failure {
-                    Failure::NeedsTools(note) => {
-                        self.window.set_offers_setup(true);
-                        self.say(Tone::Caution, note);
-                    }
-                    Failure::Other(note) => self.say(Tone::Bad, note),
+            Ok(found) => {
+                self.show_found(found);
+                if let Some(finish) = waiting {
+                    self.add(finish);
                 }
             }
+            Err(failure) => self.show_failure(failure),
+        }
+    }
+
+    fn show_failure(&self, failure: Failure) {
+        self.window.set_lookup(Lookup::Nothing);
+        match failure {
+            Failure::NeedsTools(note) => {
+                self.window.set_offers_setup(true);
+                self.say(Tone::Caution, note);
+            }
+            Failure::Other(note) => self.say(Tone::Bad, note),
+        }
+    }
+
+    /// Let the user choose again. Returns what was chosen while nobody knew what the link leads to.
+    fn stop_waiting(&self) -> Option<Finish> {
+        let waiting = self.waiting.take()?;
+        self.window.set_can_add(true);
+        Some(waiting)
+    }
+
+    /// The name to suggest for what was found. The browser names a stream after the title of its
+    /// page, which says more than the name of the playlist.
+    fn name_for(&self, found: &Found, name: String) -> String {
+        let is_untouched = self.link() == self.source.link;
+        let title = self.source.suggested_name.as_deref().filter(|title| is_untouched && !title.trim().is_empty());
+        match title {
+            Some(title) if found.is_stream() => lookup::name_of_stream(title, &name),
+            _ => name,
         }
     }
 
     fn show_found(&self, found: Found) {
         let Summary { name, size, resume, note, qualities } = found.summary();
+        let name = self.name_for(&found, name);
         let is_video = matches!(found, Found::Video(_));
         self.window.set_lookup(Lookup::Found);
         self.window.set_size(size.into());
@@ -365,10 +407,25 @@ impl Dialog {
         self.show_note();
     }
 
-    /// There is room for one note. A problem goes first, then that the link was added before.
+    /// Say why the download was not added. An answer about the link does not wipe that away.
+    fn complain(&self, problem: impl Into<String>) {
+        self.problem.replace(problem.into());
+        self.show_note();
+    }
+
+    /// The user has changed something, or tries again.
+    fn stop_complaining(&self) {
+        if !self.problem.take().is_empty() {
+            self.show_note();
+        }
+    }
+
+    /// There is room for one note. Why the download was not added goes first, then a problem with the
+    /// link, then that it was added before.
     fn show_note(&self) {
-        let (already_there, note) = (self.already_there.borrow(), self.note.borrow());
+        let (problem, already_there, note) = (self.problem.borrow(), self.already_there.borrow(), self.note.borrow());
         let (tone, note) = match (&*already_there, &*note) {
+            _ if !problem.is_empty() => (Tone::Bad, &*problem),
             (Some(warning), (Tone::Plain, _)) => (Tone::Caution, warning),
             (_, (tone, note)) => (*tone, note),
         };
@@ -403,6 +460,7 @@ impl Dialog {
             match installed {
                 Ok(_) => dialog.look(),
                 Err(e) => {
+                    dialog.stop_waiting();
                     dialog.window.set_lookup(Lookup::Nothing);
                     dialog.window.set_offers_setup(true);
                     dialog.say(Tone::Bad, format!("Could not set up video downloads: {e}"));
@@ -436,24 +494,34 @@ impl Dialog {
     }
 
     /// Put the download on the list. `finish` says what becomes of it there.
-    fn add(self: &Rc<Self>, finish: impl FnOnce(NewDownload) -> NewDownload) {
+    fn add(self: &Rc<Self>, finish: impl FnOnce(NewDownload) -> NewDownload + 'static) {
+        self.stop_complaining();
         if *self.looked_at.borrow() != self.link() {
             // It has just been changed. What is known is about another link.
             self.look();
         }
         let request = match self.request() {
-            Ok(request) => finish(request),
-            Err(problem) => return self.say(Tone::Bad, problem),
+            Ok(request) => request,
+            Err(problem) => return self.complain(problem),
         };
+        if self.may_be_a_page() {
+            self.window.set_can_add(false);
+            self.say(Tone::Plain, "Checking the link first…");
+            self.waiting.replace(Some(Box::new(finish)));
+            return;
+        }
         if self.is_adding.replace(true) {
             return;
         }
+        let request = finish(request);
         self.window.set_can_add(false);
         let remembered = self.window.get_remember_folder().then(|| self.remembered()).flatten();
         let starts = request.start;
+        // The request does not name an automatic folder, but it has to be usable as well.
+        let folder = PathBuf::from(self.window.get_folder().trim());
         let dialog = Rc::downgrade(self);
         spawn(async move {
-            let added = blocking(move || add_to_list(request, remembered)).await;
+            let added = blocking(move || add_to_list(request, &folder, remembered)).await;
             if let Some(dialog) = dialog.upgrade() {
                 match &added {
                     Ok(_) => dialog.close(),
@@ -469,6 +537,12 @@ impl Dialog {
         });
     }
 
+    /// Whether nobody knows yet if the link leads to a file or to the page of a video. Added now, the
+    /// web page would be saved instead of the video.
+    fn may_be_a_page(&self) -> bool {
+        self.window.get_lookup() == Lookup::Running && !lookup::is_file(&self.link())
+    }
+
     fn remembered(&self) -> Option<(String, PathBuf)> {
         self.folder.borrow().to_remember().map(|(category, folder)| (category.to_owned(), folder.to_owned()))
     }
@@ -476,14 +550,16 @@ impl Dialog {
     fn try_again(&self, problem: &str) {
         self.is_adding.set(false);
         self.window.set_can_add(true);
-        self.say(Tone::Bad, problem);
+        self.complain(problem);
     }
 }
 
-/// Add a download, and let the files of a category go to a folder from now on.
-fn add_to_list(request: NewDownload, remembered: Option<(String, PathBuf)>) -> abdm_core::Result<DownloadId> {
+/// Add a download, if its folder can be used, and let the files of a category go to a folder from
+/// now on.
+fn add_to_list(request: NewDownload, folder: &Path, remembered: Option<(String, PathBuf)>) -> Result<DownloadId, String> {
+    target::make_ready(folder)?;
     let manager = &app().manager;
-    let id = manager.add(request)?;
+    let id = manager.add(request).map_err(|e| e.to_string())?;
     if let Some((category, folder)) = remembered
         && let Err(e) = manager.set_category_folder(&category, &folder)
     {

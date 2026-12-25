@@ -157,10 +157,12 @@ fn new_site_item(request: NewDownload) -> Result<DownloadItem> {
     let mut link = validate_link(&request.link)?;
     let (username, password) = take_sign_in(&mut link).unzip();
     let format = request.media_format.unwrap_or_default();
-    let title = request.media_title.filter(|title| !title.trim().is_empty()).unwrap_or_else(|| "video".into());
+    // If nobody has looked at the page yet, its title is asked for when the download starts.
+    let title = request.media_title.filter(|title| !title.trim().is_empty()).unwrap_or_default();
+    let stem = if title.is_empty() { "video" } else { &title };
     let chosen_name = request.name.filter(|name| !name.trim().is_empty());
     let name_is_fixed = chosen_name.is_some();
-    let name = sanitize_file_name(&chosen_name.unwrap_or_else(|| format!("{title}.{}", format.likely_extension())));
+    let name = sanitize_file_name(&chosen_name.unwrap_or_else(|| format!("{stem}.{}", format.likely_extension())));
     Ok(DownloadItem {
         username,
         password: password.flatten(),

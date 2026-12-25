@@ -2,6 +2,7 @@
 
 use super::lookup::{self, Found};
 use super::quality::Source;
+use crate::clipboard;
 use crate::incoming::{Incoming, is_web_link};
 use crate::ui::text;
 use abdm_core::media::MediaFormat;
@@ -32,6 +33,17 @@ pub(super) fn with_findings(request: NewDownload, found: &Found, quality: Option
             ..request
         },
         Found::File(info) => NewDownload { kind: Some(DownloadKind::Http), content_length: info.content_length, ..request },
+    }
+}
+
+/// One of many links is not looked at before it is added. So a page of a known video site is taken
+/// for a video: as it is, only the web page would be saved. The engine asks for its title later.
+pub(super) fn video_if_known(request: NewDownload, can_read_videos: bool) -> NewDownload {
+    let is_page = request.kind != Some(DownloadKind::Hls) && !lookup::is_file(&request.link);
+    if can_read_videos && is_page && clipboard::is_video_link(&request.link) {
+        NewDownload { kind: Some(DownloadKind::Media), media_format: Some(MediaFormat::Best), ..request }
+    } else {
+        request
     }
 }
 
@@ -153,6 +165,17 @@ mod tests {
         assert_eq!((chosen.kind, chosen.media_format), (Some(DownloadKind::Media), Some(MediaFormat::P720)));
         assert_eq!(chosen.media_title.as_deref(), Some("AC_DC"));
         assert_eq!(with_findings(request(), &video, None).media_format, Some(MediaFormat::Best));
+    }
+
+    #[test]
+    fn a_page_of_a_video_site_is_a_video() {
+        let request = |link: &str| NewDownload { link: link.into(), ..NewDownload::default() };
+        let page = "https://www.youtube.com/watch?v=abc";
+        assert_eq!(video_if_known(request(page), true).kind, Some(DownloadKind::Media));
+        assert_eq!(video_if_known(request(page), false).kind, None, "nothing can read it");
+        for other in [LINK, "https://video.twitch.tv/1/index.m3u8", "https://video.x.com/film.mp4"] {
+            assert_eq!(video_if_known(request(other), true).kind, None, "{other}");
+        }
     }
 
     #[test]

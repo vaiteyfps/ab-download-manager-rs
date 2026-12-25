@@ -4,12 +4,14 @@ use super::Run;
 use crate::filename::sanitize_file_name;
 use crate::files;
 use crate::media::{MediaItem, MediaJob};
+use crate::retry::unless_stopped;
 use crate::{Result, http, sys};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 impl Run {
     pub(super) async fn download_from_site(&mut self) -> Result<()> {
+        self.learn_title().await?;
         let media = self.item.media.clone().unwrap_or_default();
         let work_dir = self.item.site_folder();
         self.prepare_site_folder(&media, work_dir.clone()).await?;
@@ -33,6 +35,31 @@ impl Run {
         self.finish(self.origin(self.item.link.clone())).await
     }
 
+    /// One of many links is added without looking at its page. Its file gets its name now.
+    async fn learn_title(&mut self) -> Result<()> {
+        let Some(media) = self.item.media.as_ref().filter(|media| media.title.is_empty()) else {
+            return Ok(());
+        };
+        let extension = media.format.likely_extension();
+        let page = unless_stopped(&self.cancel, self.manager.probe_media(&self.link_with_sign_in())).await??;
+        // A slash in it does not lead into a folder.
+        let title = page.title.replace(['/', '\\'], "_");
+        let name = sanitize_file_name(&format!("{title}.{extension}"));
+        self.change(|item| {
+            if let Some(media) = &mut item.media {
+                media.title = title;
+            }
+            if !item.name_is_fixed {
+                item.name = name;
+            }
+        })
+    }
+
+    /// yt-dlp only takes a sign-in in the link, where it is not saved.
+    fn link_with_sign_in(&self) -> String {
+        http::with_sign_in(&self.item.link, self.item.username.as_deref(), self.item.password.as_deref())
+    }
+
     async fn prepare_site_folder(&self, media: &MediaItem, work_dir: PathBuf) -> Result<()> {
         let missing = media.total.unwrap_or(0).saturating_sub(media.downloaded);
         let (folder, margin) = (self.item.folder.clone(), self.settings.min_free_space);
@@ -48,8 +75,7 @@ impl Run {
     async fn fetch(&mut self, media: &MediaItem, work_dir: &Path) -> Result<PathBuf> {
         let manager = Arc::clone(&self.manager);
         let proxy = manager.media_proxy();
-        // yt-dlp only takes a sign-in in the link, where it is not saved.
-        let link = http::with_sign_in(&self.item.link, self.item.username.as_deref(), self.item.password.as_deref());
+        let link = self.link_with_sign_in();
         let result = manager
             .media_tools
             .download(MediaJob {

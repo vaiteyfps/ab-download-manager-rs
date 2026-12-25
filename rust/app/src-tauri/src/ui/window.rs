@@ -18,6 +18,9 @@ use slint::{ComponentHandle, PhysicalPosition, PlatformError, Window};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
+/// How far a window is moved away from another one, in physical pixels.
+const STEP: i32 = 32;
+
 /// How a window comes up.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Entrance {
@@ -44,8 +47,8 @@ pub(super) enum Look {
 /// Where a new window goes, on the screen the mouse is on.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Place {
-    /// The middle, a little above the centre. Each of the windows that are there already moves
-    /// it down and to the right.
+    /// The middle, a little above the centre. With `after` other windows like it there, it is the
+    /// first free one of so many more places down and to the right.
     Centre { after: usize },
     /// The bottom right corner, above the taskbar.
     Corner,
@@ -62,6 +65,9 @@ thread_local! {
 trait Open {
     fn is_open(&self) -> bool;
 
+    /// Where it is on the screen, if it can be seen.
+    fn place(&self) -> Option<(i32, i32)>;
+
     /// Give it the look of the moment, if it is still open.
     fn dress(&self);
 }
@@ -69,6 +75,12 @@ trait Open {
 impl<W: AppWindow> Open for slint::Weak<W> {
     fn is_open(&self) -> bool {
         self.upgrade().is_some()
+    }
+
+    fn place(&self) -> Option<(i32, i32)> {
+        let window = self.upgrade()?;
+        let position = window.window().position();
+        window.window().is_visible().then_some((position.x, position.y))
     }
 
     fn dress(&self) {
@@ -185,6 +197,8 @@ pub(super) fn listen<W: AppWindow>(window: &W, heard: impl Fn(&WindowEvent) + 's
         if let Some(window) = component.upgrade() {
             match event {
                 WindowEvent::Focused(is_active) => window.set_active(*is_active),
+                // The user has switched Windows between light and dark.
+                WindowEvent::ThemeChanged(_) => later(dress_all),
                 WindowEvent::Resized(_) => {
                     let is_maximized = window.window().with_winit_window(NativeWindow::is_maximized);
                     AppWindow::set_maximized(&window, is_maximized.unwrap_or(false));
@@ -232,14 +246,21 @@ pub(super) fn close(window: impl ComponentHandle + 'static) {
     later(move || drop(window));
 }
 
+/// The first of these places where no window of the app is, so that none hides another one.
+fn first_free(mut places: impl Iterator<Item = (i32, i32)>, taken: &[(i32, i32)]) -> Option<(i32, i32)> {
+    places.find(|place| !taken.contains(place))
+}
+
 pub(super) fn position(place: Place, width: f32, height: f32) -> Option<(i32, i32)> {
     let screen = platform::screen_with_mouse()?;
     let pixels = |length: f32| (length * screen.scale) as i32;
     let (width, height) = (pixels(width), pixels(height));
     Some(match place {
         Place::Centre { after } => {
-            let shift = i32::try_from(after).unwrap_or(0) * 32;
-            (screen.left + (screen.width - width).max(0) / 2 + shift, screen.top + (screen.height - height).max(0) * 2 / 5 + shift)
+            let (x, y) = (screen.left + (screen.width - width).max(0) / 2, screen.top + (screen.height - height).max(0) * 2 / 5);
+            let taken: Vec<(i32, i32)> = OPEN.with_borrow(|all| all.iter().filter_map(|window| window.place()).collect());
+            let steps = 0..=i32::try_from(after).unwrap_or(0);
+            first_free(steps.map(|step| (x + step * STEP, y + step * STEP)), &taken).unwrap_or((x, y))
         }
         Place::Corner => {
             let gap = pixels(12.0);
@@ -260,11 +281,11 @@ pub(super) fn is_dark() -> bool {
 }
 
 /// The options of the native window that is being created. No window has a title bar from Windows,
-/// but all of them have its shadow and its round corners.
+/// but all of them have its shadow and its round corners. None gets a theme here: winit would no
+/// longer tell when the user switches Windows between light and dark.
 pub(super) fn native_options(options: WindowAttributes) -> WindowAttributes {
     let (look, entrance) = NEW.take();
     options
-        .with_theme(Some(native_theme()))
         .with_active(entrance == Entrance::InFront)
         .with_skip_taskbar(entrance == Entrance::Offer)
         .with_undecorated_shadow(true)
@@ -296,4 +317,18 @@ pub(super) async fn choose_folder(parent: &Window, start: &Path) -> Option<PathB
         dialog = dialog.set_directory(folder);
     }
     dialog.pick_folder().await.map(|folder| folder.path().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_window_never_hides_another_one() {
+        let steps = || (0..=2).map(|step| (step * STEP, step * STEP));
+        assert_eq!(first_free(steps(), &[]), Some((0, 0)));
+        // The first of three was closed. Its place is free, not the one after the last.
+        assert_eq!(first_free(steps(), &[(32, 32), (64, 64)]), Some((0, 0)));
+        assert_eq!(first_free(steps(), &[(0, 0), (64, 64)]), Some((32, 32)));
+    }
 }

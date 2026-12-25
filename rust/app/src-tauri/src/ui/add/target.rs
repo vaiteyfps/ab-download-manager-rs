@@ -1,9 +1,10 @@
 //! Where a new download goes: the name and the folder of its file. Both are filled in for the
 //! user, until they choose themselves.
 
-use abdm_core::{DownloadSnapshot, Settings};
+use abdm_core::{DownloadSnapshot, Settings, filename};
 use std::cmp::Reverse;
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Most folders offered to choose from.
@@ -96,6 +97,15 @@ impl Folder {
 /// A folder the user has typed must have a full path.
 pub(super) fn checked(folder: &Path) -> Result<PathBuf, String> {
     if folder.is_absolute() { Ok(folder.to_owned()) } else { Err("The location needs a full path, like C:\\Downloads.".into()) }
+}
+
+/// Create a folder if it is not there yet, and try to write into it. If that does not work, the user
+/// hears of it while the window with the choice is still open. This waits for the disk.
+pub(super) fn make_ready(folder: &Path) -> Result<(), String> {
+    let folder = &filename::validate_folder(folder).map_err(|e| e.to_string())?;
+    let attempt = folder.join(format!(".abdm-{}", std::process::id()));
+    let result = fs::create_dir_all(folder).and_then(|()| fs::write(&attempt, [])).and_then(|()| fs::remove_file(&attempt));
+    result.map_err(|e| format!("This folder cannot be used: {e}"))
 }
 
 /// Folders to choose from: where the last downloads went, the download folder, and the folders of
@@ -194,6 +204,19 @@ mod tests {
         for text in ["", "Films", r"\Films", "C:Films"] {
             folder.choose(text);
             assert!(folder.requested().is_err() && folder.to_remember().is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_folder_is_tried_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("new").join("Films");
+        make_ready(&folder).unwrap();
+        assert_eq!(folder.read_dir().unwrap().count(), 0, "nothing is left in it");
+        let file = folder.join("file");
+        fs::write(&file, b"x").unwrap();
+        for wrong in [file.clone(), file.join("Films"), dir.path().join("a<b")] {
+            assert!(make_ready(&wrong).unwrap_err().starts_with("This folder cannot be used: "), "{}", wrong.display());
         }
     }
 

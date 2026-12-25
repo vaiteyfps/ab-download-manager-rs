@@ -9,9 +9,9 @@ use crate::power::PowerAction;
 use crate::prefs;
 use abdm_core::extract::ExtractResult;
 use abdm_core::scan::ScanResult;
-use abdm_core::{Activity, DownloadId, DownloadKind, DownloadSnapshot, DownloadStatus, PartProgress};
+use abdm_core::{Activity, DownloadId, DownloadKind, DownloadSnapshot, DownloadStatus, PartProgress, Settings};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -34,6 +34,8 @@ thread_local! {
 
 struct Progress {
     window: ProgressWindow,
+    /// The speed limit that the window shows, in bytes per second.
+    limit: Rc<Cell<u64>>,
     info: Rc<VecModel<InfoRow>>,
     pieces: Rc<VecModel<Piece>>,
     piece_rows: Rc<VecModel<PieceRow>>,
@@ -70,10 +72,20 @@ pub(super) fn close(id: DownloadId) {
 
 /// What the PC does when all downloads are finished was chosen somewhere, or it is done.
 pub(super) fn when_done_changed(action: PowerAction) {
-    let all: Vec<Rc<Progress>> = OPEN.with_borrow(|open| open.values().cloned().collect());
-    for progress in all {
+    for progress in all() {
         progress.window.set_when_done(index_of(action));
     }
+}
+
+/// The settings were changed here or in another window.
+pub(super) fn settings_changed(settings: &Settings) {
+    for progress in all() {
+        progress.window.set_show_completed(settings.app.complete_window);
+    }
+}
+
+fn all() -> Vec<Rc<Progress>> {
+    OPEN.with_borrow(|open| open.values().cloned().collect())
 }
 
 /// The window of a finished download stays until [`ended::tell`] has taken over.
@@ -105,12 +117,11 @@ impl Progress {
         window.set_show_completed(app().manager.settings().app.complete_window);
         window.set_when_done_options(texts(WHEN_DONE.map(|(_, name)| name)));
         window.set_when_done(index_of(app().power.when_done()));
-        let limit = Some(download.speed_limit / 1024).filter(|limit| *limit > 0);
-        window.set_limited(limit.is_some());
-        window.set_limit(limit.unwrap_or(USUAL_LIMIT).to_string().into());
-        wire(&window, download.id);
+        show_limit(&window, download.speed_limit);
+        let limit = Rc::new(Cell::new(download.speed_limit));
+        wire(&window, download.id, &limit);
 
-        let progress = Self { window, info: Rc::default(), pieces: Rc::default(), piece_rows: Rc::default() };
+        let progress = Self { window, limit, info: Rc::default(), pieces: Rc::default(), piece_rows: Rc::default() };
         progress.window.set_info(ModelRc::from(Rc::clone(&progress.info)));
         progress.window.set_pieces(ModelRc::from(Rc::clone(&progress.pieces)));
         progress.window.set_piece_rows(ModelRc::from(Rc::clone(&progress.piece_rows)));
@@ -134,10 +145,27 @@ impl Progress {
         let states: Vec<PieceState> = download.parts.iter().map(|part| state_of(part, is_receiving(download))).collect();
         update(&self.pieces, pieces(download, &states));
         update(&self.piece_rows, piece_rows(download, &states));
+        self.follow_limit(download.id);
+    }
+
+    /// The limit can be changed in the main window as well.
+    fn follow_limit(&self, id: DownloadId) {
+        // The news are a moment old. They must not bring back an older limit while the user types.
+        let Some(limit) = app().manager.item(id).map(|item| item.speed_limit) else { return };
+        if self.limit.replace(limit) != limit {
+            show_limit(&self.window, limit);
+        }
     }
 }
 
-fn wire(window: &ProgressWindow, id: DownloadId) {
+/// Show a speed limit in bytes per second; 0 = none.
+fn show_limit(window: &ProgressWindow, limit: u64) {
+    let kilobytes = Some(limit / 1024).filter(|limit| *limit > 0);
+    window.set_limited(kilobytes.is_some());
+    window.set_limit(kilobytes.unwrap_or(USUAL_LIMIT).to_string().into());
+}
+
+fn wire(window: &ProgressWindow, id: DownloadId, limit: &Rc<Cell<u64>>) {
     window.window().on_close_requested(move || {
         close(id);
         CloseRequestResponse::KeepWindowShown
@@ -148,9 +176,16 @@ fn wire(window: &ProgressWindow, id: DownloadId) {
         _ => actions::start(&[id]),
     });
     window.on_explain(move || ended::explain_failure(id));
+    let shown = Rc::clone(limit);
     window.on_limit_changed(calling(window, move |window| {
-        let problem = set_limit(id, window.get_limited().then(|| window.get_limit()).as_deref());
-        window.set_limit_problem(problem.err().unwrap_or_default().into());
+        let problem = match set_limit(id, window.get_limited().then(|| window.get_limit()).as_deref()) {
+            Ok(limit) => {
+                shown.set(limit);
+                String::new()
+            }
+            Err(problem) => problem,
+        };
+        window.set_limit_problem(problem.into());
     }));
     window.on_show_completed_changed(calling(window, |window| {
         let show = window.get_show_completed();
@@ -177,13 +212,16 @@ fn calling(window: &ProgressWindow, action: impl Fn(&ProgressWindow) + 'static) 
 }
 
 /// Limit the speed of a download to so many KB/s, as the user has typed it. `None` = no limit.
-fn set_limit(id: DownloadId, limit: Option<&str>) -> Result<(), String> {
+/// Returns the limit in bytes per second.
+fn set_limit(id: DownloadId, limit: Option<&str>) -> Result<u64, String> {
     let kilobytes = match limit.map(text::parse_number) {
         None => 0,
         Some(Some(kilobytes)) if kilobytes > 0 => kilobytes,
         Some(_) => return Err("Enter the speed in KB/s, for example 500.".into()),
     };
-    app().manager.set_speed_limit(id, kilobytes.saturating_mul(1024)).map_err(|e| e.to_string())
+    let limit = kilobytes.saturating_mul(1024);
+    app().manager.set_speed_limit(id, limit).map_err(|e| e.to_string())?;
+    Ok(limit)
 }
 
 // ---------------------------------------------------------------- what it shows
@@ -294,6 +332,9 @@ fn no_pieces(download: &DownloadSnapshot) -> &'static str {
     match download.kind {
         DownloadKind::Hls => "A stream comes in many small pieces, one after the other.",
         DownloadKind::Media => "yt-dlp fetches this video. It does not say how it goes about it.",
+        DownloadKind::Http if is_receiving(download) && download.downloaded > 0 => {
+            "The server does not say how large the file is. So it comes in one piece."
+        }
         DownloadKind::Http => "Nothing is being received at the moment.",
     }
 }
@@ -416,6 +457,17 @@ mod tests {
         let rows = piece_rows(&running(), &states(true));
         let first = PieceRow { number: 2, state: PieceState::Receiving, received: "512 B".into(), size: "1 KB".into() };
         assert_eq!((rows.len(), &rows[0], rows[1].number), (2, &first, 3));
+    }
+
+    #[test]
+    fn a_file_of_unknown_size_comes_in_one_piece() {
+        let unknown = DownloadSnapshot { content_length: None, parts: Vec::new(), ..running() };
+        assert!(no_pieces(&unknown).contains("one piece"));
+        for stopped in
+            [DownloadSnapshot { downloaded: 0, ..unknown.clone() }, DownloadSnapshot { status: DownloadStatus::Paused, ..unknown }]
+        {
+            assert!(no_pieces(&stopped).starts_with("Nothing"));
+        }
     }
 
     #[test]

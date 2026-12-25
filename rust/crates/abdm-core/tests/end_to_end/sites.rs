@@ -8,6 +8,21 @@ use abdm_core::{DownloadKind, NewDownload};
 /// The first video on YouTube, 19 seconds long.
 const VIDEO: &str = "https://www.youtube.com/watch?v=jNQXAC9IVRw";
 
+/// The page is asked for its title when the download starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_video_can_be_added_without_its_title() {
+    let app = App::new();
+    let request = |name: Option<&str>| NewDownload {
+        kind: Some(DownloadKind::Media),
+        name: name.map(str::to_owned),
+        start: false,
+        ..app.request("https://example.com/watch?v=1")
+    };
+    let name = |request| app.item(app.add(request).unwrap()).unwrap().name;
+    assert_eq!(name(request(None)), "video.mp4");
+    assert_eq!(name(request(Some("mine.mp4"))), "mine.mp4");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "downloads about 120 MB from GitHub and a video from YouTube"]
 async fn the_programs_are_installed_and_a_video_is_downloaded() {

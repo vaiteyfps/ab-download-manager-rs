@@ -12,8 +12,8 @@ use slint::{CloseRequestResponse, ComponentHandle};
 /// So many characters of the link fit into the window.
 const LINK_LENGTH: usize = 54;
 
-pub(super) fn show(download: &DownloadSnapshot, place: Place) -> Option<FailedWindow> {
-    let window = window::create::<FailedWindow>(Entrance::Quiet)?;
+pub(super) fn show(download: &DownloadSnapshot, place: Place, entrance: Entrance) -> Option<FailedWindow> {
+    let window = window::create::<FailedWindow>(entrance)?;
     let DownloadSnapshot { id, name, link, .. } = download;
     let id = *id;
     let Explanation { title, what_happened, what_to_do, way_out } = failures::explain(download);

@@ -100,7 +100,7 @@ impl MediaFormat {
 pub struct MediaItem {
     /// The chosen format.
     pub format: MediaFormat,
-    /// The title of the page, which becomes the file's name.
+    /// The title of the page, which becomes the file's name. Empty until somebody has looked at it.
     pub title: String,
     /// Bytes received, while it is not running.
     pub downloaded: u64,

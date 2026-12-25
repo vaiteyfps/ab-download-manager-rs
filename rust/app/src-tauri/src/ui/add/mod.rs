@@ -2,6 +2,7 @@
 
 mod batch;
 mod form;
+mod links;
 mod lookup;
 mod quality;
 mod single;
@@ -79,12 +80,7 @@ fn copied_link() -> Option<String> {
 /// Every web link in a text, each of them once.
 fn links_in(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
-    text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
-        .map(|word| word.trim_matches([',', ';', '(', ')', '\'']))
-        .filter(|word| is_web_link(word) && seen.insert(*word))
-        .take(MAX_LINKS)
-        .map(ToOwned::to_owned)
-        .collect()
+    links::in_text(text).filter(|link| seen.insert(*link)).take(MAX_LINKS).map(ToOwned::to_owned).collect()
 }
 
 /// A callback for a window: it calls `action` as long as the state of the window exists.

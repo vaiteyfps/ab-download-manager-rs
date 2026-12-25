@@ -19,14 +19,14 @@ pub(super) struct Screen {
     pub(super) scale: f32,
 }
 
-/// The screen the mouse is on, where the user has just clicked something.
+/// The screen the mouse is on, where the user has just clicked something. While the PC is locked,
+/// Windows does not tell where that is. Then it is the first screen.
 pub(super) fn screen_with_mouse() -> Option<Screen> {
     // SAFETY: these only fill in the values given to them, which live here.
     unsafe {
         let mut mouse = POINT { x: 0, y: 0 };
-        if GetCursorPos(&raw mut mouse) == 0 {
-            return None;
-        }
+        // If this fails, the point stays where the first screen begins.
+        GetCursorPos(&raw mut mouse);
         let monitor = MonitorFromPoint(mouse, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..mem::zeroed() };
         if GetMonitorInfoW(monitor, &raw mut info) == 0 {

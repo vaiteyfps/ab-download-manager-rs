@@ -40,9 +40,11 @@ fn drag(window: &Window, file: &Path) -> Result<()> {
 
 /// What a file is for other programs: the same that they get from Explorer.
 fn file_data(file: &Path) -> Result<IDataObject> {
+    // The shell does not take a path like `D:/Films`, but the user may have typed the folder so.
+    let file = std::path::absolute(file)?;
     // SAFETY: the path lives during the call, and COM is ready on this thread.
     unsafe {
-        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(file), None)?;
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(file.as_path()), None)?;
         item.BindToHandler(None, &BHID_DataObject)
     }
 }
@@ -107,5 +109,7 @@ mod tests {
         // The folder may be given in its short form.
         assert_eq!(std::fs::canonicalize(&files[0]).unwrap(), std::fs::canonicalize(&file).unwrap());
         assert!(file_data(&folder.path().join("missing.txt")).is_err());
+        let typed = file.to_str().unwrap().replace('\\', "/");
+        assert!(file_data(Path::new(&typed)).is_ok(), "{typed}");
     }
 }

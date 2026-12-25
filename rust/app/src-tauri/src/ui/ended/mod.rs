@@ -1,10 +1,12 @@
 //! What the user hears of when a download ends, as in the original app: "Download Completed", or
-//! "Download Error" with an explanation. These windows never take the keyboard.
+//! "Download Error" with an explanation. These windows never take the keyboard, unless the user has
+//! asked for one.
 
 mod completed;
 mod failed;
 
 use super::generated::{CompletedWindow, FailedWindow};
+use super::window::Entrance;
 use super::{platform, progress, status, window};
 use crate::app::app;
 use crate::notifications;
@@ -48,7 +50,7 @@ pub(super) fn tell(ended: &[DownloadSnapshot]) {
     for download in ended {
         let screen = Screen { is_watched: progress::is_open(download.id), has_room: count() < MAX_OPEN && !platform::is_full_screen() };
         match news_of(download, &settings, screen) {
-            News::Window if show(download) => {}
+            News::Window if show(download, Entrance::Quiet) => {}
             News::Window | News::Notification => notify(download),
             News::Nothing => {}
         }
@@ -61,7 +63,7 @@ pub(super) fn tell(ended: &[DownloadSnapshot]) {
 /// The user asks why a download has failed.
 pub(super) fn explain_failure(id: DownloadId) {
     if let Some(download) = app().manager.get(id).filter(|download| download.status == DownloadStatus::Error) {
-        show(&download);
+        show(&download, Entrance::InFront);
     }
 }
 
@@ -109,13 +111,13 @@ fn count() -> usize {
 
 /// Show the window about the end of a download, instead of an older one. Returns whether there
 /// is one now.
-fn show(download: &DownloadSnapshot) -> bool {
+fn show(download: &DownloadSnapshot, entrance: Entrance) -> bool {
     close(download.id);
     let place = window::Place::Centre { after: count() };
     let ending = if download.status == DownloadStatus::Completed {
         completed::show(download, place).map(Ending::Completed)
     } else {
-        failed::show(download, place).map(Ending::Failed)
+        failed::show(download, place, entrance).map(Ending::Failed)
     };
     let is_shown = ending.is_some();
     if let Some(ending) = ending {

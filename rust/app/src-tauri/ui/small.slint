@@ -212,6 +212,8 @@ export component MessageWindow inherits TitledWindow {
     callback answered(yes: bool);
 
     title: "AB Download Manager";
+    // The windows about the end of a download are, too. They would hide it.
+    always-on-top: true;
     width: 440px;
     height: Frame.height + content.min-height;
     forward-focus: keys;

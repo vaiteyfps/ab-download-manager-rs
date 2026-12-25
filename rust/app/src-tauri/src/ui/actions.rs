@@ -119,7 +119,7 @@ pub(super) fn with_file(id: DownloadId, what: fn(DownloadId) -> Result<(), OpenE
 
 /// Open a finished file.
 pub(super) fn open(id: DownloadId) {
-    with_file(id, files::open);
+    with_file(id, files::open_or_show);
 }
 
 pub(super) fn show_in_folder(id: DownloadId) {

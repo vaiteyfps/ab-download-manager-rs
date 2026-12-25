@@ -93,10 +93,14 @@ impl Power {
     }
 
     async fn time_is_up(&self, action: PowerAction, countdown: u64) {
-        let manager = &app().manager;
+        if self.countdown.load(Ordering::SeqCst) != countdown {
+            // It was cancelled. What is on the screen by now belongs to a newer one.
+            return;
+        }
         ui::hide_countdown();
-        if self.countdown.load(Ordering::SeqCst) != countdown || !manager.is_idle() {
-            // It was cancelled, or a new download is running by now.
+        let manager = &app().manager;
+        if !manager.is_idle() {
+            // A new download is running by now.
             return;
         }
         tracing::info!("all downloads are finished: {action:?}");

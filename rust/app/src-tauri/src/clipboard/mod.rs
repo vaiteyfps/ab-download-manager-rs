@@ -140,6 +140,11 @@ fn is_known_file(name: &str, settings: &Settings) -> bool {
     is_stream || settings.category_of(name).is_some()
 }
 
+/// Whether a link leads to a video on a page of a known site.
+pub(crate) fn is_video_link(link: &str) -> bool {
+    Url::parse(link).is_ok_and(|url| url.host_str().is_some_and(|host| is_video_page(host, url.path())))
+}
+
 fn is_video_page(host: &str, path: &str) -> bool {
     let is_site = |site: &&str| host.strip_suffix(*site).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
     VIDEO_SITES.iter().any(is_site) && !LISTS.contains(&path)

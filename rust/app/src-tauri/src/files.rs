@@ -106,6 +106,15 @@ pub(crate) fn show_extracted(id: DownloadId) -> Result<(), OpenError> {
     }
 }
 
+/// Open a finished file. If the app itself has deleted an archive after it was extracted, show what
+/// came out of it instead.
+pub(crate) fn open_or_show(id: DownloadId) -> Result<(), OpenError> {
+    match open(id) {
+        Err(OpenError::Gone) => show_extracted(id).map_err(|_| OpenError::Gone),
+        result => result,
+    }
+}
+
 fn open_path(path: &Path) -> Result<(), OpenError> {
     Ok(app().handle.opener().open_path(path.to_string_lossy(), None::<&str>)?)
 }

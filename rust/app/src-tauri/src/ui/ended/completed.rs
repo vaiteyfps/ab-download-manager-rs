@@ -50,7 +50,7 @@ fn wire(window: &CompletedWindow, id: DownloadId) {
     };
     window.on_open({
         let act = act.clone();
-        move || act(files::open, CANNOT_OPEN)
+        move || act(files::open_or_show, CANNOT_OPEN)
     });
     window.on_open_folder({
         let act = act.clone();

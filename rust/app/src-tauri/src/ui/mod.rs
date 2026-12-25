@@ -173,6 +173,7 @@ pub(crate) fn queues_changed(queues: Vec<Queue>) {
 pub(crate) fn settings_changed(settings: Settings) {
     post(move || {
         window::dress_all();
+        progress::settings_changed(&settings);
         main::settings_changed(settings);
     });
 }

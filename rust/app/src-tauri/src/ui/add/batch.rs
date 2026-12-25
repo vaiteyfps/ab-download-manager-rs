@@ -1,6 +1,6 @@
 //! "Add downloads": many links at once, for the user to pick from.
 
-use super::{Layer, MAX_LINKS, calling, target};
+use super::{Layer, MAX_LINKS, calling, form, target};
 use crate::app::app;
 use crate::incoming::Incoming;
 use crate::ui::generated::{BatchWindow, Destination, LinkRow};
@@ -106,13 +106,15 @@ impl Batch {
         window::close(self.window.clone_strong());
     }
 
-    /// Add links to the list, as far as there is room.
+    /// Add links to the list, as far as there is room. One that is there already does not come a
+    /// second time.
     fn take_in(&self, links: Vec<(Incoming, bool)>) {
         let mut all = self.links.borrow_mut();
-        let room = MAX_LINKS.saturating_sub(all.len());
-        for (link, is_known) in links.into_iter().take(room) {
-            self.rows.push(row(&link, is_known));
-            all.push(link);
+        for (link, is_known) in links {
+            if all.len() < MAX_LINKS && !all.iter().any(|other| other.link == link.link) {
+                self.rows.push(row(&link, is_known));
+                all.push(link);
+            }
         }
         self.count();
     }
@@ -137,11 +139,14 @@ impl Batch {
         };
         self.window.set_can_add(false);
         self.window.set_problem(SharedString::new());
+        let shown = self.rows.row_count();
         let batch = Rc::downgrade(self);
         spawn(async move {
-            let added = blocking(move || Ok::<_, Infallible>(app().manager.add_all(requests))).await;
-            if let (Some(batch), Ok(added)) = (batch.upgrade(), added) {
-                batch.added(indexes.into_iter().zip(added));
+            let added = blocking(move || add_to_list(requests)).await;
+            let Some(batch) = batch.upgrade() else { return };
+            match added {
+                Ok(added) => batch.added(shown, indexes.into_iter().zip(added)),
+                Err(problem) => batch.go_on(&problem),
             }
         });
     }
@@ -152,15 +157,19 @@ impl Batch {
         let is_sorted = window.get_can_sort() && window.get_destination() == Destination::ByType;
         let folder = if is_sorted { None } else { Some(target::checked(Path::new(window.get_folder().trim()))?) };
         let queue_id = usize::try_from(window.get_queue()).ok().and_then(|index| self.queues.get(index)).copied();
+        let can_read_videos = app().manager.media_tools_status().ready();
+        let request = |link: &Incoming| {
+            let download = form::video_if_known(link.clone().into_download(), can_read_videos);
+            NewDownload { folder: folder.clone(), queue_id, ..download }
+        };
         let links = self.links.borrow();
         let chosen = self.rows.iter().zip(&*links).enumerate().filter(|(_, (row, _))| row.chosen);
-        Ok(chosen
-            .map(|(index, (_, link))| (index, NewDownload { folder: folder.clone(), queue_id, ..link.clone().into_download() }))
-            .collect())
+        Ok(chosen.map(|(index, (_, link))| (index, request(link))).collect())
     }
 
-    /// Close the window, or show what could not be added.
-    fn added<T>(&self, results: impl Iterator<Item = (usize, abdm_core::Result<T>)>) {
+    /// Close the window, unless something could not be added, or more links have come since there
+    /// were `shown` of them.
+    fn added<T>(&self, shown: usize, results: impl Iterator<Item = (usize, abdm_core::Result<T>)>) {
         let mut problems = Vec::new();
         for (index, result) in results {
             match result {
@@ -168,13 +177,26 @@ impl Batch {
                 Err(e) => problems.push(format!("{}: {e}", self.rows.row_data(index).unwrap_or_default().link)),
             }
         }
-        if problems.is_empty() {
+        if problems.is_empty() && self.rows.row_count() == shown {
             return self.close();
         }
         self.count();
-        self.window.set_can_add(true);
-        self.window.set_problem(in_short(&problems).into());
+        self.go_on(&in_short(&problems));
     }
+
+    /// The user can choose again. `problem` says what went wrong, if something did.
+    fn go_on(&self, problem: &str) {
+        self.window.set_can_add(true);
+        self.window.set_problem(problem.into());
+    }
+}
+
+/// Add downloads, if the folder that was chosen for all of them can be used.
+fn add_to_list(requests: Vec<NewDownload>) -> Result<Vec<abdm_core::Result<abdm_core::DownloadId>>, String> {
+    if let Some(folder) = requests.first().and_then(|request| request.folder.as_deref()) {
+        target::make_ready(folder)?;
+    }
+    Ok(app().manager.add_all(requests))
 }
 
 /// Links that were downloaded before are not chosen at first. The name is the one that the file
