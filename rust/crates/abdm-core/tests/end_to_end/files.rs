@@ -204,3 +204,15 @@ async fn a_download_stays_paused_until_it_is_started() {
     app.start(id).unwrap();
     app.finished(id).await;
 }
+
+/// Browsers get the file from such a server, because they do not ask for a part of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_refuses_to_send_parts() {
+    let file = bytes(100_000);
+    let (app, server) = (App::new(), Server::start(&file).await);
+    for status in [400, 403, 416, 501] {
+        let done = app.download(server.link(&format!("{status}.bin?no_parts={status}"))).await;
+        assert_eq!(done.resume_support, Some(false), "{status}");
+        assert!(app.read(&format!("{status}.bin")) == file, "{status}");
+    }
+}

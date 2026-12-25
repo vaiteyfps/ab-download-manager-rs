@@ -1,9 +1,10 @@
 //! What the extension and scripts send: the JSON of the original app.
 
 use serde::{Deserialize, Deserializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
+/// So many links fit into the window that shows them.
 const MAX_ITEMS: usize = 500;
 const MAX_LINK_LENGTH: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
@@ -103,19 +104,53 @@ enum AddBody {
 }
 
 /// Read and check the JSON of an [`AddDownloadsRequest`]: the body of `/add`, which is also
-/// what an `abdm://add` link carries.
+/// what an `abdm://add` link carries. A link that cannot be used, one that is there twice and what
+/// is too much are left out, because the user wants the others.
 pub fn parse_add_request(json: &str) -> Result<AddDownloadsRequest, &'static str> {
-    let request = match serde_json::from_str(json).map_err(|_| "invalid request body")? {
+    let body = serde_json::from_str(json).or_else(|_| serde_json::from_str(&without_half_characters(json)));
+    let mut request = match body.map_err(|_| "invalid request body")? {
         AddBody::Full(request) => request,
         AddBody::Links(items) => AddDownloadsRequest { items, options: AddOptions::default(), request_id: None },
     };
-    if !(1..=MAX_ITEMS).contains(&request.items.len()) {
-        return Err("invalid number of items");
+    let count = request.items.len();
+    let mut seen = HashSet::new();
+    request.items.retain(|item| item.is_within_limits() && seen.insert(item.link.clone()));
+    request.items.truncate(MAX_ITEMS);
+    if request.items.len() < count {
+        tracing::warn!("left out {} of {count} links", count - request.items.len());
     }
-    if !request.items.iter().all(DownloadSource::is_within_limits) {
-        return Err("invalid item");
+    if request.items.is_empty() { Err("no usable links") } else { Ok(request) }
+}
+
+/// The same JSON with `\ufffd` in place of every half of a character. Pages cut off long titles,
+/// also in the middle of an emoji, and browsers then write its first half (`\ud83d`).
+fn without_half_characters(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let mut rest = json;
+    while let Some((before, escape)) = rest.split_once('\\') {
+        out.push_str(before);
+        let after = escape.get(5..).unwrap_or_default();
+        let kept = match (utf16_unit(escape), after.strip_prefix('\\').and_then(utf16_unit)) {
+            (Some(0xD800..=0xDBFF), Some(0xDC00..=0xDFFF)) => 11,
+            (Some(0xD800..=0xDFFF), _) => {
+                out.push_str("\\ufffd");
+                rest = after;
+                continue;
+            }
+            // What follows the backslash belongs to it, also another backslash.
+            _ => escape.chars().next().map_or(0, char::len_utf8),
+        };
+        let (kept, after) = escape.split_at(kept);
+        out.push('\\');
+        out.push_str(kept);
+        rest = after;
     }
-    Ok(request)
+    out + rest
+}
+
+/// The number in `uXXXX`.
+fn utf16_unit(escape: &str) -> Option<u32> {
+    u32::from_str_radix(escape.strip_prefix('u')?.get(..4)?, 16).ok()
 }
 
 /// A complete download from a script, which is added without asking.
@@ -187,23 +222,48 @@ mod tests {
 
     #[test]
     fn limits() {
-        let links = |count: usize| format!("[{}]", vec![r#"{"link":"https://x/a"}"#; count].join(","));
-        assert!(parse_add_request(&links(MAX_ITEMS)).is_ok());
-        assert_eq!(parse_add_request(&links(MAX_ITEMS + 1)).unwrap_err(), "invalid number of items");
-        assert_eq!(parse_add_request("[]").unwrap_err(), "invalid number of items");
-        assert_eq!(parse_add_request("{oops").unwrap_err(), "invalid request body");
+        let usable = |json: &str| parse_add_request(json).map(|request| request.items.len());
+        let links = |count: usize| {
+            let list: Vec<String> = (0..count).map(|number| format!(r#"{{"link":"https://x/{number}"}}"#)).collect();
+            format!("[{}]", list.join(","))
+        };
+        assert_eq!((usable(&links(MAX_ITEMS)), usable(&links(MAX_ITEMS + 1))), (Ok(MAX_ITEMS), Ok(MAX_ITEMS)));
+        assert_eq!(usable("[]"), Err("no usable links"));
+        assert_eq!(usable("{oops"), Err("invalid request body"));
 
         let link = |length: usize| format!(r#"[{{"link":"{}"}}]"#, "x".repeat(length));
-        assert!(parse_add_request(&link(MAX_LINK_LENGTH)).is_ok());
-        assert_eq!(parse_add_request(&link(MAX_LINK_LENGTH + 1)).unwrap_err(), "invalid item");
-        assert_eq!(parse_add_request(&link(0)).unwrap_err(), "invalid item");
+        assert_eq!(usable(&link(MAX_LINK_LENGTH)), Ok(1));
+        assert_eq!(usable(&link(MAX_LINK_LENGTH + 1)), Err("no usable links"));
+        assert_eq!(usable(&link(0)), Err("no usable links"));
 
         let headers = |count: usize| {
             let list: Vec<String> = (0..count).map(|number| format!(r#""X-{number}":"1""#)).collect();
             format!(r#"[{{"link":"https://x/a","headers":{{{}}}}}]"#, list.join(","))
         };
-        assert!(parse_add_request(&headers(MAX_HEADERS)).is_ok());
-        assert_eq!(parse_add_request(&headers(MAX_HEADERS + 1)).unwrap_err(), "invalid item");
+        assert_eq!(usable(&headers(MAX_HEADERS)), Ok(1));
+        assert_eq!(usable(&headers(MAX_HEADERS + 1)), Err("no usable links"));
+    }
+
+    /// In a selection, a picture and its title lead to the same file, and a `data:` link is far too long.
+    #[test]
+    fn one_odd_link_does_not_spoil_the_others() {
+        let data = format!("data:text/csv;base64,{}", "QUJD".repeat(MAX_LINK_LENGTH));
+        let list = ["https://x/a.zip", &data, "https://x/a.zip", "https://x/b.zip"].map(|link| format!(r#"{{"link":"{link}"}}"#));
+        let request = parse_add_request(&format!("[{}]", list.join(","))).unwrap();
+        let links: Vec<&str> = request.items.iter().map(|item| item.link.as_str()).collect();
+        assert_eq!(links, ["https://x/a.zip", "https://x/b.zip"]);
+    }
+
+    #[test]
+    fn half_an_emoji_is_replaced() {
+        for (json, text) in [
+            (r"cats \ud83d", "cats \u{fffd}"),
+            (r"\ud83d\ud83d\ude00 \ude00!", "\u{fffd}\u{1f600} \u{fffd}!"),
+            (r"\\ud83d \ud83dx", "\\ud83d \u{fffd}x"),
+        ] {
+            let request = format!(r#"[{{"link":"https://x/a","description":"{json}","suggestedName":"{json}"}}]"#);
+            assert_eq!(parse_add_request(&request).unwrap().items[0].suggested_name.as_deref(), Some(text), "{json}");
+        }
     }
 
     #[test]

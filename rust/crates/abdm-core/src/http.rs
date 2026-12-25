@@ -17,13 +17,18 @@ const USER_AGENT: &str = concat!("ABDownloadManager-rs/", env!("CARGO_PKG_VERSIO
 const MAX_REDIRECTS: usize = 10;
 
 /// Headers that callers may not set: the engine manages them, or they would break the request.
-const MANAGED_HEADERS: [&str; 14] = [
+const MANAGED_HEADERS: [&str; 18] = [
     "accept-encoding",
     "connection",
     "content-length",
     "expect",
     "host",
+    // With these, the server only sends what is not in the browser's cache.
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
     "if-range",
+    "if-unmodified-since",
     "keep-alive",
     "proxy-authorization",
     "proxy-connection",
@@ -179,6 +184,22 @@ fn redirected(mut request: Request, target: Url) -> Result<Request> {
     Ok(request)
 }
 
+/// What a browser tells a server about the page a link was on: another site only learns which site
+/// it was, and a link from https to http leads to nothing (`strict-origin-when-cross-origin`).
+fn referer_for(page: &str, link: &Url) -> Option<HeaderValue> {
+    let mut page = validate_link(page).ok()?;
+    if page.scheme() == "https" && link.scheme() == "http" {
+        return None;
+    }
+    take_sign_in(&mut page);
+    page.set_fragment(None);
+    if !is_same_server(&page, link) {
+        page.set_path("/");
+        page.set_query(None);
+    }
+    HeaderValue::from_str(page.as_str()).ok()
+}
+
 /// Everything needed to send the requests of one download.
 #[derive(Clone)]
 pub(crate) struct RequestSpec {
@@ -209,8 +230,9 @@ impl RequestSpec {
             if MANAGED_HEADERS.contains(&name.as_str()) || name.as_str().starts_with("proxy-") {
                 continue;
             }
-            // Line breaks, which could smuggle in another header, are not valid in a value.
-            let value = HeaderValue::from_str(value.trim()).map_err(|_| invalid())?;
+            // Line breaks, which could smuggle in another header, are not valid in a value. Letters
+            // that are not ASCII are: cookies can have them, and browsers send them like this.
+            let value = HeaderValue::from_bytes(value.trim().as_bytes()).map_err(|_| invalid())?;
             checked.append(name, value);
         }
         // Byte ranges must mean the file itself, never a compressed form of it.
@@ -238,7 +260,7 @@ impl RequestSpec {
 
     /// The page the link was on, unless the headers have one already.
     pub(crate) fn referer(mut self, page: Option<&str>) -> Self {
-        if let Some(value) = page.filter(|p| validate_link(p).is_ok()).and_then(|p| HeaderValue::from_str(p).ok()) {
+        if let Some(value) = page.and_then(|page| referer_for(page, &self.url)) {
             self.headers.entry(header::REFERER).or_insert(value);
         }
         self
@@ -337,8 +359,15 @@ pub(crate) async fn read_limited(mut response: Response, max: usize) -> Result<O
 
 /// Ask the server about a link (size, name, whether it can continue a download) without
 /// downloading the file.
-pub(crate) async fn probe(client: &Client, request: &RequestSpec) -> Result<ProbeInfo> {
-    let response = send(client, request.get_range(client, 0, None)).await?;
+///
+/// Some servers refuse every request for a part of a file. With `or_whole` they are asked for all
+/// of it then, as browsers do.
+pub(crate) async fn probe(client: &Client, request: &RequestSpec, or_whole: bool) -> Result<ProbeInfo> {
+    let mut answer = send(client, request.get_range(client, 0, None)).await;
+    if or_whole && may_dislike_ranges(&answer) {
+        answer = send(client, request.get(client)).await;
+    }
+    let response = answer?;
     let status = response.status();
     let headers = response.headers();
     let range = ContentRange::of(headers);
@@ -367,6 +396,20 @@ pub(crate) async fn probe(client: &Client, request: &RequestSpec) -> Result<Prob
         content_type: owned(header::CONTENT_TYPE),
         hls: None,
     })
+}
+
+/// Whether a server may have refused a request only because it was for a part of a file. Some just
+/// hang up then.
+fn may_dislike_ranges(answer: &Result<Response>) -> bool {
+    match answer {
+        Ok(response) => match response.status().as_u16() {
+            // An empty file has no byte 0 to send.
+            416 => ContentRange::of(response.headers()).and_then(|range| range.total) != Some(0),
+            status => matches!(status, 400 | 403 | 405 | 406 | 500 | 501),
+        },
+        Err(Error::Network(e)) => e.is_request() && !e.is_connect() && !e.is_timeout(),
+        Err(_) => false,
+    }
 }
 
 impl ProbeInfo {
@@ -408,10 +451,12 @@ mod tests {
 
     #[test]
     fn headers_are_checked() {
-        let request = RequestSpec::new("https://x.com/", &headers(&[("Cookie", "a=b"), ("Range", "bytes=5-"), ("Host", "evil")])).unwrap();
+        let own = [("Cookie", "city=Zürich"), ("Range", "bytes=5-"), ("If-None-Match", "\"1\""), ("Host", "evil")];
+        let request = RequestSpec::new("https://x.com/", &headers(&own)).unwrap();
         let mut names: Vec<_> = request.headers.keys().map(HeaderName::as_str).collect();
         names.sort_unstable();
         assert_eq!(names, ["accept-encoding", "cookie"]);
+        assert_eq!(request.headers[header::COOKIE].as_bytes(), "city=Zürich".as_bytes());
         assert!(RequestSpec::new("https://x.com/", &headers(&[("X-Test", "a\r\nInjected: 1")])).is_err());
         assert!(RequestSpec::new("https://x.com/", &headers(&[("Bad Name", "1")])).is_err());
     }
@@ -462,6 +507,18 @@ mod tests {
         assert_eq!(without_sign_in("https://x.com"), "https://x.com", "nothing else is changed");
         #[cfg(feature = "media")]
         assert_eq!(with_sign_in("https://x.com/v", Some("me"), Some("se/cret")), "https://me:se%2Fcret@x.com/v");
+    }
+
+    #[test]
+    fn other_sites_only_learn_which_site_a_link_was_on() {
+        for (link, referer) in [
+            ("https://x.com/a.zip", Some("https://x.com/page?id=5")),
+            ("https://cdn.x.com/a.zip", Some("https://x.com/")),
+            ("http://x.com/a.zip", None),
+        ] {
+            let request = RequestSpec::new(link, &BTreeMap::new()).unwrap().referer(Some("https://me:pw@x.com/page?id=5#part"));
+            assert_eq!(request.headers.get(header::REFERER).map(HeaderValue::as_bytes), referer.map(str::as_bytes), "{link}");
+        }
     }
 
     #[test]

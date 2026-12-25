@@ -207,7 +207,7 @@ impl Transfer {
         if old == self.link.url || !is_gone {
             return Ok(false);
         }
-        let Ok(info) = unless_stopped(stop, http::probe(&self.client, &self.link)).await? else { return Ok(false) };
+        let Ok(info) = unless_stopped(stop, http::probe(&self.client, &self.link, false)).await? else { return Ok(false) };
         match Url::parse(&info.final_url) {
             Ok(new) if new != old => {
                 *lock(&self.address) = self.link.for_url(&new);

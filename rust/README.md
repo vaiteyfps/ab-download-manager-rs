@@ -79,7 +79,7 @@ Compared to the original:
 * The app takes its port on both addresses of the PC. Browsers look for "localhost" on `[::1]`
   first, and whoever listens there gets the cookies. If another program has the port there,
   Settings → Browser says so.
-* 1 MiB and 10 seconds for each request, at most 16 at once, bounded item/link/header counts,
+* 4 MiB and 10 seconds for each request, at most 16 at once, bounded item/link/header counts,
   request-id de-duplication.
 * Only `http`/`https` links. Header names/values validated (no CR/LF injection); the engine
   controls `Range`, `Host`, `Accept-Encoding`, etc.

@@ -247,12 +247,24 @@ async fn the_key_can_be_asked_for_everywhere() {
     server.handle.stop().await;
 }
 
+/// "Download selected" on a page with many links, of a site with large cookies.
+#[tokio::test]
+async fn a_selection_of_many_links() {
+    let server = Server::start("", false).await;
+    let cookie = "c".repeat(3500);
+    let links: Vec<String> =
+        (0..600).map(|number| format!(r#"{{"link":"https://example.com/{number}.zip","headers":{{"Cookie":"{cookie}"}}}}"#)).collect();
+    assert_eq!(status(server.post("/add", format!(r#"{{"items":[{}]}}"#, links.join(",")))).await, 200);
+    assert_eq!(server.app.added.lock().unwrap()[0].items.len(), 500, "as many as the window can show");
+    server.handle.stop().await;
+}
+
 #[tokio::test]
 async fn bad_requests_and_repeats() {
     let server = Server::start("", false).await;
     assert_eq!(status(server.post("/add", "{oops")).await, 400);
     assert_eq!(status(server.post("/add", r#"{"items":[]}"#)).await, 400);
-    assert_eq!(status(server.post("/add", "x".repeat(2 * 1024 * 1024))).await, 413);
+    assert_eq!(status(server.post("/add", "x".repeat(4 * 1024 * 1024 + 1))).await, 413);
     // The extension tries again with the same id: handled once.
     assert_eq!(status(server.post("/add", BODY)).await, 200);
     assert_eq!(status(server.post("/add", BODY)).await, 200);

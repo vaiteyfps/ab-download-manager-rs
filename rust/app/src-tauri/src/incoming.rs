@@ -47,7 +47,8 @@ impl Incoming {
             link: source.link.trim().to_owned(),
             headers: source.headers,
             download_page: source.download_page,
-            suggested_name: source.suggested_name,
+            // The title of a page can have a slash in it. It is not a path.
+            suggested_name: source.suggested_name.map(|name| name.replace(['/', '\\'], "_")),
             kind: Some(kind),
         })
     }
@@ -74,6 +75,14 @@ pub(crate) fn is_web_link(link: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The extension names a video after the title of its page.
+    #[test]
+    fn a_slash_in_a_title_does_not_cut_off_the_name() {
+        let json = r#"[{"type":"hls","link":"https://example.com/v.m3u8","suggestedName":"AC/DC - Live-1920p.ts"}]"#;
+        let source = abdm_integration::parse_add_request(json).unwrap().items.remove(0);
+        assert_eq!(Incoming::from_source(source).unwrap().suggested_name.as_deref(), Some("AC_DC - Live-1920p.ts"));
+    }
 
     #[test]
     fn only_web_addresses_are_downloads() {

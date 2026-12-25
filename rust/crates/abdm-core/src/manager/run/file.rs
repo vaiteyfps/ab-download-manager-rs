@@ -18,7 +18,9 @@ use url::Url;
 impl Run {
     pub(super) async fn download_file(&mut self) -> Result<()> {
         let request = self.request()?;
-        let ask = || http::probe(&self.client, &request);
+        // A server that has sent parts of this file before refuses them now for another reason.
+        let or_whole = self.item.resume_support != Some(true);
+        let ask = || http::probe(&self.client, &request, or_whole);
         let mut info = persistently(&self.cancel, self.settings.max_retries, ask).await?;
         self.refuse_a_page(&request, &info).await?;
         let saved = self.saved_parts(&info).await?;

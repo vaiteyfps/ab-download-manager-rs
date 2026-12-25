@@ -93,7 +93,7 @@ async fn links_reach_the_app_with_the_api_key() {
         settings.integration.api_key_enforced = true;
     });
 
-    let links = r#"{"requestId":"r1","items":[{"link":"https://example.com/a.zip","type":"http","headers":{"Cookie":"x=1"}}],"options":{"silentAdd":false,"silentStart":false}}"#;
+    let links = r#"{"requestId":"r1","items":[{"link":"https://example.com/a.zip","type":"http","headers":{"Cookie":"x=1"},"description":"half an emoji \ud83d"}],"options":{"silentAdd":false,"silentStart":false}}"#;
     let input = [request("B_1", "ping", ""), request("B_2", "add", links), request("B_3", "rm -rf", "")].concat();
     let (code, replies) = tokio::task::spawn_blocking(move || run_host(folder.path(), &[CHROME], &input)).await.unwrap();
     assert_eq!((code, replies.len()), (Some(0), 3));

@@ -7,6 +7,7 @@
 use crate::http;
 use abdm_core::{IntegrationSettings, Settings, sys};
 use abdm_integration::{API_KEY_HEADER, CHALLENGE_HEADER, PROOF_HEADER, key_proof, random_token, secrets_match};
+use serde::Deserialize;
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -18,12 +19,13 @@ const APP_FILE: &str = if cfg!(windows) { "abdm-app.exe" } else { "abdm-app" };
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Any JSON object. What is in it is for the app to check.
+#[derive(Deserialize)]
+struct Object {}
+
 /// Hand the links in `request` to the app: the same JSON that the extension sends to `/add`.
 pub(crate) fn add(request: &str) -> Result<(), String> {
-    let json: serde_json::Value = serde_json::from_str(request).map_err(|e| format!("invalid add request: {e}"))?;
-    if !json.is_object() {
-        return Err("invalid add request".into());
-    }
+    serde_json::from_str::<Object>(request).map_err(|e| format!("invalid add request: {e}"))?;
     let settings = load_settings()?;
     if !settings.enabled {
         return Err("browser integration is turned off in AB Download Manager".into());

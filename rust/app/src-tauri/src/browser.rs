@@ -181,7 +181,9 @@ fn receive(request: AddDownloadsRequest) -> Result<(), String> {
     if links.is_empty() {
         return Err("no supported links".into());
     }
-    if !request.options.silent_add {
+    // Several links come from a selection, with everything that was in it. The user is always asked
+    // about them, as in the original app.
+    if !request.options.silent_add || links.len() > 1 {
         return ui::incoming(links).map_err(|e| e.to_string());
     }
     let start = request.options.silent_start;
@@ -258,6 +260,12 @@ mod tests {
         drop(other);
         assert!(may_work_now(server.as_ref(), &status).await);
         assert_eq!(listen(&mut server, on(port), Arc::default()).await, BrowserStatus::Ready { port });
+    }
+
+    #[test]
+    fn a_selection_is_never_added_without_asking() {
+        let json = r#"{"items":[{"link":"https://example.com/a.zip"},{"link":"https://example.com/"}],"options":{"silentAdd":true}}"#;
+        assert!(receive(abdm_integration::parse_add_request(json).unwrap()).is_err(), "there is no window to ask in");
     }
 
     /// The extension then lets the browser download the link.

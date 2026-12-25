@@ -193,7 +193,7 @@ async fn ask(client: &Client, request: &RequestSpec, kind: Option<DownloadKind>)
     if kind == Some(DownloadKind::Hls) || (kind.is_none() && hls::looks_like_hls(request.url.as_str())) {
         return ask_about_stream(client, request).await;
     }
-    let info = http::probe(client, request).await?;
+    let info = http::probe(client, request, true).await?;
     // Some servers tell only by the content type that a link is a playlist.
     let is_playlist = info.content_type.as_deref().is_some_and(|content| content.to_ascii_lowercase().contains("mpegurl"));
     if kind.is_none() && is_playlist { ask_about_stream(client, request).await } else { Ok(info) }

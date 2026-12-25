@@ -18,7 +18,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-const MAX_BODY: usize = 1024 * 1024;
+/// Hundreds of links, each with the cookies of its site. The native-messaging host takes as much.
+const MAX_BODY: usize = 4 * 1024 * 1024;
 /// How long [`ServerHandle::stop`] waits for requests that are not answered yet.
 const PATIENCE: Duration = Duration::from_secs(2);
 

@@ -34,6 +34,8 @@ struct Behaviour {
     refuse_with: Option<u16>,
     /// Remembers which ranges were asked for.
     record: bool,
+    /// Refuses every request for a part of the file with this status.
+    no_parts: Option<u16>,
 }
 
 pub(crate) struct Server {
@@ -121,6 +123,9 @@ async fn serve(State(shared): State<Arc<Shared>>, Query(behaviour): Query<Behavi
     let number = shared.requests.fetch_add(1, Ordering::SeqCst) + 1;
     let etag = format!("\"v{}\"", shared.version.load(Ordering::SeqCst));
     let asked = requested_range(&headers);
+    if let Some(status) = behaviour.no_parts.filter(|_| asked.is_some()) {
+        return Response::builder().status(status).body(Body::empty()).unwrap();
+    }
     // With another version than the client knows, the whole new file is sent (RFC 9110).
     let outdated = behaviour.versioned && headers.get(header::IF_RANGE).is_some_and(|known| *known != *etag);
     let size = shared.file.len() as u64;
