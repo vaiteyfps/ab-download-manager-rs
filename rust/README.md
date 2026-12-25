@@ -233,10 +233,11 @@ versions, can keep yt-dlp up to date (at most once a day) and can remove them.
 
 **Queues and their schedule**: a queue runs a few downloads at a time. Pausing a download in a
 running queue takes it out of that run, and the queue goes on with the next one; starting it, or
-the queue, again brings it back. "Pause all" stops the queues too. On the Schedule page, each
-queue can start and stop at a set time on chosen days. A stop time earlier than the start is the
-next morning, so "23:00 to 06:30 on Friday" stops on Saturday morning. The app has to run for
-this; the notification area is enough.
+the queue, again brings it back. Several links that are downloaded from the list to pick from take
+turns in the queue that is chosen there, while the others in it go on waiting. "Pause all" stops
+the queues too. On the Schedule page, each queue can start and stop at a set time on chosen days.
+A stop time earlier than the start is the next morning, so "23:00 to 06:30 on Friday" stops on
+Saturday morning. The app has to run for this; the notification area is enough.
 
 **Speed limit**: one for all downloads together, and rules with another limit for chosen days and
 hours (for example 1 MB/s on weekdays from 09:00 to 18:00). The first rule that applies counts.

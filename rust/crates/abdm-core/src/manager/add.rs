@@ -68,12 +68,22 @@ impl DownloadManager {
         })
     }
 
-    /// Put many downloads on the list and save it once.
+    /// Put many downloads on the list and save it once. Those that are to start take turns in their
+    /// queue: hundreds at the same time would help nobody.
     pub fn add_all(self: &Arc<Self>, requests: Vec<NewDownload>) -> Vec<Result<DownloadId>> {
         self.while_starting(requests.iter().any(|request| request.start), || {
-            let inserted: Vec<_> = requests.into_iter().map(|request| (request.start, self.insert(request))).collect();
+            let mut to_start = Vec::new();
+            let mut insert = |request: NewDownload| {
+                let start = request.start;
+                let id = self.insert(request)?;
+                to_start.extend(start.then_some(id));
+                Ok(id)
+            };
+            let added: Vec<Result<DownloadId>> = requests.into_iter().map(&mut insert).collect();
             self.save_lists_or_log();
-            inserted.into_iter().map(|(start, id)| self.added(id?, start)).collect()
+            self.emit_changed(added.iter().flatten().copied());
+            self.start_in_turn(&to_start);
+            added
         })
     }
 

@@ -39,6 +39,6 @@ pub use key::{API_KEY_HEADER, CHALLENGE_HEADER, PROOF_HEADER, key_proof, random_
 #[cfg(feature = "server")]
 pub use recent::RecentRequests;
 #[cfg(feature = "server")]
-pub use request::{AddDownloadsRequest, AddOptions, DownloadSource, NewDownloadTask, SourceKind, parse_add_request};
+pub use request::{AddDownloadsRequest, AddOptions, DownloadSource, LeftOut, NewDownloadTask, SourceKind, parse_add_request};
 #[cfg(feature = "server")]
 pub use server::{ApiQueue, IntegrationHandler, ServerConfig, ServerHandle, start};

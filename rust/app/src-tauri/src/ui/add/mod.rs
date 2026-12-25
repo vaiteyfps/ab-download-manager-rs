@@ -12,6 +12,7 @@ mod words;
 use super::message;
 use crate::clipboard::Clipboard;
 use crate::incoming::{Incoming, is_web_link};
+use abdm_integration::LeftOut;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -48,25 +49,25 @@ pub(super) fn offered(link: String) {
 }
 
 /// Ask what should become of links from the browser or from an `abdm://` link.
-pub(super) fn incoming(links: Vec<Incoming>) {
-    ask(links, Layer::OnTop, Opener::Others);
+pub(super) fn incoming(links: Vec<Incoming>, left_out: LeftOut) {
+    ask(links, left_out, Layer::OnTop, Opener::Others);
 }
 
 /// Ask which of the links in the copied text to download.
 pub(super) fn from_clipboard() {
-    let links = links_in(&Clipboard::text().unwrap_or_default());
+    let (links, left_out) = links_in(&Clipboard::text().unwrap_or_default());
     if links.is_empty() {
         message::show("Add links from the clipboard", "The clipboard has no http:// or https:// links.");
     } else {
-        ask(links.into_iter().map(Incoming::link).collect(), Layer::Normal, Opener::User);
+        ask(links.into_iter().map(Incoming::link).collect(), left_out, Layer::Normal, Opener::User);
     }
 }
 
-fn ask(links: Vec<Incoming>, layer: Layer, opener: Opener) {
+fn ask(links: Vec<Incoming>, left_out: LeftOut, layer: Layer, opener: Opener) {
     match <[Incoming; 1]>::try_from(links) {
         Ok([link]) => single::open(link, layer, opener),
         Err(links) if links.is_empty() => {}
-        Err(links) => batch::open(links, layer),
+        Err(links) => batch::open(links, left_out, layer),
     }
 }
 
@@ -77,10 +78,20 @@ fn copied_link() -> Option<String> {
     (is_web_link(link) && !link.contains(char::is_whitespace)).then(|| link.to_owned())
 }
 
-/// Every web link in a text, each of them once.
-fn links_in(text: &str) -> Vec<String> {
+/// Every web link in a text, each of them once, and how many were left out.
+fn links_in(text: &str) -> (Vec<String>, LeftOut) {
+    let (mut links, mut left_out) = (Vec::new(), LeftOut::default());
     let mut seen = HashSet::new();
-    links::in_text(text).filter(|link| seen.insert(*link)).take(MAX_LINKS).map(ToOwned::to_owned).collect()
+    for link in links::in_text(text) {
+        if !seen.insert(link) {
+            left_out.unusable += 1;
+        } else if links.len() >= MAX_LINKS {
+            left_out.too_many += 1;
+        } else {
+            links.push(link.to_owned());
+        }
+    }
+    (links, left_out)
 }
 
 /// A callback for a window: it calls `action` as long as the state of the window exists.
@@ -101,18 +112,20 @@ mod tests {
     fn links_are_found_in_any_text() {
         let text = "See https://example.com/a.zip, (http://example.com/b.zip) and\n<a href=\"https://example.com/c.zip\">\
             https://example.com/a.zip;\tftp://example.com/d.zip example.com/e.zip magnet:?xt=urn:btih:0 'https://example.com/f?x=1'";
+        let (links, left_out) = links_in(text);
         assert_eq!(
-            links_in(text),
+            links,
             ["https://example.com/a.zip", "http://example.com/b.zip", "https://example.com/c.zip", "https://example.com/f?x=1"]
         );
-        assert!(links_in("no links").is_empty());
+        assert_eq!(left_out, LeftOut { unusable: 1, too_many: 0 }, "the first one is there twice");
+        assert!(links_in("no links").0.is_empty());
     }
 
     #[test]
     fn a_long_list_is_cut_off() {
         let many: Vec<String> = (0..MAX_LINKS + 5).map(|number| format!("https://example.com/{number}")).collect();
-        let links = links_in(&many.join("\n"));
-        assert_eq!(links.len(), MAX_LINKS);
+        let (links, left_out) = links_in(&many.join("\n"));
+        assert_eq!((links.len(), left_out.too_many), (MAX_LINKS, 5));
         assert_eq!(links[0], "https://example.com/0");
     }
 }

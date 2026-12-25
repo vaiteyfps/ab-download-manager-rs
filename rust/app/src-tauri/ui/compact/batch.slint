@@ -79,6 +79,8 @@ export component BatchWindow inherits CompactWindow {
     in property <[string]> queues;
     in-out property <int> queue;
     in property <string> problem;
+    // How many links are missing in the list, and why.
+    in property <string> left-out;
     in property <bool> can-add: true;
 
     callback toggle(index: int);
@@ -138,6 +140,12 @@ export component BatchWindow inherits CompactWindow {
                         clicked => { root.toggle(index); }
                     }
                 }
+            }
+            if root.left-out != "": Text {
+                text: root.left-out;
+                color: Compact.text.with-alpha(0.75);
+                font-size: Compact.small;
+                wrap: word-wrap;
             }
             HorizontalLayout {
                 height: 32px;

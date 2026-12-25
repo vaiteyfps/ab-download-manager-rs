@@ -11,6 +11,7 @@ use crate::ui::generated::{AddWindow, FileKind, FolderRow, Lookup, ResumeSupport
 use crate::ui::window::{self, Entrance, Place};
 use crate::ui::{background, blocking, file_kind, list, progress, spawn, text, texts};
 use abdm_core::{DownloadId, DownloadKind, NewDownload, QueueId, extract, filename};
+use abdm_integration::LeftOut;
 use slint::{CloseRequestResponse, ComponentHandle, SharedString, Timer, TimerMode};
 use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
@@ -70,7 +71,7 @@ pub(super) fn open(source: Incoming, layer: Layer, opener: Opener) {
     if others >= MAX_OPEN {
         // No link gets lost: the next ones are collected in one window.
         if !source.link.is_empty() {
-            batch::open(vec![source], layer);
+            batch::open(vec![source], LeftOut::default(), layer);
         }
         return;
     }

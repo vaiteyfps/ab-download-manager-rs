@@ -5,10 +5,11 @@ use crate::app::app;
 use crate::incoming::Incoming;
 use crate::ui::generated::{BatchWindow, Destination, LinkRow};
 use crate::ui::window::{self, Entrance, Place};
-use crate::ui::{blocking, file_kind, spawn, texts};
+use crate::ui::{blocking, file_kind, spawn, text, texts};
 use abdm_core::{NewDownload, QueueId, filename, http};
+use abdm_integration::LeftOut;
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -25,25 +26,28 @@ struct Batch {
     /// One for each row of the window.
     links: RefCell<Vec<Incoming>>,
     rows: Rc<VecModel<LinkRow>>,
+    /// How many links have come and are not in the list.
+    left_out: Cell<LeftOut>,
     /// The queues in the window's list.
     queues: Vec<QueueId>,
 }
 
 /// Show links to pick from, below those that are shown already.
-pub(super) fn open(links: Vec<Incoming>, layer: Layer) {
+/// `left_out` says how many are missing among them.
+pub(super) fn open(links: Vec<Incoming>, left_out: LeftOut, layer: Layer) {
     spawn(async move {
         // For each link this goes through all downloads, and looks for the file on the disk.
-        let find = move || Ok::<_, Infallible>(links.into_iter().take(MAX_LINKS).map(with_past).collect::<Vec<_>>());
+        let find = move || Ok::<_, Infallible>(links.into_iter().map(with_past).collect::<Vec<_>>());
         let Ok(links) = blocking(find).await else { return };
         match OPEN.with_borrow(Clone::clone) {
             Some(batch) => {
-                batch.take_in(links);
+                batch.take_in(links, left_out);
                 if layer == Layer::OnTop {
                     batch.window.set_on_top(true);
                 }
                 window::bring_to_front(&batch.window);
             }
-            None => create(links, layer),
+            None => create(links, left_out, layer),
         }
     });
 }
@@ -54,7 +58,7 @@ fn with_past(link: Incoming) -> (Incoming, bool) {
     (link, is_known)
 }
 
-fn create(links: Vec<(Incoming, bool)>, layer: Layer) {
+fn create(links: Vec<(Incoming, bool)>, left_out: LeftOut, layer: Layer) {
     let Some(window) = window::create::<BatchWindow>(Entrance::InFront) else { return };
     let manager = &app().manager;
     let (settings, queues) = (manager.settings(), manager.queues());
@@ -65,9 +69,9 @@ fn create(links: Vec<(Incoming, bool)>, layer: Layer) {
     let rows = Rc::new(VecModel::default());
     window.set_links(ModelRc::from(Rc::clone(&rows)));
     let queues = queues.into_iter().map(|queue| queue.id).collect();
-    let batch = Rc::new(Batch { window, links: RefCell::default(), rows, queues });
+    let batch = Rc::new(Batch { window, links: RefCell::default(), rows, left_out: Cell::default(), queues });
     batch.wire();
-    batch.take_in(links);
+    batch.take_in(links, left_out);
     window::show(&batch.window, Place::Centre { after: 0 }, 640.0, 554.0);
     OPEN.set(Some(batch));
 }
@@ -107,15 +111,24 @@ impl Batch {
     }
 
     /// Add links to the list, as far as there is room. One that is there already does not come a
-    /// second time.
-    fn take_in(&self, links: Vec<(Incoming, bool)>) {
+    /// second time. `left_out` says how many did not even get here.
+    fn take_in(&self, links: Vec<(Incoming, bool)>, left_out: LeftOut) {
+        let LeftOut { mut unusable, mut too_many } = self.left_out.get();
+        (unusable, too_many) = (unusable + left_out.unusable, too_many + left_out.too_many);
         let mut all = self.links.borrow_mut();
         for (link, is_known) in links {
-            if all.len() < MAX_LINKS && !all.iter().any(|other| other.link == link.link) {
+            if all.iter().any(|other| other.link == link.link) {
+                unusable += 1;
+            } else if all.len() >= MAX_LINKS {
+                too_many += 1;
+            } else {
                 self.rows.push(row(&link, is_known));
                 all.push(link);
             }
         }
+        let left_out = LeftOut { unusable, too_many };
+        self.left_out.set(left_out);
+        self.window.set_left_out(in_words(left_out).into());
         self.count();
     }
 
@@ -218,6 +231,19 @@ fn change_row(rows: &VecModel<LinkRow>, index: usize, change: impl FnOnce(&mut L
     }
 }
 
+/// What is not in the list, and why.
+fn in_words(LeftOut { unusable, too_many }: LeftOut) -> String {
+    let count = unusable + too_many;
+    let links = format!("{} {} left out", text::count(count, "link"), if count == 1 { "was" } else { "were" });
+    match (unusable, too_many) {
+        (0, 0) => String::new(),
+        (1, 0) => format!("{links}: it cannot be used or was there twice."),
+        (_, 0) => format!("{links}: they cannot be used or were there twice."),
+        (0, _) => format!("{links}: the list has room for {MAX_LINKS}."),
+        _ => format!("{links}: some cannot be used or were there twice, and the list has room for {MAX_LINKS}."),
+    }
+}
+
 /// The first few problems, and how many more there are.
 fn in_short(problems: &[String]) -> String {
     let mut lines: Vec<String> = problems.iter().take(MAX_PROBLEMS).cloned().collect();
@@ -231,6 +257,16 @@ fn in_short(problems: &[String]) -> String {
 mod tests {
     use super::*;
     use crate::ui::generated::FileKind;
+
+    #[test]
+    fn the_list_says_what_is_not_in_it() {
+        let words = |unusable, too_many| in_words(LeftOut { unusable, too_many });
+        assert_eq!(words(0, 0), "");
+        assert_eq!(words(1, 0), "1 link was left out: it cannot be used or was there twice.");
+        assert_eq!(words(3, 0), "3 links were left out: they cannot be used or were there twice.");
+        assert_eq!(words(0, 1), "1 link was left out: the list has room for 500.");
+        assert_eq!(words(2, 300), "302 links were left out: some cannot be used or were there twice, and the list has room for 500.");
+    }
 
     #[test]
     fn known_links_are_not_chosen() {

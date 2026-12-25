@@ -41,6 +41,7 @@ use crate::incoming::Incoming;
 use crate::power::PowerAction;
 use crate::updater::UpdateState;
 use abdm_core::{DownloadId, DownloadSnapshot, Queue, Settings, SpeedLimitNow};
+use abdm_integration::LeftOut;
 use slint::winit_030::winit::event_loop::EventLoop;
 use slint::winit_030::winit::platform::windows::EventLoopBuilderExtWindows;
 use slint::{BackendSelector, ModelRc, SharedString, Timer, VecModel};
@@ -107,12 +108,13 @@ pub(crate) fn add_new() {
 
 /// Ask what should become of these links, which came from outside of the app. If that is not
 /// possible, whoever sent them has to know: the browser can download them itself.
-pub(crate) fn incoming(links: Vec<Incoming>) -> Result<(), NoWindows> {
+/// `left_out` says how many are missing among them.
+pub(crate) fn incoming(links: Vec<Incoming>, left_out: LeftOut) -> Result<(), NoWindows> {
     let (signal, begun) = mpsc::channel();
     hand_over(move || {
         // Nobody may be waiting for this any more.
         let _ = signal.send(());
-        add::incoming(links);
+        add::incoming(links, left_out);
     })?;
     // If the windows stop before it is the turn of this task, the task is dropped, and `signal` with it.
     match begun.recv_timeout(TIME_TO_BEGIN) {

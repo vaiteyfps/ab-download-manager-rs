@@ -389,7 +389,7 @@ const BROWSER: &[Item] = &[
     .needs(|settings| settings.integration.enabled),
     Item::toggle(
         "Ask for the API key every time",
-        "Then the key below also belongs into the settings of the extension.",
+        "Then the key below also belongs into the settings of the extension. In Firefox it always does if downloads are to be added silently; in Chrome and Edge that works without it.",
         |settings| settings.integration.api_key_enforced,
         |settings, on| settings.integration.api_key_enforced = on,
     )
@@ -511,6 +511,14 @@ mod tests {
             assert!(!seen.contains(&settings), "{} changes what another one does", item.title);
             seen.push(settings);
         }
+    }
+
+    /// The app only knows the official extension by its name in Chrome and Edge.
+    #[test]
+    fn the_browser_page_says_that_firefox_needs_the_key() {
+        assert!(
+            BROWSER.iter().any(|item| item.title.contains("API key") && item.hint.contains("Firefox") && item.hint.contains("silently"))
+        );
     }
 
     #[test]

@@ -79,6 +79,15 @@ pub struct AddOptions {
     pub silent_start: bool,
 }
 
+/// How many links of a request are missing among its [`items`](AddDownloadsRequest::items).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// They cannot be used, or were there twice.
+    pub unusable: usize,
+    /// There were too many.
+    pub too_many: usize,
+}
+
 /// Links from the browser.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +101,9 @@ pub struct AddDownloadsRequest {
     /// [`RecentRequests`](crate::RecentRequests)).
     #[serde(default)]
     pub request_id: Option<String>,
+    /// What was left out of the links.
+    #[serde(skip)]
+    pub left_out: LeftOut,
 }
 
 /// The two forms of an [`AddDownloadsRequest`].
@@ -110,12 +122,16 @@ pub fn parse_add_request(json: &str) -> Result<AddDownloadsRequest, &'static str
     let body = serde_json::from_str(json).or_else(|_| serde_json::from_str(&without_half_characters(json)));
     let mut request = match body.map_err(|_| "invalid request body")? {
         AddBody::Full(request) => request,
-        AddBody::Links(items) => AddDownloadsRequest { items, options: AddOptions::default(), request_id: None },
+        AddBody::Links(items) => {
+            AddDownloadsRequest { items, options: AddOptions::default(), request_id: None, left_out: LeftOut::default() }
+        }
     };
     let count = request.items.len();
     let mut seen = HashSet::new();
     request.items.retain(|item| item.is_within_limits() && seen.insert(item.link.clone()));
+    let usable = request.items.len();
     request.items.truncate(MAX_ITEMS);
+    request.left_out = LeftOut { unusable: count - usable, too_many: usable - request.items.len() };
     if request.items.len() < count {
         tracing::warn!("left out {} of {count} links", count - request.items.len());
     }
@@ -228,6 +244,7 @@ mod tests {
             format!("[{}]", list.join(","))
         };
         assert_eq!((usable(&links(MAX_ITEMS)), usable(&links(MAX_ITEMS + 1))), (Ok(MAX_ITEMS), Ok(MAX_ITEMS)));
+        assert_eq!(parse_add_request(&links(MAX_ITEMS + 7)).unwrap().left_out, LeftOut { unusable: 0, too_many: 7 });
         assert_eq!(usable("[]"), Err("no usable links"));
         assert_eq!(usable("{oops"), Err("invalid request body"));
 
@@ -252,6 +269,7 @@ mod tests {
         let request = parse_add_request(&format!("[{}]", list.join(","))).unwrap();
         let links: Vec<&str> = request.items.iter().map(|item| item.link.as_str()).collect();
         assert_eq!(links, ["https://x/a.zip", "https://x/b.zip"]);
+        assert_eq!(request.left_out, LeftOut { unusable: 2, too_many: 0 });
     }
 
     #[test]

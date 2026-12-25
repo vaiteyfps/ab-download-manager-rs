@@ -173,8 +173,9 @@ impl IntegrationHandler for Api {
 /// Show links to the user, or add them right away if the request says so. (The API only lets those
 /// say that whom the user trusts.)
 fn receive(request: AddDownloadsRequest) -> Result<(), String> {
-    let count = request.items.len();
+    let (count, mut left_out) = (request.items.len(), request.left_out);
     let links: Vec<Incoming> = request.items.into_iter().filter_map(Incoming::from_source).collect();
+    left_out.unusable += count - links.len();
     if links.len() < count {
         tracing::warn!("skipped {} unsupported links from the browser", count - links.len());
     }
@@ -184,12 +185,11 @@ fn receive(request: AddDownloadsRequest) -> Result<(), String> {
     // Several links come from a selection, with everything that was in it. The user is always asked
     // about them, as in the original app.
     if !request.options.silent_add || links.len() > 1 {
-        return ui::incoming(links).map_err(|e| e.to_string());
+        return ui::incoming(links, left_out).map_err(|e| e.to_string());
     }
     let start = request.options.silent_start;
-    let downloads = links.into_iter().map(|link| NewDownload { start, ..link.into_download() }).collect();
-    let added: Result<Vec<_>, _> = app().manager.add_all(downloads).into_iter().collect();
-    added.map(drop).map_err(|e| e.to_string())
+    let mut add = |link: Incoming| app().manager.add(NewDownload { start, ..link.into_download() }).map(drop);
+    links.into_iter().try_for_each(&mut add).map_err(|e| e.to_string())
 }
 
 /// Somebody opened an `abdm://` link: the extension when it cannot reach the API, or a web page.

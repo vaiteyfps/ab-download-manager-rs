@@ -118,6 +118,54 @@ async fn deleting_a_queue_keeps_its_downloads() {
 }
 
 /// A download is added to a running queue, another one is moved to it, and more may run at once.
+/// "Download" in the window with several links.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_links_take_turns() {
+    let (app, server) = (App::new(), Server::start(&bytes(300_000)).await);
+    let night = app.create_queue("Night", 2).unwrap();
+    let old = fill(&app, &server, night, 1)[0];
+    let mut events = app.subscribe();
+    let link = |i| NewDownload { queue_id: Some(night), ..app.request(server.link(&format!("new{i}.bin?slow=true"))) };
+    let ids: Vec<_> = app.add_all((0..6).map(link).collect()).into_iter().map(Result::unwrap).collect();
+    assert!(is_active(&app, night) && app.get(ids[5]).unwrap().queued && !app.get(old).unwrap().queued);
+    let mut most = 0;
+    wait_until("all are finished", || {
+        let count = |status| ids.iter().filter(|id| app.status(**id) == status).count();
+        most = most.max(count(DownloadStatus::Downloading));
+        count(DownloadStatus::Completed) == ids.len()
+    })
+    .await;
+    assert_eq!(most, 2);
+    wait_until("the queue stops by itself", || !is_active(&app, night)).await;
+    assert_eq!(all_done(&mut events).await, 1);
+    assert_eq!(app.status(old), DownloadStatus::Added, "nobody has started this one");
+    app.start_queue(night).unwrap();
+    wait_until("it begins with its queue", || app.status(old) == DownloadStatus::Downloading).await;
+    app.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn links_that_take_turns_can_be_stopped() {
+    let (app, server) = (App::new(), Server::start(&bytes(FILE_SIZE)).await);
+    let night = app.create_queue("Night", 1).unwrap();
+    let old = fill(&app, &server, night, 1)[0];
+    app.set_queue_schedule(night, Schedule { start_enabled: true, start_minute: 23 * 60, ..Schedule::default() }).unwrap();
+    let link = |i| NewDownload { queue_id: Some(night), speed_limit: 100 * 1024, ..app.request(server.link(&format!("new{i}.bin"))) };
+    let ids: Vec<_> = app.add_all((0..3).map(link).collect()).into_iter().map(Result::unwrap).collect();
+    app.receiving(ids[0]).await;
+    app.pause(ids[0]).unwrap();
+    wait_until("the next one begins", || app.status(ids[1]) == DownloadStatus::Downloading).await;
+    // The old one and what was paused come along when it is the time of the queue, and with new links.
+    assert!(!app.get(old).unwrap().queued);
+    app.apply_schedule(0, 23 * 60);
+    let last = app.add_all(vec![link(3)]).remove(0).unwrap();
+    wait_until("all of them wait", || [old, ids[0], ids[2], last].iter().all(|id| app.get(*id).unwrap().queued)).await;
+    app.stop_queue(night).unwrap();
+    wait_until("everything has stopped", || app.is_idle()).await;
+    sleep(Duration::from_millis(700)).await;
+    assert!(app.is_idle() && app.list().iter().all(|download| download.status != DownloadStatus::Downloading));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_running_queue_notices_changes() {
     let server = Server::start(&bytes(FILE_SIZE)).await;

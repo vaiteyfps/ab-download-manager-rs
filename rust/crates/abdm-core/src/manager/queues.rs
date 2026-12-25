@@ -4,6 +4,7 @@ use super::{DownloadManager, ManagerEvent};
 use crate::error::FailureKind;
 use crate::model::{DownloadId, DownloadItem, DownloadStatus, MAIN_QUEUE_ID, Queue, QueueId, Schedule};
 use crate::{Error, Result};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 const MAX_NAME_LENGTH: usize = 100;
@@ -125,6 +126,33 @@ impl DownloadManager {
         Ok(())
     }
 
+    /// Start new downloads one after the other, as many at the same time as their queue allows. What
+    /// has waited in the queue goes on waiting until the queue is started, unless it runs already.
+    pub(super) fn start_in_turn(self: &Arc<Self>, ids: &[DownloadId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let queues: BTreeSet<QueueId> = {
+            let mut state = self.state();
+            let queues: BTreeSet<QueueId> = ids.iter().filter_map(|id| state.items.get(id)).map(|item| item.queue_id).collect();
+            let stopped = state.queues.values().filter(|queue| !queue.active && queues.contains(&queue.id));
+            let waiting: Vec<DownloadId> = stopped.flat_map(|queue| &queue.items).copied().filter(|id| state.can_wait(*id)).collect();
+            state.held.extend(waiting);
+            for id in ids {
+                state.held.remove(id);
+            }
+            for queue in state.queues.values_mut().filter(|queue| queues.contains(&queue.id)) {
+                queue.active = true;
+            }
+            queues
+        };
+        self.emit(ManagerEvent::QueuesChanged);
+        for queue in queues {
+            self.advance_queue(queue);
+        }
+        self.emit_waiting(ids);
+    }
+
     /// Stop a queue and pause its downloads.
     pub fn stop_queue(&self, id: QueueId) -> Result<()> {
         let items = {
@@ -144,11 +172,12 @@ impl DownloadManager {
 
     /// Start and stop the queues whose time has come. Called once for every minute.
     pub fn apply_schedule(self: &Arc<Self>, weekday: u8, minute: u32) {
-        let due = |active: bool, is_due: &dyn Fn(&Schedule) -> bool| -> Vec<QueueId> {
-            self.state().queues.values().filter(|q| q.active == active && is_due(&q.schedule)).map(|q| q.id).collect()
+        let due = |is_due: &dyn Fn(&Queue) -> bool| -> Vec<QueueId> {
+            self.state().queues.values().filter(|queue| is_due(queue)).map(|queue| queue.id).collect()
         };
-        let to_stop = due(true, &|schedule| schedule.stops_at(weekday, minute));
-        let to_start = due(false, &|schedule| schedule.starts_at(weekday, minute));
+        let to_stop = due(&|queue| queue.active && queue.schedule.stops_at(weekday, minute));
+        // Also one that runs already: maybe only for some of its downloads (see `start_in_turn`).
+        let to_start = due(&|queue| queue.schedule.starts_at(weekday, minute) && !to_stop.contains(&queue.id));
         for id in to_stop {
             tracing::info!("schedule: stopping queue {id}");
             let _ = self.stop_queue(id);
