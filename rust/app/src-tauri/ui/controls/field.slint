@@ -1,5 +1,6 @@
 import { Theme, Motion } from "../look.slint";
 import { Glyph, Icon } from "../glyphs.slint";
+import { Typing } from "../typing.slint";
 import { IconButton } from "button.slint";
 
 // One line of text to type in.
@@ -167,6 +168,7 @@ export component Field inherits Rectangle {
                         reject
                     }
                     changed has-focus => {
+                        Typing.active = self.has-focus;
                         if (!self.has-focus) {
                             root.leave();
                         }

@@ -1,5 +1,6 @@
 // The base of everything that can be pressed.
 import { Theme } from "../look.slint";
+import { Typing } from "../typing.slint";
 
 // Marks what the keyboard is on. The mouse never shows it.
 export component FocusRing inherits Rectangle {
@@ -37,8 +38,9 @@ export component Pressable inherits Rectangle {
     keys := FocusScope {
         property <bool> held;
         property <bool> ringed;
-        enabled: root.enabled && root.keyboard;
+        enabled: root.enabled;
         focus-on-click: false;
+        focus-on-tab-navigation: root.keyboard;
         key-pressed(event) => {
             if (event.text == " " || event.text == Key.Return) {
                 self.held = true;
@@ -61,6 +63,12 @@ export component Pressable inherits Rectangle {
         }
         touch := TouchArea {
             enabled: root.enabled;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down && Typing.active) {
+                    Typing.active = false;
+                    keys.focus();
+                }
+            }
             clicked => { root.clicked(); }
         }
     }

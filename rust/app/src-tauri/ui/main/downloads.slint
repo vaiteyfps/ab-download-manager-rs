@@ -5,7 +5,7 @@ import { Glyph, Icon } from "../glyphs.slint";
 import { FileKind, KindTile } from "../kinds.slint";
 import { DownloadState, States } from "../state.slint";
 import { Pressable, Button, ButtonKind, IconButton, Bar, ListView } from "../controls.slint";
-import { Shell, Command, Downloads, DownloadRow, Chip, Menus, MenuKind } from "model.slint";
+import { Shell, Page, Command, Downloads, DownloadRow, Chip, Menus, MenuKind } from "model.slint";
 import { LivePanel } from "live.slint";
 
 component ChipButton inherits Pressable {
@@ -128,6 +128,7 @@ component Card inherits Rectangle {
 
     property <bool> hovered: touch.has-hover || main-button.has-hover || folder-button.has-hover || more-button.has-hover;
     property <bool> running: root.download.state == DownloadState.running || root.download.state == DownloadState.busy;
+    property <bool> asleep: Shell.page != Page.downloads;
     property <bool> stoppable: root.running || root.download.state == DownloadState.queued;
     property <bool> done: root.download.state == DownloadState.done;
     // Not here yet: it comes in when its turn is up.
@@ -213,7 +214,7 @@ component Card inherits Rectangle {
             cross-axis-alignment: center;
             KindTile {
                 kind: root.download.kind;
-                glow: root.running ? Motion.pulse(2000ms) : root.flash;
+                glow: root.running && !root.asleep ? Motion.pulse(2000ms) : root.flash;
             }
             VerticalLayout {
                 horizontal-stretch: 1;
@@ -239,6 +240,7 @@ component Card inherits Rectangle {
                 if !root.done: Bar {
                     value: root.download.progress;
                     state: root.download.state;
+                    asleep: root.asleep;
                 }
                 HorizontalLayout {
                     spacing: 7px;
@@ -274,7 +276,8 @@ component Card inherits Rectangle {
                     tint: root.stoppable ? Theme.caution : root.done ? Theme.accent-ink : Theme.good;
                     hover-tint: self.tint;
                     clicked => {
-                        Downloads.press(root.index, false, false);
+                        Downloads.touch(root.index);
+                        Downloads.press(false, false);
                         Shell.run(root.stoppable ? Command.pause : root.done ? Command.open : Command.resume, 0);
                     }
                 }
@@ -283,7 +286,8 @@ component Card inherits Rectangle {
                     glyph: Glyph.folder;
                     label: "Show in folder";
                     clicked => {
-                        Downloads.press(root.index, false, false);
+                        Downloads.touch(root.index);
+                        Downloads.press(false, false);
                         Shell.run(Command.show-in-folder, 0);
                     }
                 }
@@ -477,8 +481,17 @@ export component DownloadsPage inherits Rectangle {
     // True for a moment when another view opens.
     property <bool> arriving: true;
     property <string> view: Downloads.title;
+    // The last press on a card.
+    property <PointerEvent> press;
+    property <Point> pressed-point;
+    property <int> presses;
+    // The same number, one round of changes later.
+    property <int> settled;
 
     public function focus-list() { keys.focus(); }
+    // The first row in view, or -1 at the top of the list.
+    public pure function first-row() -> int { rows.content-y < 0px ? floor(-rows.content-y / 88px) : -1 }
+    public function scroll-by(by: int) { rows.content-y = min(0px, rows.content-y - by * 88px); }
     public function show-row(row: int) {
         let top = row * 88px;
         if (row >= 0 && top < -rows.content-y) {
@@ -489,6 +502,19 @@ export component DownloadsPage inherits Rectangle {
     }
 
     init => { settle.running = true; }
+    // What somebody has typed is for the download that was selected until this press. So the press only
+    // counts after the field has heard that the keyboard has left it. That is in the first round of
+    // changes, in any order with this one.
+    changed presses => { root.settled = root.presses; }
+    changed settled => {
+        if (root.press.button == PointerEventButton.right) {
+            Downloads.press-right();
+            Menus.at = root.pressed-point;
+            Menus.open(MenuKind.download);
+        } else if (root.press.button == PointerEventButton.left) {
+            Downloads.press(root.press.modifiers.control, root.press.modifiers.shift);
+        }
+    }
     changed view => {
         root.arriving = true;
         rows.content-y = 0px;
@@ -577,18 +603,16 @@ export component DownloadsPage inherits Rectangle {
                         index: i;
                         arriving: root.arriving;
                         pressed-at(event, at) => {
+                            Downloads.touch(i);
                             keys.focus();
-                            if (event.button == PointerEventButton.right) {
-                                Downloads.press-right(i);
-                                Menus.at = at;
-                                Menus.open(MenuKind.download);
-                            } else if (event.button == PointerEventButton.left) {
-                                Downloads.press(i, event.modifiers.control, event.modifiers.shift);
-                            }
+                            root.press = event;
+                            root.pressed-point = at;
+                            root.presses += 1;
                         }
                         opened => { Shell.run(Command.activate, 0); }
                         more(at) => {
-                            Downloads.press-right(i);
+                            Downloads.touch(i);
+                            Downloads.press-right();
                             Menus.at = at;
                             Menus.open(MenuKind.download);
                         }

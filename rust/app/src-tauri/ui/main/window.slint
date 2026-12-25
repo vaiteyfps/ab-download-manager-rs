@@ -39,6 +39,8 @@ export component MainWindow inherits Window {
     default-font-size: Theme.body;
 
     public function show-row(row: int) { downloads.show-row(row); }
+    public pure function first-row() -> int { downloads.first-row() }
+    public function scroll-by(by: int) { downloads.scroll-by(by); }
     public function focus-list() { downloads.focus-list(); }
     public function focus-search() {
         Shell.page = Page.downloads;
@@ -80,6 +82,7 @@ export component MainWindow inherits Window {
         key-pressed(event) => {
             if (event.text == Key.Escape && Details.open) {
                 Details.close();
+                downloads.focus-list();
                 return accept;
             }
             if (event.text == Key.Escape && Shell.page != Page.downloads) {
@@ -105,6 +108,7 @@ export component MainWindow inherits Window {
                     if Shell.page == Page.downloads: DetailsPanel {
                         x: parent.width - self.width;
                         height: parent.height;
+                        closed => { downloads.focus-list(); }
                     }
                 }
             }

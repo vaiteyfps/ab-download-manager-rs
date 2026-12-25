@@ -73,12 +73,10 @@ component SettingRow inherits VerticalLayout {
             padding-left: 18px;
             padding-right: 18px;
             spacing: 18px;
-            cross-axis-alignment: center;
             VerticalLayout {
                 horizontal-stretch: 1;
                 alignment: center;
                 spacing: 2px;
-                min-height: 36px;
                 Text {
                     text: root.setting.title;
                     color: Theme.text;
@@ -99,39 +97,46 @@ component SettingRow inherits VerticalLayout {
                     wrap: word-wrap;
                 }
             }
-            if root.setting.kind == SettingKind.toggle: Switch {
-                label: root.setting.title;
-                checked: root.setting.on;
-                toggled(on) => { Preferences.toggle(root.index, on); }
-            }
-            if root.setting.kind == SettingKind.choice: Segments {
-                label: root.setting.title;
-                options: root.setting.options;
-                current: root.setting.value;
-                chosen(value) => { Preferences.set(root.index, value); }
-            }
-            if root.setting.kind == SettingKind.stepper: Stepper {
-                label: root.setting.title;
-                value: root.setting.value;
-                minimum: root.setting.minimum;
-                maximum: root.setting.maximum;
-                changed-to(value) => { Preferences.set(root.index, value); }
-            }
-            if root.setting.kind == SettingKind.entry || root.setting.kind == SettingKind.number || root.setting.kind == SettingKind.secret: Field {
-                width: root.setting.kind == SettingKind.number ? 150px : 290px;
-                label: root.setting.title;
-                value: root.setting.text;
-                placeholder: root.setting.placeholder;
-                unit: root.setting.unit;
-                number: root.setting.kind == SettingKind.number;
-                secret: root.setting.kind == SettingKind.secret;
-                wrong: root.setting.problem != "";
-                entered(text) => { Preferences.enter(root.index, text); }
-            }
-            if root.setting.kind == SettingKind.folder: Button {
-                text: "Change…";
-                glyph: Glyph.folder;
-                clicked => { Preferences.browse(root.index); }
+            // Every row is at least this high. The words must not say so themselves: that would take the
+            // place of the height they need, and a hint in two lines would be cut off.
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                min-height: 36px;
+                cross-axis-alignment: center;
+                if root.setting.kind == SettingKind.toggle: Switch {
+                    label: root.setting.title;
+                    checked: root.setting.on;
+                    toggled(on) => { Preferences.toggle(root.index, on); }
+                }
+                if root.setting.kind == SettingKind.choice: Segments {
+                    label: root.setting.title;
+                    options: root.setting.options;
+                    current: root.setting.value;
+                    chosen(value) => { Preferences.set(root.index, value); }
+                }
+                if root.setting.kind == SettingKind.stepper: Stepper {
+                    label: root.setting.title;
+                    value: root.setting.value;
+                    minimum: root.setting.minimum;
+                    maximum: root.setting.maximum;
+                    changed-to(value) => { Preferences.set(root.index, value); }
+                }
+                if root.setting.kind == SettingKind.entry || root.setting.kind == SettingKind.number || root.setting.kind == SettingKind.secret: Field {
+                    width: root.setting.kind == SettingKind.number ? 150px : 290px;
+                    label: root.setting.title;
+                    value: root.setting.text;
+                    placeholder: root.setting.placeholder;
+                    unit: root.setting.unit;
+                    number: root.setting.kind == SettingKind.number;
+                    secret: root.setting.kind == SettingKind.secret;
+                    wrong: root.setting.problem != "";
+                    entered(text) => { Preferences.enter(root.index, text); }
+                }
+                if root.setting.kind == SettingKind.folder: Button {
+                    text: "Change…";
+                    glyph: Glyph.folder;
+                    clicked => { Preferences.browse(root.index); }
+                }
             }
         }
     }

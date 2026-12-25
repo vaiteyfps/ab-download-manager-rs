@@ -4,6 +4,7 @@ use super::super::generated::{Chip, DownloadRow, DownloadState, Glyph, Shelf};
 use super::super::{failures, file_kind, status, text};
 use crate::ui::generated::FileKind;
 use abdm_core::scan::ScanResult;
+use abdm_core::sys;
 use abdm_core::{Category, DownloadId, DownloadSnapshot, DownloadStatus, Queue, QueueId, Settings};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -41,24 +42,25 @@ impl SortBy {
         matches!(self, Self::Name | Self::Site | Self::TimeLeft)
     }
 
-    fn compare(self, a: &DownloadSnapshot, b: &DownloadSnapshot) -> Ordering {
+    fn compare(self, one: &Entry, other: &Entry) -> Ordering {
+        let (a, b) = (&one.download, &other.download);
         let size = |download: &DownloadSnapshot| download.content_length.unwrap_or(download.downloaded);
         let progress = |download: &DownloadSnapshot| status::progress(download).unwrap_or(-1.0);
         let left = |download: &DownloadSnapshot| download.eta_seconds.unwrap_or(u64::MAX);
         match self {
             Self::LastTry => a.last_try.cmp(&b.last_try),
-            Self::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            Self::Name => one.name.cmp(&other.name),
             Self::Size => size(a).cmp(&size(b)),
             Self::Progress => progress(a).total_cmp(&progress(b)),
             Self::TimeLeft => left(a).cmp(&left(b)),
             Self::Speed => a.speed.cmp(&b.speed),
-            Self::Site => text::host(&a.link).cmp(&text::host(&b.link)),
+            Self::Site => one.site.cmp(&other.site),
         }
     }
 }
 
 /// What the chips above the list choose from the shelf.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 enum Filter {
     #[default]
     None,
@@ -84,10 +86,30 @@ pub(super) struct Keys {
     pub(super) shift: bool,
 }
 
+/// A download, with what is asked about it all the time. Working that out for every download each time
+/// one of them reports would stop the window for a moment, if there are thousands.
+struct Entry {
+    download: DownloadSnapshot,
+    /// Its name in lower case, to sort and to search by.
+    name: String,
+    /// The site it comes from.
+    site: String,
+    /// How it looks while it is not selected.
+    row: DownloadRow,
+}
+
+impl Entry {
+    fn new(download: DownloadSnapshot) -> Self {
+        Self { name: download.name.to_lowercase(), site: text::host(&download.link), row: row(&download, false), download }
+    }
+}
+
 pub(super) struct List {
     pub(super) view: View,
     search: String,
-    downloads: HashMap<DownloadId, DownloadSnapshot>,
+    downloads: HashMap<DownloadId, Entry>,
+    /// The day the rows were made on. They say "Today" and "Yesterday".
+    day: Day,
     queues: Vec<Queue>,
     categories: Vec<Category>,
     /// What is shown, from the top.
@@ -102,7 +124,8 @@ impl List {
         let mut list = Self {
             view,
             search: String::new(),
-            downloads: downloads.into_iter().map(|download| (download.id, download)).collect(),
+            downloads: downloads.into_iter().map(|download| (download.id, Entry::new(download))).collect(),
+            day: today(),
             queues,
             categories: settings.categories.clone(),
             order: Vec::new(),
@@ -116,11 +139,16 @@ impl List {
     // ---------------------------------------------------------------- what there is
 
     pub(super) fn all(&self) -> impl Iterator<Item = &DownloadSnapshot> {
-        self.downloads.values()
+        self.downloads.values().map(|entry| &entry.download)
     }
 
     pub(super) fn get(&self, id: DownloadId) -> Option<&DownloadSnapshot> {
-        self.downloads.get(&id)
+        self.downloads.get(&id).map(|entry| &entry.download)
+    }
+
+    /// The download that is shown in a row.
+    pub(super) fn at(&self, row: usize) -> Option<DownloadId> {
+        self.order.get(row).copied()
     }
 
     pub(super) fn queues(&self) -> &[Queue] {
@@ -128,7 +156,7 @@ impl List {
     }
 
     pub(super) fn downloads_changed(&mut self, changed: Vec<DownloadSnapshot>, removed: &[DownloadId]) {
-        self.downloads.extend(changed.into_iter().map(|download| (download.id, download)));
+        self.downloads.extend(changed.into_iter().map(|download| (download.id, Entry::new(download))));
         for id in removed {
             self.downloads.remove(id);
             self.selected.remove(id);
@@ -237,30 +265,60 @@ impl List {
         self.categories.iter().find(|category| category.extensions.iter().any(|known| known.eq_ignore_ascii_case(extension)))
     }
 
-    fn is_found(&self, download: &DownloadSnapshot) -> bool {
+    fn is_found(&self, entry: &Entry) -> bool {
         let contains = |text: &str| text.to_lowercase().contains(&self.search);
-        self.search.is_empty() || contains(&download.name) || contains(&download.link) || contains(&download.folder.to_string_lossy())
+        self.search.is_empty()
+            || entry.name.contains(&self.search)
+            || contains(&entry.download.link)
+            || contains(&entry.download.folder.to_string_lossy())
     }
 
     fn arrange(&mut self) {
+        self.renew_dates();
         let View { filter, sort, ascending, .. } = &self.view;
-        let mut shown: Vec<&DownloadSnapshot> =
-            self.downloads.values().filter(|download| self.passes(download, filter) && self.is_found(download)).collect();
+        let mut shown: Vec<&Entry> =
+            self.downloads.values().filter(|entry| self.passes(&entry.download, filter) && self.is_found(entry)).collect();
         shown.sort_by(|a, b| {
-            let order = sort.compare(a, b).then(a.id.cmp(&b.id));
+            let order = sort.compare(a, b).then(a.download.id.cmp(&b.download.id));
             if *ascending { order } else { order.reverse() }
         });
-        self.order = shown.into_iter().map(|download| download.id).collect();
+        self.order = shown.into_iter().map(|entry| entry.download.id).collect();
+    }
+
+    /// What was "Today" is "Yesterday" after midnight.
+    fn renew_dates(&mut self) {
+        let today = today();
+        if std::mem::replace(&mut self.day, today) != today {
+            for entry in self.downloads.values_mut() {
+                entry.row = row(&entry.download, false);
+            }
+        }
+    }
+
+    /// How many downloads there are behind each chip. Every download is looked at once, and not once for
+    /// each chip.
+    fn counts(&self) -> HashMap<Filter, usize> {
+        let mut counts = HashMap::new();
+        for download in self.all().filter(|download| self.is_on_shelf(download)) {
+            let own = match self.view.shelf {
+                Shelf::Queues => Some(Filter::Queue(download.queue_id)),
+                _ => self.category_of(download).map(|category| Filter::Category(category.name.clone())),
+            };
+            for filter in own.into_iter().chain([Filter::None]) {
+                *counts.entry(filter).or_default() += 1;
+            }
+        }
+        counts
     }
 
     /// The filters that the chips offer, and how each of them looks.
     fn filters(&self) -> Vec<(Filter, Chip)> {
-        let count = |filter: &Filter| self.downloads.values().filter(|download| self.passes(download, filter)).count();
+        let counts = self.counts();
         let chip = |filter: Filter, title: &str, glyph, running| {
             let chip = Chip {
                 title: title.into(),
                 glyph,
-                count: i32::try_from(count(&filter)).unwrap_or(i32::MAX),
+                count: i32::try_from(counts.get(&filter).copied().unwrap_or(0)).unwrap_or(i32::MAX),
                 selected: self.view.filter == filter,
                 running,
             };
@@ -290,7 +348,11 @@ impl List {
 
     /// The downloads that are shown, with their rows.
     pub(super) fn rows(&self) -> Vec<(DownloadId, DownloadRow)> {
-        self.order.iter().filter_map(|id| Some((*id, row(self.downloads.get(id)?, self.selected.contains(id))))).collect()
+        let row = |id: &DownloadId| {
+            let row = self.downloads.get(id)?.row.clone();
+            Some((*id, DownloadRow { selected: self.selected.contains(id), ..row }))
+        };
+        self.order.iter().filter_map(row).collect()
     }
 
     // ---------------------------------------------------------------- the selection
@@ -377,6 +439,23 @@ impl List {
         let from = self.anchor.and_then(|anchor| self.row_of(anchor)).unwrap_or(row);
         self.order.get(from.min(row)..=from.max(row)).unwrap_or_default().to_vec()
     }
+}
+
+/// Year, month and day.
+type Day = (i64, u32, u32);
+
+fn today() -> Day {
+    let now = sys::local_date_time(sys::now_millis());
+    (now.year, now.month, now.day)
+}
+
+/// By how many rows the downloads in view have moved when the list changed. `before` says in which row each
+/// of them was, `now` where it is. What most of them say counts, because some may have moved themselves.
+pub(super) fn shift(before: &[(DownloadId, usize)], now: impl Fn(DownloadId) -> Option<usize>) -> isize {
+    let moves: Vec<isize> = before.iter().filter_map(|(id, row)| now(*id)?.checked_signed_diff(*row)).collect();
+    let votes = |by: &isize| moves.iter().filter(|other| *other == by).count();
+    // Among equals it is the last one, which is the first one in view.
+    moves.iter().rev().copied().max_by_key(votes).unwrap_or(0)
 }
 
 pub(super) fn kind_glyph(kind: FileKind) -> Glyph {
@@ -472,6 +551,39 @@ mod tests {
         // The queue is deleted while it is shown.
         list.queues_changed(vec![Queue::new(0, "Main", 1)]);
         assert_eq!((list.rows().len(), list.current_queue().map(|queue| queue.id)), (4, Some(0)));
+    }
+
+    #[test]
+    fn a_row_changes_with_its_download_and_with_the_day() {
+        let mut list = list(&["a.zip", "b.zip"]);
+        let shown =
+            |list: &List| list.rows().into_iter().map(|(_, row)| (row.name.to_string(), row.status.to_string())).collect::<Vec<_>>();
+        list.downloads_changed(vec![DownloadSnapshot { status: DownloadStatus::Paused, ..files(&["c.zip"]).remove(0) }], &[]);
+        assert_eq!(shown(&list), [("b.zip".into(), "Not started".into()), ("c.zip".into(), "Paused".into())]);
+        list.search("C.Z");
+        assert_eq!(names(&list), ["c.zip"], "it is found by its new name");
+        // At midnight the rows are made anew.
+        list.downloads.get_mut(&1).unwrap().row.date = "Today".into();
+        list.arrange();
+        assert_eq!(list.rows()[0].1.date, "Today");
+        list.day = (1999, 12, 31);
+        list.arrange();
+        assert_ne!(list.rows()[0].1.date, "Today");
+    }
+
+    #[test]
+    fn the_downloads_in_view_say_how_far_the_list_has_moved() {
+        let now = |order: &[DownloadId]| {
+            let order = order.to_vec();
+            move |id| order.iter().position(|other| *other == id)
+        };
+        let before = [(7, 3), (6, 4), (5, 5), (4, 6), (3, 7)];
+        assert_eq!(shift(&before, now(&[9, 8, 1, 7, 6, 5, 4, 3])), 0);
+        assert_eq!(shift(&before, now(&[10, 9, 8, 1, 7, 6, 5, 4, 3])), 1, "one came in above");
+        assert_eq!(shift(&before, now(&[6, 9, 8, 1, 7, 5, 4, 3])), 0, "one went to the top, and most of the others stay");
+        assert_eq!(shift(&before, now(&[1, 7, 6, 5, 4, 3])), -2, "two above are gone");
+        assert_eq!(shift(&before[..2], now(&[6, 9, 8, 1, 7])), 1, "the first one in view decides");
+        assert_eq!(shift(&before, now(&[1])), 0);
     }
 
     #[test]

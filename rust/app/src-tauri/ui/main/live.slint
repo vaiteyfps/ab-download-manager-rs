@@ -3,7 +3,7 @@
 import { Theme, Motion } from "../look.slint";
 import { Glyph, Icon } from "../glyphs.slint";
 import { Button, ButtonKind } from "../controls.slint";
-import { Live, Shell, Command } from "model.slint";
+import { Live, Shell, Page, Command } from "model.slint";
 
 component QueueButton inherits Button {
     text: Live.queue-running ? "Stop queue" : "Start queue";
@@ -139,12 +139,15 @@ component Quiet inherits HorizontalLayout {
 component Running inherits HorizontalLayout {
     padding-left: 24px;
     spacing: 28px;
-    // The number runs up and down to the speed of the moment.
+    // The number runs up and down to the speed of the moment. It runs in bytes and finds its unit on the
+    // way, or it would run through hundreds of MB/s when 900 KB/s become 1 MB/s.
     property <float> speed: Live.speed;
     animate speed {
         duration: 500ms;
         easing: ease-out;
     }
+    property <int> unit: root.speed < 1024 ? 0 : root.speed < 1048576 ? 1 : root.speed < 1073741824 ? 2 : 3;
+    property <float> amount: root.speed / Math.pow(1024, root.unit);
     VerticalLayout {
         padding-top: 20px;
         padding-bottom: 20px;
@@ -173,7 +176,7 @@ component Running inherits HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
                 number := Text {
-                    text: root.speed < 100 ? root.speed.to-fixed(1) : root.speed.to-fixed(0);
+                    text: root.amount < 100 ? root.amount.to-fixed(1) : root.amount.to-fixed(0);
                     color: Theme.text;
                     font-family: Theme.number-font;
                     font-size: 44px;
@@ -183,7 +186,7 @@ component Running inherits HorizontalLayout {
                     alignment: end;
                     padding-bottom: 9px;
                     Text {
-                        text: Live.unit;
+                        text: ["B/s", "KB/s", "MB/s", "GB/s"][root.unit];
                         color: Theme.muted;
                         font-family: Theme.display-font;
                         font-size: 18px;
@@ -272,6 +275,7 @@ export component LivePanel inherits Rectangle {
             }
         }
         if !root.active: Quiet { height: 72px; y: 0; }
-        if root.active: Running { height: 196px; y: 0; }
+        // It never rests, so it is only there while it can be seen.
+        if root.active && Shell.page == Page.downloads: Running { height: 196px; y: 0; }
     }
 }

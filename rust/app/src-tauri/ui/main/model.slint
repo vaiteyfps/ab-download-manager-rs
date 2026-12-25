@@ -181,10 +181,13 @@ export global Downloads {
     callback show-shelf(shelf: Shelf);
     callback show-chip(index: int);
     callback search(text: string);
-    // A row was pressed, with these keys held.
-    callback press(row: int, control: bool, shift: bool);
-    // A row was pressed with the right button: select it unless it is.
-    callback press-right(row: int);
+    // The mouse is on a row. Rust remembers which download that is: the list can change before `press`
+    // says what to do about it.
+    callback touch(row: int);
+    // The download that was touched was pressed, with these keys held.
+    callback press(control: bool, shift: bool);
+    // It was pressed with the right button: select it unless it is.
+    callback press-right();
     // Move the selection up or down.
     callback move(by: int, extend: bool);
 }
@@ -198,9 +201,8 @@ export global Live {
     in property <string> note;
     in property <bool> all-done;
     in property <bool> queue-running;
-    // The speed, in `unit`.
+    // In bytes per second.
     in property <float> speed;
-    in property <string> unit;
     in property <string> peak;
     // The graph: one step to the right for each second, `head` is the newest. Speeds go up,
     // so they are below 0. `top` is the highest one to show.
@@ -251,6 +253,8 @@ export global Details {
     in property <[string]> queues;
     in property <int> queue;
 
+    // Do something with this download, whatever is selected in the list.
+    callback run(command: Command);
     callback close();
     callback set-connections(count: int);
     callback set-limit(text: string);

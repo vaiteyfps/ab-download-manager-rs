@@ -8,8 +8,11 @@ export component Bar inherits Rectangle {
     in property <float> value;
     in property <DownloadState> state: DownloadState.running;
     in property <length> thickness: 6px;
+    // It is hidden, so nothing on it moves. Slint asks where things are also when they are hidden, and
+    // an animation in the answer would keep the window awake for ever.
+    in property <bool> asleep;
     property <bool> unknown: root.value < 0;
-    property <bool> moving: root.state == DownloadState.running || root.state == DownloadState.busy;
+    property <bool> moving: !root.asleep && (root.state == DownloadState.running || root.state == DownloadState.busy);
     property <float> shown: root.unknown ? 0 : clamp(root.value, 0, 1);
     animate shown {
         duration: 480ms;

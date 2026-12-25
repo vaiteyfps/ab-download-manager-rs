@@ -1,6 +1,8 @@
 //! Keeping the lists that the window shows up to date.
 
 use slint::{Model, VecModel};
+use std::collections::HashSet;
+use std::hash::Hash;
 
 /// More rows than this are not moved one by one.
 const MAX_MOVES: usize = 24;
@@ -21,7 +23,7 @@ pub(super) fn update<T: Clone + PartialEq + 'static>(shown: &VecModel<T>, items:
 
 /// The same for rows that belong to something: they move with it, so that a row never seems to
 /// change when only another one came in above it.
-pub(super) fn update_rows<K: Copy + PartialEq, T: Clone + PartialEq + 'static>(
+pub(super) fn update_rows<K: Copy + Eq + Hash, T: Clone + PartialEq + 'static>(
     shown: &VecModel<T>,
     keys: &mut Vec<K>,
     new_keys: Vec<K>,
@@ -33,8 +35,9 @@ pub(super) fn update_rows<K: Copy + PartialEq, T: Clone + PartialEq + 'static>(
         *keys = new_keys;
         return;
     }
+    let wanted: HashSet<K> = new_keys.iter().copied().collect();
     for index in (0..keys.len()).rev() {
-        if keys.get(index).is_some_and(|key| !new_keys.contains(key)) {
+        if keys.get(index).is_some_and(|key| !wanted.contains(key)) {
             keys.remove(index);
             shown.remove(index);
         }

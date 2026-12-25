@@ -1,6 +1,7 @@
 // The title bar. The windows draw it themselves, instead of the one from Windows.
 import { Motion } from "look.slint";
 import { Glyph, Glyphs, Icon } from "glyphs.slint";
+import { Typing } from "typing.slint";
 
 export global Frame {
     // The window has the keyboard.
@@ -43,7 +44,21 @@ component CaptionButton inherits Rectangle {
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { touch.clicked(); }
-    touch := TouchArea { }
+    touch := TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && Typing.active) {
+                Typing.active = false;
+                away.focus();
+            }
+        }
+    }
+    // Only here to take the keyboard away from a field (see `Typing`).
+    away := FocusScope {
+        width: 0;
+        height: 0;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+    }
     @children
 }
 

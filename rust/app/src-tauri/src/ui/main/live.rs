@@ -1,7 +1,7 @@
 //! The panel about what is going on: the speed, its graph, and the words around them.
 
 use super::super::text;
-use abdm_core::{DownloadSnapshot, DownloadStatus};
+use abdm_core::{Activity, DownloadSnapshot, DownloadStatus};
 use std::collections::VecDeque;
 use std::fmt::Write;
 
@@ -86,14 +86,17 @@ fn curve(points: &[(f32, f32)]) -> String {
 pub(super) struct Totals {
     pub(super) all: usize,
     pub(super) running: usize,
+    /// So many of the running ones have arrived: they are checked, converted or extracted.
+    finishing: usize,
     pub(super) queued: usize,
     pub(super) done: usize,
     pub(super) failed: usize,
     /// Of the running ones, in bytes per second.
     pub(super) speed: u64,
-    /// Of the running ones with a known size.
+    /// Of the running ones with a known size. Only their speed says how long they still take.
     received: u64,
     size: u64,
+    sized_speed: u64,
 }
 
 impl Totals {
@@ -105,8 +108,10 @@ impl Totals {
             match download.status {
                 DownloadStatus::Downloading => {
                     totals.running += 1;
+                    totals.finishing += usize::from(download.activity != Activity::Receiving);
                     totals.speed += download.speed;
                     if let Some(size) = download.content_length {
+                        totals.sized_speed += download.speed;
                         totals.size += size;
                         totals.received += download.downloaded.min(size);
                     }
@@ -141,8 +146,10 @@ impl Totals {
             (0, 0) if self.all_done() => "All done".into(),
             (0, 0) => "Nothing downloading".into(),
             (0, waiting) => format!("{waiting} WAITING IN QUEUE"),
-            (1, _) => "DOWNLOADING 1 FILE".into(),
-            (running, _) => format!("DOWNLOADING {running} FILES"),
+            (running, _) => {
+                let what = if self.finishing == running { "FINISHING" } else { "DOWNLOADING" };
+                format!("{what} {}", text::count(running, "FILE").to_uppercase())
+            }
         }
     }
 
@@ -161,7 +168,7 @@ impl Totals {
             return self.summary();
         }
         let amount = format!("{} of {}", text::size(self.received), text::size(self.size));
-        match (self.size - self.received).checked_div(self.speed) {
+        match (self.size - self.received).checked_div(self.sized_speed) {
             Some(seconds) => format!("{amount}  ·  {}", text::left(seconds)),
             None => amount,
         }
@@ -216,7 +223,22 @@ mod tests {
         assert_eq!(totals.left(), "1 MB of 3 MB  ·  2 s left");
         assert!(totals.progress().is_some_and(|progress| (0.33..0.34).contains(&progress)));
         assert_eq!(Totals::of([&done].into_iter()).progress(), None);
-        let stuck = DownloadSnapshot { speed: 0, ..running };
+        let stuck = DownloadSnapshot { speed: 0, ..running.clone() };
         assert_eq!(Totals::of([&stuck].into_iter()).left(), "1 MB of 3 MB");
+        let endless = DownloadSnapshot { content_length: None, speed: 99 * 1024 * 1024, ..running.clone() };
+        assert_eq!(
+            Totals::of([&running, &endless].into_iter()).left(),
+            "1 MB of 3 MB  ·  2 s left",
+            "its speed does not help the other one"
+        );
+    }
+
+    #[test]
+    fn a_file_that_has_arrived_is_not_downloaded_any_more() {
+        let running = DownloadSnapshot { status: DownloadStatus::Downloading, ..download() };
+        let scanned = DownloadSnapshot { activity: Activity::Scanning, ..running.clone() };
+        assert_eq!(Totals::of([&scanned].into_iter()).headline(), "FINISHING 1 FILE");
+        assert_eq!(Totals::of([&scanned, &scanned].into_iter()).headline(), "FINISHING 2 FILES");
+        assert_eq!(Totals::of([&scanned, &running].into_iter()).headline(), "DOWNLOADING 2 FILES");
     }
 }

@@ -10,7 +10,7 @@ use crate::app::app;
 use abdm_core::extract::ExtractResult;
 use abdm_core::scan::ScanResult;
 use abdm_core::{Activity, DownloadKind, DownloadStatus};
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 
 /// The lists in the details.
@@ -23,8 +23,13 @@ pub(super) struct Models {
 impl Main {
     pub(super) fn connect_details(self: &Rc<Self>) {
         let details = self.window.global::<Details>();
-        details.set_facts(ModelRc::from(Rc::clone(&self.details.facts) as Rc<dyn slint::Model<Data = Fact>>));
-        details.set_parts(ModelRc::from(Rc::clone(&self.details.parts) as Rc<dyn slint::Model<Data = PartRow>>));
+        details.set_facts(ModelRc::from(Rc::clone(&self.details.facts) as Rc<dyn Model<Data = Fact>>));
+        details.set_parts(ModelRc::from(Rc::clone(&self.details.parts) as Rc<dyn Model<Data = PartRow>>));
+        details.on_run(self.handler_with(|main, command| {
+            if let Some(id) = main.detailed.get() {
+                main.run_for(vec![id], command, 0);
+            }
+        }));
         details.on_close(self.handler(|main| main.open_details(None)));
         details.on_set_connections(self.handler_with(|main, count: i32| {
             main.change_download(|id| app().manager.set_connections(id, u32::try_from(count).unwrap_or(1)));
@@ -44,12 +49,16 @@ impl Main {
         }));
     }
 
+    /// Change the download that is shown, and show that at once. The news of it take a moment, and a quick
+    /// second click would still start from the old value.
     fn change_download(&self, change: impl FnOnce(DownloadId) -> abdm_core::Result<()>) {
-        if let Some(id) = self.detailed.get()
-            && let Err(e) = change(id)
-        {
+        let Some(id) = self.detailed.get() else { return };
+        if let Err(e) = change(id) {
             self.complain(&e.to_string());
         }
+        self.list.borrow_mut().downloads_changed(app().manager.get(id).into_iter().collect(), &[]);
+        self.show_list();
+        self.show_details();
     }
 
     /// Open the details of a download, or close them.
@@ -95,7 +104,11 @@ impl Main {
         details.set_limit(if limit > 0 { limit.to_string() } else { String::new() }.into());
         let queues = list.queues();
         details.set_queue(to_i32(queues.iter().position(|queue| queue.id == download.queue_id).unwrap_or(0)));
-        details.set_queues(texts(queues.iter().map(|queue| queue.name.as_str())));
+        let names: Vec<SharedString> = queues.iter().map(|queue| queue.name.as_str().into()).collect();
+        // A new list would take the open menu away from under the mouse, and with it a click.
+        if !details.get_queues().iter().eq(names.iter().cloned()) {
+            details.set_queues(texts(names));
+        }
         details.set_open(true);
     }
 }

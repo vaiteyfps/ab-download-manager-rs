@@ -5,7 +5,7 @@ import { Glyph, Icon } from "../glyphs.slint";
 import { KindTile } from "../kinds.slint";
 import { DownloadState, States } from "../state.slint";
 import { Pressable, Button, ButtonKind, IconButton, Field, Stepper, Bar, Scroll } from "../controls.slint";
-import { Details, Fact, PartRow, Shell, Command } from "model.slint";
+import { Details, Fact, PartRow, Command } from "model.slint";
 
 component FactRow inherits HorizontalLayout {
     in property <Fact> fact;
@@ -24,6 +24,9 @@ component FactRow inherits HorizontalLayout {
             text: root.fact.text;
             color: root.fact.bad ? Theme.bad : root.fact.good ? Theme.good : Theme.text;
             font-size: Theme.small;
+            // An address can be one long word. It is broken where the panel ends, and does not make
+            // room for itself by pushing everything out of it.
+            min-width: 0px;
             wrap: word-wrap;
         }
     }
@@ -32,7 +35,7 @@ component FactRow inherits HorizontalLayout {
         glyph: root.fact.glyph;
         label: root.fact.hint;
         cross-axis-self-alignment: center;
-        clicked => { Shell.run(root.fact.command, 0); }
+        clicked => { Details.run(root.fact.command); }
     }
 }
 
@@ -140,6 +143,8 @@ component Label inherits Text {
 }
 
 export component DetailsPanel inherits Rectangle {
+    // The user has closed it.
+    callback closed();
     out property <length> panel-width: 372px;
     property <bool> open: Details.open;
     property <float> here: root.open ? 1 : 0;
@@ -200,7 +205,10 @@ export component DetailsPanel inherits Rectangle {
                     glyph-size: 12px;
                     size: 32px;
                     label: "Close";
-                    clicked => { Details.close(); }
+                    clicked => {
+                        Details.close();
+                        root.closed();
+                    }
                 }
             }
             Scroll {
@@ -241,6 +249,7 @@ export component DetailsPanel inherits Rectangle {
                         Bar {
                             value: Details.row.progress;
                             state: Details.row.state;
+                            asleep: !root.open;
                         }
                         if Details.parts.length > 1: Parts { }
                         if Details.connections-text != "": Text {
@@ -261,6 +270,7 @@ export component DetailsPanel inherits Rectangle {
                                 text: Details.problem;
                                 color: Theme.text;
                                 font-size: Theme.small;
+                                min-width: 0px;
                                 wrap: word-wrap;
                             }
                             Text {
@@ -337,35 +347,35 @@ export component DetailsPanel inherits Rectangle {
                         text: "Open";
                         glyph: Glyph.open;
                         kind: ButtonKind.primary;
-                        clicked => { Shell.run(Command.open, 0); }
+                        clicked => { Details.run(Command.open); }
                     }
                     if Details.can-start: Button {
                         text: Details.row.state == DownloadState.failed ? "Try again" : Details.row.state == DownloadState.waiting ? "Start" : "Resume";
                         glyph: Glyph.play;
                         kind: ButtonKind.primary;
-                        clicked => { Shell.run(Command.resume, 0); }
+                        clicked => { Details.run(Command.resume); }
                     }
                     if Details.can-pause: Button {
                         text: "Pause";
                         glyph: Glyph.pause;
-                        clicked => { Shell.run(Command.pause, 0); }
+                        clicked => { Details.run(Command.pause); }
                     }
                     Rectangle { horizontal-stretch: 1; }
                     if Details.can-restart: IconButton {
                         glyph: Glyph.refresh;
                         label: "Start over";
-                        clicked => { Shell.run(Command.restart, 0); }
+                        clicked => { Details.run(Command.restart); }
                     }
                     IconButton {
                         glyph: Glyph.folder;
                         label: "Show in folder";
-                        clicked => { Shell.run(Command.show-in-folder, 0); }
+                        clicked => { Details.run(Command.show-in-folder); }
                     }
                     IconButton {
                         glyph: Glyph.trash;
                         label: "Delete";
                         hover-tint: Theme.bad;
-                        clicked => { Shell.run(Command.delete, 0); }
+                        clicked => { Details.run(Command.delete); }
                     }
                 }
             }

@@ -22,7 +22,7 @@ pub(crate) fn rate(bytes_per_second: u64) -> String {
 }
 
 /// A number of bytes in the unit that suits it.
-pub(super) fn size_parts(bytes: u64) -> (f64, &'static str) {
+fn size_parts(bytes: u64) -> (f64, &'static str) {
     let (unit, name) = match bytes {
         0..KB => (1, "B"),
         KB..=0xF_FFFF => (KB, "KB"),

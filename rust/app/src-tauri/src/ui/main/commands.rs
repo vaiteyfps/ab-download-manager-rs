@@ -15,8 +15,14 @@ use std::rc::Rc;
 const MAX_AGAIN: usize = 6;
 
 impl Main {
+    /// Do what a button, a key or a menu asks for, with the selected downloads.
     pub(super) fn run(self: &Rc<Self>, command: Command, argument: i32) {
         let selected = self.list.borrow().selected();
+        self.run_for(selected, command, argument);
+    }
+
+    /// The same with these downloads.
+    pub(super) fn run_for(self: &Rc<Self>, selected: Vec<DownloadId>, command: Command, argument: i32) {
         match command {
             Command::None => {}
             Command::Add => add::open(None),

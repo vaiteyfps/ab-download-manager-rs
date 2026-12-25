@@ -65,12 +65,10 @@ component Line inherits Rectangle {
         padding-left: 18px;
         padding-right: 18px;
         spacing: 14px;
-        cross-axis-alignment: center;
         VerticalLayout {
             horizontal-stretch: 1;
             alignment: center;
             spacing: 2px;
-            min-height: 36px;
             Text {
                 text: root.title;
                 color: Theme.text;
@@ -84,7 +82,14 @@ component Line inherits Rectangle {
                 wrap: word-wrap;
             }
         }
-        @children
+        // They give the row its height, and not the words (see `SettingRow`).
+        HorizontalLayout {
+            horizontal-stretch: 0;
+            min-height: 36px;
+            spacing: 14px;
+            cross-axis-alignment: center;
+            @children
+        }
     }
 }
 
