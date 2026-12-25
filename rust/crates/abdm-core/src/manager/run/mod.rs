@@ -8,12 +8,14 @@ mod stream;
 
 use super::{DownloadManager, ManagerEvent};
 use crate::http::RequestSpec;
-use crate::model::{Activity, DownloadId, DownloadItem, DownloadKind, DownloadStatus, MAX_CONNECTIONS, QueueId, Settings};
+use crate::model::{Activity, DownloadId, DownloadItem, DownloadKind, DownloadStatus, MAX_CONNECTIONS, Part, QueueId, Settings};
 use crate::progress::Progress;
 use crate::speed::SpeedLimits;
 use crate::sync::lock;
 use crate::{Error, Result, files, http, sys};
+use futures_util::FutureExt;
 use reqwest::Client;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio_util::sync::CancellationToken;
@@ -35,7 +37,12 @@ impl DownloadManager {
     /// Do the work of a download that was just started.
     pub(super) async fn run(self: Arc<Self>, id: DownloadId) {
         let result = match Run::new(&self, id) {
-            Some(mut run) => Box::pin(run.download()).await,
+            Some(mut run) => {
+                // A bug in the work for one download must not leave it running for ever. Nothing of
+                // the run is used after that.
+                let work = AssertUnwindSafe(Box::pin(run.download())).catch_unwind();
+                work.await.unwrap_or_else(|_| Err(Error::Storage("the download ended because of a bug in the app".into())))
+            }
             None => return,
         };
         let manager = Arc::clone(&self);
@@ -52,36 +59,33 @@ impl DownloadManager {
     fn end_run(self: &Arc<Self>, id: DownloadId, result: Result<()>) {
         let paused = matches!(result, Err(Error::Cancelled));
         let succeeded = result.is_ok();
-        let Some(queue) = self.record_end(id, result) else {
-            // It was removed meanwhile.
-            return;
-        };
-        if succeeded {
-            self.finished_since_idle.store(true, Ordering::SeqCst);
+        // Not the end of everything, as long as its queue may start the next one.
+        self.starting.fetch_add(1, Ordering::SeqCst);
+        let queue = self.record_end(id, result);
+        // Otherwise it was removed meanwhile.
+        if let Some(queue) = queue {
+            if succeeded {
+                self.finished_since_idle.store(true, Ordering::SeqCst);
+            }
+            self.save_soon();
+            self.emit(ManagerEvent::Changed(id));
+            self.advance_queue(queue);
         }
-        self.save_soon();
-        self.emit(ManagerEvent::Changed(id));
-        self.advance_queue(queue);
-        self.announce_idle(!paused);
+        self.starting.fetch_sub(1, Ordering::SeqCst);
+        if queue.is_some() {
+            self.announce_idle(!paused);
+        }
     }
 
     /// Returns the queue of the download, or `None` if it is not on the list any more.
     fn record_end(&self, id: DownloadId, result: Result<()>) -> Option<QueueId> {
         // The progress is on the disk before the download can be started again, and the regular
-        // save cannot put an older state over it. The bytes are there before the record of them.
-        let (temp, progress) = {
-            let state = self.state();
-            let temp = state.items.get(&id).filter(|item| item.kind == DownloadKind::Http).map(DownloadItem::temp_path);
-            (temp, state.running.get(&id).map(|running| Arc::clone(&running.progress)))
-        };
-        if let Some(temp) = temp.filter(|_| result.is_err()) {
-            let _ = files::sync(&temp);
-        }
+        // save cannot put an older state over it.
+        let parts = if result.is_ok() { Vec::new() } else { self.certain_progress(id) };
         let _saving = lock(&self.saving_parts);
         if !self.state().items.contains_key(&id) {
             return None;
         }
-        let parts = progress.map_or_default(|progress| progress.parts.list());
         if result.is_ok() {
             self.storage.delete_parts(id);
         } else if !parts.is_empty()
@@ -104,6 +108,7 @@ impl DownloadManager {
                 item.error = None;
                 item.error_code = None;
                 item.received = false;
+                item.arrived_as = None;
             }
             Err(Error::Cancelled) => item.status = DownloadStatus::Paused,
             Err(e) => {
@@ -114,6 +119,28 @@ impl DownloadManager {
             }
         }
         Some(item.queue_id)
+    }
+
+    /// How far a download is that has just stopped, as far as it is certain that the bytes are on the
+    /// disk. If they cannot be flushed (its drive is gone, for example), only the progress that was
+    /// saved before counts.
+    fn certain_progress(&self, id: DownloadId) -> Vec<Part> {
+        let (temp, parts) = {
+            let state = self.state();
+            let item = state.items.get(&id).filter(|item| item.kind == DownloadKind::Http && !item.received);
+            let (Some(item), Some(running)) = (item, state.running.get(&id)) else { return Vec::new() };
+            (item.temp_path(), running.progress.parts.list())
+        };
+        if parts.is_empty() {
+            return parts;
+        }
+        match files::sync(&temp) {
+            Ok(()) => parts,
+            Err(e) => {
+                tracing::warn!("download {id}: the last seconds are lost, {} cannot be flushed: {e}", temp.display());
+                self.storage.load_parts(id).ok().flatten().unwrap_or_default()
+            }
+        }
     }
 }
 
@@ -138,6 +165,10 @@ impl Run {
     async fn download(&mut self) -> Result<()> {
         if self.finish_received().await? {
             return Ok(());
+        }
+        if self.item.extracted.is_some() {
+            // That was the archive before this one.
+            self.change(|item| item.extracted = None)?;
         }
         match self.item.kind {
             DownloadKind::Http => self.download_file().await,

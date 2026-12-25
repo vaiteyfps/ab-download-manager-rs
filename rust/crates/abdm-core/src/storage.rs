@@ -7,25 +7,30 @@
 //! and its backup is used, so the app always starts.
 
 use crate::model::{DownloadId, DownloadItem, Part, Queue, Settings};
+use crate::sync::lock;
 use crate::{Error, Result, files, http, sys};
 use serde::de::{DeserializeOwned, Deserializer, Error as _};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// The folder with the app's data.
 #[derive(Debug, Clone)]
 pub struct Storage {
     root: PathBuf,
+    encrypted: Encrypted,
 }
 
 impl Storage {
     /// Use (and create, if needed) the data folder `root`.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
-        let storage = Self { root: root.into() };
+        let storage = Self { root: root.into(), encrypted: Encrypted::default() };
         std::fs::create_dir_all(storage.parts_folder())?;
         restrict_permissions(&storage.root);
         remove_unfinished_writes(&storage.root);
@@ -62,9 +67,7 @@ impl Storage {
         let entries: Vec<SavedDownload> = read_json(&self.downloads_file())?.unwrap_or_default();
         let mut items: Vec<DownloadItem> = entries.into_iter().filter_map(SavedDownload::into_item).collect();
         for item in &mut items {
-            for secret in item_secrets(item) {
-                *secret = sys::unprotect(secret);
-            }
+            self.encrypted.unprotect(item_secrets(item));
             item.password.take_if(|p| p.is_empty());
         }
         Ok(items)
@@ -74,9 +77,7 @@ impl Storage {
     /// first.
     pub fn save_downloads(&self, items: &[DownloadItem]) -> Result<()> {
         let mut items = items.to_vec();
-        for secret in items.iter_mut().flat_map(item_secrets) {
-            *secret = sys::protect(secret);
-        }
+        self.encrypted.protect(items.iter_mut().flat_map(item_secrets));
         write_json(&self.downloads_file(), &items)
     }
 
@@ -138,6 +139,45 @@ fn settings_secrets(settings: &mut Settings) -> [&mut String; 3] {
 fn item_secrets(item: &mut DownloadItem) -> impl Iterator<Item = &mut String> {
     let headers = item.headers.iter_mut().filter(|(name, _)| http::is_secret_header(name)).map(|(_, value)| value);
     item.password.iter_mut().chain(headers)
+}
+
+/// The secrets of the downloads, with the encrypted form they are saved in. Encrypting takes Windows
+/// a moment, and the list is saved often: what has not changed is not encrypted again.
+#[derive(Clone, Default)]
+struct Encrypted(Arc<Mutex<HashMap<String, String>>>);
+
+impl fmt::Debug for Encrypted {
+    /// Secrets do not belong in a log.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Encrypted(..)")
+    }
+}
+
+impl Encrypted {
+    /// Encrypt all secrets there are, for the Windows user.
+    fn protect<'a>(&self, secrets: impl Iterator<Item = &'a mut String>) {
+        let mut known = lock(&self.0);
+        let mut current: HashMap<String, String> = HashMap::new();
+        for secret in secrets {
+            let before = known.get(secret.as_str()).or_else(|| current.get(secret.as_str())).cloned();
+            let encrypted = before.unwrap_or_else(|| sys::protect(secret));
+            current.insert(std::mem::replace(secret, encrypted.clone()), encrypted);
+        }
+        *known = current;
+    }
+
+    /// Decrypt some secrets.
+    fn unprotect<'a>(&self, secrets: impl Iterator<Item = &'a mut String>) {
+        let mut known = lock(&self.0);
+        for secret in secrets {
+            let plain = sys::unprotect(secret);
+            let saved = std::mem::replace(secret, plain.clone());
+            // Not one from before there was encryption, or one that could not be decrypted.
+            if saved != plain && !plain.is_empty() {
+                known.insert(plain, saved);
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ files from older versions
@@ -209,7 +249,7 @@ pub(crate) fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Resul
     let new = unfinished_file(path);
     let written = write_to_disk(&new, &bytes).and_then(|()| {
         keep_backup(path);
-        std::fs::rename(&new, path)
+        files::patiently(|| std::fs::rename(&new, path))
     });
     written.inspect_err(|_| files::remove_if_exists(&new)).map_err(Error::from)
 }
@@ -345,9 +385,22 @@ mod tests {
             assert!(!saved.contains("hunter2") && !saved.contains("session=1"));
             assert!(saved.contains("text/plain"));
         }
+        assert!(!format!("{storage:?}").contains("hunter2"));
         let back = storage.load_downloads().unwrap().remove(0);
         assert_eq!((back.password.as_deref(), back.headers["Cookie"].as_str()), (Some("hunter2"), "session=1"));
         assert_eq!(storage.load_settings().unwrap(), settings);
+        // What has not changed is not encrypted again, also after a restart of the app.
+        if cfg!(windows) {
+            let saved = || std::fs::read(dir.path().join("downloads.json")).unwrap();
+            let before = saved();
+            storage.save_downloads(std::slice::from_ref(&back)).unwrap();
+            assert!(saved() == before);
+            let storage = Storage::open(dir.path()).unwrap();
+            storage.save_downloads(&storage.load_downloads().unwrap()).unwrap();
+            assert!(saved() == before);
+            storage.save_downloads(&[DownloadItem { password: Some("another one".into()), ..back }]).unwrap();
+            assert_eq!(storage.load_downloads().unwrap()[0].password.as_deref(), Some("another one"));
+        }
     }
 
     #[test]

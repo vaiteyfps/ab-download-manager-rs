@@ -50,6 +50,19 @@ impl App {
         Self { manager: open(dir.path()), dir }
     }
 
+    /// Close the app, change the first download on the saved list, and open it again: as if a crash
+    /// had come at another moment. (Closed in the right way, it saves less often.)
+    pub(crate) async fn reopen_with(self, change: serde_json::Value) -> Self {
+        self.manager.shutdown().await;
+        let Self { manager, dir } = self;
+        drop(manager);
+        let path = dir.path().join("data").join("downloads.json");
+        let mut list: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        list[0].as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        std::fs::write(path, list.to_string()).unwrap();
+        Self { manager: open(dir.path()), dir }
+    }
+
     /// A file in the downloads folder.
     pub(crate) fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join("downloads").join(name)

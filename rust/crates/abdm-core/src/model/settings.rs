@@ -36,13 +36,15 @@ pub struct Settings {
     pub min_part_size: u64,
     /// A connection that is finished takes over half of what another one still has to do.
     pub dynamic_part_creation: bool,
-    /// Reserve the space on the disk before downloading.
+    /// Reserve the whole space on the disk before downloading. Windows then writes large files
+    /// twice (first zeros), so this is only useful when the disk is nearly full.
     pub preallocate: bool,
     /// Bytes per second for all downloads together; 0 = no limit.
     pub global_speed_limit: u64,
     /// Other limits at set times; the first rule that applies wins.
     pub speed_schedule: Vec<SpeedRule>,
-    /// How often a part is tried again after passing errors before the download fails.
+    /// How often a request is tried again after passing errors before the download fails. While
+    /// nothing answers at all, it goes on for an hour, unless this is 0.
     pub max_retries: u32,
     /// Stop when the free disk space would drop below this many bytes.
     pub min_free_space: u64,
@@ -78,7 +80,7 @@ impl Default for Settings {
             default_connections: 8,
             min_part_size: 512 * 1024,
             dynamic_part_creation: true,
-            preallocate: true,
+            preallocate: false,
             global_speed_limit: 0,
             speed_schedule: Vec::new(),
             max_retries: 8,
@@ -99,19 +101,23 @@ impl Default for Settings {
 
 impl Settings {
     /// The `version` that [`Self::upgrade`] leads to.
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
 
     /// Apply the one-time changes that settings from an older version, or from a first start,
-    /// have not been through yet. Returns whether there were any.
-    pub(crate) fn upgrade(&mut self) -> bool {
-        if self.version >= Self::VERSION {
-            return false;
+    /// have not been through yet. Returns the version they had if there were any.
+    pub(crate) fn upgrade(&mut self) -> Option<u32> {
+        let before = self.version;
+        if before < 1 {
+            // Since 0.10.0 downloads are sorted into category folders, like IDM and the original
+            // app do. Before that it was off unless turned on.
+            self.category_subfolders = true;
         }
-        // Since 0.10.0 downloads are sorted into category folders, like IDM and the original
-        // app do. Before that it was off unless turned on.
-        self.category_subfolders = true;
-        self.version = Self::VERSION;
-        true
+        if before < 2 {
+            // It was on for everybody, and made Windows write large files twice.
+            self.preallocate = false;
+        }
+        self.version = before.max(Self::VERSION);
+        (before < Self::VERSION).then_some(before)
     }
 
     /// The same settings with every value in its allowed range.
@@ -475,14 +481,24 @@ mod tests {
     #[test]
     fn older_settings_are_switched_to_category_folders_once() {
         let mut old: Settings = serde_json::from_str(r#"{"category_subfolders":false,"default_connections":4}"#).unwrap();
-        assert!(old.upgrade());
+        assert_eq!(old.upgrade(), Some(0));
         assert!(old.category_subfolders);
         assert_eq!(old.default_connections, 4);
         // Whoever turns it off after that keeps it off.
         old.category_subfolders = false;
         let mut saved: Settings = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
-        assert!(!saved.upgrade());
+        assert_eq!(saved.upgrade(), None);
         assert!(!saved.category_subfolders);
+    }
+
+    #[test]
+    fn reserving_the_space_is_turned_off_once() {
+        let mut old: Settings = serde_json::from_str(r#"{"version":1,"category_subfolders":false,"preallocate":true}"#).unwrap();
+        assert_eq!(old.upgrade(), Some(1));
+        assert!(!old.preallocate && !old.category_subfolders, "nothing else changes");
+        old.preallocate = true;
+        assert_eq!(old.upgrade(), None);
+        assert!(old.preallocate, "whoever wants it keeps it");
     }
 
     #[test]

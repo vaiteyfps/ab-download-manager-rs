@@ -142,6 +142,8 @@ async fn passwords_are_taken_out_of_links_that_are_saved_already() {
 #[tokio::test(flavor = "multi_thread")]
 async fn errors_do_not_tell_the_address() {
     let app = App::new();
+    // Usually it would go on trying for a while.
+    app.set(|settings| settings.max_retries = 0);
     // Nobody listens there any more.
     let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let failure = app.failed(app.begin(format!("http://{gone}/a.bin?token=SECRET"))).await;

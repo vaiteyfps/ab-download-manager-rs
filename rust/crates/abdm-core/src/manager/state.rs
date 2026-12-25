@@ -6,9 +6,8 @@ use crate::speed::{SpeedLimiter, SpeedMeter};
 use crate::storage::Storage;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 /// Everything that can change while the app runs.
@@ -36,8 +35,8 @@ pub(super) struct Running {
     /// This download's own speed limit.
     pub(super) limiter: Arc<SpeedLimiter>,
     pub(super) meter: SpeedMeter,
-    /// The task that does the work.
-    pub(super) task: Option<JoinHandle<()>>,
+    /// Cancelled when the task that does the work has ended, however it did.
+    pub(super) ended: CancellationToken,
 }
 
 impl Running {
@@ -47,7 +46,7 @@ impl Running {
             progress: Arc::default(),
             limiter: Arc::new(SpeedLimiter::new(speed_limit)),
             meter: SpeedMeter::default(),
-            task: None,
+            ended: CancellationToken::new(),
         }
     }
 }
@@ -108,9 +107,10 @@ impl State {
         Ok(id)
     }
 
-    /// Take a download off the list, and stop it if it still runs.
-    pub(super) fn remove(&mut self, id: DownloadId) -> Result<DownloadItem> {
-        if let Some(running) = self.running.remove(&id) {
+    /// Take a download off the list, and stop it if it still runs. Returns that run, too.
+    pub(super) fn remove(&mut self, id: DownloadId) -> Result<(DownloadItem, Option<Running>)> {
+        let running = self.running.remove(&id);
+        if let Some(running) = &running {
             running.cancel.cancel();
         }
         self.saved_parts.remove(&id);
@@ -119,7 +119,7 @@ impl State {
         for queue in self.queues.values_mut() {
             queue.items.retain(|item| *item != id);
         }
-        self.items.remove(&id).ok_or(Error::NotFound(id))
+        Ok((self.items.remove(&id).ok_or(Error::NotFound(id))?, running))
     }
 
     /// Move a download to the end of another queue.
@@ -141,6 +141,14 @@ impl State {
         !self.held.contains(&id) && !self.running.contains_key(&id) && self.items.get(&id).is_some_and(unfinished)
     }
 
+    /// Whether a running queue may start one more download now.
+    pub(super) fn has_room(&self, queue: QueueId) -> bool {
+        self.queues.get(&queue).is_some_and(|queue| {
+            let running = queue.items.iter().filter(|item| self.running.contains_key(item)).count();
+            queue.active && running < queue.max_concurrent as usize
+        })
+    }
+
     pub(super) fn is_active(&self, queue: QueueId) -> bool {
         self.queues.get(&queue).is_some_and(|queue| queue.active)
     }
@@ -150,9 +158,30 @@ impl State {
         self.running.is_empty() && !self.queues.values().any(|queue| queue.active)
     }
 
-    /// The names of the downloads in `folder` (in lower case), except the one of `own`.
+    /// The names of the files of all downloads in `folder` (in lower case), except those of `own`.
     pub(super) fn names_in(&self, folder: &Path, own: Option<DownloadId>) -> HashSet<String> {
-        let others = self.items.values().filter(|item| Some(item.id) != own && item.folder == folder);
-        others.map(|item| item.name.to_ascii_lowercase()).collect()
+        let others = self.items.values().filter(|item| Some(item.id) != own && is_same_folder(&item.folder, folder));
+        others.flat_map(|item| std::iter::once(&item.name).chain(&item.sound)).map(|name| name.to_lowercase()).collect()
+    }
+}
+
+/// Whether two paths lead to the same folder. Windows does not care about upper and lower case.
+fn is_same_folder(a: &Path, b: &Path) -> bool {
+    let spelled = |path: &Path| path.components().collect::<PathBuf>().to_string_lossy().to_lowercase();
+    a == b || (a.as_os_str().len() == b.as_os_str().len() && spelled(a) == spelled(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_can_be_spelled_in_several_ways() {
+        let same = |a: &str, b: &str| is_same_folder(Path::new(a), Path::new(b));
+        assert!(same(r"C:\Users\Films", r"C:\users\films") && same(r"C:\Übung", r"c:\übung"));
+        assert!(!same(r"C:\Films", r"C:\Filme") && !same(r"C:\Films", r"C:\Films\New"));
+        if cfg!(windows) {
+            assert!(same(r"C:\Films", "C:/films") && same(r"C:\Films\", r"C:\Films"));
+        }
     }
 }

@@ -75,6 +75,9 @@ pub enum Error {
         /// Bytes that are free.
         available: u64,
     },
+    /// The link leads to a web page (to sign in, or because it has expired) and not to the file.
+    #[error("a web page arrived instead of the file")]
+    WebPage,
     /// The proxy in the settings cannot be used.
     #[error("invalid proxy: {0}")]
     InvalidProxy(String),
@@ -166,6 +169,8 @@ pub enum FailureKind {
     /// The server's certificate is not valid.
     #[serde(rename = "ssl")]
     Certificate,
+    /// A web page arrived instead of the file.
+    WebPage,
     /// The virus scanner found something.
     Threat,
     /// Everything else.
@@ -220,6 +225,7 @@ impl Error {
             Self::ChecksumMismatch { .. } => FailureKind::Checksum,
             Self::DiskFull { .. } => FailureKind::DiskFull,
             Self::Io(e) => io_failure(e).unwrap_or(FailureKind::Write),
+            Self::WebPage => FailureKind::WebPage,
             Self::Threat(_) => FailureKind::Threat,
             _ => FailureKind::Other,
         }
@@ -284,6 +290,7 @@ mod tests {
             (Error::Io(io::ErrorKind::PermissionDenied.into()), "write"),
             (Error::Io(io::ErrorKind::TimedOut.into()), "timeout"),
             (Error::Io(io::ErrorKind::UnexpectedEof.into()), "reset"),
+            (Error::WebPage, "web_page"),
             (Error::Threat(String::new()), "threat"),
             (Error::Hls(String::new()), "other"),
         ] {

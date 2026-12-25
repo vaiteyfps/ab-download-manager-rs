@@ -77,6 +77,10 @@ impl SpeedMeter {
 
     /// By now, `total` bytes have arrived.
     pub(crate) fn add(&mut self, now: Instant, total: u64) {
+        if total == 0 && self.0.is_empty() {
+            // How much was there before is not known yet; it must not count as just arrived.
+            return;
+        }
         self.0.push_back((now, total));
         while self.0.front().is_some_and(|(then, _)| now.duration_since(*then) > Self::WINDOW) {
             self.0.pop_front();
@@ -131,6 +135,12 @@ mod tests {
             meter.add(start + Duration::from_secs(second), if second < 5 { second } else { (second - 5) * 1000 });
         }
         assert_eq!(meter.speed(), 1000);
+        // It goes on with what was there before: that did not arrive in this second.
+        let mut resumed = SpeedMeter::default();
+        for (second, total) in [0, 0, 30_000_000, 30_000_500].into_iter().enumerate() {
+            resumed.add(start + Duration::from_secs(second as u64), total);
+        }
+        assert_eq!(resumed.speed(), 500);
         // The file began again: no nonsense.
         meter.add(start + Duration::from_secs(11), 0);
         assert_eq!(meter.speed(), 0);

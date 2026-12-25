@@ -145,12 +145,12 @@ async fn beginning(output: Option<impl AsyncRead + Unpin>, max: usize) -> Vec<u8
 /// Ends once less than `min_free` bytes are left on the disk with `folder`.
 async fn disk_is_almost_full(folder: &Path, min_free: u64) {
     loop {
-        tokio::time::sleep(SPACE_CHECK_INTERVAL).await;
         let folder = folder.to_path_buf();
         let free = files::blocking(move || Ok(sys::free_space(&folder))).await;
         if matches!(free, Ok(Some(free)) if free < min_free) {
             return;
         }
+        tokio::time::sleep(SPACE_CHECK_INTERVAL).await;
     }
 }
 

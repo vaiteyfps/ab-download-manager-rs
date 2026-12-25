@@ -63,11 +63,16 @@ impl State {
     }
 
     fn position(&self, item: &DownloadItem) -> Position {
-        if item.status == DownloadStatus::Completed {
-            return Position { downloaded: item.content_length.unwrap_or(0), size: item.content_length, ..Position::default() };
+        let running = self.running.get(&item.id);
+        // What was there before is shown until a run knows its own progress.
+        let current = running.filter(|running| running.progress.downloaded() > 0);
+        let activity = running.map_or_default(|running| running.progress.live().activity);
+        if item.status == DownloadStatus::Completed || (item.received && current.is_none()) {
+            return Position { downloaded: item.content_length.unwrap_or(0), size: item.content_length, activity, ..Position::default() };
         }
         let saved_segments = item.hls_progress.map(|p| SegmentProgress { done: p.segments_done, total: p.segments });
-        if let Some(running) = self.running.get(&item.id) {
+        let has_saved = self.saved_parts.contains_key(&item.id) || saved_segments.is_some();
+        if let Some(running) = current.or(running.filter(|_| !has_saved)) {
             let live = running.progress.live();
             let segments = SegmentProgress { done: live.stream.segments_done, total: live.stream.segments };
             return Position {
@@ -89,6 +94,7 @@ impl State {
             size: media.map_or(item.content_length, |media| media.total),
             parts,
             segments: saved_segments,
+            activity,
             ..Position::default()
         }
     }
@@ -113,11 +119,13 @@ impl Position {
         let Some(size) = self.size.filter(|size| *size > 0) else {
             return Vec::new();
         };
-        let fraction = |position: u64| position as f32 / size as f32;
+        // Without ranges the size is only what the server said before, and the end is not known.
+        let fraction = |position: u64| position.min(size) as f32 / size as f32;
         let progress = |&(part, busy): &(Part, bool)| {
-            Some(PartProgress { from: fraction(part.from), to: fraction(part.to? + 1), current: fraction(part.current), busy })
+            let to = part.to.map_or(size, |to| to + 1);
+            PartProgress { from: fraction(part.from), to: fraction(to), current: fraction(part.current), busy }
         };
-        self.parts.iter().filter_map(progress).collect()
+        self.parts.iter().map(progress).collect()
     }
 }
 
@@ -148,5 +156,8 @@ mod tests {
         ];
         assert_eq!(position.fractions(), expected);
         assert!(Position::default().fractions().is_empty(), "the size is not known");
+        let longer = vec![(Part { from: 0, to: None, current: 110 }, true)];
+        let whole = PartProgress { from: 0.0, to: 1.0, current: 1.0, busy: true };
+        assert_eq!(Position { size: Some(100), parts: longer, ..Position::default() }.fractions(), [whole]);
     }
 }

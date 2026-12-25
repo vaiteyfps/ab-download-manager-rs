@@ -1,7 +1,8 @@
 //! Queues: changing them, and starting their downloads one after the other.
 
 use super::{DownloadManager, ManagerEvent};
-use crate::model::{DownloadId, MAIN_QUEUE_ID, Queue, QueueId, Schedule};
+use crate::error::FailureKind;
+use crate::model::{DownloadId, DownloadItem, DownloadStatus, MAIN_QUEUE_ID, Queue, QueueId, Schedule};
 use crate::{Error, Result};
 use std::sync::Arc;
 
@@ -15,6 +16,21 @@ fn checked_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
+/// Whether a download has failed for a reason that can be gone the next time, without the user doing
+/// anything about it: the network, a busy server, or a drive that was not there.
+fn failed_for_now(item: &DownloadItem) -> bool {
+    use FailureKind::{
+        ConnectionReset, DiskFull, ServerError, ServiceUnavailable, Timeout, TooManyRequests, UnknownHost, Unreachable, Write,
+    };
+    let for_now = |kind: &FailureKind| {
+        matches!(
+            kind,
+            ConnectionReset | DiskFull | ServerError | ServiceUnavailable | Timeout | TooManyRequests | UnknownHost | Unreachable | Write
+        )
+    };
+    item.status == DownloadStatus::Error && item.error_code.as_ref().is_some_and(for_now)
+}
+
 impl DownloadManager {
     /// All queues.
     pub fn queues(&self) -> Vec<Queue> {
@@ -22,7 +38,7 @@ impl DownloadManager {
     }
 
     /// Add an empty queue that runs `max_concurrent` downloads at the same time.
-    pub fn create_queue(&self, name: &str, max_concurrent: u32) -> Result<QueueId> {
+    pub fn create_queue(self: &Arc<Self>, name: &str, max_concurrent: u32) -> Result<QueueId> {
         let name = checked_name(name)?;
         let id = {
             let queues = &mut self.state().queues;
@@ -30,12 +46,12 @@ impl DownloadManager {
             queues.insert(id, Queue::new(id, name, max_concurrent));
             id
         };
-        self.queues_changed()?;
+        self.queues_changed();
         Ok(id)
     }
 
     /// Change a queue's name and how many of its downloads run at the same time.
-    pub fn update_queue(&self, id: QueueId, name: &str, max_concurrent: u32) -> Result<()> {
+    pub fn update_queue(self: &Arc<Self>, id: QueueId, name: &str, max_concurrent: u32) -> Result<()> {
         let name = checked_name(name)?;
         {
             let mut state = self.state();
@@ -43,17 +59,19 @@ impl DownloadManager {
             name.clone_into(&mut queue.name);
             queue.set_max_concurrent(max_concurrent);
         }
-        self.queues_changed()
+        self.queues_changed();
+        Ok(())
     }
 
     /// Set when a queue starts and stops by itself.
-    pub fn set_queue_schedule(&self, id: QueueId, schedule: Schedule) -> Result<()> {
+    pub fn set_queue_schedule(self: &Arc<Self>, id: QueueId, schedule: Schedule) -> Result<()> {
         self.state().queue_mut(id)?.schedule = schedule.sanitized();
-        self.queues_changed()
+        self.queues_changed();
+        Ok(())
     }
 
     /// Delete a queue; its downloads move to the main queue.
-    pub fn delete_queue(&self, id: QueueId) -> Result<()> {
+    pub fn delete_queue(self: &Arc<Self>, id: QueueId) -> Result<()> {
         if id == MAIN_QUEUE_ID {
             return Err(Error::InvalidArgument("the main queue cannot be deleted".into()));
         }
@@ -65,26 +83,27 @@ impl DownloadManager {
             }
             moved
         };
-        self.queues_changed()?;
+        self.queues_changed();
         self.emit_changed(moved);
         Ok(())
     }
 
     /// Put a download at the end of another queue.
-    pub fn move_to_queue(&self, id: DownloadId, queue: QueueId) -> Result<()> {
+    pub fn move_to_queue(self: &Arc<Self>, id: DownloadId, queue: QueueId) -> Result<()> {
         self.state().move_to_queue(id, queue)?;
-        self.queues_changed()?;
+        self.queues_changed();
         self.emit_changed([id]);
         Ok(())
     }
 
-    fn queues_changed(&self) -> Result<()> {
-        self.save_lists()?;
+    /// Save the queues and tell everyone. What it means for a running queue, the ticker finds out.
+    fn queues_changed(self: &Arc<Self>) {
+        self.save_soon();
         self.emit(ManagerEvent::QueuesChanged);
-        Ok(())
     }
 
-    /// Start the downloads of a queue in order, the ones that were paused included.
+    /// Start the downloads of a queue in order, the ones that were paused included, and those that
+    /// failed for a reason that may have gone.
     pub fn start_queue(self: &Arc<Self>, id: QueueId) -> Result<()> {
         let items = {
             let mut state = self.state();
@@ -92,6 +111,12 @@ impl DownloadManager {
             queue.active = true;
             let items = queue.items.clone();
             state.held.retain(|held| !items.contains(held));
+            for id in &items {
+                if let Some(item) = state.items.get_mut(id).filter(|item| failed_for_now(item)) {
+                    item.status = DownloadStatus::Paused;
+                    (item.error, item.error_code) = (None, None);
+                }
+            }
             items
         };
         self.emit(ManagerEvent::QueuesChanged);
@@ -134,13 +159,24 @@ impl DownloadManager {
         }
     }
 
+    /// Look after the running queues: a download was added or moved, or more of them may run at the
+    /// same time than before.
+    pub(super) fn advance_queues(self: &Arc<Self>) {
+        let active: Vec<QueueId> = self.state().queues.values().filter(|queue| queue.active).map(|queue| queue.id).collect();
+        for id in active {
+            if self.advance_queue(id) {
+                self.announce_idle(true);
+            }
+        }
+    }
+
     /// Start the next downloads of a running queue, as many as it may run at the same time. A
-    /// queue with nothing left to do stops.
-    pub(super) fn advance_queue(self: &Arc<Self>, id: QueueId) {
+    /// queue with nothing left to do stops. Returns whether it has.
+    pub(super) fn advance_queue(self: &Arc<Self>, id: QueueId) -> bool {
         let (next, finished) = {
             let mut state = self.state();
             let Some(queue) = state.queues.get(&id).filter(|queue| queue.active) else {
-                return;
+                return false;
             };
             let running = queue.items.iter().filter(|item| state.running.contains_key(item)).count();
             let free = (queue.max_concurrent as usize).saturating_sub(running);
@@ -160,6 +196,7 @@ impl DownloadManager {
                 tracing::warn!("queue {id}: could not start download {item}: {e}");
             }
         }
+        finished
     }
 
     /// A queue started or stopped: the downloads that wait in it look different now.

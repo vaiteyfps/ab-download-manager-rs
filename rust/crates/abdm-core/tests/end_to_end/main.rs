@@ -5,10 +5,14 @@
 mod app;
 mod archives;
 mod files;
+mod finishing;
 mod folders;
+mod network;
 mod queues;
+mod raw;
 mod resume;
 mod safety;
+mod saving;
 mod server;
 #[cfg(feature = "media")]
 mod sites;

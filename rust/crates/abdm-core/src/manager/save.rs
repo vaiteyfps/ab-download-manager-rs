@@ -8,6 +8,10 @@ use crate::{Result, files};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+/// The first change to the lists is saved at once, and what follows within this time together.
+const TOGETHER: Duration = Duration::from_secs(1);
 
 /// The progress of a running download, about to be saved.
 struct Checkpoint {
@@ -19,20 +23,46 @@ struct Checkpoint {
 }
 
 impl DownloadManager {
-    pub(super) fn save_settings(&self) -> Result<()> {
+    /// Save the settings now. If that does not work, it is tried again soon.
+    pub(super) fn save_settings_or_log(&self) {
         let _saving = lock(&self.saving);
+        self.unsaved.settings_requested.store(false, Ordering::SeqCst);
         let settings = self.settings();
-        self.storage.save_settings(&settings)
+        let saved = self.storage.save_settings(&settings);
+        self.unsaved.settings.store(saved.is_err(), Ordering::SeqCst);
+        if let Err(e) = saved {
+            tracing::error!("could not save the settings: {e}");
+        }
     }
 
+    /// Save the settings in the background: the window that was just clicked in does not wait for
+    /// the disk.
+    pub(super) fn save_settings_soon(self: &Arc<Self>) {
+        if self.unsaved.settings_requested.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let manager = Arc::clone(self);
+        self.runtime.spawn_blocking(move || {
+            // Closing the app saves them, too, and after that nothing may change on the disk.
+            if manager.unsaved.settings_requested.load(Ordering::SeqCst) {
+                manager.save_settings_or_log();
+            }
+        });
+    }
+
+    /// Save the lists now, and wait for the disk. If that does not work, it is tried again soon.
     pub(super) fn save_lists(&self) -> Result<()> {
         let _saving = lock(&self.saving);
+        // Before the lists are read: a later change asks for another save.
+        self.unsaved.lists_requested.store(false, Ordering::SeqCst);
         let (items, queues) = {
             let state = self.state();
             (state.items.values().cloned().collect::<Vec<_>>(), state.queues.values().cloned().collect::<Vec<_>>())
         };
-        self.storage.save_downloads(&items)?;
-        self.storage.save_queues(&queues)
+        let saved = self.storage.save_downloads(&items).and_then(|()| self.storage.save_queues(&queues));
+        self.unsaved.lists.store(saved.is_err(), Ordering::SeqCst);
+        *lock(&self.unsaved.last_time) = Some(Instant::now());
+        saved
     }
 
     pub(super) fn save_lists_or_log(&self) {
@@ -41,18 +71,37 @@ impl DownloadManager {
         }
     }
 
-    /// Save the lists right away, but in the background: the caller (often the window that was
-    /// just clicked in) does not wait for the disk. Changes made meanwhile are saved together.
+    /// Save the lists in the background: the caller (often the window that was just clicked in)
+    /// does not wait for the disk. Changes that come soon after each other are saved together.
     pub(super) fn save_soon(self: &Arc<Self>) {
-        if self.save_requested.swap(true, Ordering::SeqCst) {
+        if self.unsaved.lists_requested.swap(true, Ordering::SeqCst) {
             return;
         }
+        let passed = lock(&self.unsaved.last_time).map_or(TOGETHER, |last| last.elapsed());
         let manager = Arc::clone(self);
-        self.runtime.spawn_blocking(move || {
-            // Before the lists are read: a later change asks for another save.
-            manager.save_requested.store(false, Ordering::SeqCst);
-            manager.save_lists_or_log();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(TOGETHER.saturating_sub(passed)).await;
+            let saved = files::blocking(move || {
+                // Not if they have been saved meanwhile, for example because the app was closed.
+                if manager.unsaved.lists_requested.load(Ordering::SeqCst) {
+                    manager.save_lists_or_log();
+                }
+                Ok(())
+            });
+            if let Err(e) = saved.await {
+                tracing::error!("could not save the list of downloads: {e}");
+            }
         });
+    }
+
+    /// Try again what could not be saved (another program was reading the file, for example).
+    pub(super) fn save_what_failed(self: &Arc<Self>) {
+        if self.unsaved.lists.swap(false, Ordering::SeqCst) {
+            self.save_soon();
+        }
+        if self.unsaved.settings.swap(false, Ordering::SeqCst) {
+            self.save_settings_soon();
+        }
     }
 
     /// Save how far the running downloads are, in the background.
@@ -73,7 +122,7 @@ impl DownloadManager {
     fn checkpoints(&self) -> Vec<Checkpoint> {
         let state = self.state();
         let checkpoint = |(id, running): (&DownloadId, &super::state::Running)| {
-            let item = state.items.get(id).filter(|item| item.kind == DownloadKind::Http)?;
+            let item = state.items.get(id).filter(|item| item.kind == DownloadKind::Http && !item.received)?;
             let parts = running.progress.parts.list();
             (!parts.is_empty()).then(|| Checkpoint { id: *id, progress: Arc::clone(&running.progress), file: item.temp_path(), parts })
         };

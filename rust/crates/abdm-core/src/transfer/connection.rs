@@ -4,8 +4,10 @@ use super::Transfer;
 use super::parts::Kept;
 use crate::http::{self, ContentRange};
 use crate::retry::unless_stopped;
+use crate::sync::lock;
 use crate::{Error, Result, files};
-use reqwest::{Response, header};
+use reqwest::Response;
+use reqwest::header::{self, HeaderValue};
 use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -17,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 const WRITE_SIZE: usize = 256 * 1024;
 /// ...or, on a slow connection, this often.
 const WRITE_INTERVAL: Duration = Duration::from_millis(500);
-/// For files of unknown size: look at the free disk space each time this much has arrived.
+/// Unless the space is reserved: look at the free disk space each time this much has arrived.
 const SPACE_CHECK_INTERVAL: usize = 16 * 1024 * 1024;
 
 struct Connection<'a> {
@@ -36,7 +38,7 @@ struct Connection<'a> {
 /// Download what is missing of a part. What arrived is kept, however this ends.
 pub(super) async fn download(transfer: &Transfer, part: usize, stop: &CancellationToken) -> Result<()> {
     let parts = &transfer.progress.parts;
-    let Some((from, to)) = parts.begin(part, !transfer.resumable) else {
+    let Some((from, to)) = parts.begin(part, !transfer.resumable, Instant::now()) else {
         return Ok(());
     };
     let _connected = transfer.progress.connected();
@@ -60,9 +62,9 @@ pub(super) async fn download(transfer: &Transfer, part: usize, stop: &Cancellati
 
 fn request(transfer: &Transfer, from: u64, to: Option<u64>) -> reqwest::RequestBuilder {
     if !transfer.resumable {
-        return transfer.request.get(&transfer.client);
+        return transfer.link.get(&transfer.client);
     }
-    let request = transfer.request.get_range(&transfer.client, from, to);
+    let request = lock(&transfer.address).get_range(&transfer.client, from, to);
     match &transfer.validator {
         // The server then sends the whole file if it is another version by now.
         Some(validator) => request.header(header::IF_RANGE, validator),
@@ -87,18 +89,26 @@ fn check(transfer: &Transfer, response: &Response, from: u64) -> Result<()> {
                 _ => Ok(()),
             }
         }
-        200 if transfer.validator.is_some() => Err(Error::FileChanged),
+        200 if transfer.validator.as_ref().is_some_and(|known| !is_version(response, known)) => Err(Error::FileChanged),
+        // The same version, or nobody can tell: it does not send parts (any more).
         200 => Err(Error::ResumeNotSupported),
         other => Err(Error::HttpStatus(other)),
     }
 }
 
+/// Whether an answer has this mark or date.
+fn is_version(response: &Response, known: &HeaderValue) -> bool {
+    [header::ETAG, header::LAST_MODIFIED].iter().any(|name| response.headers().get(name) == Some(known))
+}
+
 impl Connection<'_> {
     /// Receive until the part is complete or the server has nothing more to send.
     async fn receive(&mut self, mut response: Response, stop: &CancellationToken) -> Result<()> {
+        let parts = &self.transfer.progress.parts;
         while let Some(mut chunk) = unless_stopped(stop, response.chunk()).await?? {
+            parts.heard(self.part, chunk.len(), Instant::now());
             unless_stopped(stop, self.transfer.limits.acquire(chunk.len())).await?;
-            let Kept { bytes, last } = self.transfer.progress.parts.keep(self.part, chunk.len());
+            let Kept { bytes, last } = parts.keep(self.part, chunk.len());
             chunk.truncate(bytes);
             self.buffer.extend_from_slice(&chunk);
             if last {
@@ -127,11 +137,11 @@ impl Connection<'_> {
         Ok(())
     }
 
-    /// The space for a file of known size was checked before it started. Of the others nobody
-    /// knows how large they will get, so look again now and then.
+    /// There was enough space when it started. But nobody knows how large a file without a size will
+    /// get, and other programs write to the disk, too: look again now and then.
     async fn check_space(&mut self, arrived: usize) -> Result<()> {
         self.since_space_check += arrived;
-        if self.transfer.size.is_some() || self.since_space_check < SPACE_CHECK_INTERVAL {
+        if self.transfer.reserved || self.since_space_check < SPACE_CHECK_INTERVAL {
             return Ok(());
         }
         self.since_space_check = 0;

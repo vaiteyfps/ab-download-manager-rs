@@ -9,10 +9,28 @@ use std::path::{Path, PathBuf};
 
 /// Names that are tried for the contents before giving up.
 const MAX_ATTEMPTS: i64 = 999;
+/// Notes in the work folder under which name the contents are going to be.
+const NOTE: &str = "placed";
+/// The folder with the contents in the work folder.
+const CONTENTS: &str = "out";
 
 /// The hidden folder that the archive of download `id` is extracted into, in `folder`.
 pub(crate) fn work_dir(folder: &Path, id: u64) -> PathBuf {
     folder.join(format!(".abdm-extract-{id}"))
+}
+
+/// Where the contents of the archive of download `id` are, if a crash came right after they had been
+/// moved into place.
+pub(crate) fn placed_before(folder: &Path, id: u64) -> Option<PathBuf> {
+    let work = work_dir(folder, id);
+    let place = folder.join(std::fs::read_to_string(work.join(NOTE)).ok()?);
+    let is_empty = std::fs::read_dir(work.join(CONTENTS)).map_or(true, |mut contents| contents.next().is_none());
+    (is_empty && place.exists()).then_some(place)
+}
+
+/// Delete the work folder of download `id`, once it is saved where the contents are.
+pub(crate) fn clean_up(folder: &Path, id: u64) {
+    let _ = std::fs::remove_dir_all(work_dir(folder, id));
 }
 
 /// The contents of an archive, waiting to be checked and moved into place. Until then they
@@ -28,6 +46,8 @@ pub(crate) struct Extraction {
     folder: PathBuf,
     /// The name of the contents' folder, if they need one.
     name: String,
+    /// The contents have been moved. The work folder with the note about it is still needed.
+    is_placed: bool,
 }
 
 impl Extraction {
@@ -36,7 +56,7 @@ impl Extraction {
         let folder = archive.parent().ok_or("no folder")?.to_path_buf();
         let name = names::folder_name(&archive.file_name().unwrap_or_default().to_string_lossy());
         let work = work_dir(&folder, id);
-        let extraction = Self { contents: work.join("out"), work, folder, name };
+        let extraction = Self { contents: work.join(CONTENTS), work, folder, name, is_placed: false };
         blocking(move || extraction.create().map(|()| extraction)).await
     }
 
@@ -64,9 +84,16 @@ impl Extraction {
     }
 
     /// Move the contents next to the archive: the only file or folder it held, or else a new
-    /// folder that is named after it. Returns where they are.
+    /// folder that is named after it. Returns where they are. When that is saved, it is time to
+    /// [`clean_up`]; after a crash before that, [`placed_before`] knows it.
     pub(crate) async fn place(self) -> Result<PathBuf, String> {
-        blocking(move || self.move_into_place()).await
+        blocking(move || {
+            let mut extraction = self;
+            let place = extraction.move_into_place()?;
+            extraction.is_placed = true;
+            Ok(place)
+        })
+        .await
     }
 
     /// Delete the contents.
@@ -87,16 +114,18 @@ impl Extraction {
         };
         let is_folder = source.is_dir();
         for attempt in 1..=MAX_ATTEMPTS {
-            let target = self.folder.join(match attempt {
+            let free = match attempt {
                 1 => name.clone(),
                 _ if is_folder => format!("{name} ({attempt})"),
                 _ => numbered(&name, attempt),
-            });
+            };
+            let target = self.folder.join(&free);
             if std::fs::symlink_metadata(&target).is_ok() {
                 continue;
             }
-            let moved = if is_folder { std::fs::rename(&source, &target) } else { files::move_no_clobber(&source, &target) };
-            match moved {
+            // For `placed_before`.
+            std::fs::write(self.work.join(NOTE), free).map_err(|e| e.to_string())?;
+            match files::patiently(|| sys::rename_new(&source, &target)) {
                 Ok(()) => return Ok(target),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(format!("could not move the extracted files into place: {e}")),
@@ -108,7 +137,9 @@ impl Extraction {
 
 impl Drop for Extraction {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.work);
+        if !self.is_placed {
+            let _ = std::fs::remove_dir_all(&self.work);
+        }
     }
 }
 
@@ -156,6 +187,7 @@ mod tests {
         let placed = extracted(dir.path(), "pack.tar.gz", &["a.txt", "sub/b.txt"]).await.place().await.unwrap();
         assert_eq!(placed, dir.path().join("pack (2)"), "the folder that was there is not touched");
         assert_eq!(std::fs::read(placed.join("sub").join("b.txt")).unwrap(), b"sub/b.txt");
+        clean_up(dir.path(), 7);
         assert!(!work_dir(dir.path(), 7).exists());
     }
 
@@ -169,6 +201,27 @@ mod tests {
         std::fs::create_dir(dir.path().join("Tool v1.2")).unwrap();
         let placed = extracted(dir.path(), "y.zip", &["Tool v1.2/run.txt"]).await.place().await.unwrap();
         assert_eq!(placed, dir.path().join("Tool v1.2 (2)"));
+    }
+
+    /// A crash right before the contents get their final name, and right after that.
+    #[tokio::test]
+    async fn after_a_crash_the_contents_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = |name: &str| dir.path().join(name);
+        let work = work_dir(dir.path(), 7);
+        for files in [&["a.txt", "b.txt"][..], &["only.txt"]] {
+            let extraction = extracted(dir.path(), "pack.zip", files).await;
+            assert_eq!(placed_before(dir.path(), 7), None, "nothing has been moved yet");
+            let place = extraction.place().await.unwrap();
+            assert!(place.exists());
+            assert_eq!(placed_before(dir.path(), 7), Some(place));
+            clean_up(dir.path(), 7);
+            assert_eq!(placed_before(dir.path(), 7), None);
+        }
+        std::fs::create_dir_all(work.join(CONTENTS).join("half")).unwrap();
+        std::fs::write(work.join(NOTE), "pack").unwrap();
+        assert_eq!(placed_before(dir.path(), 7), None, "the crash came before the move");
+        assert!(folder("pack").is_dir() && folder("only.txt").is_file());
     }
 
     #[tokio::test]

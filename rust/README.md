@@ -90,7 +90,8 @@ Compared to the original:
 * Finished files get the Windows "Mark of the Web" (`Zone.Identifier`, ZoneId=3, URLs without
   credentials/query) so SmartScreen and Office Protected View check them, like browser downloads.
 * Every connection sends `If-Range` and checks the total size, so a file that changes on the server
-  mid-download is detected instead of stitched together from two versions.
+  mid-download is detected instead of stitched together from two versions. When a paused download
+  goes on, its size, version mark and date are compared, too.
 * Redirects from https to http are refused.
 * Cookies, auth headers and passwords are removed from saved state once a download finishes. A user
   name and password in a link (`https://me:secret@host/`) are taken out of it and treated alike.
@@ -103,7 +104,9 @@ Compared to the original:
 * **Secrets are encrypted at rest** with Windows DPAPI (bound to your Windows account and
   this app): the API key, the proxy password, and download passwords / cookie / auth headers.
 * Disk-space guard: a download that would leave less than the configured free space (64 MB by
-  default) fails before writing; streams of unknown size are checked while they download.
+  default) fails before writing, and the space is watched while it downloads. Unfinished files are
+  sparse, so that Windows does not write large ones twice; the space is only reserved if Settings
+  say so.
 * Proxy settings are validated (http/https/socks5/socks5h only, no credentials in the URL).
 * **HLS streams**: playlists are size-limited and must be real HLS; every segment/key/map URL must
   be http(s) (no `file://` or other schemes); segment and variant counts, the length of all URLs
@@ -129,13 +132,17 @@ Compared to the original:
   policy decides about quarantine. If Defender is not available the download still finishes,
   marked "not scanned" with the reason; that a scan did not work is never mistaken for a threat, or
   the other way round.
+* A link that has expired often leads to a web page. Such a page is not saved under the name of a
+  film or an archive; the download fails and says why.
 * **Crash-safe**: state files are written atomically (temp file + fsync + rename) and the
   previous version is kept as `.bak`; a damaged file is set aside and the backup used, so the app
   always starts. Received bytes are flushed to disk before the progress that describes them is
   saved (about every 2 seconds), so after a crash or power cut a download resumes from where it
   was instead of restarting, and never trusts bytes that did not reach the disk. Video pieces
-  are flushed before they count as done. If the windows themselves fail, the app saves everything
-  and starts again.
+  are flushed before they count as done. A finished file is flushed, and that it has arrived is
+  saved, before it gets its final name: a crash in the middle of the last steps (name, virus scan,
+  extracting) never leads to a second download or a second copy. If the windows
+  themselves fail, the app saves everything and starts again.
 * **Video sites**: yt-dlp is installed only after the SHA-256 checksum file of its release
   carries a valid OpenPGP signature from the yt-dlp signing key built into the app (fingerprint
   `AC0C BBE6 848D 6A87 3464 AF4E 57CF 6593 3B5A 7581`), checked by a small verifier on the
@@ -257,7 +264,10 @@ fine-grained GitHub token (Contents: read, this repository only) in Settings →
 
 **Connections**: every connection is a real one of its own (HTTP/1.1, as in the original;
 HTTP/2 would put them all on one). If a server allows only a few and refuses the rest, the
-download goes on with the ones it does allow.
+download goes on with the ones it does allow. At the end, a free connection takes over from one that
+is too slow. While nothing answers at all, because the internet is gone or the router restarts, it is
+tried again every half minute for an hour. Starting a queue, also by its schedule, takes in again
+what had failed for such a passing reason.
 
 **Memory**: the windows are native (Slint, drawn on the CPU). Every window is created when it
 opens and freed when it closes; the main window comes back as you left it. A release build needs

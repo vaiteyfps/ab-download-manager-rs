@@ -353,9 +353,12 @@ pub(crate) async fn probe(client: &Client, request: &RequestSpec) -> Result<Prob
         other => return Err(Error::HttpStatus(other)),
     };
     let owned = |name| text(headers, &name).map(str::to_owned);
+    // Many servers write a name with other letters than those of ASCII as it is: in UTF-8, or else in ISO 8859-1.
+    let any_text = |bytes: &[u8]| str::from_utf8(bytes).map_or_else(|_| bytes.iter().copied().map(char::from).collect(), str::to_owned);
+    let disposition = headers.get(header::CONTENT_DISPOSITION).map(|value| any_text(value.as_bytes()));
     let final_url = response.url().as_str();
     Ok(ProbeInfo {
-        suggested_name: filename::choose_name(text(headers, &header::CONTENT_DISPOSITION), final_url, request.url.as_str()),
+        suggested_name: filename::choose_name(disposition.as_deref(), final_url, request.url.as_str()),
         final_url: final_url.to_owned(),
         content_length,
         resume_support,

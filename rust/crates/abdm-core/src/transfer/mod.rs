@@ -2,42 +2,58 @@
 //!
 //! Each connection gets a part of the file and writes it to its place. When there are no parts
 //! left, a connection takes over half of what the busiest other one still has to do, so that
-//! all of them stay busy until the end.
+//! all of them stay busy until the end. At the very end, one that is free takes over the whole
+//! rest of a part whose connection is too slow for it.
 
 mod connection;
 mod parts;
 
 pub(crate) use parts::{PartTable, cover, initial_parts};
 
-use crate::http::RequestSpec;
+use crate::http::{self, RequestSpec};
 use crate::progress::Progress;
-use crate::retry::{backoff, unless_stopped};
+use crate::retry::{Retries, is_silence, unless_stopped};
 use crate::speed::SpeedLimits;
+use crate::sync::lock;
 use crate::{Error, Result};
+use parts::Work;
 use reqwest::Client;
 use reqwest::header::HeaderValue;
+use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 /// How many times in a row a connection fails before it leaves the work to the others.
 const LEAVE_AFTER: u32 = 3;
 /// How long to wait when the server turned the last connection away, too.
 const REFUSED_PAUSE: Duration = Duration::from_secs(1);
+/// How often a free connection looks whether another one is too slow.
+const LOOK_AGAIN: Duration = Duration::from_millis(250);
+/// After an answer that was shorter than asked for, the rest is asked for at once if this much came.
+const WORTH_ASKING: u64 = 64 * 1024;
 
 /// Everything there is to know for the transfer of one file. Its parts are in `progress`.
 #[derive(Debug)]
 pub(crate) struct Transfer {
     pub(crate) client: Client,
-    pub(crate) request: RequestSpec,
+    /// The link, as it was given.
+    pub(crate) link: RequestSpec,
+    /// Where the link leads to. All connections go there: one link can lead to many mirrors, and
+    /// each of them marks its copy of the file in its own way.
+    pub(crate) address: Mutex<RequestSpec>,
     /// The temp file, which exists already.
     pub(crate) file: PathBuf,
-    /// The size of the file, when the server told.
+    /// The size of the file, when it is certain. A server without ranges can make the file anew for
+    /// each request, so there the answer itself says where it ends.
     pub(crate) size: Option<u64>,
     /// The server can send any part of the file.
     pub(crate) resumable: bool,
+    /// The whole space for it is taken already, so it cannot run out.
+    pub(crate) reserved: bool,
     /// Goes along with every request, so that all connections get the same version.
     pub(crate) validator: Option<HeaderValue>,
     pub(crate) connections: u32,
@@ -116,50 +132,93 @@ impl Transfer {
     /// One connection: get part after part. `Some`: the server turned it away.
     async fn work(&self, stop: &CancellationToken) -> Result<Option<Refused>> {
         let parts = &self.progress.parts;
-        while let Some(part) = parts.assign(self.split.filter(|_| self.resumable)) {
-            let result = self.get(part, stop).await;
+        let split = self.split.filter(|_| self.resumable);
+        let mut pace = 0.0;
+        loop {
+            let cut = stop.child_token();
+            let part = match parts.assign(split, pace, &cut, Instant::now()) {
+                Work::Part(part) => part,
+                Work::Later => {
+                    unless_stopped(stop, tokio::time::sleep(LOOK_AGAIN)).await?;
+                    continue;
+                }
+                Work::Nothing => return Ok(None),
+            };
+            let result = self.get(part, &cut).await;
             // If it is not complete, another connection takes it over.
-            parts.release(part);
-            if let Some(refused) = result? {
-                return Ok(Some(refused));
+            pace = parts.release(part);
+            match result {
+                // Another one has done so already, because this one was too slow.
+                Err(Error::Cancelled) if !stop.is_cancelled() => {}
+                Ok(None) => {}
+                refused_or_failed => return refused_or_failed,
             }
         }
-        Ok(None)
     }
 
-    /// Get one part, and try again after passing errors.
+    /// Get one part, and try again after passing errors. `stop` is also cancelled when another
+    /// connection takes the part over.
     async fn get(&self, part: usize, stop: &CancellationToken) -> Result<Option<Refused>> {
-        let mut failures = 0;
-        // What all connections together had received when this row of failures began.
-        let mut total_before = 0;
+        let parts = &self.progress.parts;
+        let mut retries = Retries::new(self.max_retries);
+        // What all connections together had received at the last failure.
+        let mut total_before = None;
         loop {
-            let position = self.progress.parts.position(part);
+            let position = parts.position(part);
             let error = match connection::download(self, part, stop).await {
                 Ok(()) => return Ok(None),
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(e) => e,
             };
-            // Only failures without any progress count.
-            if self.progress.parts.position(part) > position {
-                failures = 0;
+            parts.rest(part);
+            let gained = parts.position(part).saturating_sub(position);
+            // Only failures without any progress count. Without ranges, what arrived is lost, and
+            // every failure counts.
+            if self.resumable && gained > 0 {
+                retries.reset();
+                total_before = None;
+                if gained >= WORTH_ASKING && is_short_answer(&error) {
+                    continue;
+                }
             }
-            if failures == 0 {
-                total_before = self.progress.downloaded();
+            let pause = retries.pause_after(&error);
+            if self.ask_link_again(&error, stop).await? && retries.failures() == 1 {
+                continue;
             }
-            failures += 1;
-            let others_work = self.progress.downloaded() > total_before;
+            let total = self.progress.downloaded();
+            let others_work = total_before.replace(total).is_some_and(|before| total > before);
             let too_many = self.resumable && error.may_be_connection_limit();
-            let give_up = !error.is_transient() || failures > self.max_retries;
-            if too_many && (give_up || (others_work && failures >= LEAVE_AFTER)) {
+            if too_many && (pause.is_none() || (others_work && retries.failures() >= LEAVE_AFTER)) {
                 let stalled = error.is_transient() && !others_work;
                 return Ok(Some(Refused { error, stalled }));
             }
-            if give_up {
-                return Err(error);
-            }
-            let wait = backoff(failures);
-            tracing::debug!(part, failures, %error, "trying again after {wait:?}");
-            unless_stopped(stop, tokio::time::sleep(wait)).await?;
+            let Some(pause) = pause else { return Err(error) };
+            tracing::debug!(part, %error, "trying again after {pause:?}");
+            unless_stopped(stop, tokio::time::sleep(pause)).await?;
         }
     }
+
+    /// The address a link leads to is often valid for a while only, or its server goes away. If it
+    /// does not work any more, find out where the link leads to now. Returns whether that is
+    /// somewhere else.
+    async fn ask_link_again(&self, error: &Error, stop: &CancellationToken) -> Result<bool> {
+        let old = lock(&self.address).url.clone();
+        let is_gone = matches!(error, Error::HttpStatus(400 | 401 | 403 | 404 | 410)) || is_silence(error);
+        if old == self.link.url || !is_gone {
+            return Ok(false);
+        }
+        let Ok(info) = unless_stopped(stop, http::probe(&self.client, &self.link)).await? else { return Ok(false) };
+        match Url::parse(&info.final_url) {
+            Ok(new) if new != old => {
+                *lock(&self.address) = self.link.for_url(&new);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+/// The server sent less than it was asked for, and said so, which it may do.
+fn is_short_answer(error: &Error) -> bool {
+    matches!(error, Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof)
 }

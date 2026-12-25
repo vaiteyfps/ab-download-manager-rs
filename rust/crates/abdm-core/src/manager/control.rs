@@ -27,8 +27,8 @@ impl DownloadManager {
     pub(super) fn start_from_queue(self: &Arc<Self>, id: DownloadId, queue: QueueId) -> Result<()> {
         let mut state = self.state();
         // Checked again, now that the state cannot change: the user may have paused the
-        // download or stopped the queue since it was picked.
-        if !state.can_wait(id) || !state.is_active(queue) {
+        // download or stopped the queue since it was picked, or others were started.
+        if !state.can_wait(id) || !state.has_room(queue) {
             return Ok(());
         }
         state.by_queue.insert(id);
@@ -48,10 +48,13 @@ impl DownloadManager {
         item.scan = None;
         item.start_time.get_or_insert(now);
         item.last_try = Some(now);
-        let mut running = Running::new(item.speed_limit);
-        let manager = Arc::clone(self);
+        let running = Running::new(item.speed_limit);
+        let (manager, ended) = (Arc::clone(self), running.ended.clone().drop_guard());
         // It begins once `state` is free again.
-        running.task = Some(self.runtime.spawn(async move { manager.run(id).await }));
+        self.runtime.spawn(async move {
+            let _ended = ended;
+            manager.run(id).await;
+        });
         state.running.insert(id, running);
         drop(state);
         self.save_soon();
@@ -89,13 +92,18 @@ impl DownloadManager {
     }
 
     fn forget_progress(&self, id: DownloadId) -> Result<()> {
+        let item = self.item(id).ok_or(Error::NotFound(id))?;
+        if item.received {
+            // The whole file is there, but not finished: a threat was found in it, for example. It
+            // must not stay beside the new one.
+            delete_files(&item)?;
+        }
         let _saving = lock(&self.saving_parts);
         let before = {
             let mut state = self.state();
             if state.running.contains_key(&id) {
                 return Err(Error::InvalidArgument("the download is still busy; try again in a moment".into()));
             }
-            state.saved_parts.remove(&id);
             let item = state.item_mut(id)?;
             if item.status == DownloadStatus::Completed {
                 return Err(Error::InvalidArgument("the download is finished".into()));
@@ -106,9 +114,11 @@ impl DownloadManager {
             item.server_last_modified = None;
             item.hls_progress = None;
             item.received = false;
+            (item.arrived_as, item.sound, item.extracted) = (None, None, None);
             if let Some(media) = &mut item.media {
                 (media.downloaded, media.total) = (0, None);
             }
+            state.saved_parts.remove(&id);
             before
         };
         self.storage.delete_parts(id);
@@ -116,34 +126,41 @@ impl DownloadManager {
         Ok(())
     }
 
-    /// Remove a download. What it left unfinished is deleted, and with `delete_file` the
-    /// finished file is, too.
+    /// Remove a download. What it left unfinished is deleted (also a file with a threat, which never
+    /// counts as finished), and with `delete_file` the finished file is, too. Fails if the file
+    /// cannot be deleted: then the download stays on the list.
     pub async fn remove(self: &Arc<Self>, id: DownloadId, delete_file: bool) -> Result<()> {
         self.stop_for_good(id).await?;
         let manager = Arc::clone(self);
-        let queue = files::blocking(move || Ok(manager.remove_stopped(id, delete_file))).await??;
+        let (item, still_running) = files::blocking(move || Ok(manager.take_off_the_list(id, delete_file))).await??;
+        // It did not stop in time, or was started meanwhile. It could make its files anew until it ends.
+        if let Some(running) = still_running {
+            let _ = tokio::time::timeout(STOP_TIMEOUT, running.ended.cancelled()).await;
+        }
+        let (manager, queue) = (Arc::clone(self), item.queue_id);
+        files::blocking(move || {
+            let _saving = lock(&manager.saving_parts);
+            manager.storage.delete_parts(id);
+            remove_unfinished_files(&item);
+            Ok(())
+        })
+        .await?;
+        self.save_soon();
         self.emit(ManagerEvent::Removed(id));
         self.advance_queue(queue);
         Ok(())
     }
 
-    /// Returns the queue it was in.
-    fn remove_stopped(&self, id: DownloadId, delete_file: bool) -> Result<QueueId> {
-        let item = {
-            let _saving = lock(&self.saving_parts);
-            // If it did not stop in time, or was started meanwhile, it is stopped now: it must
-            // not go on without being on the list.
-            let item = self.state().remove(id)?;
-            self.storage.delete_parts(id);
-            item
-        };
-        remove_unfinished_files(&item);
-        // The whole file is there, too, when a threat was found in it or it was being checked.
-        if delete_file && (item.status == DownloadStatus::Completed || item.received) {
-            files::remove_if_exists(&item.final_path());
+    /// Delete the finished file, if that is wanted or it must not stay, and take the download off the
+    /// list. If it runs, it is stopped: it must not go on without being on the list.
+    fn take_off_the_list(&self, id: DownloadId, delete_file: bool) -> Result<(DownloadItem, Option<Running>)> {
+        let item = self.item(id).ok_or(Error::NotFound(id))?;
+        if item.received || (delete_file && item.status == DownloadStatus::Completed) {
+            delete_files(&item)?;
         }
-        self.save_lists()?;
-        Ok(item.queue_id)
+        // The regular save of the progress looks at the list, too.
+        let _saving = lock(&self.saving_parts);
+        self.state().remove(id)
     }
 
     /// Stop a download, and keep the queues from starting it again.
@@ -159,12 +176,12 @@ impl DownloadManager {
 
     /// Stop a download if it runs, and wait until its progress is saved.
     async fn stop(&self, id: DownloadId) {
-        let task = self.state().running.get_mut(&id).and_then(|running| {
+        let ended = self.state().running.get(&id).map(|running| {
             running.cancel.cancel();
-            running.task.take()
+            running.ended.clone()
         });
-        if let Some(task) = task {
-            let _ = tokio::time::timeout(STOP_TIMEOUT, task).await;
+        if let Some(ended) = ended {
+            let _ = tokio::time::timeout(STOP_TIMEOUT, ended.cancelled()).await;
         }
     }
 
@@ -192,7 +209,9 @@ impl DownloadManager {
         self.pause_all();
         let running: Vec<DownloadId> = self.state().running.keys().copied().collect();
         futures_util::future::join_all(running.into_iter().map(|id| self.stop(id))).await;
+        // This is the last word: a save that was asked for before does not come any more after it.
         self.save_lists_or_log();
+        self.save_settings_or_log();
     }
 
     /// Change a download's own speed limit (bytes per second; 0 = no limit). Applies at once.
@@ -221,6 +240,19 @@ impl DownloadManager {
         self.emit(ManagerEvent::Changed(id));
         Ok(item)
     }
+}
+
+/// Delete the files of a download that have their final names: the file itself, and the sound of a
+/// stream if that has its own. As long as one still has its temporary name, a file with its final
+/// name belongs to somebody else.
+fn delete_files(item: &DownloadItem) -> Result<()> {
+    let is_placed = item.arrived_as.is_none() || !item.temp_path().exists();
+    let file = is_placed.then(|| item.final_path());
+    let sound = item.sound_path().filter(|_| !item.sound_temp_path().exists());
+    for file in file.into_iter().chain(sound) {
+        files::delete(&file)?;
+    }
+    Ok(())
 }
 
 /// Delete everything an unfinished download left in its folder.

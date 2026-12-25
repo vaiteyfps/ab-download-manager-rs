@@ -1,6 +1,6 @@
 //! Queues and schedules.
 
-use crate::app::{App, wait_until};
+use crate::app::{App, all_done, wait_until};
 use crate::server::{Server, bytes};
 use abdm_core::{DownloadId, DownloadStatus, MAIN_QUEUE_ID, NewDownload, QueueId, Schedule, SpeedLimitNow, SpeedRule, Weekdays};
 use std::time::Duration;
@@ -115,6 +115,37 @@ async fn deleting_a_queue_keeps_its_downloads() {
     assert!(ids.iter().all(|id| app.get(*id).unwrap().queue_id == MAIN_QUEUE_ID));
     assert!(app.move_to_queue(ids[0], queue).is_err(), "it does not exist any more");
     assert!(app.create_queue("  ", 1).is_err(), "a queue needs a name");
+}
+
+/// A download is added to a running queue, another one is moved to it, and more may run at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_queue_notices_changes() {
+    let server = Server::start(&bytes(FILE_SIZE)).await;
+    let (app, ids) = busy_queue(&server, 2).await;
+    app.update_queue(MAIN_QUEUE_ID, "Main", 2).unwrap();
+    wait_until("the second one begins", || app.status(ids[1]) == DownloadStatus::Downloading).await;
+    app.update_queue(MAIN_QUEUE_ID, "Main", 4).unwrap();
+    let night = app.create_queue("Night", 1).unwrap();
+    let new = [fill(&app, &server, MAIN_QUEUE_ID, 1)[0], fill(&app, &server, night, 1)[0]];
+    app.move_to_queue(new[1], MAIN_QUEUE_ID).unwrap();
+    wait_until("the new ones begin", || new.iter().all(|id| app.status(*id) == DownloadStatus::Downloading)).await;
+    app.shutdown().await;
+}
+
+/// The only running download of a queue is moved to another one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queue_ends_without_its_last_download() {
+    let (app, server) = (App::new(), Server::start(&bytes(400_000)).await);
+    let night = app.create_queue("Night", 1).unwrap();
+    let request = NewDownload { start: false, queue_id: Some(night), speed_limit: 400_000, ..app.request(server.link("a.bin")) };
+    let id = app.add(request).unwrap();
+    let mut events = app.subscribe();
+    app.start_queue(night).unwrap();
+    app.receiving(id).await;
+    app.move_to_queue(id, MAIN_QUEUE_ID).unwrap();
+    wait_until("the queue stops", || !is_active(&app, night)).await;
+    app.finished(id).await;
+    assert_eq!(all_done(&mut events).await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

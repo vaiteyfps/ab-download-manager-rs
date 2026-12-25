@@ -12,17 +12,18 @@ mod state;
 mod ticker;
 
 use crate::filename::{unique_name, validate_folder};
-use crate::model::{DownloadId, DownloadItem, DownloadSnapshot, DownloadStatus, Settings, SpeedLimitNow};
+use crate::model::{DownloadId, DownloadItem, DownloadSnapshot, DownloadStatus, ProxyMode, ProxySettings, Settings, SpeedLimitNow};
 use crate::scan::Scanner;
 use crate::speed::SpeedLimiter;
 use crate::storage::Storage;
 use crate::sync::{lock, read, write};
-use crate::{Result, files, http, sys};
+use crate::{Error, Result, http, sys};
 use state::State;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::Instant;
 use tokio::sync::{Semaphore, broadcast};
 use url::Url;
 
@@ -51,9 +52,9 @@ pub enum ManagerEvent {
 
 /// Owns all downloads and queues. Its methods can be called from any thread.
 ///
-/// Where more than one of its locks is needed, they are taken in this order: `saving`,
-/// `saving_parts` or `naming` first, `state` last. Nothing waits for the disk or the network
-/// while it holds `state`, because the windows need that one to show anything.
+/// Where more than one of its locks is needed, they are taken in this order: `naming` first, then
+/// `saving` or `saving_parts`, `state` last. Nothing waits for the disk or the network while it
+/// holds `state`, because the windows need that one to show anything.
 pub struct DownloadManager {
     state: Mutex<State>,
     storage: Storage,
@@ -61,6 +62,8 @@ pub struct DownloadManager {
     runtime: tokio::runtime::Handle,
     events: broadcast::Sender<ManagerEvent>,
     client: RwLock<reqwest::Client>,
+    /// The proxy that Windows was set to when `client` was made.
+    windows_proxy: Mutex<sys::WindowsProxy>,
     global_limiter: Arc<SpeedLimiter>,
     /// The limit for all downloads together that is in force.
     speed_limit_now: Mutex<SpeedLimitNow>,
@@ -72,8 +75,7 @@ pub struct DownloadManager {
     /// Held while the lists and settings are written, so that an older state never replaces a
     /// newer one.
     saving: Mutex<()>,
-    /// The lists will be saved in a moment.
-    save_requested: AtomicBool,
+    unsaved: Unsaved,
     /// Held while a download's progress is written or deleted.
     saving_parts: Mutex<()>,
     /// The regular save of all progress is under way.
@@ -83,8 +85,24 @@ pub struct DownloadManager {
 
     /// A download has finished since nothing was running the last time.
     finished_since_idle: AtomicBool,
-    /// Downloads that are being added and will start in a moment.
+    /// Downloads that are being added and will start in a moment, or that have just ended, so that
+    /// the next one of their queue will.
     starting: AtomicUsize,
+}
+
+/// What is not on the disk yet.
+#[derive(Debug, Default)]
+struct Unsaved {
+    /// The lists will be saved in a moment.
+    lists_requested: AtomicBool,
+    /// The settings will be.
+    settings_requested: AtomicBool,
+    /// The lists could not be saved: the ticker tries again.
+    lists: AtomicBool,
+    /// The settings could not be.
+    settings: AtomicBool,
+    /// When the lists were saved the last time.
+    last_time: Mutex<Option<Instant>>,
 }
 
 impl fmt::Debug for DownloadManager {
@@ -99,10 +117,12 @@ impl DownloadManager {
     pub fn open(data_dir: impl Into<PathBuf>) -> Result<Arc<Self>> {
         let storage = Storage::open(data_dir)?;
         let settings = storage.load_settings()?.sanitized();
+        let windows_proxy = sys::windows_proxy();
         let manager = Arc::new(Self {
             runtime: tokio::runtime::Handle::current(),
             events: broadcast::channel(EVENTS).0,
             client: RwLock::new(http::build_client(&settings.proxy)?),
+            windows_proxy: Mutex::new(windows_proxy),
             global_limiter: Arc::new(SpeedLimiter::new(settings.global_speed_limit)),
             speed_limit_now: Mutex::default(),
             scanner: RwLock::new(Scanner::defender()),
@@ -112,7 +132,7 @@ impl DownloadManager {
             state: Mutex::new(State::load(&storage, settings)?),
             storage,
             saving: Mutex::new(()),
-            save_requested: AtomicBool::new(false),
+            unsaved: Unsaved::default(),
             saving_parts: Mutex::new(()),
             saving_all_parts: AtomicBool::new(false),
             naming: Mutex::new(()),
@@ -120,12 +140,12 @@ impl DownloadManager {
             starting: AtomicUsize::new(0),
         });
         manager.apply_speed_limit();
-        manager.save_settings()?;
+        manager.save_settings_or_log();
         if manager.take_sign_ins_out_of_links() {
             // The save after this one makes it the backup: no password stays there either.
-            manager.save_lists()?;
+            manager.save_lists_or_log();
         }
-        manager.save_lists()?;
+        manager.save_lists_or_log();
         manager.runtime.spawn(ticker::run(Arc::downgrade(&manager)));
         Ok(manager)
     }
@@ -142,18 +162,21 @@ impl DownloadManager {
     }
 
     /// The one-time changes that settings from an older version, or from a first start, need:
-    /// downloads are sorted into category folders, which are created if they do not exist. The
-    /// app calls this once, right after [`Self::open`].
+    /// downloads are sorted into category folders, which are created if they do not exist, for
+    /// example. The app calls this once, right after [`Self::open`].
     pub fn upgrade(&self) -> Result<()> {
         let folders = {
             let settings = &mut self.state().settings;
-            if !settings.upgrade() {
-                return Ok(());
+            match settings.upgrade() {
+                None => return Ok(()),
+                Some(0) => settings.download_folders(),
+                // They were created before. If one is not there, the user has deleted it.
+                Some(_) => Vec::new(),
             }
-            settings.download_folders()
         };
         create_folders(&folders);
-        self.save_settings()
+        self.save_settings_or_log();
+        Ok(())
     }
 
     // -------------------------------------------------------------- events
@@ -189,13 +212,13 @@ impl DownloadManager {
     }
 
     /// Change the settings. Returns them with every value in its allowed range.
-    pub fn update_settings(&self, settings: Settings) -> Result<Settings> {
+    pub fn update_settings(self: &Arc<Self>, settings: Settings) -> Result<Settings> {
         let settings = settings.sanitized();
         validate_folder(&settings.default_folder)?;
         let old = self.settings();
         if settings.proxy != old.proxy {
             // A proxy that cannot be used is reported, and the old one stays.
-            *write(&self.client) = http::build_client(&settings.proxy)?;
+            self.connect_through(&settings.proxy)?;
         }
         let known = old.download_folders();
         let new_folders: Vec<_> = settings.download_folders().into_iter().filter(|f| !known.contains(f)).collect();
@@ -204,13 +227,13 @@ impl DownloadManager {
             self.runtime.spawn_blocking(move || create_folders(&new_folders));
         }
         self.apply_speed_limit();
-        self.save_settings()?;
+        self.save_settings_soon();
         self.emit(ManagerEvent::SettingsChanged);
         Ok(settings)
     }
 
     /// Let the files of a category go to `folder` from now on.
-    pub fn set_category_folder(&self, category: &str, folder: &Path) -> Result<()> {
+    pub fn set_category_folder(self: &Arc<Self>, category: &str, folder: &Path) -> Result<()> {
         let folder = validate_folder(folder)?;
         let mut settings = self.settings();
         let standard = settings.default_folder.join(category);
@@ -269,8 +292,23 @@ impl DownloadManager {
         lock(&self.state)
     }
 
+    /// The client for new requests. One knows only the proxy that Windows was set to when it was
+    /// made, so it is replaced when that has changed (a VPN was turned on or off, for example).
     fn client(&self) -> reqwest::Client {
+        let proxy = self.state().settings.proxy.clone();
+        let is_outdated = proxy.mode == ProxyMode::System && *lock(&self.windows_proxy) != sys::windows_proxy();
+        if is_outdated && let Err(e) = self.connect_through(&proxy) {
+            tracing::warn!("the new proxy of Windows cannot be used: {e}");
+        }
         read(&self.client).clone()
+    }
+
+    fn connect_through(&self, proxy: &ProxySettings) -> Result<()> {
+        // Looked up first: a change after that is noticed the next time.
+        let now = sys::windows_proxy();
+        *write(&self.client) = http::build_client(proxy)?;
+        *lock(&self.windows_proxy) = now;
+        Ok(())
     }
 
     /// The right to choose a file name. Keep it until the name is on the list.
@@ -290,23 +328,43 @@ impl Names<'_> {
     /// `name` or, if a file in `folder` or another download has it, `name (1)` and so on.
     fn free(&self, folder: &Path, name: &str, own: Option<DownloadId>) -> String {
         let taken = self.manager.state().names_in(folder, own);
-        unique_name(folder, name, &|name| taken.contains(&name.to_ascii_lowercase()))
+        unique_name(folder, name, &|name| taken.contains(&name.to_lowercase()))
     }
 
-    /// Move a finished file into `folder` as `name` or, if such a file is there by now, under
-    /// the next free name. Nothing is ever replaced.
-    fn place(&self, file: &Path, folder: &Path, name: &str, own: DownloadId) -> Result<String> {
+    /// Give `file`, which has arrived completely, the final name of the download or, if such a file
+    /// is there by now, the next free one. Nothing is ever replaced. `is_sound`: it is the sound of
+    /// a stream, which has a name of its own.
+    fn place(&self, id: DownloadId, file: &Path, is_sound: bool) -> Result<()> {
         const ATTEMPTS: usize = 20;
-        let taken = self.manager.state().names_in(folder, Some(own)).contains(&name.to_ascii_lowercase());
-        let mut free = if taken { self.free(folder, name, Some(own)) } else { name.to_owned() };
+        let item = self.manager.item(id).ok_or(Error::NotFound(id))?;
+        let name = if is_sound { item.sound.unwrap_or_default() } else { item.name };
+        if !file.exists() && item.folder.join(&name).exists() {
+            // It got its name right before a crash.
+            return Ok(());
+        }
+        let is_taken = self.manager.state().names_in(&item.folder, Some(id)).contains(&name.to_lowercase());
+        let mut free = if is_taken { self.free(&item.folder, &name, Some(id)) } else { name.clone() };
         for _ in 0..ATTEMPTS {
-            match files::move_no_clobber(file, &folder.join(&free)) {
-                Ok(()) => return Ok(free),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => free = self.free(folder, name, Some(own)),
-                Err(e) => return Err(e.into()),
+            if free != name {
+                self.rename(id, &free, is_sound)?;
+            }
+            match sys::rename_new(file, &item.folder.join(&free)) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => free = self.free(&item.folder, &name, Some(id)),
+                result => return Ok(result?),
             }
         }
         Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into())
+    }
+
+    /// Save another name for a file before it gets it: after a crash, it is found there.
+    fn rename(&self, id: DownloadId, name: &str, is_sound: bool) -> Result<()> {
+        {
+            let mut state = self.manager.state();
+            let item = state.item_mut(id)?;
+            if is_sound { item.sound = Some(name.to_owned()) } else { name.clone_into(&mut item.name) }
+        }
+        self.manager.save_lists_or_log();
+        Ok(())
     }
 }
 

@@ -224,7 +224,7 @@ const DOWNLOADS: &[Item] = &[
     ),
     Item::toggle(
         "Reserve the disk space at the start",
-        "So a download does not run out of space in the middle.",
+        "Only useful when the disk is nearly full: Windows then writes large files twice.",
         |settings| settings.preallocate,
         |settings, on| settings.preallocate = on,
     )

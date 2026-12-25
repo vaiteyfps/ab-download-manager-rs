@@ -1,6 +1,6 @@
 //! Downloading video or audio from a web page, through yt-dlp.
 
-use super::{Run, forget_secrets};
+use super::Run;
 use crate::filename::sanitize_file_name;
 use crate::files;
 use crate::media::{MediaItem, MediaJob};
@@ -17,20 +17,20 @@ impl Run {
 
         let file = self.fetch(&media, &work_dir).await?;
         let name = self.name_of(&file, &media);
-        let name = self.place(file, name, self.origin(self.item.link.clone())).await?;
-        let place = self.item.folder.join(&name);
-        let size = files::blocking(move || Ok(place.metadata()?.len())).await?;
+        let made = file.clone();
+        let size = files::blocking(move || {
+            files::sync(&made)?;
+            Ok(made.metadata()?.len())
+        })
+        .await?;
         self.change(|item| {
             item.name = name;
-            item.content_length = Some(size);
-            item.received = true;
-            forget_secrets(item);
             if let Some(media) = &mut item.media {
                 (media.downloaded, media.total) = (size, Some(size));
             }
         })?;
-        files::blocking(move || std::fs::remove_dir_all(work_dir)).await.ok();
-        self.check_and_extract(None).await
+        self.arrived(&file, None, size).await?;
+        self.finish(self.origin(self.item.link.clone())).await
     }
 
     async fn prepare_site_folder(&self, media: &MediaItem, work_dir: PathBuf) -> Result<()> {

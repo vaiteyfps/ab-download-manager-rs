@@ -114,6 +114,29 @@ async fn removing_deletes_what_is_unfinished() {
     assert!(app.names().is_empty());
 }
 
+/// It is started, paused, started over and removed at the same time. Whatever comes first, nothing
+/// is left of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_wins() {
+    let (app, server) = (App::new(), Server::start(&bytes(1024 * 1024)).await);
+    for round in 0..40 {
+        let id = app.begin_slowly(server.link(&format!("{round}.bin")));
+        tokio::time::sleep(Duration::from_millis(round % 8 * 5)).await;
+        app.pause(id).unwrap();
+        let start = async {
+            for _ in 0..20 {
+                let _ = app.start(id);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let (_, removed, ()) = tokio::join!(app.restart(id), app.remove(id, true), start);
+        removed.unwrap();
+    }
+    assert!(app.list().is_empty() && app.is_idle());
+    assert!(app.names().is_empty(), "{:?}", app.names());
+    assert_eq!(std::fs::read_dir(app.data("parts")).unwrap().count(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn finished_files_are_deleted_only_on_request() {
     let (app, server) = (App::new(), Server::start(&bytes(1000)).await);

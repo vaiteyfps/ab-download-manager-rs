@@ -169,10 +169,17 @@ pub struct DownloadItem {
     /// What kind of failure `error` is.
     #[serde(default)]
     pub error_code: Option<FailureKind>,
-    /// Every byte is there and the file has its final name; only the virus scan and extracting
-    /// are left. If the app is closed right then, it goes on from here.
+    /// Every byte is there and on the disk. Only the last steps are left: the final name, the virus
+    /// scan and extracting. If the app is closed right then, it goes on from here.
     #[serde(default)]
     pub received: bool,
+    /// Where a file that was `received` is (a path in `folder`) until it gets its final name. That
+    /// can be another one than planned, if somebody else has it by now.
+    #[serde(default)]
+    pub arrived_as: Option<String>,
+    /// Video streams: the name of the file with the sound, if that comes separately.
+    #[serde(default)]
+    pub sound: Option<String>,
 
     /// Connections to use; `None` = the setting.
     #[serde(default)]
@@ -230,6 +237,8 @@ impl DownloadItem {
             error: None,
             error_code: None,
             received: false,
+            arrived_as: None,
+            sound: None,
             connections: None,
             speed_limit: 0,
             checksum: None,
@@ -246,9 +255,22 @@ impl DownloadItem {
         self.folder.join(&self.name)
     }
 
-    /// Where the file is while it is being downloaded.
+    /// Where the file is until it gets its final name.
     pub fn temp_path(&self) -> PathBuf {
-        self.folder.join(format!("{}.abdm-part", self.name))
+        match &self.arrived_as {
+            Some(place) => self.folder.join(place),
+            None => self.folder.join(format!("{}.abdm-part", self.name)),
+        }
+    }
+
+    /// Where the finished file with the sound of a stream is, if there is one.
+    pub(crate) fn sound_path(&self) -> Option<PathBuf> {
+        self.sound.as_ref().map(|name| self.folder.join(name))
+    }
+
+    /// Where the sound of a stream is until it gets its final name.
+    pub(crate) fn sound_temp_path(&self) -> PathBuf {
+        self.stream_folder().join("sound.joined")
     }
 
     /// Where the segments of a video stream are kept until they are joined.

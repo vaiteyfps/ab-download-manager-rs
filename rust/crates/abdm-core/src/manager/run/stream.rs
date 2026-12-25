@@ -1,19 +1,19 @@
 //! Downloading a video stream (HLS).
 
-use super::{Run, forget_secrets};
+use super::Run;
 use crate::filename::sanitize_file_name;
 use crate::files;
 use crate::hls::{self, HlsJob, Track};
-use crate::retry::unless_stopped;
+use crate::retry::persistently;
 use crate::{Error, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 impl Run {
     pub(super) async fn download_stream(&mut self) -> Result<()> {
         let request = self.request()?;
-        let plan = hls::plan(&self.client, &request, self.item.hls_variant.as_deref());
-        let tracks: Arc<[Track]> = unless_stopped(&self.cancel, Box::pin(plan)).await??.into();
+        let plan = || Box::pin(hls::plan(&self.client, &request, self.item.hls_variant.as_deref()));
+        let tracks: Arc<[Track]> = persistently(&self.cancel, self.settings.max_retries, plan).await?.into();
         let container = tracks.first().map(Track::container).ok_or_else(|| Error::Hls("the stream is empty".into()))?;
         self.name_after(container).await?;
 
@@ -48,57 +48,43 @@ impl Run {
             let folder = if new && old.auto_folder { settings.auto_folder_for(&format!("x.{container}")) } else { old.folder.clone() };
             std::fs::create_dir_all(&folder)?;
             let names = manager.names();
-            let name = if new && !is_video(&old.name) {
-                names.free(&folder, &sanitize_file_name(&format!("{}.{container}", old.stem())), Some(id))
-            } else {
-                old.name.clone()
-            };
-            Ok(manager.change_item(id, |item| {
+            let wanted = if is_video(&old.name) { old.name.clone() } else { sanitize_file_name(&format!("{}.{container}", old.stem())) };
+            let name = if new { names.free(&folder, &wanted, Some(id)) } else { old.name.clone() };
+            let is_moved = (&name, &folder) != (&old.name, &old.folder);
+            let item = manager.change_item(id, |item| {
                 item.resume_support = Some(true);
                 item.folder = folder;
                 item.name = name;
-            }))
+            });
+            if is_moved {
+                // Saved before there is a work folder: from then on, the name on the list counts.
+                manager.save_lists_or_log();
+            }
+            Ok(item)
         })
         .await??;
         Ok(())
     }
 
-    /// Join the segments of each track into a file, and move the files into place.
+    /// Join the segments of each track into a file. Nothing gets its final name before every track
+    /// is joined: if the sound failed after the video, the next try would save the video again.
     async fn join(&mut self, job: &HlsJob, tracks: &[Track]) -> Result<()> {
         let (work_dir, folder, margin) = (job.work_dir.clone(), self.item.folder.clone(), self.settings.min_free_space);
         files::blocking(move || Ok(files::ensure_space(&folder, size_of_files(&work_dir)?, margin))).await??;
 
-        // Nothing is placed before every track is joined. If the sound failed after the video was
-        // placed, the next try would save the video a second time.
-        let mut joined = Vec::new();
-        let mut size = 0;
+        let (mut size, mut sound) = (0, None);
         for (index, track) in tracks.iter().enumerate() {
-            let name = match track.suffix {
-                "" => self.item.name.clone(),
-                suffix => sanitize_file_name(&format!("{}{suffix}.{}", self.item.stem(), track.container())),
+            let temp = if track.suffix.is_empty() {
+                self.item.temp_path()
+            } else {
+                sound = Some(sanitize_file_name(&format!("{}{}.{}", self.item.stem(), track.suffix, track.container())));
+                self.item.sound_temp_path()
             };
-            let temp = self.item.folder.join(format!("{name}.abdm-part"));
             size += job.join(index, track, &temp).await?;
-            joined.push((temp, name, track.url().to_string()));
         }
-        let mut names = Vec::new();
-        for (temp, name, url) in joined {
-            names.push(self.place(temp, name, self.origin(url)).await?);
-        }
-
-        let files: Vec<PathBuf> = names.iter().map(|name| self.item.folder.join(name)).collect();
-        self.change(|item| {
-            // With a second file, the checks could not go on after a restart of the app.
-            item.received = names.len() == 1;
-            if let Some(video) = names.into_iter().next() {
-                item.name = video;
-            }
-            item.content_length = Some(size);
-            forget_secrets(item);
-        })?;
-        let work_dir = job.work_dir.clone();
-        files::blocking(move || std::fs::remove_dir_all(work_dir)).await.ok();
-        self.check(&files).await
+        self.arrived(&self.item.temp_path(), sound, size).await?;
+        let origin = tracks.first().and_then(|track| self.origin(track.url().to_string()));
+        self.finish(origin).await
     }
 }
 

@@ -11,6 +11,17 @@ use crate::sync::lock;
 use crate::{Error, Result};
 use std::io;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+/// A free connection takes over what is left of a part that would need longer than this.
+const TOO_LONG: Duration = Duration::from_secs(5);
+/// A connection has this long to show how fast it is, and counts as silent after this long.
+const GRACE: Duration = Duration::from_secs(3);
+/// A part that was taken over gets twice the time of the one before, but not more than this.
+const MOST_GRACE: Duration = Duration::from_mins(1);
+/// The speed of a connection is that of the last few seconds, looked at in stretches of this length.
+const STRETCH: Duration = Duration::from_secs(2);
 
 /// The parts of one file while it is being downloaded.
 #[derive(Debug, Default)]
@@ -25,6 +36,27 @@ struct Slot {
     busy: bool,
     /// The size was unknown and the server sent nothing: an empty file.
     empty: bool,
+    /// Another connection has taken over the whole part, of which nothing had arrived.
+    taken: bool,
+    /// Cancelled to cut off the connection that works on it.
+    cut: CancellationToken,
+    /// How fast it is.
+    pace: Pace,
+    /// It is not slow: it waits for the speed limit, or before it tries again.
+    waits: bool,
+    /// How long its connection may take to show how fast it is.
+    grace: Duration,
+}
+
+/// What there is to do for a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Work {
+    /// This part.
+    Part(usize),
+    /// Nothing right now. But if another connection turns out to be too slow, there will be.
+    Later,
+    /// Nothing any more.
+    Nothing,
 }
 
 /// What a connection keeps of the bytes that arrived.
@@ -37,29 +69,114 @@ pub(super) struct Kept {
 }
 
 impl Slot {
-    fn new(part: Part, busy: bool) -> Self {
-        Self { part, received: part.current, busy, empty: false }
+    fn new(part: Part) -> Self {
+        Self {
+            part,
+            received: part.current,
+            busy: false,
+            empty: false,
+            taken: false,
+            cut: CancellationToken::new(),
+            pace: Pace::new(Instant::now()),
+            waits: false,
+            grace: GRACE,
+        }
+    }
+
+    /// Give it to a connection, which stops when `cut` is cancelled.
+    fn hand_to(&mut self, cut: &CancellationToken, now: Instant) {
+        (self.busy, self.cut) = (true, cut.clone());
+        self.begin(now);
+    }
+
+    fn begin(&mut self, now: Instant) {
+        (self.pace, self.waits) = (Pace::new(now), false);
     }
 
     fn done(&self) -> bool {
-        self.empty || self.part.is_complete()
+        self.empty || self.taken || self.part.is_complete()
     }
 
     /// Bytes that have not arrived yet; `None` if the size is unknown.
     fn missing(&self) -> Option<u64> {
+        if self.taken {
+            return Some(0);
+        }
         self.part.to.map(|to| to.saturating_add(1).saturating_sub(self.received))
     }
+
+    /// Whether another connection, which gets `other` bytes per second, should do the rest.
+    fn is_too_slow(&self, other: f64, now: Instant) -> bool {
+        let Some(missing) = self.missing().filter(|missing| *missing > 0) else { return false };
+        if !self.busy || self.waits || now.duration_since(self.pace.begun) < self.grace {
+            return false;
+        }
+        let pace = self.pace.newest(now);
+        pace < 1.0 || (missing as f64 / pace > TOO_LONG.as_secs_f64() && pace * 2.0 < other)
+    }
+}
+
+/// How fast the bytes of a part arrive.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// Since when its connection works on it, and what arrived since.
+    begun: Instant,
+    total: u64,
+    /// When something arrived the last time.
+    last: Instant,
+    /// The stretch of time that is not over yet: since when, and what arrived.
+    since: Instant,
+    fresh: u64,
+    /// Bytes per second in the stretch before.
+    before: Option<f64>,
+}
+
+impl Pace {
+    fn new(now: Instant) -> Self {
+        Self { begun: now, total: 0, last: now, since: now, fresh: 0, before: None }
+    }
+
+    fn add(&mut self, bytes: u64, now: Instant) {
+        let passed = now.duration_since(self.since);
+        if passed >= STRETCH {
+            self.before = Some(per_second(self.fresh, passed));
+            (self.since, self.fresh) = (now, 0);
+        }
+        self.fresh += bytes;
+        self.total += bytes;
+        self.last = now;
+    }
+
+    /// Bytes per second in the last few seconds.
+    fn newest(&self, now: Instant) -> f64 {
+        if now.duration_since(self.last) >= GRACE {
+            return 0.0;
+        }
+        let passed = now.duration_since(self.since);
+        self.before.filter(|_| passed < STRETCH).unwrap_or_else(|| per_second(self.fresh, passed))
+    }
+
+    /// Bytes per second from the beginning to the last byte.
+    fn average(&self) -> f64 {
+        per_second(self.total, self.last.duration_since(self.begun))
+    }
+}
+
+fn per_second(bytes: u64, time: Duration) -> f64 {
+    bytes as f64 / time.as_secs_f64().max(0.001)
 }
 
 impl PartTable {
     /// Begin with these parts.
     pub(crate) fn set(&self, parts: Vec<Part>) {
-        *lock(&self.0) = parts.into_iter().map(|part| Slot::new(part, false)).collect();
+        *lock(&self.0) = parts.into_iter().map(Slot::new).collect();
     }
 
     /// The parts in the order of the file, and whether a connection is working on each.
     pub(crate) fn list_busy(&self) -> Vec<(Part, bool)> {
-        let mut parts: Vec<_> = lock(&self.0).iter().map(|slot| (slot.part, slot.busy && !slot.done())).collect();
+        let slots = lock(&self.0);
+        let mut parts: Vec<_> = slots.iter().filter(|slot| !slot.taken).map(|slot| (slot.part, slot.busy && !slot.done())).collect();
+        drop(slots);
         parts.sort_unstable_by_key(|(part, _)| part.from);
         parts
     }
@@ -79,33 +196,44 @@ impl PartTable {
         lock(&self.0).iter().all(Slot::done)
     }
 
-    /// Find work for a connection: a part that nobody works on or, if parts may be split (into
-    /// pieces of `min_size` or more), the second half of the one with the most left to do.
-    pub(super) fn assign(&self, min_size: Option<u64>) -> Option<usize> {
+    /// Find work for a connection, which stops when `cut` is cancelled: a part that nobody works
+    /// on or, if parts may be split (into pieces of `min_size` or more), the second half of the one
+    /// with the most left to do. When there is nothing left to split, it is the whole rest of a part
+    /// whose connection is too slow. `pace`: how fast this one was before, in bytes per second.
+    pub(super) fn assign(&self, min_size: Option<u64>, pace: f64, cut: &CancellationToken, now: Instant) -> Work {
         let mut slots = lock(&self.0);
         if let Some((index, slot)) = slots.iter_mut().enumerate().find(|(_, slot)| !slot.busy && !slot.done()) {
-            slot.busy = true;
-            return Some(index);
+            slot.hand_to(cut, now);
+            return Work::Part(index);
         }
-        let min_size = min_size?;
-        let (_, middle, slot) = slots
-            .iter_mut()
-            .filter_map(|slot| Some((slot.missing()?, middle_of(slot.received, slot.part.to?, min_size)?, slot)))
-            .max_by_key(|(missing, ..)| *missing)?;
-        let end = slot.part.to.replace(middle - 1);
-        slots.push(Slot::new(Part::new(middle, end), true));
-        Some(slots.len() - 1)
+        let Some(min_size) = min_size else { return Work::Nothing };
+        let Some(mut new) = split_longest(&mut slots, min_size).or_else(|| take_over(&mut slots, pace, now)) else {
+            return if slots.iter().all(Slot::done) { Work::Nothing } else { Work::Later };
+        };
+        new.hand_to(cut, now);
+        slots.push(new);
+        Work::Part(slots.len() - 1)
     }
 
-    /// The connection is finished with a part, whether that is complete or not.
-    pub(super) fn release(&self, index: usize) {
-        self.with(index, |slot| slot.busy = false);
+    /// The connection is finished with a part, whether that is complete or not. Returns how many
+    /// bytes per second it got.
+    pub(super) fn release(&self, index: usize) -> f64 {
+        self.with(index, |slot| {
+            slot.busy = false;
+            slot.pace.average()
+        })
+    }
+
+    /// The connection failed, and waits before it tries again.
+    pub(super) fn rest(&self, index: usize) {
+        self.with(index, |slot| slot.waits = true);
     }
 
     /// What is missing of a part (first and last byte), for a new connection. `from_start`:
     /// the server cannot continue a part, so it begins again.
-    pub(super) fn begin(&self, index: usize, from_start: bool) -> Option<(u64, Option<u64>)> {
+    pub(super) fn begin(&self, index: usize, from_start: bool, now: Instant) -> Option<(u64, Option<u64>)> {
         self.with(index, |slot| {
+            slot.begin(now);
             if from_start {
                 slot.part.current = slot.part.from;
             }
@@ -114,9 +242,18 @@ impl PartTable {
         })
     }
 
-    /// Bytes arrived: keep those that still belong to the part (it may have been split).
+    /// Bytes arrived. They may have to wait for the speed limit now, until they are kept.
+    pub(super) fn heard(&self, index: usize, bytes: usize, now: Instant) {
+        self.with(index, |slot| {
+            slot.pace.add(bytes as u64, now);
+            slot.waits = true;
+        });
+    }
+
+    /// Keep those of the bytes that still belong to the part (it may have been split).
     pub(super) fn keep(&self, index: usize, arrived: usize) -> Kept {
         self.with(index, |slot| {
+            slot.waits = false;
             let bytes = slot.missing().map_or(arrived, |missing| missing.min(arrived as u64) as usize);
             slot.received += bytes as u64;
             Kept { bytes, last: slot.missing() == Some(0) }
@@ -136,6 +273,7 @@ impl PartTable {
     /// The server has nothing more to send for a part.
     pub(super) fn end(&self, index: usize) -> Result<()> {
         self.with(index, |slot| match slot.part.to {
+            _ if slot.taken => Ok(()),
             // It ended the connection too early; the rest can be asked for again.
             Some(to) if slot.part.current <= to => Err(Error::Io(io::ErrorKind::UnexpectedEof.into())),
             Some(_) => Ok(()),
@@ -155,6 +293,32 @@ impl PartTable {
     fn with<R>(&self, index: usize, work: impl FnOnce(&mut Slot) -> R) -> R {
         work(&mut lock(&self.0)[index])
     }
+}
+
+/// Cut the part with the most left to do in two. Returns the second half.
+fn split_longest(slots: &mut [Slot], min_size: u64) -> Option<Slot> {
+    let (_, middle, slot) = slots
+        .iter_mut()
+        .filter_map(|slot| Some((slot.missing()?, middle_of(slot.received, slot.part.to?, min_size)?, slot)))
+        .max_by_key(|(missing, ..)| *missing)?;
+    let end = slot.part.to.replace(middle - 1);
+    Some(Slot::new(Part::new(middle, end)))
+}
+
+/// Cut off a connection that is too slow. Returns what has not arrived yet of its part; what has, it
+/// still writes to the disk itself.
+fn take_over(slots: &mut [Slot], pace: f64, now: Instant) -> Option<Slot> {
+    let slot = slots.iter_mut().filter(|slot| slot.is_too_slow(pace, now)).max_by_key(|slot| slot.missing())?;
+    slot.cut.cancel();
+    // More time for the next one: perhaps the server needs that long for every answer.
+    let grace = (slot.grace * 2).min(MOST_GRACE);
+    let rest = Part::new(slot.received, slot.part.to);
+    if slot.received == slot.part.from {
+        slot.taken = true;
+    } else {
+        slot.part.to = Some(slot.received - 1);
+    }
+    Some(Slot { grace, ..Slot::new(rest) })
 }
 
 /// The parts a new download begins with: one per connection, none smaller than `min_size`
@@ -251,13 +415,15 @@ mod tests {
     fn a_free_connection_takes_over_half_of_the_longest_part() {
         let table = PartTable::default();
         table.set(vec![Part::new(0, Some(99)), Part::new(100, Some(1099))]);
-        assert_eq!((table.assign(None), table.assign(None)), (Some(0), Some(1)));
-        assert_eq!(table.assign(None), None, "splitting is off");
+        let (now, cut) = (Instant::now(), CancellationToken::new());
+        let assign = |min_size| table.assign(min_size, 0.0, &cut, now);
+        assert_eq!((assign(None), assign(None)), (Work::Part(0), Work::Part(1)));
+        assert_eq!(assign(None), Work::Nothing, "splitting is off");
         // 200 bytes of the second part have arrived, 100 of them are on the disk.
-        assert_eq!(table.begin(1, false), Some((100, Some(1099))));
+        assert_eq!(table.begin(1, false, now), Some((100, Some(1099))));
         assert_eq!(table.keep(1, 200), Kept { bytes: 200, last: false });
         table.written(1, 200);
-        assert_eq!(table.assign(Some(10)), Some(2));
+        assert_eq!(assign(Some(10)), Work::Part(2));
         assert_eq!(ranges(&table.list()), [(0, 99), (100, 699), (700, 1099)]);
         // The first connection only keeps what is still its own.
         assert_eq!(table.keep(1, 500), Kept { bytes: 400, last: true });
@@ -272,14 +438,115 @@ mod tests {
     fn a_connection_that_ends_too_early_leaves_the_rest() {
         let table = PartTable::default();
         table.set(vec![Part::new(0, Some(99))]);
-        assert_eq!(table.assign(None), Some(0));
+        let (now, cut) = (Instant::now(), CancellationToken::new());
+        assert_eq!(table.assign(None, 0.0, &cut, now), Work::Part(0));
         table.keep(0, 30);
         table.written(0, 30);
         assert!(table.end(0).unwrap_err().is_transient());
         table.release(0);
-        assert_eq!(table.assign(None), Some(0));
-        assert_eq!(table.begin(0, false), Some((30, Some(99))));
-        assert_eq!(table.begin(0, true), Some((0, Some(99))), "the server cannot continue");
+        assert_eq!(table.assign(None, 0.0, &cut, now), Work::Part(0));
+        assert_eq!(table.begin(0, false, now), Some((30, Some(99))));
+        assert_eq!(table.begin(0, true, now), Some((0, Some(99))), "the server cannot continue");
+    }
+
+    /// The last part belongs to a connection that gets 20 bytes per second, or nothing any more.
+    #[test]
+    fn a_free_connection_takes_over_from_a_slow_one() {
+        const FAST: f64 = 1000.0;
+        let seconds = |count| Instant::now() + Duration::from_secs(count);
+        let (table, slow, free) = (PartTable::default(), CancellationToken::new(), CancellationToken::new());
+        table.set(vec![Part::new(0, Some(999))]);
+        assert_eq!(table.assign(Some(600), 0.0, &slow, seconds(0)), Work::Part(0));
+        for second in 1..=4 {
+            table.heard(0, 20, seconds(second));
+            assert_eq!(table.assign(Some(600), FAST, &free, seconds(9)), Work::Later, "it waits for the speed limit");
+            table.keep(0, 20);
+        }
+        table.written(0, 60);
+        assert_eq!(table.assign(Some(600), 30.0, &free, seconds(4)), Work::Later, "not much faster");
+        assert_eq!(table.assign(Some(600), FAST, &free, seconds(4)), Work::Part(1));
+        assert!(slow.is_cancelled() && !free.is_cancelled());
+        assert_eq!(ranges(&table.list()), [(0, 79), (80, 999)], "what had arrived stays with the slow one");
+        assert_eq!(table.keep(0, 20), Kept { bytes: 0, last: true });
+        table.written(0, 80);
+        table.release(0);
+        // The new one is silent. It gets twice the time, then the whole part goes to the next one.
+        assert_eq!(table.begin(1, false, seconds(4)), Some((80, Some(999))));
+        let next = CancellationToken::new();
+        assert_eq!(table.assign(Some(600), 0.0, &next, seconds(9)), Work::Later);
+        assert_eq!(table.assign(Some(600), 0.0, &next, seconds(11)), Work::Part(2));
+        assert!(free.is_cancelled());
+        assert_eq!(ranges(&table.list()), [(0, 79), (80, 999)]);
+        assert_eq!(table.keep(1, 500), Kept { bytes: 0, last: true }, "its answer comes too late");
+        table.end(1).unwrap();
+        table.release(1);
+        // One that failed and waits is left alone.
+        table.rest(2);
+        assert_eq!(table.assign(Some(600), FAST, &next, seconds(100)), Work::Later);
+    }
+
+    /// Connections begin, receive, write, break off, fall silent and take over parts in any order.
+    #[test]
+    fn every_byte_is_written_exactly_once() {
+        struct Connection {
+            part: usize,
+            written: u64,
+            buffer: u64,
+            cut: CancellationToken,
+        }
+        let mut seed = 88_172_645_463_325_252u64;
+        let mut random = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let (mut splits, mut cuts) = (0, 0);
+        for round in 0..2000 {
+            let (size, min) = (1 + random(5000), 1 + random(300));
+            let table = PartTable::default();
+            table.set(initial_parts(Some(size), true, 1 + random(8) as u32, min));
+            let before = table.list().len();
+            let mut writes = vec![0u8; size as usize];
+            let mut connections: Vec<Option<Connection>> = (0..6).map(|_| None).collect();
+            let (mut now, silent) = (Instant::now(), random(7));
+            while !table.all_done() {
+                now += Duration::from_millis(random(500));
+                let who = random(6);
+                let slot = &mut connections[who as usize];
+                let Some(c) = slot else {
+                    let cut = CancellationToken::new();
+                    let Work::Part(part) = table.assign(Some(min), 1e9, &cut, now) else { continue };
+                    let (from, _) = table.begin(part, false, now).unwrap();
+                    *slot = Some(Connection { part, written: from, buffer: 0, cut });
+                    continue;
+                };
+                let was_cut = c.cut.is_cancelled();
+                let mut over = was_cut || random(20) == 0;
+                if !over && who != silent {
+                    let arrived = 1 + random(400) as usize;
+                    table.heard(c.part, arrived, now);
+                    let kept = table.keep(c.part, arrived);
+                    c.buffer += kept.bytes as u64;
+                    over = kept.last;
+                }
+                if over || random(3) == 0 {
+                    (c.written..c.written + c.buffer).for_each(|byte| writes[byte as usize] += 1);
+                    (c.written, c.buffer) = (c.written + c.buffer, 0);
+                    table.written(c.part, c.written);
+                }
+                if over {
+                    cuts += usize::from(was_cut);
+                    let _ = table.end(c.part);
+                    table.release(c.part);
+                    *slot = None;
+                }
+                assert!(cover(&table.list(), size), "round {round}");
+            }
+            splits += table.list().len() - before;
+            assert!(writes.iter().all(|count| *count == 1), "round {round}");
+        }
+        assert!(splits > 1000 && cuts > 500, "{splits} parts were added, {cuts} connections cut off");
     }
 
     #[test]

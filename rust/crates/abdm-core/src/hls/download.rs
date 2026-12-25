@@ -6,7 +6,7 @@ use super::work::{self, Piece};
 use super::{Track, error};
 use crate::http::{RequestSpec, read_limited, send};
 use crate::progress::Progress;
-use crate::retry::{backoff, unless_stopped};
+use crate::retry::persistently;
 use crate::speed::SpeedLimits;
 use crate::sync::lock;
 use crate::{Error, Result, files};
@@ -122,33 +122,17 @@ impl HlsJob {
         let cipher = match &source.encryption {
             Some(encryption) => {
                 let url = &encryption.key_url;
-                let key = shared.keys.get(url, || self.with_retries(&shared.stop, || self.load_key(url))).await?;
+                let load = || persistently(&shared.stop, self.max_retries, || self.load_key(url));
+                let key = shared.keys.get(url, load).await?;
                 Some(Cipher { key, iv: encryption.iv })
             }
             None => None,
         };
-        let Received { data, count } = self.with_retries(&shared.stop, || self.receive(source)).await?;
+        let Received { data, count } = persistently(&shared.stop, self.max_retries, || self.receive(source)).await?;
         let (file, min_free_space) = (piece.file(&self.work_dir), self.min_free_space);
         let size = files::blocking(move || Ok(store(data, cipher.as_ref(), &file, min_free_space))).await??;
         count.finish(size);
         Ok(())
-    }
-
-    /// Do `attempt`, again and again after passing errors, as often as the settings allow.
-    async fn with_retries<T, F>(&self, stop: &CancellationToken, mut attempt: impl FnMut() -> F) -> Result<T>
-    where
-        F: Future<Output = Result<T>>,
-    {
-        let mut failures = 0;
-        loop {
-            match unless_stopped(stop, attempt()).await? {
-                Err(e) if e.is_transient() && failures < self.max_retries => {
-                    failures += 1;
-                    unless_stopped(stop, tokio::time::sleep(backoff(failures))).await?;
-                }
-                result => return result,
-            }
-        }
     }
 
     async fn load_key(&self, url: &Url) -> Result<Block> {
@@ -189,6 +173,10 @@ impl HlsJob {
         }
         if wanted.is_some_and(|range| position < range.end()) {
             return Err(Error::RangeMismatch);
+        }
+        // It may also send less of a range than it was asked for. A hole in the video is not wanted.
+        if source.range.is_some_and(|range| range.end() - range.start() != received.data.len() as u64) {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
         Ok(received)
     }

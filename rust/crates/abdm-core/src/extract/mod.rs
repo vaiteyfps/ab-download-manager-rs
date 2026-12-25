@@ -16,7 +16,7 @@ mod extraction;
 mod names;
 mod tar;
 
-pub(crate) use extraction::{Extraction, work_dir};
+pub(crate) use extraction::{Extraction, clean_up, placed_before, work_dir};
 pub use names::is_archive;
 pub(crate) use tar::list;
 #[cfg(feature = "media")]
@@ -119,6 +119,7 @@ mod tests {
                 assert_eq!(std::fs::read(extraction.temp().join("readme.txt")).unwrap(), b"hello", "{extension}");
 
                 let placed = extraction.place().await.unwrap();
+                clean_up(dir.path(), id);
                 assert_eq!(placed, dir.path().join("x"));
                 assert_eq!(std::fs::read(placed.join("sub").join("data.bin")).unwrap(), b"12345", "{extension}");
                 let mark = std::fs::read_to_string(placed.join("sub").join("data.bin:Zone.Identifier")).unwrap();

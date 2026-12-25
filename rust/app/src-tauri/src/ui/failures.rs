@@ -174,6 +174,12 @@ fn texts(kind: FailureKind) -> (&'static str, &'static str, &'static str, WayOut
             "Check your system date and time.\nIf you are using a proxy, VPN, or antivirus with HTTPS inspection, try disabling it.\nIf the issue persists, the server may have an invalid or misconfigured certificate.",
             WayOut::Retry,
         ),
+        FailureKind::WebPage => (
+            "Web Page Instead of the File",
+            "The server sent a web page instead of the file. The link has probably expired, or the website wants you to sign in first.",
+            "Open the website in your browser, and start the download again from there.",
+            WayOut::Retry,
+        ),
         FailureKind::Threat => (
             "Threat Found",
             "Microsoft Defender found a threat in this file.",
@@ -204,7 +210,7 @@ mod tests {
         for kind in [FailureKind::FileChanged, FailureKind::Checksum, FailureKind::ResumeNotSupported] {
             assert!(needs_restart(&failed(kind, "")), "{kind:?}");
         }
-        for kind in [FailureKind::Timeout, FailureKind::NotFound, FailureKind::Other] {
+        for kind in [FailureKind::Timeout, FailureKind::NotFound, FailureKind::WebPage, FailureKind::Other] {
             assert!(!needs_restart(&failed(kind, "")), "{kind:?}");
         }
         assert!(!needs_restart(&download()));
