@@ -28,7 +28,8 @@ powershell -ExecutionPolicy Bypass -File build-installer.ps1   # per-user setup 
 ```
 
 Only one program can own port 15151: quit the original AB Download Manager before running
-this one, or change the port in Settings → Browser (and in the extension).
+this one, or change the port in Settings → Browser (and in the extension). If another
+program has the port when the app starts, the app says so, and takes it once it is free.
 
 To try the UI next to the installed app, build a sandboxed copy. It has its own data folder,
 registers nothing with Windows or the browsers, opens no port and never updates itself; on
@@ -133,7 +134,8 @@ Compared to the original:
   always starts. Received bytes are flushed to disk before the progress that describes them is
   saved (about every 2 seconds), so after a crash or power cut a download resumes from where it
   was instead of restarting, and never trusts bytes that did not reach the disk. Video pieces
-  are flushed before they count as done.
+  are flushed before they count as done. If the windows themselves fail, the app saves everything
+  and starts again.
 * **Video sites**: yt-dlp is installed only after the SHA-256 checksum file of its release
   carries a valid OpenPGP signature from the yt-dlp signing key built into the app (fingerprint
   `AC0C BBE6 848D 6A87 3464 AF4E 57CF 6593 3B5A 7581`), checked by a small verifier on the
@@ -153,7 +155,8 @@ Compared to the original:
 * Desktop UI: native windows with no web view, so there is no script engine, no HTML and no
   IPC surface to attack (Tauri has no windows and no capabilities; its CSP denies
   everything). Opening files and folders goes by download id, refuses files the virus
-  scan flagged, and never lets Windows guess a program. Single-instance lock.
+  scan flagged, and never lets Windows guess a program. Single-instance lock, and a lock on the
+  data for a copy that runs as administrator, which others cannot find.
 
 ## Features
 

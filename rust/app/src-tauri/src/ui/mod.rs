@@ -21,6 +21,7 @@ mod pace;
 mod platform;
 mod power;
 mod progress;
+mod recovery;
 #[cfg(test)]
 pub(crate) mod sample;
 mod status;
@@ -45,10 +46,18 @@ use slint::winit_030::winit::platform::windows::EventLoopBuilderExtWindows;
 use slint::{BackendSelector, ModelRc, SharedString, Timer, VecModel};
 use std::error::Error;
 use std::fmt::Display;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 type StartError = Box<dyn Error + Send + Sync>;
+
+/// Windows that need longer than this to begin with something are busy, but they are there.
+const TIME_TO_BEGIN: Duration = Duration::from_millis(300);
+
+/// Nobody can be asked or told anything any more.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("the app has no windows any more")]
+pub(crate) struct NoWindows;
 
 /// Start the thread of the windows. Returns once windows can be shown.
 pub(crate) fn start() -> Result<(), StartError> {
@@ -58,8 +67,8 @@ pub(crate) fn start() -> Result<(), StartError> {
         let is_ready = selected.is_ok();
         // Nobody listens only if the app is ending already.
         let _ = ready.send(selected);
-        if is_ready && let Err(e) = slint::run_event_loop_until_quit() {
-            tracing::error!("the windows stopped: {e}");
+        if is_ready {
+            recovery::run_windows();
         }
     })?;
     started.recv()?
@@ -78,6 +87,7 @@ fn select_backend() -> Result<(), slint::PlatformError> {
 
 /// Close every window. The app is ending.
 pub(crate) fn stop() {
+    recovery::let_end();
     if let Err(e) = slint::quit_event_loop() {
         tracing::debug!("the windows are gone already: {e}");
     }
@@ -95,9 +105,20 @@ pub(crate) fn add_new() {
     post(|| add::open(None));
 }
 
-/// Ask what should become of these links, which came from outside of the app.
-pub(crate) fn incoming(links: Vec<Incoming>) {
-    post(move || add::incoming(links));
+/// Ask what should become of these links, which came from outside of the app. If that is not
+/// possible, whoever sent them has to know: the browser can download them itself.
+pub(crate) fn incoming(links: Vec<Incoming>) -> Result<(), NoWindows> {
+    let (signal, begun) = mpsc::channel();
+    hand_over(move || {
+        // Nobody may be waiting for this any more.
+        let _ = signal.send(());
+        add::incoming(links);
+    })?;
+    // If the windows stop before it is the turn of this task, the task is dropped, and `signal` with it.
+    match begun.recv_timeout(TIME_TO_BEGIN) {
+        Err(RecvTimeoutError::Disconnected) => Err(NoWindows),
+        Ok(()) | Err(RecvTimeoutError::Timeout) => Ok(()),
+    }
 }
 
 /// Offer to download a link that was copied.
@@ -164,11 +185,19 @@ pub(crate) fn update_changed(state: UpdateState) {
     post(move || main::update_changed(&state));
 }
 
-/// Run `task` on the thread of the windows.
+/// Run `task` on the thread of the windows, if there are any.
 fn post(task: impl FnOnce() + Send + 'static) {
-    if let Err(e) = slint::invoke_from_event_loop(task) {
-        tracing::debug!("there are no windows any more: {e}");
+    if let Err(e) = hand_over(task) {
+        tracing::debug!("nothing is shown: {e}");
     }
+}
+
+/// Run `task` on the thread of the windows. Fails if that has ended.
+fn hand_over(task: impl FnOnce() + Send + 'static) -> Result<(), NoWindows> {
+    if recovery::are_gone() {
+        return Err(NoWindows);
+    }
+    slint::invoke_from_event_loop(task).map_err(|_| NoWindows)
 }
 
 // ---------------------------------------------------------------- for the windows

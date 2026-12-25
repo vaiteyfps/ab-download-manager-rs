@@ -2,6 +2,12 @@
 
 use crate::app::App;
 use crate::{browser, deeplink, ui};
+use std::io;
+use std::process::Command;
+use tauri::async_runtime::spawn;
+
+/// Starts the app without a window.
+const BACKGROUND: &str = "--background";
 
 /// What the user, Windows or a browser wants from the app.
 #[derive(Debug, PartialEq, Eq)]
@@ -23,9 +29,23 @@ impl Launch {
     pub(crate) fn from_arguments(arguments: &[String]) -> Self {
         match arguments.get(1) {
             Some(link) if deeplink::is_deep_link(link) => Self::Link(link.clone()),
-            _ if arguments.iter().any(|argument| argument == "--background") => Self::InBackground,
+            _ if arguments.iter().any(|argument| argument == BACKGROUND) => Self::InBackground,
             _ => Self::Show,
         }
+    }
+
+    /// What [`Self::from_arguments`] reads this from, without the program.
+    fn arguments(&self) -> Option<&str> {
+        match self {
+            Self::Show => None,
+            Self::InBackground => Some(BACKGROUND),
+            Self::Link(link) => Some(link),
+        }
+    }
+
+    /// Start another copy of the app for this.
+    pub(crate) fn start_app(&self) -> io::Result<()> {
+        Command::new(std::env::current_exe()?).args(self.arguments()).spawn().map(drop)
     }
 
     pub(crate) fn carry_out(self) {
@@ -39,7 +59,9 @@ impl Launch {
 
 /// The app was started again while it runs.
 pub(crate) fn again(arguments: &[String]) {
-    if App::running().is_some() {
+    if let Some(app) = App::running() {
+        // Perhaps the browser did it, because the extension cannot reach the app.
+        spawn(app.browser.retry());
         Launch::from_arguments(arguments).carry_out();
     }
 }
@@ -56,6 +78,14 @@ mod tests {
     fn links_only_count_as_the_first_argument() {
         assert_eq!(launch(&["app.exe", "abdm://add?data=x", "--background"]), Launch::Link("abdm://add?data=x".into()));
         assert_eq!(launch(&["app.exe", "--background", "abdm://add?data=x"]), Launch::InBackground);
+    }
+
+    #[test]
+    fn a_copy_is_started_for_the_same() {
+        for launch in [Launch::Show, Launch::InBackground, Launch::Link("abdm://add?data=x".into())] {
+            let arguments: Vec<String> = ["app.exe"].into_iter().chain(launch.arguments()).map(str::to_owned).collect();
+            assert_eq!(Launch::from_arguments(&arguments), launch);
+        }
     }
 
     #[test]

@@ -3,11 +3,18 @@
 use crate::app::app;
 use crate::incoming::Incoming;
 use crate::{deeplink, notifications, ui};
-use abdm_core::NewDownload;
+use abdm_core::{IntegrationSettings, NewDownload};
 use abdm_integration::{AddDownloadsRequest, ApiQueue, IntegrationHandler, NewDownloadTask, RecentRequests, ServerConfig, ServerHandle};
+use std::io;
+use std::net::Ipv6Addr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tauri::async_runtime::Mutex as AsyncMutex;
+use tokio::net::TcpListener;
+
+/// How often the app tries to get its port while another program has it.
+const RETRY_EVERY: Duration = Duration::from_mins(1);
 
 /// Why the extension may not reach the app, although that listens. The other program gets the links
 /// then, and the cookies that come with them.
@@ -38,39 +45,100 @@ pub(crate) enum BrowserStatus {
 }
 
 impl Browser {
+    /// Start the API. While another program has its port, tell the user once and try again and
+    /// again. Runs as long as the app.
+    pub(crate) async fn keep_open(&self) {
+        self.restart().await;
+        let mut told = self.status();
+        told.tell();
+        loop {
+            tokio::time::sleep(RETRY_EVERY).await;
+            self.retry().await;
+            let now = self.status();
+            // If it worked at the start, the user has changed something in the settings since, and
+            // sees there what came of it.
+            if matches!(told, BrowserStatus::Failed { .. }) && now != told {
+                now.tell();
+                told = now;
+            }
+        }
+    }
+
     /// Start the API as the settings say, or stop it.
     pub(crate) async fn restart(&self) {
+        self.open(&mut *self.server.lock().await).await;
+    }
+
+    /// Try again, if the extension cannot reach the app and that may have changed.
+    pub(crate) async fn retry(&self) {
         let mut server = self.server.lock().await;
-        if let Some(running) = server.take() {
-            running.stop().await;
+        if may_work_now(server.as_ref(), &self.status()).await {
+            self.open(&mut server).await;
         }
-        let settings = app().manager.settings().integration;
-        let port = settings.port;
-        let status = if settings.enabled {
-            let config = ServerConfig {
-                port,
-                api_key: settings.api_key,
-                api_key_enforced: settings.api_key_enforced,
-                recent: Arc::clone(&self.recent),
-            };
-            match abdm_integration::start(config, Arc::new(Api)).await {
-                Ok(handle) => {
-                    let is_taken = handle.ipv6_is_taken;
-                    *server = Some(handle);
-                    if is_taken { BrowserStatus::Failed { port, why: TAKEN.into() } } else { BrowserStatus::Ready { port } }
-                }
-                Err(e) => BrowserStatus::Failed { port, why: e.to_string() },
-            }
-        } else {
-            BrowserStatus::Off
-        };
-        tracing::info!("browser integration: {status:?}");
-        *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status.clone();
-        ui::browser_status(status);
+    }
+
+    /// The settings are read here, where only one can be: so the last change of them counts.
+    async fn open(&self, server: &mut Option<ServerHandle>) {
+        let status = listen(server, app().manager.settings().integration, Arc::clone(&self.recent)).await;
+        let before = std::mem::replace(&mut *self.status.lock().unwrap_or_else(PoisonError::into_inner), status.clone());
+        if before != status {
+            tracing::info!("browser integration: {status:?}");
+            ui::browser_status(status);
+        }
     }
 
     pub(crate) fn status(&self) -> BrowserStatus {
         self.status.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+impl BrowserStatus {
+    /// Tell the user if the extension cannot reach the app.
+    fn tell(&self) {
+        if let Self::Failed { port, why } = self {
+            notifications::show(
+                "The browser extension cannot reach the app",
+                format!("Port {port} cannot be used: {why}. The app keeps trying."),
+            );
+        }
+    }
+}
+
+/// End `server`, and start another one as the settings say.
+async fn listen(server: &mut Option<ServerHandle>, settings: IntegrationSettings, recent: Arc<RecentRequests>) -> BrowserStatus {
+    if let Some(running) = server.take() {
+        running.stop().await;
+    }
+    if !settings.enabled {
+        return BrowserStatus::Off;
+    }
+    let port = settings.port;
+    let config = ServerConfig { port, api_key: settings.api_key, api_key_enforced: settings.api_key_enforced, recent };
+    match abdm_integration::start(config, Arc::new(Api)).await {
+        Ok(handle) => {
+            let is_taken = handle.ipv6_is_taken;
+            *server = Some(handle);
+            if is_taken { BrowserStatus::Failed { port, why: TAKEN.into() } } else { BrowserStatus::Ready { port } }
+        }
+        Err(e) => BrowserStatus::Failed { port, why: explain(&e) },
+    }
+}
+
+/// Why the app does not get its port, for the user.
+fn explain(error: &io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::AddrInUse => "another program uses it".to_owned(),
+        _ => error.to_string(),
+    }
+}
+
+/// Whether it makes sense to try again. A server that listens, but not on `[::1]`, still serves some
+/// browsers. So it is only started again once it can have both addresses.
+async fn may_work_now(server: Option<&ServerHandle>, status: &BrowserStatus) -> bool {
+    match (status, server) {
+        (BrowserStatus::Failed { .. }, None) => true,
+        (BrowserStatus::Failed { port, .. }, Some(_)) => TcpListener::bind((Ipv6Addr::LOCALHOST, *port)).await.is_ok(),
+        _ => false,
     }
 }
 
@@ -114,8 +182,7 @@ fn receive(request: AddDownloadsRequest) -> Result<(), String> {
         return Err("no supported links".into());
     }
     if !request.options.silent_add {
-        ui::incoming(links);
-        return Ok(());
+        return ui::incoming(links).map_err(|e| e.to_string());
     }
     let start = request.options.silent_start;
     let downloads = links.into_iter().map(|link| NewDownload { start, ..link.into_download() }).collect();
@@ -149,5 +216,54 @@ pub(crate) fn open_deep_link(link: &str) {
     if let Err(why) = receive(request) {
         app.browser.recent.forget(id.as_deref());
         tracing::warn!("an abdm:// link was not used: {why}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use tokio::net::TcpStream;
+
+    fn on(port: u16) -> IntegrationSettings {
+        IntegrationSettings { port, ..IntegrationSettings::default() }
+    }
+
+    #[tokio::test]
+    async fn the_port_is_taken_as_soon_as_it_is_free() {
+        let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = other.local_addr().unwrap().port();
+        let mut server = None;
+        let status = listen(&mut server, on(port), Arc::default()).await;
+        assert_eq!(status, BrowserStatus::Failed { port, why: "another program uses it".into() });
+        assert!(server.is_none() && may_work_now(server.as_ref(), &status).await);
+        drop(other);
+        let status = listen(&mut server, on(port), Arc::default()).await;
+        assert_eq!(status, BrowserStatus::Ready { port });
+        assert!(!may_work_now(server.as_ref(), &status).await, "there is nothing to improve");
+        assert_eq!(listen(&mut server, IntegrationSettings { enabled: false, ..on(port) }, Arc::default()).await, BrowserStatus::Off);
+        assert!(server.is_none() && !may_work_now(None, &BrowserStatus::Off).await);
+    }
+
+    #[tokio::test]
+    async fn a_server_with_one_address_is_left_alone_until_it_can_have_both() {
+        // Without IPv6 on this PC, there is nothing to test.
+        let Ok(other) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await else { return };
+        let port = other.local_addr().unwrap().port();
+        let mut server = None;
+        let status = listen(&mut server, on(port), Arc::default()).await;
+        assert_eq!(status, BrowserStatus::Failed { port, why: TAKEN.into() });
+        assert!(!may_work_now(server.as_ref(), &status).await);
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.is_ok(), "it still listens");
+        drop(other);
+        assert!(may_work_now(server.as_ref(), &status).await);
+        assert_eq!(listen(&mut server, on(port), Arc::default()).await, BrowserStatus::Ready { port });
+    }
+
+    /// The extension then lets the browser download the link.
+    #[test]
+    fn a_link_is_not_taken_when_nobody_can_be_asked() {
+        let json = r#"{"items":[{"link":"https://example.com/a.zip","type":"http"}]}"#;
+        assert!(receive(abdm_integration::parse_add_request(json).unwrap()).is_err());
     }
 }

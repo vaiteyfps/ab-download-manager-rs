@@ -193,7 +193,9 @@ impl Main {
             BrowserStatus::Off => "Turned off.".into(),
             BrowserStatus::Ready { port } => format!("Ready for the extension on port {port}."),
             BrowserStatus::Failed { port, why } => {
-                format!("Port {port} cannot be used: {why}. Choose another one here and in the extension.")
+                format!(
+                    "Port {port} cannot be used: {why}. The app keeps trying. You can also choose another one, here and in the extension."
+                )
             }
         };
         let page = self.window.global::<Preferences>();

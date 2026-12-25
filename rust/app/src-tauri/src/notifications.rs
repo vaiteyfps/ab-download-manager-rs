@@ -1,6 +1,7 @@
 //! Notifications of Windows.
 
 use crate::app::app;
+use rfd::{MessageDialog, MessageLevel};
 use tauri::async_runtime::spawn_blocking;
 use tauri_plugin_notification::NotificationExt;
 
@@ -13,4 +14,10 @@ pub(crate) fn show(title: impl Into<String>, text: impl Into<String>) {
             tracing::debug!("a notification was not shown: {e}");
         }
     });
+}
+
+/// Say something in a box of its own, and wait until the user has read it. For what is important while
+/// there are no windows.
+pub(crate) fn alert(text: &str) {
+    MessageDialog::new().set_level(MessageLevel::Error).set_title("AB Download Manager").set_description(text).show();
 }

@@ -14,6 +14,7 @@ mod events;
 mod files;
 mod incoming;
 mod launch;
+mod lock;
 mod notifications;
 mod power;
 mod prefs;
@@ -27,13 +28,20 @@ use abdm_core::DownloadManager;
 use app::{App, app};
 use clipboard::Clipboard;
 use launch::Launch;
+use lock::DataLock;
 use registry::Registry;
-use rfd::{MessageDialog, MessageLevel};
 use std::error::Error;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::async_runtime::{block_on, spawn};
 use tauri::{Manager, RunEvent};
 use tracing_subscriber::EnvFilter;
+
+/// More than the downloads need to stop.
+const TIME_TO_LEAVE: Duration = Duration::from_secs(20);
+/// Windows ends every program that needs more than five seconds when it shuts down.
+const TIME_AT_SHUTDOWN: Duration = Duration::from_secs(4);
 
 fn main() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
@@ -57,8 +65,9 @@ fn main() {
 
 /// Start everything. What fails here is what the app cannot do without.
 fn start(tauri: &tauri::App) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let manager = open_engine(tauri)?;
-    let app = App::start(tauri.handle().clone(), manager);
+    let data_dir = tauri.path().app_data_dir()?;
+    let lock = DataLock::take(&data_dir)?;
+    let app = App::start(tauri.handle().clone(), open_engine(data_dir)?, lock);
     ui::start()?;
     tray::create(tauri)?;
     Clipboard::watch();
@@ -67,7 +76,7 @@ fn start(tauri: &tauri::App) -> Result<(), Box<dyn Error + Send + Sync>> {
         register(app);
         updater::clean_up();
         spawn(app.updater.check_regularly());
-        spawn(app.browser.restart());
+        spawn(app.browser.keep_open());
     }
     let arguments: Vec<String> = std::env::args().collect();
     Launch::from_arguments(&arguments).carry_out();
@@ -75,8 +84,7 @@ fn start(tauri: &tauri::App) -> Result<(), Box<dyn Error + Send + Sync>> {
 }
 
 /// Open the downloads and settings of the user, and bring them up to date.
-fn open_engine(tauri: &tauri::App) -> Result<Arc<DownloadManager>, Box<dyn Error + Send + Sync>> {
-    let data_dir = tauri.path().app_data_dir()?;
+fn open_engine(data_dir: PathBuf) -> Result<Arc<DownloadManager>, Box<dyn Error + Send + Sync>> {
     let manager = block_on(async { DownloadManager::open(data_dir) })?;
     if sandbox::is_test_copy() {
         sandbox::prepare(&manager)?;
@@ -107,20 +115,25 @@ fn register(app: &App) {
 }
 
 fn on_event(event: &RunEvent) {
-    let RunEvent::ExitRequested { code, api, .. } = event else { return };
-    if code.is_none() {
+    match event {
         // Only `App::quit` ends the app. This is Tauri, which has no window of its own left.
-        api.prevent_exit();
-        return;
+        RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+        RunEvent::ExitRequested { .. } => app().leave(TIME_TO_LEAVE),
+        // This comes after a request, but also without one: when Windows shuts down, the user signs
+        // out, or the installer closes the app.
+        RunEvent::Exit => {
+            if let Some(app) = App::running() {
+                app.leave(TIME_AT_SHUTDOWN);
+                app.start_again();
+            }
+        }
+        _ => {}
     }
-    ui::stop();
-    block_on(app().manager.shutdown());
 }
 
 /// Tell the user why the app cannot start, and end it.
 fn fail(why: &dyn Error) -> ! {
     tracing::error!("the app cannot start: {why}");
-    let text = format!("AB Download Manager could not start.\n\n{why}");
-    MessageDialog::new().set_level(MessageLevel::Error).set_title("AB Download Manager").set_description(text).show();
+    notifications::alert(&format!("AB Download Manager could not start.\n\n{why}"));
     std::process::exit(1)
 }
