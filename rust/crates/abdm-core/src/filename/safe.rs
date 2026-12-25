@@ -17,7 +17,7 @@ pub fn sanitize_file_name(raw: &str) -> String {
     let name = shortened(without_loose_ends(cleaned.trim()));
     if name.is_empty() {
         FALLBACK_NAME.to_owned()
-    } else if is_windows_device(&name) || is_read_by_explorer(&name) {
+    } else if is_windows_device(&name) || is_read_by_explorer(&name) || is_work_folder(&name) {
         format!("_{name}")
     } else {
         name
@@ -40,6 +40,17 @@ fn is_unsafe(c: char) -> bool {
         || c.is_control()
         // These change the direction of writing: "photo<202E>gpj.exe" would look like "photoexe.jpg".
         || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        // These begin a new line: of "photo.jpg<2028>.exe", a window only shows "photo.jpg".
+        || matches!(c, '\u{2028}' | '\u{2029}')
+        // Nobody can see these. (Neither U+200C and U+200D, but Persian and Hindi words and many
+        // emoji are wrong without them, and they hide nothing.)
+        || matches!(c, '\u{00AD}' | '\u{180E}' | '\u{200B}' | '\u{2060}'..='\u{2064}' | '\u{206A}'..='\u{206F}' | '\u{FEFF}')
+}
+
+/// The app puts downloads together in folders like `.abdm-media-7`. One that comes out of an
+/// archive must not be taken for the app's own: a program in it could be started by yt-dlp.
+fn is_work_folder(name: &str) -> bool {
+    name.get(..".abdm-".len()).is_some_and(|start| start.eq_ignore_ascii_case(".abdm-"))
 }
 
 /// Without the dots and spaces at the end, which Windows drops without a word.
@@ -120,12 +131,21 @@ mod tests {
             ("tab\there\n.txt", "tab_here_.txt"),
             ("Desktop.ini", "_Desktop.ini"),
             ("autorun.inf", "_autorun.inf"),
+            (".abdm-media-7", "_.abdm-media-7"),
+            (".ABDM-hls-7.zip", "_.ABDM-hls-7.zip"),
+            (".abd", ".abd"),
         ]);
     }
 
     #[test]
     fn extensions_cannot_be_disguised() {
         check(&[("photo\u{202E}gpj.exe", "photo_gpj.exe"), ("a\u{061C}b.txt", "a_b.txt"), ("a\u{2067}b\u{200F}.txt", "a_b_.txt")]);
+        check(&[
+            ("photo.jpg\u{2028}.exe", "photo.jpg_.exe"),
+            ("photo.jpg\u{2029}.exe", "photo.jpg_.exe"),
+            ("a\u{200B}b\u{FEFF}.txt", "a_b_.txt"),
+        ]);
+        check(&[("می\u{200C}خواهم.mp4", "می\u{200C}خواهم.mp4")]);
     }
 
     #[test]

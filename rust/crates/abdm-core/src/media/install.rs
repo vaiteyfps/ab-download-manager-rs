@@ -4,7 +4,7 @@
 use super::ToolsStatus;
 use super::openpgp::RsaKey;
 use super::tools::{FileHash, Installed, MediaTools, Program, State};
-use crate::http::read_limited;
+use crate::http::{read_limited, send};
 use crate::{Error, Result, checksum, extract, files, sys};
 use reqwest::Client;
 use sha2::{Digest, Sha256};
@@ -183,13 +183,9 @@ impl Drop for Unfinished {
 /// The name of yt-dlp's latest release. GitHub answers `releases/latest` with a redirect to
 /// `releases/tag/<name>`.
 async fn latest_ytdlp(client: &Client) -> Result<String> {
-    let response = client
-        .head(format!("{YTDLP_RELEASES}/latest"))
-        .timeout(LOOKUP_TIMEOUT)
-        .send()
-        .await?
-        .error_for_status()
-        .map_err(|e| Error::Media(format!("could not look up the latest yt-dlp: {e}")))?;
+    let request = client.head(format!("{YTDLP_RELEASES}/latest")).timeout(LOOKUP_TIMEOUT);
+    let response =
+        send(client, request).await?.error_for_status().map_err(|e| Error::Media(format!("could not look up the latest yt-dlp: {e}")))?;
     release_name(response.url().as_str())
 }
 
@@ -269,14 +265,14 @@ fn hash_ffmpeg(folder: &Path) -> io::Result<Vec<FileHash>> {
 
 /// Download a small file into memory.
 async fn fetch_small(client: &Client, url: &str, max: usize) -> Result<Vec<u8>> {
-    let response = client.get(url).timeout(LIST_TIMEOUT).send().await?.error_for_status()?;
+    let response = send(client, client.get(url).timeout(LIST_TIMEOUT)).await?.error_for_status()?;
     read_limited(response, max).await?.ok_or_else(|| Error::Media("the server sent more data than expected".into()))
 }
 
 /// Download `url` into the new file `to`. Returns its SHA-256 in lower-case hex.
 async fn fetch_file(client: &Client, url: &str, to: &Path, max: u64, progress: impl Fn(u64, Option<u64>)) -> Result<String> {
     let too_large = || Error::Media("the download is larger than expected".into());
-    let mut response = client.get(url).send().await?.error_for_status()?;
+    let mut response = send(client, client.get(url)).await?.error_for_status()?;
     let size = response.content_length();
     if size.is_some_and(|size| size > max) {
         return Err(too_large());

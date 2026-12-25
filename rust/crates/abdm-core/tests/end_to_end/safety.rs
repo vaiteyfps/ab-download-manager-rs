@@ -1,11 +1,17 @@
 //! Input that is meant to do harm, secrets, damaged files and viruses.
 
 use crate::app::App;
-use crate::server::{Server, bytes};
+use crate::server::{Server, bytes, listen};
 use abdm_core::{FailureKind, NewDownload};
+use axum::Router;
+use axum::http::HeaderMap;
+use axum::response::Redirect;
+use axum::routing::get;
 use serde_json::json;
 use sha2::Digest;
 use std::collections::BTreeMap;
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
 
 fn headers(headers: &[(&str, &str)]) -> BTreeMap<String, String> {
     headers.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect()
@@ -70,6 +76,77 @@ async fn secrets_are_forgotten_after_the_download() {
         assert!(mark.contains("ZoneId=3") && mark.contains("HostUrl=http://127.0.0.1"), "{mark}");
         assert!(!mark.contains("SECRET"), "{mark}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secrets_stay_behind_at_a_redirect_to_another_host() {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let record = Arc::clone(&seen);
+    let answer = move |headers: HeaderMap| {
+        record.lock().unwrap().push(format!("{headers:?}"));
+        async { "content" }
+    };
+    let other = listen(Router::new().route("/file.bin", get(answer))).await.replace("127.0.0.1", "localhost") + "/file.bin";
+    let first = Router::new()
+        .route("/start", get(move || std::future::ready(Redirect::temporary(&other))))
+        .route("/loop", get(|| async { Redirect::temporary("/loop") }));
+    let (app, first) = (App::new(), listen(first).await);
+    let request = NewDownload {
+        headers: headers(&[("Cookie", "SECRET-1"), ("X-Api-Key", "SECRET-3"), ("X-Auth-Token", "SECRET-4"), ("X-Plain", "for all")]),
+        username: Some("me".into()),
+        password: Some("hunter2".into()),
+        // The address can be one, too: the other host is not told where it was.
+        ..app.request(format!("{first}/start?signature=SECRET-2"))
+    };
+    app.finished(app.add(request).unwrap()).await;
+    assert_eq!(app.read("file.bin"), b"content");
+    for headers in seen.lock().unwrap().iter() {
+        assert!(headers.contains("for all") && !headers.contains("SECRET") && !headers.contains("authorization"), "{headers}");
+    }
+    assert_eq!(app.failed(app.begin(format!("{first}/loop"))).await.message, "too many redirects");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_in_a_link_is_kept_apart_from_it() {
+    let (app, server) = (App::new(), Server::start(&bytes(1000)).await);
+    let link = server.link("p.bin").replace("http://", "http://me:hunter%322@");
+    let id = app.add(NewDownload { start: false, ..app.request(link.as_str()) }).unwrap();
+    let item = app.item(id).unwrap();
+    assert_eq!((item.link, item.username.as_deref(), item.password.as_deref()), (server.link("p.bin"), Some("me"), Some("hunter22")));
+    assert_eq!(app.find_duplicates(&link).len(), 1, "it is still known by the link the user has");
+    app.start(id).unwrap();
+    app.finished(id).await;
+    assert!(!app.saved_as_finished(id).await.to_string().contains("hunter"));
+}
+
+/// Until 0.10.0 they stayed there, readable for everybody who gets hold of the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn passwords_are_taken_out_of_links_that_are_saved_already() {
+    let app = App::new();
+    let id = app.add(NewDownload { start: false, ..app.request("https://example.invalid/f.bin") }).unwrap();
+    app.shutdown().await;
+    let saved = std::fs::read_to_string(app.data("downloads.json")).unwrap();
+    std::fs::write(app.data("downloads.json"), saved.replace("https://", "https://me:hunter%322@")).unwrap();
+
+    let item = abdm_core::DownloadManager::open(app.data("")).unwrap().item(id).unwrap();
+    assert_eq!((item.link.as_str(), item.username.as_deref()), ("https://example.invalid/f.bin", Some("me")));
+    assert_eq!(item.password.as_deref(), Some("hunter22"));
+    if cfg!(windows) {
+        for name in ["downloads.json", "downloads.json.bak"] {
+            assert!(!std::fs::read_to_string(app.data(name)).unwrap().contains("hunter"), "{name}");
+        }
+    }
+}
+
+/// The text of a failure is shown, saved, and sent as a notification.
+#[tokio::test(flavor = "multi_thread")]
+async fn errors_do_not_tell_the_address() {
+    let app = App::new();
+    // Nobody listens there any more.
+    let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let failure = app.failed(app.begin(format!("http://{gone}/a.bin?token=SECRET"))).await;
+    assert_eq!(failure.kind, FailureKind::Unreachable);
+    assert!(!failure.message.contains("SECRET"), "{}", failure.message);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -12,7 +12,7 @@ mod state;
 mod ticker;
 
 use crate::filename::{unique_name, validate_folder};
-use crate::model::{DownloadId, DownloadItem, DownloadSnapshot, Settings, SpeedLimitNow};
+use crate::model::{DownloadId, DownloadItem, DownloadSnapshot, DownloadStatus, Settings, SpeedLimitNow};
 use crate::scan::Scanner;
 use crate::speed::SpeedLimiter;
 use crate::storage::Storage;
@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use tokio::sync::{Semaphore, broadcast};
+use url::Url;
 
 /// How many events can wait for a slow receiver before it misses some.
 const EVENTS: usize = 4096;
@@ -120,9 +121,24 @@ impl DownloadManager {
         });
         manager.apply_speed_limit();
         manager.save_settings()?;
+        if manager.take_sign_ins_out_of_links() {
+            // The save after this one makes it the backup: no password stays there either.
+            manager.save_lists()?;
+        }
         manager.save_lists()?;
         manager.runtime.spawn(ticker::run(Arc::downgrade(&manager)));
         Ok(manager)
+    }
+
+    /// Until 0.10.0, the user name and password in a link like `https://me:secret@host/` stayed
+    /// there, where everybody who gets hold of the list can read them. Returns whether there were
+    /// any.
+    fn take_sign_ins_out_of_links(&self) -> bool {
+        let mut found = false;
+        for item in self.state().items.values_mut() {
+            found |= take_sign_in_out(item);
+        }
+        found
     }
 
     /// The one-time changes that settings from an older version, or from a first start, need:
@@ -292,6 +308,19 @@ impl Names<'_> {
         }
         Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into())
     }
+}
+
+/// Keep the sign-in in the link of a saved download apart from it. Returns whether there was one.
+fn take_sign_in_out(item: &mut DownloadItem) -> bool {
+    let Ok(mut link) = Url::parse(&item.link) else { return false };
+    let Some((username, password)) = http::take_sign_in(&mut link) else { return false };
+    item.link = link.into();
+    if item.username.is_none() && item.password.is_none() {
+        item.username = Some(username).filter(|username| !username.is_empty());
+        // Once a download has finished, nobody needs its password any more.
+        item.password = password.filter(|_| item.status != DownloadStatus::Completed);
+    }
+    true
 }
 
 /// Create the folders that do not exist yet.

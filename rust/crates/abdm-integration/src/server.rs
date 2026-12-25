@@ -1,21 +1,26 @@
 //! The server: its addresses, and what the app has to do for each.
 
-use crate::guard::{Guard, HEADLESS, PING, Refusal, guard};
+use crate::guard::{Guard, HEADLESS, PING, Refusal, Sender, guard};
 use crate::recent::RecentRequests;
-use crate::request::{AddDownloadsRequest, NewDownloadTask, parse_add_request, parse_task};
+use crate::request::{AddDownloadsRequest, AddOptions, NewDownloadTask, parse_add_request, parse_task};
+use crate::visits::Entrance;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::routing::{get, post};
-use axum::{Json, Router, middleware};
+use axum::serve::Listener;
+use axum::{Extension, Json, Router, middleware};
 use serde::Serialize;
 use std::fmt;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::net::TcpListener;
+use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 
 const MAX_BODY: usize = 1024 * 1024;
+/// How long [`ServerHandle::stop`] waits for requests that are not answered yet.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 /// A queue of the app, as scripts see it.
 #[derive(Debug, Clone, Serialize)]
@@ -42,7 +47,7 @@ pub trait IntegrationHandler: Send + Sync + 'static {
 /// How the server runs.
 #[derive(Clone)]
 pub struct ServerConfig {
-    /// The port on 127.0.0.1; 0 = any free one.
+    /// The port on this PC; 0 = any free one.
     pub port: u16,
     /// The key that requests must have, where one is needed.
     pub api_key: String,
@@ -63,29 +68,35 @@ impl fmt::Debug for ServerConfig {
 /// A running server. It ends when this is dropped, too.
 #[derive(Debug)]
 pub struct ServerHandle {
-    /// Where it listens.
+    /// Where it listens (and with the same port on `[::1]`).
     pub addr: SocketAddr,
+    /// Another program has the port on `[::1]`. That is where browsers look for "localhost" first,
+    /// so it gets what the extension sends.
+    pub ipv6_is_taken: bool,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
 
 impl ServerHandle {
-    /// Take no more requests, and wait until the current ones are answered.
-    pub async fn stop(self) {
+    /// Take no more requests, and wait a moment until the current ones are answered. A client that
+    /// hangs in the middle of a request does not hold this up.
+    pub async fn stop(mut self) {
         let _ = self.stop.send(());
-        let _ = self.task.await;
+        if timeout(PATIENCE, &mut self.task).await.is_err() {
+            self.task.abort();
+        }
     }
 }
 
-/// Listen on 127.0.0.1 until the result is stopped or dropped.
+/// Listen on this PC until the result is stopped or dropped.
 pub async fn start(config: ServerConfig, handler: Arc<dyn IntegrationHandler>) -> io::Result<ServerHandle> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, config.port)).await?;
-    let addr = listener.local_addr()?;
+    let (entrance, ipv6_is_taken) = Entrance::open(config.port).await?;
+    let addr = entrance.local_addr()?;
     let guard = Guard { port: addr.port(), api_key: config.api_key, api_key_enforced: config.api_key_enforced };
     let routes = routes(guard, Api { handler, recent: config.recent });
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(async move {
-        let server = axum::serve(listener, routes).with_graceful_shutdown(async {
+        let server = axum::serve(entrance, routes).with_graceful_shutdown(async {
             // Dropping the handle ends the wait, too.
             let _ = stopped.await;
         });
@@ -94,7 +105,7 @@ pub async fn start(config: ServerConfig, handler: Arc<dyn IntegrationHandler>) -
         }
     });
     tracing::info!("integration server listening on {addr}");
-    Ok(ServerHandle { addr, stop, task })
+    Ok(ServerHandle { addr, ipv6_is_taken, stop, task })
 }
 
 /// What the answers are made from.
@@ -123,8 +134,12 @@ async fn queues(State(api): State<Api>) -> Json<Vec<ApiQueue>> {
     Json(api.handler.list_queues())
 }
 
-async fn add(State(api): State<Api>, body: String) -> Result<&'static str, Refusal> {
-    let request = parse_add_request(&body).map_err(Refusal::bad_request)?;
+async fn add(State(api): State<Api>, Extension(sender): Extension<Sender>, body: String) -> Result<&'static str, Refusal> {
+    let mut request = parse_add_request(&body).map_err(Refusal::bad_request)?;
+    if sender != Sender::Trusted {
+        // It is not refused: the app asks the user.
+        request.options = AddOptions::default();
+    }
     let id = request.request_id.clone();
     if api.recent.first_time(id.as_deref())
         && let Err(e) = api.handler.add_by_gui(request)

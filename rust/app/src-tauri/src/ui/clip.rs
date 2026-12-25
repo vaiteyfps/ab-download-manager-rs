@@ -4,7 +4,6 @@ use super::generated::{ClipWindow, FileKind};
 use super::window::{self, Entrance, Place};
 use super::{add, file_kind, spawn};
 use crate::clipboard::{Offer, Offered};
-use crate::incoming::Incoming;
 use crate::prefs;
 use slint::winit_030::winit::event::WindowEvent;
 use slint::{Timer, TimerMode};
@@ -47,7 +46,7 @@ fn create() -> Option<Open> {
     let window = window::create::<ClipWindow>(Entrance::Offer)?;
     window.on_download(|| {
         if let Some(link) = take() {
-            add::open(Some(Incoming::link(link)));
+            add::offered(link);
         }
     });
     window.on_dismiss(hide);

@@ -4,7 +4,7 @@ use super::crypt::{Block, Cipher, Keys};
 use super::playlist::Source;
 use super::work::{self, Piece};
 use super::{Track, error};
-use crate::http::{RequestSpec, read_limited};
+use crate::http::{RequestSpec, read_limited, send};
 use crate::progress::Progress;
 use crate::retry::{backoff, unless_stopped};
 use crate::speed::SpeedLimits;
@@ -21,8 +21,11 @@ use url::Url;
 
 /// More would not make a stream faster.
 const MAX_CONNECTIONS: u32 = 16;
-/// A piece is held in memory until it is decrypted.
-const MAX_PIECE_BYTES: u64 = 512 * 1024 * 1024;
+/// A piece is held in memory until it is decrypted, and so are those of all the other connections.
+/// Usual ones have a few megabytes.
+const MAX_PIECE_BYTES: usize = 64 * 1024 * 1024;
+/// Of a server that ignores ranges, this much is received to find a piece in the whole file.
+const MAX_RECEIVED_BYTES: u64 = 512 * 1024 * 1024;
 const KEY_BYTES: usize = size_of::<Block>();
 /// Pieces are joined in steps of this size.
 const COPY_BUFFER: usize = 256 * 1024;
@@ -149,7 +152,7 @@ impl HlsJob {
     }
 
     async fn load_key(&self, url: &Url) -> Result<Block> {
-        let response = self.request.for_url(url).get(&self.client).send().await?;
+        let response = send(&self.client, self.request.for_url(url).get(&self.client)).await?;
         if !response.status().is_success() {
             return Err(Error::HttpStatus(response.status().as_u16()));
         }
@@ -164,7 +167,7 @@ impl HlsJob {
             Some(range) => request.get_range(&self.client, range.start(), Some(range.last())),
             None => request.get(&self.client),
         };
-        let mut response = request.send().await?;
+        let mut response = send(&self.client, request).await?;
         let status = response.status();
         if !status.is_success() {
             return Err(Error::HttpStatus(status.as_u16()));
@@ -177,7 +180,7 @@ impl HlsJob {
             self.limits.acquire(chunk.len()).await;
             received.add(wanted.map_or(&*chunk, |range| range.cut(&chunk, position)));
             position += chunk.len() as u64;
-            if position > MAX_PIECE_BYTES {
+            if received.data.len() > MAX_PIECE_BYTES || position > MAX_RECEIVED_BYTES {
                 return Err(error("segment too large"));
             }
             if wanted.is_some_and(|range| position >= range.end()) {
@@ -375,6 +378,14 @@ mod tests {
             .collect();
         assert_eq!((stream.segments_done as usize, stream.bytes), (pieces.len(), pieces.iter().sum()));
         assert!(stream.segments_done < stream.segments);
+    }
+
+    #[tokio::test]
+    async fn a_piece_that_is_too_large_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = Server { files: vec![("s0", vec![0; MAX_PIECE_BYTES + 1])], ..Server::default() }.start().await;
+        let error = job(&url, dir.path()).download(&tracks("#EXTM3U\ns0\n#EXT-X-ENDLIST\n", &url)).await.unwrap_err();
+        assert_eq!(error.to_string(), "segment too large");
     }
 
     #[tokio::test]

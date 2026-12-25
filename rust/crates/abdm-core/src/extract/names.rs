@@ -56,6 +56,7 @@ mod tests {
             ("a.b.zip", "a.b"),
             (".zip", "archive"),
             ("nul.zip", "_nul"),
+            (".abdm-media-7.zip", "_.abdm-media-7"),
         ] {
             assert_eq!(folder_name(archive), folder, "{archive}");
         }

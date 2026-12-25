@@ -25,6 +25,8 @@ pub(crate) enum OpenError {
     Gone,
     #[error("The extracted files are no longer there.")]
     ExtractedGone,
+    #[error("The folder is no longer there. It was moved, renamed or deleted.")]
+    FolderGone,
     #[error("Windows could not open it: {0}")]
     Windows(#[from] tauri_plugin_opener::Error),
 }
@@ -47,12 +49,28 @@ pub(crate) fn finished(id: DownloadId) -> Result<PathBuf, OpenError> {
 
 /// Open a finished file with its usual program.
 pub(crate) fn open(id: DownloadId) -> Result<(), OpenError> {
-    open_path(&finished(id)?)
+    let file = finished(id)?;
+    if has_usual_program(&file) {
+        return open_path(&file);
+    }
+    choose_program(&file);
+    Ok(())
+}
+
+/// Whether a program can belong to a file. Without an extension, none does, and Windows makes a
+/// guess: asked for `setup`, it could start a `setup.cmd` beside it.
+fn has_usual_program(file: &Path) -> bool {
+    file.extension().is_some()
 }
 
 /// Let the user choose the program for a finished file. Returns when that is done.
 pub(crate) fn open_with(id: DownloadId) -> Result<(), OpenError> {
-    let file: Vec<u16> = finished(id)?.as_os_str().encode_wide().chain([0]).collect();
+    choose_program(&finished(id)?);
+    Ok(())
+}
+
+fn choose_program(file: &Path) {
+    let file: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
     let info = OPENASINFO { pcszFile: file.as_ptr(), pcszClass: ptr::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC };
     // SAFETY: COM is set up for this thread, and ended again if that was done here. `info` and
     // the 0-terminated path live until the call returns.
@@ -63,7 +81,6 @@ pub(crate) fn open_with(id: DownloadId) -> Result<(), OpenError> {
             CoUninitialize();
         }
     }
-    Ok(())
 }
 
 /// Show a download in its folder: the file, what there is of it so far, or just the folder.
@@ -71,8 +88,14 @@ pub(crate) fn show_in_folder(id: DownloadId) -> Result<(), OpenError> {
     let item = item(id)?;
     match [item.final_path(), item.temp_path()].iter().find(|path| path.exists()) {
         Some(path) => reveal(path),
-        None => open_path(&item.folder),
+        None => open_folder(&item.folder),
     }
+}
+
+/// Only a folder that is there: asked for a folder `Video` that is gone, Windows starts a
+/// `Video.cmd` beside it.
+fn open_folder(folder: &Path) -> Result<(), OpenError> {
+    if folder.is_dir() { open_path(folder) } else { Err(OpenError::FolderGone) }
 }
 
 /// Show what an archive was extracted to.
@@ -89,4 +112,20 @@ fn open_path(path: &Path) -> Result<(), OpenError> {
 
 fn reveal(path: &Path) -> Result<(), OpenError> {
     Ok(app().handle.opener().reveal_item_in_dir(path)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_does_not_have_to_guess_a_program() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Video.cmd"), "exit").unwrap();
+        for no_folder in ["Video", "Video.cmd"] {
+            assert!(matches!(open_folder(&dir.path().join(no_folder)), Err(OpenError::FolderGone)), "{no_folder}");
+        }
+        assert!(has_usual_program(Path::new(r"C:\Downloads\report.pdf")));
+        assert!(!has_usual_program(Path::new(r"C:\Downloads.old\setup")));
+    }
 }

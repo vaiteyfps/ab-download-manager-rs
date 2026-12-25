@@ -26,7 +26,10 @@ pub enum Error {
     QueueNotFound(u64),
     /// The request failed: no connection, a time-out, a bad certificate...
     #[error("network error: {0}")]
-    Network(#[from] reqwest::Error),
+    Network(#[source] reqwest::Error),
+    /// The server sent the request on to somewhere it must not go.
+    #[error("{0}")]
+    Redirect(&'static str),
     /// The server answered with a status that is not a success.
     #[error("server responded with HTTP {0}")]
     HttpStatus(u16),
@@ -90,6 +93,14 @@ pub enum Error {
     /// The download was paused.
     #[error("cancelled")]
     Cancelled,
+}
+
+impl From<reqwest::Error> for Error {
+    /// Without the address: it may contain a token, and the text is shown, saved, and sent as a
+    /// notification.
+    fn from(e: reqwest::Error) -> Self {
+        Self::Network(e.without_url())
+    }
 }
 
 impl From<serde_json::Error> for Error {

@@ -2,7 +2,7 @@
 
 use super::playlist::{self, MediaPlaylist, Playlist, Rendition, Variant};
 use super::{HlsInfo, Track, VariantInfo, error};
-use crate::http::{RequestSpec, read_limited};
+use crate::http::{RequestSpec, read_limited, send};
 use crate::{Error, Result};
 use reqwest::Client;
 use std::cmp::Reverse;
@@ -89,7 +89,7 @@ struct Loaded {
 }
 
 async fn load(client: &Client, request: &RequestSpec, url: &Url) -> Result<Loaded> {
-    let response = request.for_url(url).get(client).send().await?;
+    let response = send(client, request.for_url(url).get(client)).await?;
     if !response.status().is_success() {
         return Err(Error::HttpStatus(response.status().as_u16()));
     }

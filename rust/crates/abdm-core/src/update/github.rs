@@ -85,11 +85,11 @@ impl Source {
             .header(header::ACCEPT, accept)
             .header("X-GitHub-Api-Version", API_VERSION);
         if let Some(token) = &self.token {
-            // Only the API gets it: the client drops it when GitHub redirects to its download
-            // servers, which are another host.
+            // Only the API gets it: it is dropped when GitHub redirects to its download servers,
+            // which are another host.
             request = request.bearer_auth(token);
         }
-        let response = request.send().await?;
+        let response = http::send(client, request).await?;
         if response.status().is_success() { Ok(response) } else { Err(self.explain(response.status())) }
     }
 

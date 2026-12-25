@@ -10,6 +10,9 @@ use url::Url;
 
 const MAX_VARIANTS: usize = 500;
 const MAX_SEGMENTS: usize = 200_000;
+/// All addresses together. Each line can be a short one relative to that of the playlist, so a small
+/// playlist can become a lot of memory.
+const MAX_ADDRESS_BYTES: usize = 32 * 1024 * 1024;
 
 /// A playlist is one of two kinds.
 #[derive(Debug, PartialEq)]
@@ -163,6 +166,9 @@ pub(super) fn parse(text: &str, base: &Url) -> Result<Playlist> {
             }
             None => parser.address(line)?,
         }
+        if parser.address_bytes > MAX_ADDRESS_BYTES {
+            return Err(error("the addresses in the playlist are too long"));
+        }
     }
     parser.finish()
 }
@@ -187,6 +193,8 @@ struct Parser<'a> {
 
     /// Where the last range in each file ended: one without a start goes on from there.
     range_ends: HashMap<Url, u64>,
+    /// The length of all addresses so far.
+    address_bytes: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -203,7 +211,14 @@ impl<'a> Parser<'a> {
             key: None,
             map: None,
             range_ends: HashMap::new(),
+            address_bytes: 0,
         }
+    }
+
+    fn resolve(&mut self, link: &str) -> Result<Url> {
+        let url = resolve(self.base, link)?;
+        self.address_bytes += url.as_str().len();
+        Ok(url)
     }
 
     fn tag(&mut self, name: &str, value: &'a str) -> Result<()> {
@@ -211,7 +226,7 @@ impl<'a> Parser<'a> {
             "EXT-X-STREAM-INF" => self.variant = Some(Attributes::parse(value)),
             "EXT-X-MEDIA" => self.add_rendition(&Attributes::parse(value))?,
             "EXT-X-MEDIA-SEQUENCE" => self.sequence = value.trim().parse().unwrap_or(0),
-            "EXT-X-KEY" => self.key = Key::parse(&Attributes::parse(value), self.base)?,
+            "EXT-X-KEY" => self.key = Key::parse(&Attributes::parse(value), |link| self.resolve(link))?,
             "EXT-X-MAP" => self.add_map(&Attributes::parse(value))?,
             "EXTINF" => self.duration = parse_duration(value),
             "EXT-X-BYTERANGE" => self.range = RangeTag::parse(value),
@@ -234,8 +249,9 @@ impl<'a> Parser<'a> {
         if self.variants.len() >= MAX_VARIANTS {
             return Err(error("too many variants"));
         }
+        let url = self.resolve(link)?;
         self.variants.push(Variant {
-            url: resolve(self.base, link)?,
+            url,
             bandwidth: attributes.get("BANDWIDTH").and_then(|value| value.parse().ok()).unwrap_or(0),
             resolution: attributes.get("RESOLUTION").map(str::to_owned),
             audio_group: attributes.get("AUDIO").map(str::to_owned),
@@ -251,9 +267,10 @@ impl<'a> Parser<'a> {
         if self.audio.len() >= MAX_VARIANTS {
             return Err(error("too many variants"));
         }
+        let url = self.resolve(link)?;
         self.audio.push(Rendition {
             group: attributes.get("GROUP-ID").unwrap_or_default().to_owned(),
-            url: resolve(self.base, link)?,
+            url,
             default: attributes.get("DEFAULT") == Some("YES"),
         });
         Ok(())
@@ -265,9 +282,10 @@ impl<'a> Parser<'a> {
         }
         let link = attributes.get("URI").ok_or_else(|| error("EXT-X-MAP without URI"))?;
         let range = attributes.get("BYTERANGE").and_then(RangeTag::parse);
+        let url = self.resolve(link)?;
         self.map = Some(self.media.maps.len());
         self.media.maps.push(Source {
-            url: resolve(self.base, link)?,
+            url,
             range: range.map(|range| ByteRange::new(range.start.unwrap_or(0), range.length)).transpose()?,
             encryption: self.key.as_ref().map(|key| key.encryption(0)),
         });
@@ -278,7 +296,7 @@ impl<'a> Parser<'a> {
         if self.media.segments.len() >= MAX_SEGMENTS {
             return Err(error("too many segments"));
         }
-        let url = resolve(self.base, link)?;
+        let url = self.resolve(link)?;
         let range = match self.range.take() {
             Some(range) => {
                 let start = range.start.or_else(|| self.range_ends.get(&url).copied()).unwrap_or(0);
@@ -359,15 +377,16 @@ struct Key {
 }
 
 impl Key {
-    /// `None` = the segments that follow are not encrypted.
-    fn parse(attributes: &Attributes<'_>, base: &Url) -> Result<Option<Self>> {
+    /// `None` = the segments that follow are not encrypted. `resolve` finds the full address of the
+    /// key.
+    fn parse(attributes: &Attributes<'_>, resolve: impl FnOnce(&str) -> Result<Url>) -> Result<Option<Self>> {
         let drm = || error("this stream is DRM-protected and cannot be downloaded");
         match attributes.get("METHOD").unwrap_or("NONE") {
             "NONE" => Ok(None),
             "AES-128" if attributes.get("KEYFORMAT").is_some_and(|format| format != "identity") => Err(drm()),
             "AES-128" => {
                 let link = attributes.get("URI").ok_or_else(|| error("encryption key has no URI"))?;
-                let url = Arc::new(resolve(base, link).map_err(|_| drm())?);
+                let url = Arc::new(resolve(link).map_err(|_| drm())?);
                 let iv = attributes.get("IV").map(parse_iv).transpose()?;
                 Ok(Some(Self { url, iv }))
             }
@@ -535,6 +554,16 @@ mod tests {
         assert_eq!(refusal(&list("#EXT-X-MEDIA:TYPE=AUDIO,URI=a\n", MAX_VARIANTS + 1)), "too many variants");
         assert_eq!(refusal(&list("a\n", MAX_SEGMENTS + 1)), "too many segments");
         assert_eq!(refusal(&list("#EXT-X-MAP:URI=a\n", MAX_SEGMENTS + 1)), "too many segments");
+    }
+
+    #[test]
+    fn a_small_playlist_does_not_need_much_memory() {
+        let base = Url::parse(&format!("https://x.com/{}/v.m3u8", "a".repeat(60_000))).unwrap();
+        let list = |line: &str, count: usize| parse(&format!("#EXTM3U\n{}", line.repeat(count)), &base);
+        assert!(list("b\n", 100).is_ok());
+        for line in ["b\n", "#EXT-X-KEY:METHOD=AES-128,URI=k\nb\n"] {
+            assert_eq!(list(line, 600).unwrap_err().to_string(), "the addresses in the playlist are too long");
+        }
     }
 
     #[test]

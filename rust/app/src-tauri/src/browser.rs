@@ -9,6 +9,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use tauri::async_runtime::Mutex as AsyncMutex;
 
+/// Why the extension may not reach the app, although that listens. The other program gets the links
+/// then, and the cookies that come with them.
+const TAKEN: &str = "another program has it on [::1], where browsers look first";
+
 /// The API for the extension.
 #[derive(Default)]
 pub(crate) struct Browser {
@@ -51,8 +55,9 @@ impl Browser {
             };
             match abdm_integration::start(config, Arc::new(Api)).await {
                 Ok(handle) => {
+                    let is_taken = handle.ipv6_is_taken;
                     *server = Some(handle);
-                    BrowserStatus::Ready { port }
+                    if is_taken { BrowserStatus::Failed { port, why: TAKEN.into() } } else { BrowserStatus::Ready { port } }
                 }
                 Err(e) => BrowserStatus::Failed { port, why: e.to_string() },
             }
@@ -97,7 +102,8 @@ impl IntegrationHandler for Api {
     }
 }
 
-/// Show links to the user, or add them right away if the request says so.
+/// Show links to the user, or add them right away if the request says so. (The API only lets those
+/// say that whom the user trusts.)
 fn receive(request: AddDownloadsRequest) -> Result<(), String> {
     let count = request.items.len();
     let links: Vec<Incoming> = request.items.into_iter().filter_map(Incoming::from_source).collect();

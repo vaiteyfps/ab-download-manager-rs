@@ -13,19 +13,17 @@ mod app;
 mod http;
 mod messages;
 
+use abdm_integration::{CHROME_EXTENSION, FIREFOX_EXTENSION};
 use messages::{Content, Message};
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
-
-const CHROME_ORIGIN: &str = "chrome-extension://bbobopahenonfdgjgaleledndnnfhooj/";
-const FIREFOX_ID: &str = "firefox-integration@abdownloadmanager.com";
 
 /// The id in the reply to a request that cannot be read.
 const UNKNOWN_ID: &str = "N_error";
 
 fn main() -> ExitCode {
     // Chrome and Edge name the caller in the first argument, Firefox in the second.
-    if !std::env::args_os().skip(1).any(|argument| argument == CHROME_ORIGIN || argument == FIREFOX_ID) {
+    if !std::env::args_os().skip(1).any(|argument| argument == CHROME_EXTENSION || argument == FIREFOX_EXTENSION) {
         eprintln!("This program is started by your browser for the AB Download Manager extension.");
         return ExitCode::from(2);
     }

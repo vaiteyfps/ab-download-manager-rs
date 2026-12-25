@@ -1,5 +1,6 @@
 //! Who may use the API: the checks every request goes through first.
 
+use crate::extension::CHROME_EXTENSION;
 use crate::key::{API_KEY_HEADER, CHALLENGE_HEADER, PROOF_HEADER, key_proof, secrets_match};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -55,6 +56,15 @@ enum Admission {
     Prove(String),
 }
 
+/// Who has sent a request that may pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sender {
+    /// Somebody the user trusts: downloads may be added without asking.
+    Trusted,
+    /// Any program or extension. The user is asked.
+    Anyone,
+}
+
 /// Checks requests on behalf of the server.
 #[derive(Debug)]
 pub(crate) struct Guard {
@@ -64,18 +74,22 @@ pub(crate) struct Guard {
     pub(crate) api_key_enforced: bool,
 }
 
-/// Let only the requests through that [`Guard`] admits.
-pub(crate) async fn guard(State(guard): State<Arc<Guard>>, request: Request, next: Next) -> Response {
+/// Let only the requests through that [`Guard`] admits, and say who has sent them. The connection
+/// ends with the answer: the time for it is that of one request.
+pub(crate) async fn guard(State(guard): State<Arc<Guard>>, mut request: Request, next: Next) -> Response {
     let mut response = match guard.admit(request.uri().path(), request.headers()) {
-        Err(refusal) => return refusal.into_response(),
+        Err(refusal) => refusal.into_response(),
         Ok(Admission::Prove(proof)) => ([(PROOF_HEADER, proof)], "pong").into_response(),
         Ok(Admission::Pass) => {
+            let sender = guard.sender(request.headers());
+            request.extensions_mut().insert(sender);
             let mut response = next.run(request).await;
             response.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
             response
         }
     };
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
     response
 }
 
@@ -95,6 +109,13 @@ impl Guard {
             self.check_key(headers)?;
         }
         Ok(Admission::Pass)
+    }
+
+    /// The user trusts those who have the API key, and the official extension. (Firefox gives it
+    /// another origin in every profile, so there it needs the key.)
+    fn sender(&self, headers: &HeaderMap) -> Sender {
+        let is_official = text(headers, header::ORIGIN.as_str()).is_some_and(|origin| origin == CHROME_EXTENSION.trim_end_matches('/'));
+        if is_official || self.check_key(headers).is_ok() { Sender::Trusted } else { Sender::Anyone }
     }
 
     /// Browser extensions and local programs may send requests, web pages may not.

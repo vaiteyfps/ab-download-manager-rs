@@ -6,7 +6,7 @@ use crate::incoming::Incoming;
 use crate::ui::generated::{BatchWindow, Destination, LinkRow};
 use crate::ui::window::{self, Entrance, Place};
 use crate::ui::{blocking, file_kind, spawn, texts};
-use abdm_core::{NewDownload, QueueId, filename};
+use abdm_core::{NewDownload, QueueId, filename, http};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::convert::Infallible;
@@ -177,10 +177,13 @@ impl Batch {
     }
 }
 
-/// Links that were downloaded before are not chosen at first.
+/// Links that were downloaded before are not chosen at first. The name is the one that the file
+/// would get: others can make a program look like a document.
 fn row(link: &Incoming, is_known: bool) -> LinkRow {
-    let name = link.suggested_name.clone().or_else(|| filename::from_url(&link.link)).unwrap_or_else(|| "download".into());
-    LinkRow { chosen: !is_known, kind: file_kind::of_name(&name), name: name.into(), link: link.link.as_str().into(), known: is_known }
+    let name = link.suggested_name.clone().or_else(|| filename::from_url(&link.link)).unwrap_or_default();
+    let name = filename::sanitize_file_name(&name);
+    let address = http::without_sign_in(&link.link);
+    LinkRow { chosen: !is_known, kind: file_kind::of_name(&name), name: name.into(), link: address.into(), known: is_known }
 }
 
 fn change_row(rows: &VecModel<LinkRow>, index: usize, change: impl FnOnce(&mut LinkRow)) {
@@ -217,6 +220,14 @@ mod tests {
         let named = Incoming { suggested_name: Some("My film.mp3".into()), ..link };
         assert_eq!((row(&named, false).name.as_str(), row(&named, false).kind), ("My film.mp3", FileKind::Music));
         assert_eq!(row(&Incoming::link("https://example.com"), false).name, "download");
+    }
+
+    #[test]
+    fn links_show_what_they_are() {
+        let link = Incoming::link("https://me:secret@example.com/get?id=1");
+        let disguised = row(&Incoming { suggested_name: Some("Invoice \u{202E}fdp.exe".into()), ..link }, false);
+        assert_eq!((disguised.name.as_str(), disguised.kind), ("Invoice _fdp.exe", FileKind::Program));
+        assert_eq!(disguised.link, "https://example.com/get?id=1");
     }
 
     #[test]

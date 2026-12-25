@@ -6,9 +6,16 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use percent_encoding::percent_decode_str;
 use url::Url;
 
+/// A longer `Content-Disposition` is not read: no name needs that much, and reading it could take
+/// seconds.
+const MAX_HEADER: usize = 4 * 1024;
+
 /// The file name in a `Content-Disposition` header. The extended form (`filename*=`, RFC 5987)
 /// wins over the plain one (`filename=`).
 pub fn from_content_disposition(value: &str) -> Option<String> {
+    if value.len() > MAX_HEADER {
+        return None;
+    }
     let (mut plain, mut extended) = (None, None);
     for (key, value) in parameters(value).filter_map(|parameter| parameter.split_once('=')) {
         let value = value.trim();
@@ -175,6 +182,13 @@ mod tests {
         ] {
             assert_eq!(from_content_disposition(header).as_deref(), name, "{header}");
         }
+    }
+
+    #[test]
+    fn a_header_has_a_reasonable_length() {
+        let header = |length: usize| format!("attachment; filename=\"{}\"", "a".repeat(length));
+        assert_eq!(from_content_disposition(&header(4000)).unwrap().len(), 4000);
+        assert_eq!(from_content_disposition(&header(MAX_HEADER)), None);
     }
 
     #[test]

@@ -125,7 +125,9 @@ fn offer(text: &str, settings: &Settings) -> Option<Offer> {
     let url = Url::parse(link).ok().filter(|url| matches!(url.scheme(), "http" | "https"))?;
     let host = url.host_str()?;
     let host = host.trim_start_matches("www.").trim_start_matches("m.").to_owned();
-    let what = match filename::from_url(link).filter(|name| is_known_file(name, settings)) {
+    // As it would be saved: a link can have characters that make a program look like a document.
+    let name = filename::from_url(link).map(|name| filename::sanitize_file_name(&name));
+    let what = match name.filter(|name| is_known_file(name, settings)) {
         Some(name) => Offered::File { name },
         None if is_video_page(&host, url.path()) => Offered::Video,
         None => return None,
@@ -155,6 +157,8 @@ mod tests {
         assert_eq!((file.what, file.host.as_str()), (Offered::File { name: "setup.exe".into() }, "example.com"));
         assert_eq!(offer("  https://example.com/a.ZIP?x=1  ").what, Offered::File { name: "a.ZIP".into() });
         assert_eq!(offer("https://example.com/live.m3u8").what, Offered::File { name: "live.m3u8".into() });
+        let disguised = offer("https://example.com/Invoice%20%E2%80%AEfdp.exe");
+        assert_eq!(disguised.what, Offered::File { name: "Invoice _fdp.exe".into() }, "it does not look like \"Invoice exe.pdf\"");
         for page in ["https://www.youtube.com/watch?v=abc", "https://youtu.be/abc", "https://clips.twitch.tv/abc"] {
             assert_eq!(offer(page).what, Offered::Video, "{page}");
         }

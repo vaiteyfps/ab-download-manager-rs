@@ -2,8 +2,10 @@
 
 use crate::model::{ProbeInfo, ProxyMode, ProxySettings};
 use crate::{Error, Result, filename};
+use percent_encoding::percent_decode_str;
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Client, RequestBuilder, Response};
+use reqwest::redirect::Policy;
+use reqwest::{Client, Request, RequestBuilder, Response};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
@@ -38,7 +40,9 @@ const MANAGED_HEADERS: [&str; 14] = [
 pub fn build_client(proxy: &ProxySettings) -> Result<Client> {
     let builder = Client::builder()
         .user_agent(USER_AGENT)
-        .redirect(redirect_policy())
+        // `send` follows redirects itself. The client would take API keys and tokens along to other
+        // hosts, and tell them the address that led there.
+        .redirect(Policy::none())
         // HTTP/2 would carry every "connection" of a download over a single real one, so more
         // connections would not make it faster. (The original app does this too.)
         .http1_only()
@@ -54,22 +58,6 @@ pub fn build_client(proxy: &ProxySettings) -> Result<Client> {
         ProxyMode::Manual => builder.proxy(manual_proxy(proxy)?),
     };
     Ok(builder.build()?)
-}
-
-/// Follow a few redirects, but never from https down to http: anyone on the network could then
-/// swap the file and read cookies. (The client itself drops cookies and credentials when a
-/// redirect leads to another host.)
-fn redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        let was_secure = attempt.previous().iter().any(|url| url.scheme() == "https");
-        if was_secure && attempt.url().scheme() == "http" {
-            attempt.error("refused redirect from https to insecure http")
-        } else if attempt.previous().len() > MAX_REDIRECTS {
-            attempt.error("too many redirects")
-        } else {
-            attempt.follow()
-        }
-    })
 }
 
 fn manual_proxy(settings: &ProxySettings) -> Result<reqwest::Proxy> {
@@ -88,7 +76,7 @@ fn manual_proxy(settings: &ProxySettings) -> Result<reqwest::Proxy> {
 
 /// Accept only complete `http` and `https` links.
 pub(crate) fn validate_link(link: &str) -> Result<Url> {
-    let url = Url::parse(link.trim()).map_err(|e| Error::InvalidLink(format!("{link:?}: {e}")))?;
+    let url = Url::parse(link.trim()).map_err(|e| Error::InvalidLink(e.to_string()))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(Error::InvalidLink(format!("unsupported scheme {:?}; only http and https are allowed", url.scheme())));
     }
@@ -106,14 +94,99 @@ pub fn is_secret_header(name: &str) -> bool {
         || ["token", "api-key", "secret"].iter().any(|word| name.contains(word))
 }
 
+/// Take out what is only meant for one server.
+fn remove_secrets(headers: &mut HeaderMap) {
+    let secrets: Vec<HeaderName> = headers.keys().filter(|name| is_secret_header(name.as_str())).cloned().collect();
+    for name in secrets {
+        headers.remove(name);
+    }
+}
+
+/// Whether two addresses lead to the same server in the same way. (`http://host:443` does not
+/// lead to where `https://host` does: everybody on the way could read along.)
+fn is_same_server(one: &Url, other: &Url) -> bool {
+    one.scheme() == other.scheme() && one.host_str() == other.host_str() && one.port_or_known_default() == other.port_or_known_default()
+}
+
+/// A user name, and a password if there is one.
+pub(crate) type SignIn = (String, Option<String>);
+
+/// Take the user name and password out of an address like `https://me:secret@host/`. They are
+/// kept apart from it, because an address is shown, copied and saved as it is.
+pub(crate) fn take_sign_in(url: &mut Url) -> Option<SignIn> {
+    let decoded = |text: &str| percent_decode_str(text).decode_utf8_lossy().into_owned();
+    let (username, password) = (decoded(url.username()), url.password().map(decoded));
+    if username.is_empty() && password.is_none() {
+        return None;
+    }
+    // This only fails for addresses that cannot have any.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    Some((username, password))
+}
+
+/// An address as it can be shown: without a user name and password.
+pub fn without_sign_in(link: &str) -> String {
+    let url = Url::parse(link).ok().and_then(|mut url| take_sign_in(&mut url).map(|_| url));
+    url.map_or_else(|| link.to_owned(), String::from)
+}
+
+/// The reverse of [`take_sign_in`], for a program that only takes them in the address.
+#[cfg(feature = "media")]
+pub(crate) fn with_sign_in(link: &str, username: Option<&str>, password: Option<&str>) -> String {
+    let Ok(mut url) = Url::parse(link) else { return link.to_owned() };
+    // This only fails for addresses that cannot have any.
+    let _ = url.set_username(username.unwrap_or_default());
+    let _ = url.set_password(password);
+    url.into()
+}
+
+/// Send a request that has no body, and follow a few redirects, but never from https down to http:
+/// anyone on the network could then swap the file and read cookies.
+///
+/// When a redirect leads to another server, that one gets neither the secrets of the request (see
+/// [`is_secret_header`]) nor the address that led there, which may contain some as well.
+pub(crate) async fn send(client: &Client, request: RequestBuilder) -> Result<Response> {
+    let mut request = request.build()?;
+    for _ in 0..=MAX_REDIRECTS {
+        let again = request.try_clone();
+        let response = client.execute(request).await?;
+        let (Some(target), Some(again)) = (redirect_target(&response), again) else { return Ok(response) };
+        request = redirected(again, target)?;
+    }
+    Err(Error::Redirect("too many redirects"))
+}
+
+/// Where an answer sends the client instead. What makes no sense is no redirect: its status is
+/// reported like that of any other answer.
+fn redirect_target(response: &Response) -> Option<Url> {
+    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let location = String::from_utf8_lossy(response.headers().get(header::LOCATION)?.as_bytes());
+    response.url().join(&location).ok().filter(|url| matches!(url.scheme(), "http" | "https"))
+}
+
+/// The same request for the address that a redirect leads to.
+fn redirected(mut request: Request, target: Url) -> Result<Request> {
+    if request.url().scheme() == "https" && target.scheme() == "http" {
+        return Err(Error::Redirect("refused redirect from https to insecure http"));
+    }
+    if !is_same_server(request.url(), &target) {
+        remove_secrets(request.headers_mut());
+    }
+    *request.url_mut() = target;
+    Ok(request)
+}
+
 /// Everything needed to send the requests of one download.
 #[derive(Clone)]
 pub(crate) struct RequestSpec {
     /// The address to ask for.
     pub(crate) url: Url,
     headers: HeaderMap,
-    /// User name and password.
-    sign_in: Option<(String, Option<String>)>,
+    /// For the server; never a part of `url`.
+    pub(crate) sign_in: Option<SignIn>,
 }
 
 impl fmt::Debug for RequestSpec {
@@ -124,9 +197,11 @@ impl fmt::Debug for RequestSpec {
 }
 
 impl RequestSpec {
-    /// Checks the link and the headers; headers that the engine manages itself are left out.
+    /// Checks the link and the headers; headers that the engine manages itself are left out. A
+    /// sign-in in the link is taken out of it, and used.
     pub(crate) fn new(link: &str, headers: &BTreeMap<String, String>) -> Result<Self> {
-        let url = validate_link(link)?;
+        let mut url = validate_link(link)?;
+        let sign_in = take_sign_in(&mut url);
         let mut checked = HeaderMap::new();
         for (name, value) in headers {
             let invalid = || Error::InvalidHeader(name.clone());
@@ -140,12 +215,15 @@ impl RequestSpec {
         }
         // Byte ranges must mean the file itself, never a compressed form of it.
         checked.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-        Ok(Self { url, headers: checked, sign_in: None })
+        Ok(Self { url, headers: checked, sign_in })
     }
 
-    /// Sign in to the server.
+    /// Sign in to the server with these, if there are any. They count more than those in the link.
     pub(crate) fn sign_in(mut self, username: Option<&str>, password: Option<&str>) -> Self {
-        self.sign_in = username.filter(|u| !u.is_empty()).map(|u| (u.to_owned(), password.map(str::to_owned)));
+        let (username, password) = (username.filter(|name| !name.is_empty()), password.filter(|word| !word.is_empty()));
+        if username.is_some() || password.is_some() {
+            self.sign_in = Some((username.unwrap_or_default().to_owned(), password.map(str::to_owned)));
+        }
         self
     }
 
@@ -169,13 +247,10 @@ impl RequestSpec {
     /// The same request for another address. Cookies and the sign-in only go along if it is on
     /// the same server.
     pub(crate) fn for_url(&self, url: &Url) -> Self {
-        let same_server = self.url.host_str() == url.host_str() && self.url.port_or_known_default() == url.port_or_known_default();
-        let mut other = Self { url: url.clone(), headers: self.headers.clone(), sign_in: self.sign_in.clone() };
-        if !same_server {
+        let mut other = Self { url: url.clone(), ..self.clone() };
+        if !is_same_server(&self.url, url) {
             other.sign_in = None;
-            for name in self.headers.keys().filter(|name| is_secret_header(name.as_str())) {
-                other.headers.remove(name);
-            }
+            remove_secrets(&mut other.headers);
         }
         other
     }
@@ -263,7 +338,7 @@ pub(crate) async fn read_limited(mut response: Response, max: usize) -> Result<O
 /// Ask the server about a link (size, name, whether it can continue a download) without
 /// downloading the file.
 pub(crate) async fn probe(client: &Client, request: &RequestSpec) -> Result<ProbeInfo> {
-    let response = request.get_range(client, 0, None).send().await?;
+    let response = send(client, request.get_range(client, 0, None)).await?;
     let status = response.status();
     let headers = response.headers();
     let range = ContentRange::of(headers);
@@ -347,8 +422,43 @@ mod tests {
         assert!(same.sign_in.is_some() && same.headers.contains_key("cookie"));
         let other = request.for_url(&Url::parse("https://evil.example.net/1.ts").unwrap());
         assert!(other.sign_in.is_none() && !other.headers.contains_key("cookie") && other.headers.contains_key("x-custom"));
+        let readable = request.for_url(&Url::parse("http://cdn.example.com:443/v/1.ts").unwrap());
+        assert!(readable.sign_in.is_none() && !readable.headers.contains_key("cookie"), "the same port, but not encrypted");
         let log = format!("{request:?}");
         assert!(!log.contains("hunter2") && !log.contains("session"), "{log}");
+    }
+
+    #[test]
+    fn redirects_are_checked() {
+        let client = Client::new();
+        let headers_left = |from: &str, to: &str| {
+            let request = client.get(from).header("Cookie", "a").header("X-Auth-Token", "b").header("Accept", "c");
+            redirected(request.build().unwrap(), Url::parse(to).unwrap()).map(|request| request.headers().len())
+        };
+        assert_eq!(headers_left("https://x.com/a?b=c", "https://x.com/b").unwrap(), 3);
+        for other in ["https://cdn.x.com/a", "https://x.com:8443/a"] {
+            assert_eq!(headers_left("https://x.com/a", other).unwrap(), 1, "{other}");
+        }
+        assert_eq!(headers_left("http://x.com/a", "https://x.com/a").unwrap(), 1);
+        assert!(matches!(headers_left("https://x.com/a", "http://x.com/a"), Err(Error::Redirect(_))));
+    }
+
+    #[test]
+    fn a_sign_in_is_taken_out_of_the_link() {
+        let sent = |request: RequestSpec| {
+            let request = request.get(&Client::new()).build().unwrap();
+            let sign_in = request.headers().get(header::AUTHORIZATION).map(|value| value.to_str().unwrap().to_owned());
+            (request.url().to_string(), sign_in)
+        };
+        let request = |link: &str| RequestSpec::new(link, &BTreeMap::new()).unwrap();
+        let link = "https://x.com/a".to_owned();
+        assert_eq!(sent(request("https://x.com/a")), (link.clone(), None));
+        assert_eq!(sent(request("https://me:s%C3%A9cret@x.com/a")), (link.clone(), Some("Basic bWU6c8OpY3JldA==".into())));
+        assert_eq!(sent(request("https://me:old@x.com/a").sign_in(Some("you"), Some("new"))), (link, Some("Basic eW91Om5ldw==".into())));
+        assert_eq!(without_sign_in("https://me:secret@x.com/a?b=c"), "https://x.com/a?b=c");
+        assert_eq!(without_sign_in("https://x.com"), "https://x.com", "nothing else is changed");
+        #[cfg(feature = "media")]
+        assert_eq!(with_sign_in("https://x.com/v", Some("me"), Some("se/cret")), "https://me:se%2Fcret@x.com/v");
     }
 
     #[test]

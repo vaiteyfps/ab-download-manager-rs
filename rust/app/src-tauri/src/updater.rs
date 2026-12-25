@@ -7,12 +7,16 @@ use abdm_core::http;
 use abdm_core::update::{self, Source, UpdateInfo};
 use reqwest::Client;
 use std::error::Error;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tauri::async_runtime::Mutex as AsyncMutex;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
 
 /// The version of this app.
@@ -155,13 +159,11 @@ impl Updater {
             }
         };
         let installer = update::download(&client, &source, &update, &folder, report).await?;
-        update::verify_file(&installer, &update)?;
 
         self.go_to(Step::Installing);
-        // Downloads go on where they were when the new version starts.
-        app().manager.shutdown().await;
-        start_installer(&installer)?;
+        start_installer(&installer, &update)?;
         tracing::info!("the installer of version {} has started", update.version);
+        // On the way out, the progress of the downloads is saved. The new version goes on with them.
         app().quit();
         Ok(())
     }
@@ -173,14 +175,22 @@ fn source() -> Result<(Source, Client), Failure> {
     Ok((Source::github(&settings.updates.repo, &settings.updates.token)?, http::build_client(&settings.proxy)?))
 }
 
-/// Start an installer that asks nothing, replaces the app and starts it again.
-fn start_installer(installer: &Path) -> Result<(), Failure> {
+/// Check an installer, and start it. It asks nothing, replaces the app and starts it again.
+fn start_installer(installer: &Path, update: &UpdateInfo) -> Result<(), Failure> {
+    // From the check until it runs, no other program can change it.
+    let _held = hold(installer)?;
+    update::verify_file(installer, update)?;
     let start = |flags| Command::new(installer).args(["/P", "/UPDATE", "/R"]).creation_flags(flags).spawn();
     let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
     // It has to live on when the app ends, also if that belongs to a job, which would end it as well.
     // Not every job allows that.
     start(flags | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| start(flags))?;
     Ok(())
+}
+
+/// As long as the result is kept, others can read and start this file, but not change it.
+fn hold(file: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(file)
 }
 
 /// Delete the installers of earlier updates.
@@ -191,5 +201,23 @@ pub(crate) fn clean_up() {
         if is_ours && let Err(e) = std::fs::remove_dir_all(entry.path()) {
             tracing::debug!("an old installer was not deleted: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use abdm_core::sys;
+
+    #[test]
+    fn a_checked_installer_can_start_but_not_change() {
+        let folder = tempfile::tempdir().unwrap();
+        let (installer, other) = (folder.path().join("setup.exe"), folder.path().join("other.exe"));
+        std::fs::copy(sys::system_dir().unwrap().join("where.exe"), &installer).unwrap();
+        std::fs::write(&other, b"not signed").unwrap();
+        let _held = hold(&installer).unwrap();
+        assert!(std::fs::write(&installer, b"not signed").is_err());
+        assert!(std::fs::rename(&other, &installer).is_err() && std::fs::remove_file(&installer).is_err());
+        assert!(sys::hidden_command(&installer).arg("cmd").output().unwrap().status.success());
     }
 }

@@ -298,7 +298,8 @@ pub struct IntegrationSettings {
     pub enabled: bool,
     /// The port on this PC it uses.
     pub port: u16,
-    /// Ask for the key on every request (it is always needed to download without asking).
+    /// Ask for the key on every request. (Without it, only the official extension in Chrome and
+    /// its relatives can add downloads without asking.)
     pub api_key_enforced: bool,
     /// The key the extension and the app share.
     pub api_key: String,

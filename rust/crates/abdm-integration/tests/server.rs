@@ -9,6 +9,10 @@ use abdm_integration::{
 use reqwest::{Client, RequestBuilder};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
 
 const KEY: &str = "k3y-for-tests-0123456789abcdef";
 const BODY: &str = r#"{"items":[{"type":"http","link":"https://example.com/a.zip"}],"requestId":"abc"}"#;
@@ -167,6 +171,71 @@ async fn scripts_need_the_key() {
 
     let server = Server::start("", false).await;
     assert_eq!(status(server.post(PATH, TASK).header("X-Api-Key", "")).await, 403, "no key is set in the app");
+    server.handle.stop().await;
+}
+
+/// The official extension has a switch for it. Everybody else needs the key; without it, the
+/// links are not refused, but the app asks the user.
+#[tokio::test]
+async fn only_those_the_user_trusts_add_without_asking() {
+    const SILENT: &str = r#"{"items":[{"link":"https://example.com/a.zip"}],"options":{"silentAdd":true,"silentStart":true}}"#;
+    for (name, value, is_trusted) in [
+        ("Origin", "chrome-extension://bbobopahenonfdgjgaleledndnnfhooj", true),
+        ("X-Api-Key", KEY, true),
+        ("Origin", "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false),
+        ("Origin", "moz-extension://6f1c2a9e-1111-4c4c-9f9f-123456789abc", false),
+        ("X-Api-Key", "wrong", false),
+        ("User-Agent", "a program", false),
+    ] {
+        let server = Server::start(KEY, false).await;
+        assert_eq!(status(server.post("/add", SILENT).header(name, value)).await, 200, "{value}");
+        let options = server.app.added.lock().unwrap()[0].options.clone();
+        assert_eq!((options.silent_add, options.silent_start), (is_trusted, is_trusted), "{value}");
+        server.handle.stop().await;
+    }
+}
+
+/// Browsers look for "localhost" on `[::1]` first. Whoever listens there gets the cookies.
+#[tokio::test]
+async fn both_addresses_of_this_pc_lead_to_the_app() {
+    let server = Server::start("", false).await;
+    assert!(!server.handle.ipv6_is_taken);
+    let by_ipv6 = server.client.post(format!("http://[::1]:{}/ping", server.handle.addr.port()));
+    assert_eq!(status(by_ipv6).await, 200);
+    server.handle.stop().await;
+
+    let other_program = TcpListener::bind("[::1]:0").await.unwrap();
+    let port = other_program.local_addr().unwrap().port();
+    let config = ServerConfig { port, api_key: KEY.into(), api_key_enforced: false, recent: Arc::default() };
+    let handle = start(config, Arc::new(App::default())).await.unwrap();
+    assert!(handle.ipv6_is_taken, "the app goes on, and can tell the user");
+    handle.stop().await;
+}
+
+/// The app stops and starts its server when the user changes a setting of it.
+#[tokio::test]
+async fn a_client_that_hangs_does_not_hold_up_the_app() {
+    let server = Server::start("", false).await;
+    let addr = server.handle.addr;
+    let mut hanging = TcpStream::connect(addr).await.unwrap();
+    hanging.write_all(b"POST /add HTTP/1.1\r\nHost: localhost\r\n").await.unwrap();
+    assert_eq!(status(server.post("/ping", "")).await, 200);
+    timeout(Duration::from_secs(5), server.handle.stop()).await.expect("it stops anyway");
+    let again = ServerConfig { port: addr.port(), api_key: KEY.into(), api_key_enforced: false, recent: Arc::default() };
+    start(again, Arc::new(App::default())).await.expect("the port is free again").stop().await;
+}
+
+#[tokio::test]
+async fn only_a_few_requests_are_taken_at_once() {
+    let server = Server::start("", false).await;
+    let mut visitors = Vec::new();
+    for _ in 0..16 {
+        visitors.push(TcpStream::connect(server.handle.addr).await.unwrap());
+    }
+    let mut waiting = tokio::spawn(status(server.post("/ping", "")));
+    assert!(timeout(Duration::from_millis(300), &mut waiting).await.is_err(), "there is no place left");
+    drop(visitors);
+    assert_eq!(waiting.await.unwrap(), 200);
     server.handle.stop().await;
 }
 

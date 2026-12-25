@@ -5,6 +5,7 @@
 //! program is never changed, as long as that program is still there.
 
 use crate::deeplink;
+use abdm_integration::{CHROME_EXTENSION, FIREFOX_EXTENSION};
 use serde_json::json;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -33,7 +34,7 @@ struct BrowserFamily {
 const BROWSERS: [BrowserFamily; 2] = [
     BrowserFamily {
         file: "chrome.json",
-        allowed: ("allowed_origins", "chrome-extension://bbobopahenonfdgjgaleledndnnfhooj/"),
+        allowed: ("allowed_origins", CHROME_EXTENSION),
         keys: &[
             r"Software\Google\Chrome\NativeMessagingHosts",
             r"Software\Chromium\NativeMessagingHosts",
@@ -43,7 +44,7 @@ const BROWSERS: [BrowserFamily; 2] = [
     },
     BrowserFamily {
         file: "firefox.json",
-        allowed: ("allowed_extensions", "firefox-integration@abdownloadmanager.com"),
+        allowed: ("allowed_extensions", FIREFOX_EXTENSION),
         keys: &[r"Software\Mozilla\NativeMessagingHosts"],
     },
 ];

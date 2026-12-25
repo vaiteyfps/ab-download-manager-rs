@@ -10,7 +10,7 @@ updater and installer.
 | Path | What it is |
 |---|---|
 | `crates/abdm-core` | Download engine: segmented multi-connection HTTP(S), dynamic part splitting, crash-safe resume, speed limits, queues, checksum verification |
-| `crates/abdm-integration` | Local HTTP API on `127.0.0.1:15151`, wire-compatible with the official browser extension |
+| `crates/abdm-integration` | Local HTTP API on this PC (`127.0.0.1` and `[::1]`, port 15151), wire-compatible with the official browser extension |
 | `app/src-tauri` | The desktop app: `src/ui` and `ui/*.slint` are the windows, the rest of `src` is what runs without one (tray, clipboard, browser API, updates, registry) |
 | `app/native-host` | Native-messaging host: lets the extension start the app when it is closed |
 | `tools/abdm-release` | Signs an installer for the updater |
@@ -56,7 +56,9 @@ notification area and hands it the links over the local API with the API key. Re
 that belong to another installed program are never overwritten; the uninstaller removes ours.
 Before sending the API key or any cookies, the host makes the app prove it knows the key
 (keyed hash of a random challenge on `/ping`), so a program squatting on the port while the
-app is closed receives nothing.
+app is closed receives nothing from it. The extension itself, however, tries the port first and
+sends the click with its cookies to whoever is there. This app cannot change that; if you share
+the PC with people you do not trust, let it start with Windows, so that the port is taken.
 
 ## Security
 
@@ -67,46 +69,59 @@ Compared to the original:
   original accepts `/add` from any page when the API key is not enforced (the default).
 * Requests browsers mark as coming from a page (`Sec-Fetch-Site`) are refused even without `Origin`.
 * **DNS-rebinding protection**: the `Host` header must be loopback.
-* API key compared in constant time; 256-bit random key generated on first launch;
-  always required for `/start-headless-download`.
-* 1 MiB request limit, bounded item/link/header counts, request-id de-duplication.
+* **Nothing is added without asking**, unless the request has the API key or comes from the official
+  extension in Chrome and its relatives, which has a switch for that. For every other extension or
+  program, the "Add download" window opens. (Firefox gives the extension another origin in every
+  profile, so adding silently needs the key in its options there.) `/start-headless-download`
+  always needs the key.
+* API key compared in constant time; 256-bit random key generated on first launch.
+* The app takes its port on both addresses of the PC. Browsers look for "localhost" on `[::1]`
+  first, and whoever listens there gets the cookies. If another program has the port there,
+  Settings → Browser says so.
+* 1 MiB and 10 seconds for each request, at most 16 at once, bounded item/link/header counts,
+  request-id de-duplication.
 * Only `http`/`https` links. Header names/values validated (no CR/LF injection); the engine
   controls `Range`, `Host`, `Accept-Encoding`, etc.
 * File names from servers, links and extensions are sanitized to a single safe path
-  component (no `..`, separators, drive prefixes, Windows device names, control or bidi
-  characters), so a download can never be written outside its folder. API folders must be absolute.
+  component (no `..`, separators, drive prefixes, Windows device names, nor bidi, control,
+  line-breaking or invisible characters), so a download can never be written outside its folder,
+  and such characters cannot make a program look like a document. API folders must be absolute.
 * Finished files get the Windows "Mark of the Web" (`Zone.Identifier`, ZoneId=3, URLs without
   credentials/query) so SmartScreen and Office Protected View check them, like browser downloads.
 * Every connection sends `If-Range` and checks the total size, so a file that changes on the server
   mid-download is detected instead of stitched together from two versions.
 * Redirects from https to http are refused.
-* Cookies, auth headers and passwords are removed from saved state once a download finishes.
+* Cookies, auth headers and passwords are removed from saved state once a download finishes. A user
+  name and password in a link (`https://me:secret@host/`) are taken out of it and treated alike.
+* Error texts, which are also saved and sent as notifications, do not contain the address.
 * `desktop.ini`, `autorun.inf` and similar Explorer-read names are renamed.
 * Downloads go to `name.abdm-part` and are only moved into place after the size (and,
   if given, the SHA-256/SHA-512 checksum) is verified. Existing files are never overwritten (no-clobber move; temp files are created fresh).
-* TLS via rustls (TLS 1.2+), at most 10 redirects; credentials and cookies are dropped on
-  cross-host redirects.
+* TLS via rustls (TLS 1.2+), at most 10 redirects; credentials, cookies, API keys and tokens are
+  dropped on cross-host redirects, and the next host is not told the address that led there.
 * **Secrets are encrypted at rest** with Windows DPAPI (bound to your Windows account and
   this app): the API key, the proxy password, and download passwords / cookie / auth headers.
 * Disk-space guard: a download that would leave less than the configured free space (64 MB by
   default) fails before writing; streams of unknown size are checked while they download.
 * Proxy settings are validated (http/https/socks5/socks5h only, no credentials in the URL).
 * **HLS streams**: playlists are size-limited and must be real HLS; every segment/key/map URL must
-  be http(s) (no `file://` or other schemes); segment and variant counts are bounded; AES keys
-  must be exactly 16 bytes; cookies and credentials are only sent to the playlist's own host,
-  never to CDNs or other hosts named inside it. DRM (SAMPLE-AES, Widevine/FairPlay key
-  formats) and live streams are refused with a clear message.
+  be http(s) (no `file://` or other schemes); segment and variant counts, the length of all URLs
+  together and the size of a segment (64 MiB) are bounded; AES keys must be exactly 16 bytes;
+  cookies and credentials are only sent to the playlist's own host, never to CDNs or other hosts
+  named inside it. DRM (SAMPLE-AES, Widevine/FairPlay key formats) and live streams are refused
+  with a clear message.
 * **Signed updates**: the original installs whatever its GitHub release offers, with no
   checks. Here a release must carry a `latest.json` signed with the publisher's Ed25519 key
   (compiled into the app; the private key never leaves the publisher's PC and is stored
   DPAPI-encrypted there). The app checks the signature, app id, target and that the version is
   newer (no downgrades), downloads only the named installer, verifies its size and SHA-256
-  while downloading and again right before running it. A taken-over GitHub account, CDN or
-  network cannot push an update. The optional GitHub token is DPAPI-encrypted and never sent to
-  GitHub's download servers.
+  while downloading and again right before running it, when no other program can change it any
+  more. A taken-over GitHub account, CDN or network cannot push an update. The optional GitHub
+  token is DPAPI-encrypted and never sent to GitHub's download servers.
 * **`abdm://` links** can come from any web page, so they always open the confirmation
-  dialog (requests to add silently are ignored), cookies/credentials in them are dropped, and
-  only the first command-line argument is read (a crafted link cannot add options).
+  dialog (requests to add silently are ignored, and so is Enter for the first half second),
+  cookies/credentials in them are dropped, and only the first command-line argument is read (a
+  crafted link cannot add options).
 * **Virus scan of finished files** with Microsoft Defender (`MpCmdRun.exe`, found only in
   Defender's own protected folders, never via `PATH`; no window, no admin rights). A file with a
   threat is not marked finished; the download fails with the threat's name, and Defender's own
@@ -123,7 +138,8 @@ Compared to the original:
   carries a valid OpenPGP signature from the yt-dlp signing key built into the app (fingerprint
   `AC0C BBE6 848D 6A87 3464 AF4E 57CF 6593 3B5A 7581`), checked by a small verifier on the
   `rsa` crate; FFmpeg is installed only if it matches its published SHA-256. Both are hashed
-  again before every use, so a changed program is refused. yt-dlp runs with `--ignore-config`,
+  again before every use, so a changed program is refused. yt-dlp runs in the folder of these
+  tools (never in a download folder, where a program could wait for it), with `--ignore-config`,
   no plugins, no cookies from browsers, only the one video asked for, and inside a Windows job
   object so pausing stops it and every program it started. The address of a proxy, which can hold
   a password, is not on its command line, where other programs could read it.
@@ -136,8 +152,8 @@ Compared to the original:
   What password managers mark as private is not looked at.
 * Desktop UI: native windows with no web view, so there is no script engine, no HTML and no
   IPC surface to attack (Tauri has no windows and no capabilities; its CSP denies
-  everything). Opening files and folders goes by download id and refuses files the virus
-  scan flagged. Single-instance lock.
+  everything). Opening files and folders goes by download id, refuses files the virus
+  scan flagged, and never lets Windows guess a program. Single-instance lock.
 
 ## Features
 

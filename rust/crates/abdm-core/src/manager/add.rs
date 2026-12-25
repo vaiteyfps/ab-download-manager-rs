@@ -3,7 +3,7 @@
 use super::{DownloadManager, ManagerEvent};
 use crate::checksum::Checksum;
 use crate::filename::{from_url, sanitize_file_name, validate_folder};
-use crate::http::{RequestSpec, validate_link};
+use crate::http::{RequestSpec, take_sign_in, validate_link};
 use crate::model::{
     DownloadId, DownloadItem, DownloadKind, DownloadStatus, DuplicateInfo, MAIN_QUEUE_ID, MAX_CONNECTIONS, NewDownload, ProbeInfo,
 };
@@ -37,12 +37,12 @@ impl DownloadManager {
 
     /// Earlier downloads of the same link, the newest first.
     pub fn find_duplicates(&self, link: &str) -> Vec<DuplicateInfo> {
-        let Some(link) = without_fragment(link) else {
+        let Some(link) = comparable(link) else {
             return Vec::new();
         };
         let mut same: Vec<DownloadItem> = {
             let state = self.state();
-            state.items.values().filter(|item| without_fragment(&item.link).as_ref() == Some(&link)).cloned().collect()
+            state.items.values().filter(|item| comparable(&item.link).as_ref() == Some(&link)).cloned().collect()
         };
         same.sort_by_key(|item| Reverse(item.date_added));
         let info = |item: DownloadItem| DuplicateInfo {
@@ -115,8 +115,12 @@ fn new_item(request: NewDownload) -> Result<DownloadItem> {
     if request.kind == Some(DownloadKind::Media) || request.media_format.is_some() {
         return new_site_item(request);
     }
-    // This checks everything that will be sent, before any of it is saved.
-    let link = RequestSpec::new(&request.link, &request.headers)?.user_agent(request.user_agent.as_deref())?.url;
+    // This checks everything that will be sent, before any of it is saved. It also takes a user name
+    // and password out of the link. Apart from it, they are encrypted, and forgotten in the end.
+    let RequestSpec { url: link, sign_in, .. } = RequestSpec::new(&request.link, &request.headers)?
+        .sign_in(request.username.as_deref(), request.password.as_deref())
+        .user_agent(request.user_agent.as_deref())?;
+    let (username, password) = sign_in.unzip();
     let kind = request.kind.unwrap_or(if hls::looks_like_hls(link.as_str()) { DownloadKind::Hls } else { DownloadKind::Http });
     let variant = request.hls_variant.filter(|variant| kind == DownloadKind::Hls && !variant.is_empty());
     if let Some(checksum) = &request.checksum {
@@ -130,8 +134,8 @@ fn new_item(request: NewDownload) -> Result<DownloadItem> {
     let name = sanitize_file_name(&chosen_name.or_else(|| from_url(link.as_str())).unwrap_or_default());
     Ok(DownloadItem {
         headers: request.headers,
-        username: request.username.filter(|username| !username.is_empty()),
-        password: request.password.filter(|password| !password.is_empty()),
+        username: username.filter(|username| !username.is_empty()),
+        password: password.flatten().filter(|password| !password.is_empty()),
         download_page: request.download_page.filter(|page| validate_link(page).is_ok()),
         user_agent: request.user_agent,
         name_is_fixed,
@@ -150,13 +154,16 @@ fn new_item(request: NewDownload) -> Result<DownloadItem> {
 /// headers, and FFmpeg needs a name with the right extension.
 #[cfg(feature = "media")]
 fn new_site_item(request: NewDownload) -> Result<DownloadItem> {
-    let link = validate_link(&request.link)?;
+    let mut link = validate_link(&request.link)?;
+    let (username, password) = take_sign_in(&mut link).unzip();
     let format = request.media_format.unwrap_or_default();
     let title = request.media_title.filter(|title| !title.trim().is_empty()).unwrap_or_else(|| "video".into());
     let chosen_name = request.name.filter(|name| !name.trim().is_empty());
     let name_is_fixed = chosen_name.is_some();
     let name = sanitize_file_name(&chosen_name.unwrap_or_else(|| format!("{title}.{}", format.likely_extension())));
     Ok(DownloadItem {
+        username,
+        password: password.flatten(),
         name_is_fixed,
         resume_support: Some(true),
         speed_limit: request.speed_limit,
@@ -172,10 +179,11 @@ fn new_site_item(_: NewDownload) -> Result<DownloadItem> {
     Err(Error::Media("this build has no video-site support".into()))
 }
 
-/// A link that can be compared: without its `#fragment`.
-fn without_fragment(link: &str) -> Option<Url> {
+/// A link that can be compared: without its `#fragment`, and without a sign-in, as it is saved.
+fn comparable(link: &str) -> Option<Url> {
     let mut link = validate_link(link).ok()?;
     link.set_fragment(None);
+    take_sign_in(&mut link);
     Some(link)
 }
 

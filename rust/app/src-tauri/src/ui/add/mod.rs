@@ -25,15 +25,30 @@ enum Layer {
     OnTop,
 }
 
+/// Who has opened a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opener {
+    /// The user, in the app.
+    User,
+    /// The browser, an `abdm://` link, or a link that was copied in another program. The user may be
+    /// typing there.
+    Others,
+}
+
 /// Ask what should become of a link. Without one, ask for it: a copied link is filled in.
 pub(super) fn open(link: Option<Incoming>) {
     let link = link.or_else(|| copied_link().map(Incoming::link)).unwrap_or_default();
-    single::open(link, Layer::Normal);
+    single::open(link, Layer::Normal, Opener::User);
+}
+
+/// Ask what should become of a copied link that was offered.
+pub(super) fn offered(link: String) {
+    single::open(Incoming::link(link), Layer::Normal, Opener::Others);
 }
 
 /// Ask what should become of links from the browser or from an `abdm://` link.
 pub(super) fn incoming(links: Vec<Incoming>) {
-    ask(links, Layer::OnTop);
+    ask(links, Layer::OnTop, Opener::Others);
 }
 
 /// Ask which of the links in the copied text to download.
@@ -42,13 +57,13 @@ pub(super) fn from_clipboard() {
     if links.is_empty() {
         message::show("Add links from the clipboard", "The clipboard has no http:// or https:// links.");
     } else {
-        ask(links.into_iter().map(Incoming::link).collect(), Layer::Normal);
+        ask(links.into_iter().map(Incoming::link).collect(), Layer::Normal, Opener::User);
     }
 }
 
-fn ask(links: Vec<Incoming>, layer: Layer) {
+fn ask(links: Vec<Incoming>, layer: Layer, opener: Opener) {
     match <[Incoming; 1]>::try_from(links) {
-        Ok([link]) => single::open(link, layer),
+        Ok([link]) => single::open(link, layer, opener),
         Err(links) if links.is_empty() => {}
         Err(links) => batch::open(links, layer),
     }

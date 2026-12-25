@@ -4,7 +4,7 @@ use super::form::{self, Options};
 use super::lookup::{self, Failure, Found, Summary};
 use super::quality::{Quality, Source};
 use super::target::{self, Folder, Name};
-use super::{Layer, batch, calling, copied_link, words};
+use super::{Layer, Opener, batch, calling, copied_link, words};
 use crate::app::app;
 use crate::incoming::{Incoming, is_web_link};
 use crate::ui::generated::{AddWindow, FileKind, FolderRow, Lookup, ResumeSupport, Tone};
@@ -16,7 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// So many of these windows can be open.
@@ -25,6 +25,9 @@ const MAX_OPEN: usize = 6;
 const TYPING_PAUSE: Duration = Duration::from_millis(500);
 /// The same for a password, which should not be sent before it is complete.
 const PASSWORD_PAUSE: Duration = Duration::from_millis(1500);
+/// A window that comes up by itself does not start a download for this long: Enter may have been
+/// meant for the program the user was typing in.
+const GRACE: Duration = Duration::from_millis(500);
 /// So many characters of a folder fit into the list of folders.
 const FOLDER_LENGTH: usize = 56;
 
@@ -50,9 +53,11 @@ struct Dialog {
     look: Cell<u32>,
     typing: Timer,
     is_adding: Cell<bool>,
+    /// When it came up, if it did so by itself.
+    came_up: Option<Instant>,
 }
 
-pub(super) fn open(source: Incoming, layer: Layer) {
+pub(super) fn open(source: Incoming, layer: Layer, opener: Opener) {
     let source = Incoming { link: source.link.trim().to_owned(), ..source };
     let others = OPEN.with_borrow(Vec::len);
     if others >= MAX_OPEN {
@@ -64,7 +69,7 @@ pub(super) fn open(source: Incoming, layer: Layer) {
     }
     let Some(window) = window::create::<AddWindow>(Entrance::InFront) else { return };
     window.set_on_top(layer == Layer::OnTop);
-    let dialog = Rc::new(Dialog::new(window, source));
+    let dialog = Rc::new(Dialog::new(window, source, opener));
     dialog.wire();
     dialog.look();
     window::show(&dialog.window, Place::Centre { after: others }, 500.0, 220.0);
@@ -74,7 +79,7 @@ pub(super) fn open(source: Incoming, layer: Layer) {
 // ---------------------------------------------------------------- the window
 
 impl Dialog {
-    fn new(window: AddWindow, source: Incoming) -> Self {
+    fn new(window: AddWindow, source: Incoming, opener: Opener) -> Self {
         let manager = &app().manager;
         let queues = manager.queues();
         window.set_queues(texts(queues.iter().map(|queue| queue.name.as_str())));
@@ -101,6 +106,7 @@ impl Dialog {
             look: Cell::default(),
             typing: Timer::default(),
             is_adding: Cell::default(),
+            came_up: (opener == Opener::Others).then(Instant::now),
             source,
         };
         dialog.show_name();
@@ -126,7 +132,11 @@ impl Dialog {
         window.on_browse(calling(self, |dialog| spawn(Rc::clone(dialog).browse())));
         window.on_look_again(calling(self, Self::look));
         window.on_set_up(calling(self, Self::set_up));
-        window.on_download(calling(self, |dialog| dialog.add(|request| NewDownload { start: true, ..request })));
+        window.on_download(calling(self, |dialog| {
+            if !is_too_early(dialog.came_up.map(|then| then.elapsed())) {
+                dialog.add(|request| NewDownload { start: true, ..request });
+            }
+        }));
         window.on_add_without_queue(calling(self, |dialog| dialog.add(|request| request)));
         let dialog = Rc::downgrade(self);
         window.on_add_to_queue(move |index| {
@@ -489,4 +499,22 @@ fn name_in(link: &str) -> String {
 
 fn shown(folder: &Path) -> SharedString {
     folder.to_string_lossy().as_ref().into()
+}
+
+/// Whether a window came up by itself so short a time ago that a key may be meant for another
+/// program. `None` = the user has opened it.
+fn is_too_early(age: Option<Duration>) -> bool {
+    age.is_some_and(|age| age < GRACE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_that_comes_up_by_itself_waits_a_moment() {
+        let after = |milliseconds| is_too_early(Some(Duration::from_millis(milliseconds)));
+        assert!(after(40) && !after(600));
+        assert!(!is_too_early(None));
+    }
 }

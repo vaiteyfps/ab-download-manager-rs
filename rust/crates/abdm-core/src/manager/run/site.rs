@@ -1,10 +1,10 @@
 //! Downloading video or audio from a web page, through yt-dlp.
 
-use super::Run;
+use super::{Run, forget_secrets};
 use crate::filename::sanitize_file_name;
 use crate::files;
 use crate::media::{MediaItem, MediaJob};
-use crate::{Result, sys};
+use crate::{Result, http, sys};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,6 +24,7 @@ impl Run {
             item.name = name;
             item.content_length = Some(size);
             item.received = true;
+            forget_secrets(item);
             if let Some(media) = &mut item.media {
                 (media.downloaded, media.total) = (size, Some(size));
             }
@@ -47,10 +48,12 @@ impl Run {
     async fn fetch(&mut self, media: &MediaItem, work_dir: &Path) -> Result<PathBuf> {
         let manager = Arc::clone(&self.manager);
         let proxy = manager.media_proxy();
+        // yt-dlp only takes a sign-in in the link, where it is not saved.
+        let link = http::with_sign_in(&self.item.link, self.item.username.as_deref(), self.item.password.as_deref());
         let result = manager
             .media_tools
             .download(MediaJob {
-                url: &self.item.link,
+                url: &link,
                 format: media.format,
                 work_dir,
                 // yt-dlp has only one limit: the stricter one of this download's and that for all.

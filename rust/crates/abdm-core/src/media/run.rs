@@ -106,7 +106,6 @@ impl MediaJob<'_> {
         command.args(["--no-playlist", "--playlist-items", "1"]);
         command.args(["--no-simulate", "--no-mtime", "--continue"]).args(REPORT_ARGUMENTS);
         command.args(["-o", "media.%(ext)s", "-P"]).arg(self.work_dir).args(["--", link.as_str()]);
-        command.current_dir(self.work_dir);
         Ok(call)
     }
 }
@@ -117,6 +116,11 @@ impl Programs<'_> {
         let mut command = Command::from(sys::hidden_command(&self.ytdlp));
         command.args(["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8", "--color", "never", "--no-warnings"]);
         command.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+        // It looks for helper programs in the folder where it runs, too. In this one is only what
+        // the app has put there. In a download folder, one could have come with a download.
+        if let Some(tools) = self.ytdlp.parent() {
+            command.current_dir(tools);
+        }
         // The proxy's address may hold a password, so it is not an argument: it reads this one
         // option as if it was in a configuration file.
         let input = proxy.map(|proxy| format!("--proxy {}\n", quoted(proxy)));
@@ -410,6 +414,7 @@ mod tests {
                 cancel: &cancel,
             };
             let call = job("https://example.com/watch?v=1", MediaFormat::P360, 1000).call(&programs).unwrap();
+            assert_eq!(call.command.as_std().get_current_dir(), programs.ytdlp.parent(), "never in the download folder");
             let arguments: Vec<&str> = call.command.as_std().get_args().map(|argument| argument.to_str().unwrap()).collect();
             let first = ["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8", "--color", "never", "--no-warnings"];
             assert_eq!(arguments[..7], first);

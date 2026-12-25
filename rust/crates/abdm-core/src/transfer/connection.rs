@@ -2,7 +2,7 @@
 
 use super::Transfer;
 use super::parts::Kept;
-use crate::http::ContentRange;
+use crate::http::{self, ContentRange};
 use crate::retry::unless_stopped;
 use crate::{Error, Result, files};
 use reqwest::{Response, header};
@@ -40,7 +40,7 @@ pub(super) async fn download(transfer: &Transfer, part: usize, stop: &Cancellati
         return Ok(());
     };
     let _connected = transfer.progress.connected();
-    let response = unless_stopped(stop, request(transfer, from, to).send()).await??;
+    let response = unless_stopped(stop, http::send(&transfer.client, request(transfer, from, to))).await??;
     check(transfer, &response, from)?;
     let file = OpenOptions::new().write(true).open(&transfer.file).await?;
     let mut connection = Connection {
