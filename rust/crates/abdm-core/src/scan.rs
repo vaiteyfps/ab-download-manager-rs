@@ -44,10 +44,14 @@ impl Scanner {
 
     /// Scan a file, or a folder and everything in it.
     pub async fn scan(&self, path: &Path) -> ScanResult {
-        match self.run(path).await {
+        let result = match self.run(path).await {
             Ok(output) => interpret(output.status.code(), &String::from_utf8_lossy(&output.stdout)),
             Err(why) => ScanResult::NotScanned(why),
+        };
+        if result == ScanResult::Clean && !path.exists() {
+            return ScanResult::NotScanned("the file is gone; an antivirus program may have removed it".to_owned());
         }
+        result
     }
 
     async fn run(&self, path: &Path) -> Result<Output, String> {
@@ -62,21 +66,34 @@ impl Scanner {
     }
 }
 
-/// What an exit code of `MpCmdRun` means. 0 is no threat. 2 is a threat, but also a scan that
-/// did not work (because Defender is turned off or cannot see the file, for example), which only
-/// the report tells apart. With anything else the scan did not run.
+/// What an exit code of `MpCmdRun` means. 0 is no threat, but also a threat that Defender has
+/// removed, and a file that it is set to skip. 2 is a threat, but also a scan that did not work
+/// (because Defender is turned off or cannot see the file, for example). Only the report tells
+/// these apart. With anything else the scan did not run.
 fn interpret(code: Option<i32>, report: &str) -> ScanResult {
-    match code {
-        Some(0) => ScanResult::Clean,
-        Some(2) => match (threat_name(report), failure_code(report)) {
-            (Some(name), _) => ScanResult::Threat(name),
-            (None, Some(failure)) => ScanResult::NotScanned(explain(failure)),
-            // Better safe than sorry: it said "threat", and nothing that speaks against it.
-            (None, None) => ScanResult::Threat("unknown threat".to_owned()),
-        },
-        Some(code) => ScanResult::NotScanned(explain(code.cast_unsigned())),
-        None => ScanResult::NotScanned("the virus scan was interrupted".to_owned()),
+    let unknown = || "unknown threat".to_owned();
+    let threat = threat_name(report).or_else(|| has_threats(report).then(unknown));
+    match (code, threat) {
+        (Some(0 | 2), Some(name)) => ScanResult::Threat(name),
+        (Some(0), None) if was_skipped(report) => ScanResult::NotScanned("Microsoft Defender is set to skip this folder".to_owned()),
+        (Some(0), None) => ScanResult::Clean,
+        // Better safe than sorry: it said "threat", unless something speaks against it.
+        (Some(2), None) => failure_code(report).map_or_else(|| ScanResult::Threat(unknown()), |code| ScanResult::NotScanned(explain(code))),
+        (Some(code), _) => ScanResult::NotScanned(explain(code.cast_unsigned())),
+        (None, _) => ScanResult::NotScanned("the virus scan was interrupted".to_owned()),
     }
+}
+
+/// Whether the report says `Scanning <path> found 1 threats.` (without a threat it says `no`).
+/// What is at the end of a line can never come from the name of the scanned file.
+fn has_threats(report: &str) -> bool {
+    let count = |line: &str| line.trim_end().strip_suffix(" threats.")?.rsplit_once(" found ")?.1.parse::<u32>().ok();
+    report.lines().filter_map(count).any(|count| count > 0)
+}
+
+/// Whether the report says `Scanning <path> was skipped.`: the user has excluded the folder.
+fn was_skipped(report: &str) -> bool {
+    report.lines().any(|line| line.trim_end().ends_with(" was skipped."))
 }
 
 /// Why Defender did not scan a file.
@@ -148,6 +165,29 @@ mod tests {
         assert_eq!(interpret(Some(2), "garbage"), ScanResult::Threat("unknown threat".into()));
         assert!(matches!(interpret(Some(-2_147_467_259), ""), ScanResult::NotScanned(why) if why.contains("0x80004005")));
         assert!(matches!(interpret(None, ""), ScanResult::NotScanned(_)));
+    }
+
+    /// "0 if no malware is found or malware is successfully remediated" (`MpCmdRun.exe -?`).
+    #[test]
+    fn no_error_does_not_mean_no_threat() {
+        let scanned = |end: &str| interpret(Some(0), &format!("Scan starting...\r\nScan finished.\r\nScanning C:\\x\\a.exe {end}\r\n"));
+        assert_eq!(scanned("found no threats."), ScanResult::Clean);
+        assert_eq!(scanned("found 1 threats.\r\nCleaning started...\r\nCleaning finished."), ScanResult::Threat("unknown threat".into()));
+        assert_eq!(scanned("was skipped."), ScanResult::NotScanned("Microsoft Defender is set to skip this folder".into()));
+        // The name of a file decides nothing.
+        assert_eq!(scanned("found 1 threats. was skipped..exe found no threats."), ScanResult::Clean);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_gone_is_not_clean() {
+        let program = sys::system_dir().unwrap_or_default().join("cmd.exe");
+        if !program.is_file() {
+            return;
+        }
+        let scanner = Scanner { program, args: ["/d", "/c", "exit 0 &rem"].map(OsString::from).to_vec() };
+        assert_eq!(scanner.scan(&std::env::temp_dir()).await, ScanResult::Clean);
+        let gone = scanner.scan(&std::env::temp_dir().join("no such file.exe")).await;
+        assert!(matches!(&gone, ScanResult::NotScanned(why) if why.contains("gone")), "{gone:?}");
     }
 
     #[test]

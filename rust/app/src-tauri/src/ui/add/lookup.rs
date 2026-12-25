@@ -3,13 +3,15 @@
 use super::quality::{self, Quality};
 use super::words;
 use crate::app::app;
-use crate::ui::generated::{FileKind, ResumeSupport};
-use crate::ui::{background, file_kind, text};
+use crate::ui::generated::ResumeSupport;
+use crate::ui::{background, text};
 use abdm_core::media::{MediaFormat, MediaInfo};
 use abdm_core::{NewDownload, ProbeInfo, filename};
 
 /// Links that end like this lead to files or streams, not to pages with a video.
 const FILES: [&str; 11] = ["zip", "exe", "msi", "iso", "7z", "rar", "pdf", "mp4", "mkv", "mp3", "m3u8"];
+/// The browser puts one of these behind the title of a stream.
+const STREAMS: [&str; 6] = ["m3u8", "m3u", "ts", "mp4", "mkv", "webm"];
 
 /// What a link leads to.
 #[derive(Debug)]
@@ -82,10 +84,6 @@ impl Found {
     pub(super) fn is_plain_file(&self) -> bool {
         matches!(self, Self::File(info) if info.hls.is_none())
     }
-
-    pub(super) fn is_stream(&self) -> bool {
-        matches!(self, Self::File(info) if info.hls.is_some())
-    }
 }
 
 fn summary_of_file(info: &ProbeInfo) -> Summary {
@@ -102,29 +100,32 @@ fn summary_of_file(info: &ProbeInfo) -> Summary {
         };
     };
     let encryption = if stream.encrypted { ", AES-128 encrypted" } else { "" };
+    let sound = if stream.separate_sound { ", its sound becomes a second file" } else { "" };
     Summary {
         name,
         size: stream.duration_secs.map_or_else(unknown, text::duration),
         // Streams go on piece by piece.
         resume: ResumeSupport::Yes,
-        note: format!("Video stream (HLS), {}{encryption}", stream.container.to_uppercase()),
+        note: format!("Video stream (HLS), {}{encryption}{sound}", stream.container.to_uppercase()),
         qualities: quality::of_stream(stream),
     }
+}
+
+/// The name for a stream on a page with this title. `None` if it is no stream.
+pub(super) fn name_of_stream(found: &Found, title: &str) -> Option<String> {
+    let Found::File(ProbeInfo { hls: Some(stream), .. }) = found else { return None };
+    let title = title.trim();
+    let stem = match title.rsplit_once('.') {
+        Some((stem, extension)) if STREAMS.iter().any(|known| known.eq_ignore_ascii_case(extension)) => stem,
+        _ => title,
+    };
+    let name = format!("{}.{}", stem.replace(['/', '\\'], "_"), stream.container);
+    (!stem.is_empty()).then(|| filename::sanitize_file_name(&name))
 }
 
 /// The name the file of a video will have, as far as that is known before it is there.
 pub(super) fn name_of_video(video: &MediaInfo, format: MediaFormat) -> String {
     format!("{}.{}", filename::sanitize_file_name(&title_of(video)), format.likely_extension())
-}
-
-/// The name of a stream after the title of its page, with the extension of `playlist`. That is the
-/// name made from the address, and most playlists are called "index" or "master".
-pub(super) fn name_of_stream(title: &str, playlist: &str) -> String {
-    let title = filename::sanitize_file_name(title.trim().trim_end_matches(".m3u8"));
-    match playlist.rsplit_once('.') {
-        Some((_, extension)) if file_kind::of_name(&title) != FileKind::Video => format!("{title}.{extension}"),
-        _ => title,
-    }
 }
 
 /// The title of a video as a name. A slash in it does not lead into a folder.
@@ -195,21 +196,16 @@ mod tests {
 
     #[test]
     fn streams_are_summed_up() {
-        let stream = HlsInfo { variants: Vec::new(), duration_secs: Some(65.0), container: "ts", encrypted: true };
+        let stream = HlsInfo { variants: Vec::new(), duration_secs: Some(65.0), container: "ts", encrypted: true, separate_sound: true };
         let found = Found::File(ProbeInfo { hls: Some(stream), resume_support: false, ..file() });
         assert!(!found.is_plain_file() && Found::File(file()).is_plain_file());
         let summary = found.summary();
         assert_eq!((summary.size.as_str(), summary.resume), ("1:05", ResumeSupport::Yes));
-        assert_eq!(summary.note, "Video stream (HLS), TS, AES-128 encrypted");
-    }
-
-    #[test]
-    fn streams_are_named_after_their_page() {
-        for (title, name) in
-            [("Episode 1. The beginning", "Episode 1. The beginning.ts"), ("film.mp4", "film.mp4"), ("index.m3u8", "index.ts")]
-        {
-            assert_eq!(name_of_stream(title, "master.ts"), name);
-        }
+        assert_eq!(summary.note, "Video stream (HLS), TS, AES-128 encrypted, its sound becomes a second file");
+        let name = |title: &str| name_of_stream(&found, title);
+        assert_eq!(name("Dr. Strange 1/2").as_deref(), Some("Dr. Strange 1_2.ts"));
+        assert_eq!(name(" News-1080p.M3U8 ").as_deref(), Some("News-1080p.ts"));
+        assert_eq!((name(""), name_of_stream(&Found::File(file()), "News")), (None, None));
     }
 
     #[test]

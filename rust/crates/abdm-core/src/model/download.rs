@@ -283,15 +283,32 @@ impl DownloadItem {
         self.folder.join(format!(".abdm-media-{}", self.id))
     }
 
-    /// The name without its extension.
+    /// The name without its extension. In a title like `Dr. Strange` or `Rocky Vol. 2` there is
+    /// none, although there is a dot.
     pub(crate) fn stem(&self) -> &str {
-        self.name.rsplit_once('.').map_or(self.name.as_str(), |(stem, _)| stem)
+        let is_extension = |text: &str| {
+            (1..=5).contains(&text.len())
+                && text.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                && text.bytes().any(|byte| byte.is_ascii_alphabetic())
+        };
+        self.name.rsplit_once('.').filter(|(_, end)| is_extension(end)).map_or(self.name.as_str(), |(stem, _)| stem)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titles_are_not_cut_at_a_dot() {
+        let stem = |name: &str| DownloadItem::new(1, DownloadKind::Hls, String::new(), PathBuf::new(), name.into()).stem().to_owned();
+        for (name, expected) in [("master.m3u8", "master"), ("a.b.MKV", "a.b"), ("Dr. Strange.mp4", "Dr. Strange")] {
+            assert_eq!(stem(name), expected);
+        }
+        for title in ["Dr. Strange", "Rocky Vol. 2", "S01E01. The start", "Version 1.5", "watch", "The end."] {
+            assert_eq!(stem(title), title);
+        }
+    }
 
     #[test]
     fn downloads_from_older_versions_can_be_read() {

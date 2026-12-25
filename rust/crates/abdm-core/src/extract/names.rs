@@ -5,8 +5,9 @@ use crate::filename::sanitize_file_name;
 const EXTENSIONS: [&str; 13] =
     [".zip", ".7z", ".rar", ".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"];
 
-/// Whether a file with this name is an archive that can be extracted. Of a RAR archive in
-/// several files (`.part1.rar`), only the first one counts: the others are read through it.
+/// Whether a file with this name is an archive to extract. Of a RAR archive in several files
+/// (`.part1.rar`) only the first one counts, so that the user is told once, and not for every
+/// file, that Windows cannot put them together.
 pub fn is_archive(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let first_or_only = name.strip_suffix(".rar").and_then(volume).is_none_or(|(_, number)| number == 1);

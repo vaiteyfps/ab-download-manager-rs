@@ -35,16 +35,19 @@ pub struct HlsInfo {
     pub variants: Vec<VariantInfo>,
     /// Its length in seconds; `None` if it has no end (a live stream).
     pub duration_secs: Option<f64>,
-    /// The extension its file will get: `ts` or `mp4`.
+    /// The extension its file will get: `ts` or `mp4`, or `aac` or `mp3` if it is only sound.
     pub container: &'static str,
     /// Its segments are encrypted (which is no obstacle: the playlist says where the key is).
     pub encrypted: bool,
+    /// The sound of the best quality is not in the video. It becomes a second file.
+    pub separate_sound: bool,
 }
 
 /// One quality of a stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantInfo {
-    /// The address of its playlist, which [`NewDownload::hls_variant`] takes.
+    /// The address of its playlist, which [`NewDownload::hls_variant`] takes. Behind a `#` it
+    /// says which quality it is, because many sites change the address every time.
     ///
     /// [`NewDownload::hls_variant`]: crate::NewDownload::hls_variant
     pub uri: String,
@@ -67,7 +70,7 @@ impl Track {
         &self.url
     }
 
-    /// The extension of its file: `ts` or `mp4`.
+    /// The extension of its file: `ts`, `mp4`, `aac` or `mp3`.
     pub(crate) fn container(&self) -> &'static str {
         self.playlist.container()
     }

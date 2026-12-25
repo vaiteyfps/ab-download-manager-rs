@@ -359,20 +359,9 @@ impl Dialog {
         Some(waiting)
     }
 
-    /// The name to suggest for what was found. The browser names a stream after the title of its
-    /// page, which says more than the name of the playlist.
-    fn name_for(&self, found: &Found, name: String) -> String {
-        let is_untouched = self.link() == self.source.link;
-        let title = self.source.suggested_name.as_deref().filter(|title| is_untouched && !title.trim().is_empty());
-        match title {
-            Some(title) if found.is_stream() => lookup::name_of_stream(title, &name),
-            _ => name,
-        }
-    }
-
     fn show_found(&self, found: Found) {
         let Summary { name, size, resume, note, qualities } = found.summary();
-        let name = self.name_for(&found, name);
+        let name = self.name_from_page(&found).unwrap_or(name);
         let is_video = matches!(found, Found::Video(_));
         self.window.set_lookup(Lookup::Found);
         self.window.set_size(size.into());
@@ -386,6 +375,13 @@ impl Dialog {
         self.say(Tone::Plain, note);
         // What a video becomes in the end is only known when it is there.
         self.suggest(|known| if is_video { known.guess(name) } else { known.learn(name) });
+    }
+
+    /// The browser names a stream after the page it is on. That says more than the name of its
+    /// playlist, which often is just "master" or "index".
+    fn name_from_page(&self, found: &Found) -> Option<String> {
+        let title = self.source.suggested_name.as_deref().filter(|_| self.link() == self.source.link)?;
+        lookup::name_of_stream(found, title)
     }
 
     fn quality(&self) -> Option<Source> {

@@ -48,6 +48,8 @@ struct Shared {
     /// Milliseconds before a segment is sent.
     delay: AtomicU64,
     segment_requests: AtomicUsize,
+    /// How often the playlist was read whose addresses change every time.
+    tokens: AtomicUsize,
     /// The hosts that were sent a cookie.
     cookie_hosts: Mutex<Vec<String>>,
 }
@@ -104,6 +106,7 @@ async fn playlist(State(shared): State<Arc<Shared>>, Path(name): Path<String>, h
     match name.as_str() {
         // The second one can only be recognised by its content type.
         "master.m3u8" | "watch" => list(MASTER),
+        "tokens.m3u8" => list(&MASTER.replace(".m3u8", &format!(".m3u8?token={}", shared.tokens.fetch_add(1, Ordering::SeqCst)))),
         "high.m3u8" => list(&high(&port)),
         "low.m3u8" => list(LOW),
         "live.m3u8" => list(LIVE),
@@ -157,6 +160,17 @@ async fn a_chosen_quality() {
     assert_eq!(app.finished(app.add(chosen).unwrap()).await.name, "master.mp4");
     let expected = [b"INIT".to_vec(), plain_segment(100), plain_segment(101)].concat();
     assert_eq!(app.read("master.mp4"), expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chosen_quality_whose_address_changes() {
+    let (app, (base, _)) = (App::new(), start_server().await);
+    let request = request(&app, format!("{base}/tokens.m3u8"));
+    let low = app.probe(&request).await.unwrap().hls.unwrap().variants.pop().unwrap();
+    assert!(low.uri.contains("/low.m3u8?token=0"), "{}", low.uri);
+    let chosen = NewDownload { hls_variant: Some(low.uri), name: Some("Dr. Strange".into()), ..request };
+    assert_eq!(app.finished(app.add(chosen).unwrap()).await.name, "Dr. Strange.mp4");
+    assert_eq!(app.read("Dr. Strange.mp4"), [b"INIT".to_vec(), plain_segment(100), plain_segment(101)].concat());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -153,7 +153,7 @@ mod tests {
         let plain = with_findings(request(), &file(None), None);
         assert_eq!((plain.kind, plain.content_length), (Some(DownloadKind::Http), Some(5)));
 
-        let stream = HlsInfo { variants: Vec::new(), duration_secs: None, container: "ts", encrypted: false };
+        let stream = HlsInfo { variants: Vec::new(), duration_secs: None, container: "ts", encrypted: false, separate_sound: false };
         let variant = Source::Stream(Some("https://example.com/720.m3u8".into()));
         let chosen = with_findings(request(), &file(Some(stream.clone())), Some(&variant));
         assert_eq!((chosen.kind, chosen.hls_variant.as_deref()), (Some(DownloadKind::Hls), Some("https://example.com/720.m3u8")));

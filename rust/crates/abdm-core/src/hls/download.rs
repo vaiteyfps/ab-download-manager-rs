@@ -129,6 +129,9 @@ impl HlsJob {
             None => None,
         };
         let Received { data, count } = persistently(&shared.stop, self.max_retries, || self.receive(source)).await?;
+        if is_web_page(&data) {
+            return Err(error("the server sent a web page instead of a part of the video; the link may have expired"));
+        }
         let (file, min_free_space) = (piece.file(&self.work_dir), self.min_free_space);
         let size = files::blocking(move || Ok(store(data, cipher.as_ref(), &file, min_free_space))).await??;
         count.finish(size);
@@ -256,6 +259,14 @@ impl Drop for PieceCount<'_> {
     fn drop(&mut self) {
         self.set(0);
     }
+}
+
+/// Some sites answer with a page ("your session has expired") as if it was what was asked for.
+/// It must not end up in the middle of the video.
+fn is_web_page(data: &[u8]) -> bool {
+    let start = data.trim_ascii_start();
+    let begins = |tag: &str| start.get(..tag.len()).is_some_and(|start| start.eq_ignore_ascii_case(tag.as_bytes()));
+    begins("<!doctype html") || begins("<html")
 }
 
 /// Decrypt a piece and write it to its file. Returns the size of the file.
@@ -407,6 +418,18 @@ mod tests {
             assert_eq!(result.unwrap_err().to_string(), message);
             assert_eq!(job.progress.live().stream, StreamProgress { segments_done: 0, segments: 1, bytes: 0 });
         }
+    }
+
+    #[tokio::test]
+    async fn a_web_page_is_no_part_of_a_video() {
+        assert!(is_web_page(b"\r\n<HTML lang=en>") && !is_web_page(b"<ht") && !is_web_page(b"G<html>"));
+        let dir = tempfile::tempdir().unwrap();
+        let files = vec![("s0", vec![0]), ("s1", b"<!DOCTYPE html><title>Expired</title>".to_vec())];
+        let url = Server { files, ..Server::default() }.start().await;
+        let job = job(&url, dir.path());
+        let failure = job.download(&tracks("#EXTM3U\ns0\ns1\n#EXT-X-ENDLIST\n", &url)).await.unwrap_err();
+        assert!(failure.to_string().contains("a web page instead"), "{failure}");
+        assert!(!job.work_dir.join("t0-0000001.seg").exists());
     }
 
     #[tokio::test]

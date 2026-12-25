@@ -11,6 +11,8 @@ use std::sync::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const STATE_FILE: &str = "tools.json";
+/// Where the programs put what they unpack while they run.
+const TEMP_FOLDER: &str = "temp";
 
 /// yt-dlp and FFmpeg, for downloads from video sites.
 #[derive(Debug)]
@@ -115,6 +117,8 @@ pub(super) struct Programs<'a> {
     pub(super) ytdlp: PathBuf,
     /// The folder with FFmpeg, if it is installed.
     pub(super) ffmpeg: Option<PathBuf>,
+    /// The folder for what they unpack while they run.
+    pub(super) temp: PathBuf,
     _in_use: RwLockReadGuard<'a, ()>,
 }
 
@@ -129,6 +133,8 @@ impl MediaTools {
     /// Use what is installed in the `tools` folder of the app's data.
     pub fn new(data_dir: &Path) -> Self {
         let dir = data_dir.join("tools");
+        // Programs that were still running when the app ended have left something there.
+        let _ = std::fs::remove_dir_all(dir.join(TEMP_FOLDER));
         let state = std::fs::read(dir.join(STATE_FILE)).ok().and_then(|json| serde_json::from_slice(&json).ok()).unwrap_or_default();
         Self { dir, state: Mutex::new(state), changing: AsyncMutex::new(()), in_use: RwLock::new(()) }
     }
@@ -182,7 +188,7 @@ impl MediaTools {
             return Err(Error::Media("video downloads are not set up yet (Settings → Video sites)".into()));
         }
         let ffmpeg = self.is_intact(Program::Ffmpeg).await?.then(|| self.path("ffmpeg"));
-        Ok(Programs { ytdlp: self.path("yt-dlp.exe"), ffmpeg, _in_use: in_use })
+        Ok(Programs { ytdlp: self.path("yt-dlp.exe"), ffmpeg, temp: self.path(TEMP_FOLDER), _in_use: in_use })
     }
 
     /// Whether `program` is installed. Fails if it is there, but not as it was installed.

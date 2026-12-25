@@ -1,5 +1,6 @@
 //! Running Windows' `tar.exe`.
 
+use super::left_out::LeftOut;
 use crate::files;
 use crate::sys::{self, ProcessTree};
 use std::fs::File;
@@ -14,14 +15,15 @@ const MAX_ENTRIES: usize = 100_000;
 /// A longer list of names is refused (this holds about 100,000 long ones).
 const MAX_LISTING: usize = 32 * 1024 * 1024;
 /// Of what `tar.exe` has to complain about, this much is read.
-const MAX_ERRORS: usize = 64 * 1024;
+const MAX_ERRORS: usize = 1024 * 1024;
 const LIST_TIMEOUT: Duration = Duration::from_mins(2);
 const EXTRACT_TIMEOUT: Duration = Duration::from_hours(2);
 #[cfg(feature = "media")]
 const PICK_TIMEOUT: Duration = Duration::from_mins(10);
 const SPACE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
-/// The names in an archive. Fails if one of them is not safe to extract.
+/// The names in an archive, but not those that `tar.exe` cannot read (it does not extract these
+/// either). Fails if one of them is not safe to extract.
 pub(crate) async fn list(archive: &Path) -> Result<Vec<String>, String> {
     let mut tar = Tar::start(archive, Task::List)?;
     let output = tar.child.stdout.take();
@@ -30,7 +32,7 @@ pub(crate) async fn list(archive: &Path) -> Result<Vec<String>, String> {
         if listing.len() > MAX_LISTING { Err("the archive lists too many files".to_owned()) } else { Ok(listing) }
     };
     let work = async { tokio::try_join!(read, tar.finish()) };
-    let (listing, ()) = tokio::time::timeout(LIST_TIMEOUT, work).await.map_err(|_| "reading the archive took too long")??;
+    let (listing, _) = tokio::time::timeout(LIST_TIMEOUT, work).await.map_err(|_| "reading the archive took too long")??;
 
     let names: Vec<String> = String::from_utf8_lossy(&listing).lines().filter(|name| !name.is_empty()).map(str::to_owned).collect();
     if names.len() > MAX_ENTRIES {
@@ -41,8 +43,8 @@ pub(crate) async fn list(archive: &Path) -> Result<Vec<String>, String> {
 }
 
 /// Extract an archive into a folder. Stops when `cancel` says so, or when less than
-/// `min_free_space` bytes are left on the disk.
-pub(super) async fn extract(archive: &Path, into: &Path, min_free_space: u64, cancel: &CancellationToken) -> Result<(), String> {
+/// `min_free_space` bytes are left on the disk. Returns what could not be created.
+pub(super) async fn extract(archive: &Path, into: &Path, min_free_space: u64, cancel: &CancellationToken) -> Result<LeftOut, String> {
     let mut tar = Tar::start(archive, Task::ExtractInto(into))?;
     let why = tokio::select! {
         biased;
@@ -58,12 +60,12 @@ pub(super) async fn extract(archive: &Path, into: &Path, min_free_space: u64, ca
 }
 
 /// Extract only some files of an archive that we chose ourselves. `files` are their names in it;
-/// the first `depth` folders of these are left out in the folder `into`.
+/// the first `depth` folders of these are left out in the folder `into`. All of them are needed.
 #[cfg(feature = "media")]
 pub(crate) async fn pick(archive: &Path, files: &[String], depth: usize, into: &Path) -> Result<(), String> {
     let mut tar = Tar::start(archive, Task::Pick { files, depth, into })?;
     if let Ok(result) = tokio::time::timeout(PICK_TIMEOUT, tar.finish()).await {
-        return result;
+        return result?.describe().map_or(Ok(()), Err);
     }
     tar.stop().await;
     Err("extracting took too long".to_owned())
@@ -95,11 +97,18 @@ impl Tar {
         Ok(Self { _tree: ProcessTree::contain(&child), child })
     }
 
-    /// Wait until it is done. Fails if it could not read the archive.
-    async fn finish(&mut self) -> Result<(), String> {
+    /// Wait until it is done. Returns what it had to leave out. Fails if it could not read the
+    /// archive.
+    async fn finish(&mut self) -> Result<LeftOut, String> {
         let errors = beginning(self.child.stderr.take(), MAX_ERRORS);
         let (status, errors) = tokio::join!(self.child.wait(), errors);
-        if status.map_err(|e| e.to_string())?.success() { Ok(()) } else { Err(explain(&String::from_utf8_lossy(&errors))) }
+        if status.map_err(|e| e.to_string())?.success() {
+            return Ok(LeftOut::default());
+        }
+        let is_cut_off = errors.len() == MAX_ERRORS;
+        let errors = String::from_utf8_lossy(&errors);
+        let lines = if is_cut_off { errors.rsplit_once('\n').map_or("", |(lines, _)| lines) } else { &*errors };
+        LeftOut::read(lines).ok_or_else(|| explain(&errors))
     }
 
     /// End it, and wait until it has let go of its files.
@@ -154,10 +163,12 @@ async fn disk_is_almost_full(folder: &Path, min_free: u64) {
     }
 }
 
-/// Refuse names that could end up outside of the folder that is extracted to.
+/// Refuse names that could end up outside of the folder that is extracted to. A `:` in the
+/// middle of a name cannot do that: `tar.exe` writes a `_` instead.
 fn check_name(name: &str) -> Result<(), String> {
     let path = name.replace('\\', "/");
-    if path.starts_with('/') || path.contains(':') || path.split('/').any(|part| part == "..") {
+    let has_drive = |part: &str| matches!(part.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    if path.starts_with('/') || path.split('/').any(|part| part == ".." || has_drive(part)) {
         return Err(format!("the archive contains an unsafe path ({})", path.chars().take(120).collect::<String>()));
     }
     Ok(())
@@ -166,7 +177,7 @@ fn check_name(name: &str) -> Result<(), String> {
 /// Why `tar.exe` failed, for the user.
 fn explain(errors: &str) -> String {
     let lower = errors.to_ascii_lowercase();
-    if ["encrypt", "passphrase", "password"].iter().any(|word| lower.contains(word)) {
+    if ["encrypt", "crypto", "passphrase", "password"].iter().any(|word| lower.contains(word)) {
         return "the archive is password-protected".to_owned();
     }
     // The very last line often says only that there were errors.
@@ -186,10 +197,10 @@ mod tests {
 
     #[test]
     fn names_that_lead_elsewhere_are_refused() {
-        for name in ["folder/file.txt", "./a/b", "a..b/c"] {
+        for name in ["folder/file.txt", "./a/b", "a..b/c", "man/File::Spec.3", "Part 1: the start.txt", "file.txt:stream"] {
             assert!(check_name(name).is_ok(), "{name}");
         }
-        for name in ["../evil", "a/../../b", "/etc/passwd", "C:/Windows/x", "C:evil", "a\\..\\b", "\\\\server\\x", "file.txt:stream"] {
+        for name in ["../evil", "a/../../b", "/etc/passwd", "C:/Windows/x", "C:evil", "a\\..\\b", "\\\\server\\x", "./C:/x"] {
             assert!(check_name(name).is_err(), "{name}");
         }
     }
@@ -199,6 +210,7 @@ mod tests {
         for (errors, explanation) in [
             ("a\ntar.exe: Encrypted file is unsupported\n", "the archive is password-protected"),
             ("tar.exe: Couldn't read passphrase: No such file\r\n", "the archive is password-protected"),
+            ("a.txt: Crypto codec not supported yet (ID: 0x6F10701)\r\n", "the archive is password-protected"),
             ("tar.exe: Unrecognized archive format\r\n\r\n", "the archive could not be read: Unrecognized archive format"),
             ("tar.exe: Seek error\r\ntar.exe: Error exit delayed from previous errors\r\n", "the archive could not be read: Seek error"),
             ("tar.exe: Error exit delayed from previous errors\r\n", "the archive could not be read (damaged or not supported)"),

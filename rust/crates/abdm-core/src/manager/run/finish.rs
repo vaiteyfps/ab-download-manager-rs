@@ -185,7 +185,7 @@ impl Run {
     async fn extract(&mut self, archive: PathBuf, origin: Option<Origin>) -> Result<()> {
         self.set_activity(Activity::Extracting);
         let result = match self.extracted_before().await? {
-            Some(place) => Ok(place),
+            Some(result) => result,
             None => self.unpack(&archive, origin.as_ref()).await,
         };
         if self.cancel.is_cancelled() && result.is_err() {
@@ -210,10 +210,12 @@ impl Run {
         .await
     }
 
-    /// Where the contents of the archive are, if it had been extracted when a crash came.
-    async fn extracted_before(&self) -> Result<Option<PathBuf>> {
-        if let Some(ExtractResult::Extracted(place)) = &self.item.extracted {
-            return Ok(Some(place.clone()));
+    /// What came of extracting the archive, if a crash came after that.
+    async fn extracted_before(&self) -> Result<Option<Result<PathBuf, String>>> {
+        match &self.item.extracted {
+            Some(ExtractResult::Extracted(place)) => return Ok(Some(Ok(place.clone()))),
+            Some(ExtractResult::Failed(why)) => return Ok(Some(Err(why.clone()))),
+            None => {}
         }
         let (folder, id) = (self.item.folder.clone(), self.id);
         files::blocking(move || Ok(extract::placed_before(&folder, id))).await

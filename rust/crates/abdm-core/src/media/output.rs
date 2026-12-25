@@ -24,6 +24,14 @@ pub(super) const REPORT_ARGUMENTS: [&str; 10] = [
 
 /// The longest error text that is shown.
 const MAX_MESSAGE: usize = 300;
+/// From here on, a message is for people who use yt-dlp on a command line.
+const FOR_EXPERTS: [&str; 5] = [" Use --", " (use --", " See  http", " Please DO NOT", "; please report this issue"];
+/// What to tell the user instead, by words that are in the message.
+const ADVICE: [(&str, &str); 3] = [
+    ("not a bot", "The site distrusts this connection: try again later, or without a VPN."),
+    ("--cookies", "This needs a sign-in, which this app cannot do."),
+    ("please report this issue", "A newer yt-dlp may help (Settings → Video sites)."),
+];
 
 /// Follows a download line by line. Video and sound often come one after the other, as two
 /// streams; this adds them up.
@@ -125,7 +133,17 @@ pub(super) fn failure(output: &str) -> Error {
         Some((_, rest)) => rest.split_once(": ").map_or(rest, |(_, message)| message),
         None => last,
     };
-    Error::Media(message.chars().take(MAX_MESSAGE).collect())
+    Error::Media(for_users(message))
+}
+
+/// The part of a message that everyone understands, and some advice.
+fn for_users(message: &str) -> String {
+    let end = FOR_EXPERTS.iter().filter_map(|text| message.find(text)).min().unwrap_or(message.len());
+    let text: String = message.get(..end).unwrap_or(message).chars().take(MAX_MESSAGE).collect();
+    match ADVICE.iter().find(|(words, _)| message.contains(words)) {
+        Some((_, advice)) => format!("{}. {advice}", text.trim_end_matches('.')),
+        None => text,
+    }
 }
 
 /// Read yt-dlp's description of a page (`-J`).
@@ -163,7 +181,8 @@ pub(super) fn page_info(json: &[u8]) -> Result<MediaInfo> {
 
 /// One of the formats a page offers.
 struct Offer {
-    /// The height of the video, if there is one.
+    /// The height of the video, if there is one. If it is upright, its width: this is what
+    /// "1080p" stands for, and what yt-dlp goes by.
     height: Option<u32>,
     has_audio: bool,
 }
@@ -175,7 +194,8 @@ impl Offer {
         if is("protocol", "mhtml") || is("ext", "mhtml") {
             return None;
         }
-        let height = format.get("height").and_then(Value::as_u64).filter(|height| *height > 0 && !is("vcodec", "none"));
+        let size = |key: &str| format.get(key).and_then(Value::as_u64).filter(|size| *size > 0 && !is("vcodec", "none"));
+        let height = size("height").map(|height| size("width").map_or(height, |width| width.min(height)));
         Some(Self { height: height.map(|height| height as u32), has_audio: !is("acodec", "none") })
     }
 }
@@ -236,9 +256,33 @@ mod tests {
         assert_eq!(message(&"é".repeat(1000)).chars().count(), MAX_MESSAGE);
         let mut report = Report::default();
         assert_eq!(report.failure().to_string(), "yt-dlp failed");
+        report.line("ERROR: [x] 1: Private video. Use --cookies for the authentication", &Progress::default());
+        assert_eq!(report.failure().to_string(), "Private video. This needs a sign-in, which this app cannot do.");
         report.line("ERROR: [vimeo] 1: Sign in first", &Progress::default());
         report.line("ERROR: ", &Progress::default());
         assert_eq!(report.failure().to_string(), "Sign in first");
+    }
+
+    #[test]
+    fn errors_are_for_everyone() {
+        for (error, says) in [
+            (
+                "Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication. See  https://x/",
+                "Sign in to confirm you’re not a bot. The site distrusts this connection: try again later, or without a VPN.",
+            ),
+            (
+                "Sign in to confirm your age. It may be inappropriate for some users. Use --cookies-from-browser or --cookies. See  https://x/",
+                "Sign in to confirm your age. It may be inappropriate for some users. This needs a sign-in, which this app cannot do.",
+            ),
+            (
+                "Unable to extract title; please report this issue on  https://x/ , filling out the template. Confirm it with  yt-dlp -U",
+                "Unable to extract title. A newer yt-dlp may help (Settings → Video sites).",
+            ),
+            ("Requested format is not available. Use --list-formats for a list", "Requested format is not available."),
+            ("Unable to download webpage: HTTP Error 404: Not Found", "HTTP Error 404: Not Found"),
+        ] {
+            assert_eq!(message(&format!("ERROR: [site] {}{error}", if error.starts_with("Unable to d") { "" } else { "1: " })), says);
+        }
     }
 
     #[test]
@@ -258,6 +302,9 @@ mod tests {
         let single = page_info(br#"{"title":" ","height":480,"channel":"C"}"#).unwrap();
         assert_eq!((single.title.as_str(), single.uploader.as_deref()), ("video", Some("C")));
         assert_eq!((single.heights, single.has_audio), (vec![480], true), "nothing says that there is no sound");
+
+        let upright = page_info(br#"{"title":"S","formats":[{"width":1080,"height":1920},{"width":480,"height":854}]}"#).unwrap();
+        assert_eq!(upright.heights, [1080, 480], "the shorter side counts");
 
         let playlist = page_info(br#"{"_type":"playlist","title":"P","entries":[{},{}]}"#).unwrap();
         assert!(playlist.playlist);

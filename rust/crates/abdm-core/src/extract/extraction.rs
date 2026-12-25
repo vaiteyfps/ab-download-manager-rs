@@ -1,31 +1,48 @@
 //! The work folder of an extraction, and moving its contents into place.
 
+use super::left_out::LeftOut;
 use super::{blocking, names};
 use crate::filename::{numbered, sanitize_file_name};
 use crate::files::{self, Origin};
 use crate::sys;
+use std::fs::Metadata;
 use std::io;
 use std::path::{Path, PathBuf};
 
 /// Names that are tried for the contents before giving up.
 const MAX_ATTEMPTS: i64 = 999;
+const EMPTY: &str = "the archive is empty";
 /// Notes in the work folder under which name the contents are going to be.
 const NOTE: &str = "placed";
 /// The folder with the contents in the work folder.
 const CONTENTS: &str = "out";
+/// Says in the work folder what of the archive is not in the contents.
+const MISSING: &str = "missing";
 
 /// The hidden folder that the archive of download `id` is extracted into, in `folder`.
 pub(crate) fn work_dir(folder: &Path, id: u64) -> PathBuf {
     folder.join(format!(".abdm-extract-{id}"))
 }
 
-/// Where the contents of the archive of download `id` are, if a crash came right after they had been
-/// moved into place.
-pub(crate) fn placed_before(folder: &Path, id: u64) -> Option<PathBuf> {
+/// What came of extracting the archive of download `id`, if a crash came right after its contents had
+/// been moved into place: where they are, or what is missing of them.
+pub(crate) fn placed_before(folder: &Path, id: u64) -> Option<Result<PathBuf, String>> {
     let work = work_dir(folder, id);
     let place = folder.join(std::fs::read_to_string(work.join(NOTE)).ok()?);
     let is_empty = std::fs::read_dir(work.join(CONTENTS)).map_or(true, |mut contents| contents.next().is_none());
-    (is_empty && place.exists()).then_some(place)
+    if !is_empty || !place.exists() {
+        return None;
+    }
+    Some(match std::fs::read_to_string(work.join(MISSING)) {
+        Ok(missing) => Err(incomplete(&missing, &place)),
+        Err(_) => Ok(place),
+    })
+}
+
+/// What to tell the user when something was left out. It counts as a failure, so that the archive is
+/// not deleted.
+fn incomplete(missing: &str, place: &Path) -> String {
+    format!("{missing}. Everything else is in {}", place.display())
 }
 
 /// Delete the work folder of download `id`, once it is saved where the contents are.
@@ -46,6 +63,8 @@ pub(crate) struct Extraction {
     folder: PathBuf,
     /// The name of the contents' folder, if they need one.
     name: String,
+    /// What of the archive is not in the contents.
+    pub(super) left_out: LeftOut,
     /// The contents have been moved. The work folder with the note about it is still needed.
     is_placed: bool,
 }
@@ -56,7 +75,7 @@ impl Extraction {
         let folder = archive.parent().ok_or("no folder")?.to_path_buf();
         let name = names::folder_name(&archive.file_name().unwrap_or_default().to_string_lossy());
         let work = work_dir(&folder, id);
-        let extraction = Self { contents: work.join(CONTENTS), work, folder, name, is_placed: false };
+        let extraction = Self { contents: work.join(CONTENTS), work, folder, name, left_out: LeftOut::default(), is_placed: false };
         blocking(move || extraction.create().map(|()| extraction)).await
     }
 
@@ -77,21 +96,34 @@ impl Extraction {
         &self.contents
     }
 
-    /// Delete every link, and mark every file with where it came from.
-    pub(super) async fn clean(&self, origin: Option<&Origin>) -> Result<(), String> {
+    /// Delete every link and every file that no program could open, and mark the others with
+    /// where they came from.
+    pub(super) async fn clean(&mut self, origin: Option<&Origin>) -> Result<(), String> {
         let (contents, origin) = (self.contents.clone(), origin.cloned());
-        blocking(move || clean_folder(contents, origin.as_ref()).map_err(|e| e.to_string())).await
+        let deleted = blocking(move || clean_folder(contents, origin.as_ref()).map_err(|e| e.to_string())).await?;
+        self.left_out.add(deleted);
+        Ok(())
     }
 
     /// Move the contents next to the archive: the only file or folder it held, or else a new
     /// folder that is named after it. Returns where they are. When that is saved, it is time to
     /// [`clean_up`]; after a crash before that, [`placed_before`] knows it.
+    ///
+    /// If something was left out, this is an error that says what, and where the rest is: the
+    /// user has to know, and the archive must not be deleted.
     pub(crate) async fn place(self) -> Result<PathBuf, String> {
         blocking(move || {
             let mut extraction = self;
-            let place = extraction.move_into_place()?;
+            let missing = extraction.left_out.describe();
+            if let Some(missing) = &missing {
+                std::fs::write(extraction.work.join(MISSING), missing).map_err(|e| e.to_string())?;
+            }
+            let place = match (extraction.move_into_place(), &missing) {
+                (Err(why), Some(missing)) if why == EMPTY => return Err(missing.clone()),
+                (result, _) => result?,
+            };
             extraction.is_placed = true;
-            Ok(place)
+            missing.map_or_else(|| Ok(place.clone()), |missing| Err(incomplete(&missing, &place)))
         })
         .await
     }
@@ -108,7 +140,7 @@ impl Extraction {
     fn move_into_place(&self) -> Result<PathBuf, String> {
         let entries: Vec<_> = std::fs::read_dir(&self.contents).map_err(|e| e.to_string())?.flatten().collect();
         let (source, name) = match entries.as_slice() {
-            [] => return Err("the archive is empty".to_owned()),
+            [] => return Err(EMPTY.to_owned()),
             [only] => (only.path(), sanitize_file_name(&only.file_name().to_string_lossy())),
             _ => (self.contents.clone(), self.name.clone()),
         };
@@ -144,17 +176,23 @@ impl Drop for Extraction {
 }
 
 /// Delete every link in `folder` without following it, since it could lead anywhere on the PC,
-/// and mark every file.
-fn clean_folder(folder: PathBuf, origin: Option<&Origin>) -> io::Result<()> {
-    let mut folders = vec![folder];
+/// and every file with a name that no program could open. Mark the other files. Returns the
+/// names of what was deleted.
+fn clean_folder(folder: PathBuf, origin: Option<&Origin>) -> io::Result<Vec<String>> {
+    // This puts `\\?\` before the path. Without that, `notes.` would mean the file `notes`.
+    let top = std::fs::canonicalize(&folder).unwrap_or(folder);
+    let mut deleted = Vec::new();
+    let mut folders = vec![top.clone()];
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(folder)? {
-            let path = entry?.path();
+            let entry = entry?;
+            let path = entry.path();
             let metadata = std::fs::symlink_metadata(&path)?;
             // Junctions are links as well. Other files with a "reparse point" are not: OneDrive, for
             // example, gives one to every file that it keeps in sync.
-            if metadata.is_symlink() {
-                std::fs::remove_dir(&path).or_else(|_| std::fs::remove_file(&path))?;
+            if metadata.is_symlink() || !can_be_opened(&entry.file_name().to_string_lossy()) {
+                delete(&path, &metadata)?;
+                deleted.push(path.strip_prefix(&top).unwrap_or(&path).to_string_lossy().replace('\\', "/"));
             } else if metadata.is_dir() {
                 folders.push(path);
             } else if let Some(origin) = origin {
@@ -162,7 +200,18 @@ fn clean_folder(folder: PathBuf, origin: Option<&Origin>) -> io::Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(deleted)
+}
+
+/// Whether programs can open something with this name. Windows drops dots and spaces at the
+/// end, and `nul` is a device.
+fn can_be_opened(name: &str) -> bool {
+    !name.ends_with(['.', ' ']) && !name.eq_ignore_ascii_case("nul")
+}
+
+/// Delete a file, a folder with everything in it, or a link but not what it leads to.
+fn delete(path: &Path, metadata: &Metadata) -> io::Result<()> {
+    if metadata.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_dir(path).or_else(|_| std::fs::remove_file(path)) }
 }
 
 #[cfg(test)]
@@ -214,7 +263,7 @@ mod tests {
             assert_eq!(placed_before(dir.path(), 7), None, "nothing has been moved yet");
             let place = extraction.place().await.unwrap();
             assert!(place.exists());
-            assert_eq!(placed_before(dir.path(), 7), Some(place));
+            assert_eq!(placed_before(dir.path(), 7), Some(Ok(place)));
             clean_up(dir.path(), 7);
             assert_eq!(placed_before(dir.path(), 7), None);
         }
@@ -248,7 +297,7 @@ mod tests {
         let outside = dir.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("mine.txt"), b"mine").unwrap();
-        let extraction = extracted(dir.path(), "x.zip", &["a.txt"]).await;
+        let mut extraction = extracted(dir.path(), "x.zip", &["a.txt"]).await;
         let link = extraction.temp().join("link");
         let made = sys::hidden_command("cmd.exe").args(["/d", "/c", "mklink", "/J"]).arg(&link).arg(&outside).output().unwrap();
         assert!(made.status.success() && link.join("mine.txt").exists());
@@ -259,5 +308,30 @@ mod tests {
         assert_eq!(std::fs::read(outside.join("mine.txt")).unwrap(), b"mine", "what it pointed to is not");
         assert!(std::fs::read(outside.join("mine.txt:Zone.Identifier")).is_err());
         assert!(std::fs::read(extraction.temp().join("a.txt:Zone.Identifier")).is_ok());
+        let why = extraction.place().await.unwrap_err();
+        assert!(why.starts_with("link (a link") && why.ends_with("a.txt"), "{why}");
+        assert!(dir.path().join("a.txt").exists(), "everything else arrives");
+    }
+
+    #[test]
+    fn some_names_cannot_be_opened() {
+        for name in ["a.txt", ".profile", "a. b", "null", "con.txt"] {
+            assert!(can_be_opened(name), "{name}");
+        }
+        for name in ["notes.", "notes ", "NUL"] {
+            assert!(!can_be_opened(name), "{name}");
+        }
+    }
+
+    /// Otherwise, an archive that is to be deleted after it was extracted would be gone, and with it
+    /// what is missing.
+    #[tokio::test]
+    async fn what_is_missing_is_still_known_after_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut extraction = extracted(dir.path(), "pack.zip", &["a.txt", "b.txt"]).await;
+        extraction.left_out.add(vec!["link".to_owned()]);
+        let why = extraction.place().await.unwrap_err();
+        assert!(why.starts_with("link (") && why.contains("Everything else is in"), "{why}");
+        assert_eq!(placed_before(dir.path(), 7), Some(Err(why)));
     }
 }

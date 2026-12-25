@@ -77,7 +77,8 @@ mod tests {
     #[test]
     fn streams_offer_their_variants() {
         let variant = |label: &str| VariantInfo { uri: format!("https://example.com/{label}"), label: label.into() };
-        let mut stream = HlsInfo { variants: vec![variant("1080p")], duration_secs: None, container: "ts", encrypted: false };
+        let variants = vec![variant("1080p")];
+        let mut stream = HlsInfo { variants, duration_secs: None, container: "ts", encrypted: false, separate_sound: false };
         assert!(of_stream(&stream).is_empty(), "there is nothing to choose");
         stream.variants.push(variant("720p"));
         let qualities = of_stream(&stream);

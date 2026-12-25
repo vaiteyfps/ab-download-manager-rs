@@ -14,9 +14,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::{ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::runtime::Handle;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -85,6 +87,8 @@ struct Call {
     command: Command,
     /// What it gets to read. Unlike its arguments, other programs cannot see this.
     input: Option<String>,
+    /// Where it puts its temporary files.
+    temp: Option<TempFolder>,
 }
 
 impl MediaJob<'_> {
@@ -116,6 +120,8 @@ impl Programs<'_> {
         let mut command = Command::from(sys::hidden_command(&self.ytdlp));
         command.args(["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8", "--color", "never", "--no-warnings"]);
         command.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+        let temp = TempFolder::new(&self.temp);
+        command.env("TEMP", &temp.0).env("TMP", &temp.0);
         // It looks for helper programs in the folder where it runs, too. In this one is only what
         // the app has put there. In a download folder, one could have come with a download.
         if let Some(tools) = self.ytdlp.parent() {
@@ -127,7 +133,7 @@ impl Programs<'_> {
         if input.is_some() {
             command.args(["--config-locations", "-"]);
         }
-        Call { command, input }
+        Call { command, input, temp: Some(temp) }
     }
 }
 
@@ -138,26 +144,32 @@ fn quoted(text: &str) -> String {
 
 /// yt-dlp's arguments for the best streams of a page, which FFmpeg joins or converts.
 fn best_streams(format: MediaFormat) -> Vec<String> {
-    let video = |choice: &str, order: &str| ["-f", choice, "-S", order, "--merge-output-format", "mp4/mkv"].map(str::to_owned).to_vec();
-    match (format, format.height()) {
-        (MediaFormat::Mp3, _) => ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"].map(str::to_owned).to_vec(),
-        (MediaFormat::Audio, _) => whole_streams(format),
-        (_, Some(height)) => {
-            video(&format!("bv*[height<={height}]+ba/b[height<={height}]/bv*+ba/b"), &format!("res:{height},vcodec:h264,acodec:aac"))
+    match format {
+        MediaFormat::Mp3 => ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"].map(str::to_owned).to_vec(),
+        MediaFormat::Audio => whole_streams(format),
+        _ => {
+            let order = format!("{},vcodec:h264,acodec:aac", size_order(format));
+            ["-f", "bv*+ba/b", "-S", &order, "--merge-output-format", "mp4/mkv"].map(str::to_owned).to_vec()
         }
-        (_, None) => video("bv*+ba/b", "res,vcodec:h264,acodec:aac"),
     }
+}
+
+/// Which size of a video yt-dlp prefers: the largest up to the chosen one, or else the smallest
+/// above it. For this it looks at the shorter side, so 1080p is right for an upright video, too.
+/// (With a condition like `[height<=1080]` only the small versions of that would be left.)
+fn size_order(format: MediaFormat) -> String {
+    format.height().map_or_else(|| "res".to_owned(), |height| format!("res:{height}"))
 }
 
 /// yt-dlp's arguments for a stream that needs no FFmpeg: for a video, one that already has its
 /// sound.
 fn whole_streams(format: MediaFormat) -> Vec<String> {
-    let choice = match (format, format.height()) {
-        (MediaFormat::Audio | MediaFormat::Mp3, _) => "ba[ext=m4a]/ba/b".to_owned(),
-        (_, Some(height)) => format!("b[height<={height}]/b"),
-        (_, None) => "b".to_owned(),
-    };
-    vec!["-f".to_owned(), choice]
+    let choice = if format.is_audio() { "ba[ext=m4a]/ba/b" } else { "b" };
+    let mut arguments = vec!["-f".to_owned(), choice.to_owned()];
+    if format.height().is_some() {
+        arguments.extend(["-S".to_owned(), size_order(format)]);
+    }
+    arguments
 }
 
 // ------------------------------------------------------------------ the process
@@ -167,14 +179,20 @@ struct Process {
     /// Dropped first, so that all of them end at once.
     tree: Option<ProcessTree>,
     child: Child,
+    /// Dropped last, when nothing needs it any more.
+    _temp: Option<TempFolder>,
 }
 
 impl Process {
-    async fn start(Call { mut command, input }: Call) -> Result<Self> {
+    async fn start(Call { mut command, input, temp }: Call) -> Result<Self> {
+        let failed = |e: io::Error| Error::Media(format!("yt-dlp could not be started: {e}"));
+        if let Some(TempFolder(folder)) = &temp {
+            tokio::fs::create_dir_all(folder).await.map_err(failed)?;
+        }
         command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
         command.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-        let child = command.spawn().map_err(|e| Error::Media(format!("yt-dlp could not be started: {e}")))?;
-        let mut process = Self { tree: ProcessTree::contain(&child), child };
+        let child = command.spawn().map_err(failed)?;
+        let mut process = Self { tree: ProcessTree::contain(&child), child, _temp: temp };
         if let (Some(input), Some(mut stdin)) = (input, process.child.stdin.take()) {
             // If it ends before it has read this, its other output says why.
             let _ = stdin.write_all(input.as_bytes()).await;
@@ -187,6 +205,39 @@ impl Process {
         drop(self.tree.take());
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
+    }
+}
+
+/// A folder for the temporary files of one run of a program. It is deleted when this is dropped.
+///
+/// `yt-dlp.exe` unpacks itself into its temporary folder at every start, and deletes that when it
+/// ends by itself, but not when it is stopped. So every pause would leave it in `%TEMP%`.
+struct TempFolder(PathBuf);
+
+impl TempFolder {
+    /// Another one in `folder`. It does not exist yet.
+    fn new(folder: &Path) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(folder.join(NEXT.fetch_add(1, Ordering::Relaxed).to_string()))
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let folder = std::mem::take(&mut self.0);
+        let delete = move || {
+            // Programs that were ended a moment ago may still hold their files.
+            for _ in 0..30 {
+                match std::fs::remove_dir_all(&folder) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(100)),
+                    _ => return,
+                }
+            }
+        };
+        match Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(delete)),
+            Err(_) => delete(),
+        }
     }
 }
 
@@ -272,11 +323,7 @@ mod tests {
     fn formats_choose_streams() {
         for (format, best, whole) in [
             (MediaFormat::Best, "-f bv*+ba/b -S res,vcodec:h264,acodec:aac --merge-output-format mp4/mkv", "-f b"),
-            (
-                MediaFormat::P720,
-                "-f bv*[height<=720]+ba/b[height<=720]/bv*+ba/b -S res:720,vcodec:h264,acodec:aac --merge-output-format mp4/mkv",
-                "-f b[height<=720]/b",
-            ),
+            (MediaFormat::P720, "-f bv*+ba/b -S res:720,vcodec:h264,acodec:aac --merge-output-format mp4/mkv", "-f b -S res:720"),
             (MediaFormat::Audio, "-f ba[ext=m4a]/ba/b", "-f ba[ext=m4a]/ba/b"),
         ] {
             assert_eq!(best_streams(format).join(" "), best);
@@ -341,7 +388,7 @@ mod tests {
         fn cmd(line: &str) -> Call {
             let mut command = Command::from(sys::hidden_command(system_program("cmd.exe")));
             command.args(["/d", "/c"]).raw_arg(line);
-            Call { command, input: None }
+            Call { command, input: None, temp: None }
         }
 
         /// Tools with `tar.exe` in the place of yt-dlp.
@@ -398,6 +445,31 @@ mod tests {
             assert!(!written.exists());
         }
 
+        /// Like yt-dlp, which unpacks itself when it starts.
+        #[tokio::test]
+        async fn what_a_stopped_program_has_unpacked_is_deleted() {
+            let dir = tempfile::tempdir().unwrap();
+            let temp = TempFolder::new(dir.path());
+            let folder = temp.0.clone();
+            let line = "echo x> \"%TEMP%\\library.dll\"& echo unpacked& ping -n 30 127.0.0.1 >nul";
+            let mut call = Call { temp: Some(temp), ..cmd(line) };
+            call.command.env("TEMP", &folder);
+            let (cancel, mut was_there) = (CancellationToken::new(), false);
+            let stopped = follow(call, &cancel, |line| {
+                if line == "unpacked" {
+                    was_there = folder.join("library.dll").exists();
+                    cancel.cancel();
+                }
+            });
+            assert!(matches!(stopped.await, Err(Error::Cancelled)));
+            assert!(was_there);
+            let begun = Instant::now();
+            while folder.exists() {
+                assert!(begun.elapsed() < Duration::from_secs(10), "it is still there");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
         #[tokio::test]
         async fn yt_dlp_gets_exactly_these_arguments() {
             let dir = tempfile::tempdir().unwrap();
@@ -413,14 +485,14 @@ mod tests {
                 progress: &progress,
                 cancel: &cancel,
             };
-            let call = job("https://example.com/watch?v=1", MediaFormat::P360, 1000).call(&programs).unwrap();
+            let call = job("https://example.com/watch?v=1", MediaFormat::Best, 1000).call(&programs).unwrap();
             assert_eq!(call.command.as_std().get_current_dir(), programs.ytdlp.parent(), "never in the download folder");
             let arguments: Vec<&str> = call.command.as_std().get_args().map(|argument| argument.to_str().unwrap()).collect();
             let first = ["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8", "--color", "never", "--no-warnings"];
             assert_eq!(arguments[..7], first);
             // The password stays out of the arguments, which every program on the PC can see.
             assert_eq!(call.input.as_deref(), Some("--proxy \"http://me:se\\\"cret\\\\@proxy:8080\"\n"));
-            assert_eq!(arguments[7..13], ["--config-locations", "-", "-f", "b[height<=360]/b", "--limit-rate", "1000"]);
+            assert_eq!(arguments[7..13], ["--config-locations", "-", "-f", "b", "--limit-rate", "1000"]);
             assert_eq!(arguments[13..19], ["--no-playlist", "--playlist-items", "1", "--no-simulate", "--no-mtime", "--continue"]);
             assert_eq!(arguments[19..29], REPORT_ARGUMENTS);
             assert_eq!(arguments[29..32], ["-o", "media.%(ext)s", "-P"]);

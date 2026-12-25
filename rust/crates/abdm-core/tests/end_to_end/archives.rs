@@ -22,8 +22,9 @@ fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let (mut files, mut directory) = (Vec::new(), Vec::new());
     for (name, content) in entries {
         let offset = files.len();
-        // Flags and method (none), time, date, checksum, both sizes, and the name's length.
-        let mut common = [u16(0), u16(0), u16(0), u16(0x21)].concat();
+        // Flags (the names are UTF-8), method (none), time, date, checksum, both sizes, and the
+        // name's length.
+        let mut common = [u16(0x0800), u16(0), u16(0), u16(0x21)].concat();
         common.extend(crc32(content).to_le_bytes());
         common.extend([u32(content.len()), u32(content.len())].concat());
         common.extend(u16(name.len()));
@@ -56,6 +57,21 @@ async fn archives_get_a_folder_of_their_own() {
     let download = download_zip(&app, "single.zip", zip(&[("Tool/", b""), ("Tool/run.txt", b"x")])).await;
     assert_eq!(download.extracted, Some(ExtractResult::Extracted(app.path("Tool"))));
     assert_eq!(app.names(), ["Tool", "pack", "pack (2)", "pack.zip"], "the archive is deleted, as set");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_cannot_be_extracted_is_told_and_the_archive_stays() {
+    let app = App::new();
+    app.set(|settings| settings.extract.delete_archive = true);
+    let files: [(&str, &[u8]); 4] = [("readme.txt", b"hello"), ("Film：1.txt", b"1"), ("notes.", b"2"), ("زیرنویس.srt", b"3")];
+    let extracted = download_zip(&app, "film.zip", zip(&files)).await.extracted;
+    let Some(ExtractResult::Failed(why)) = extracted else { panic!("{extracted:?}") };
+    let rest = format!("Everything else is in {}", app.path("film").display());
+    assert!(why.starts_with("notes. (") && why.ends_with(&rest), "{why}");
+    assert_eq!((app.read("film/readme.txt"), app.read("film/Film：1.txt")), (b"hello".to_vec(), b"1".to_vec()));
+    // `tar.exe` can only read such a name where Windows is set to UTF-8 or to that language.
+    assert_ne!(app.path("film/زیرنویس.srt").exists(), why.contains("1 file with letters in its name"), "{why}");
+    assert_eq!(app.names(), ["film", "film.zip"], "the archive still has what is missing");
 }
 
 #[tokio::test(flavor = "multi_thread")]

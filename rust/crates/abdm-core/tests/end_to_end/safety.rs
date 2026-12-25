@@ -227,6 +227,23 @@ async fn a_virus_scan_decides() {
     assert_eq!(app.download(server.link("off.bin")).await.scan, None);
 }
 
+/// Defender returns 0 ("no threat") also when it has found one and removed the file.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_defender_removes_is_not_clean() {
+    use abdm_core::scan::ScanResult;
+    let (app, server) = (App::new(), Server::start(&bytes(1000)).await);
+    let removes = |name: &str, says: &str| fake_scanner(&format!("del /q {}&echo Scanning {says}&exit 0", app.path(name).display()));
+    app.set_virus_scanner(Some(removes("bad.exe", "x found 1 threats.")));
+    let failure = app.failed(app.begin(server.link("bad.exe"))).await;
+    assert_eq!(failure.kind, FailureKind::Threat);
+    assert!(failure.message.contains("Defender removed the file"), "{}", failure.message);
+
+    app.set_virus_scanner(Some(removes("gone.exe", "x found no threats.")));
+    let scan = app.download(server.link("gone.exe")).await.scan;
+    assert!(matches!(&scan, Some(ScanResult::NotScanned(why)) if why.contains("gone")), "{scan:?}");
+}
+
 /// 0.6 could download torrents. Of these, only the files stay; everything else is not touched.
 #[tokio::test(flavor = "multi_thread")]
 async fn data_from_a_version_with_torrents() {

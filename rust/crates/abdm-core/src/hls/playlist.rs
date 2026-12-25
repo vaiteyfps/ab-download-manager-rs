@@ -10,6 +10,8 @@ use url::Url;
 
 const MAX_VARIANTS: usize = 500;
 const MAX_SEGMENTS: usize = 200_000;
+/// How the names of codecs for sound begin.
+const SOUND_CODECS: [&str; 8] = ["mp4a", "ac-3", "ec-3", "ac-4", "opus", "flac", "alac", "mp3"];
 /// All addresses together. Each line can be a short one relative to that of the playlist, so a small
 /// playlist can become a lot of memory.
 const MAX_ADDRESS_BYTES: usize = 32 * 1024 * 1024;
@@ -39,15 +41,17 @@ pub(super) struct Variant {
     pub(super) resolution: Option<String>,
     /// The group its sound is in; `None` = in the video itself.
     pub(super) audio_group: Option<String>,
+    /// Some streams also offer their sound alone.
+    pub(super) has_picture: bool,
 }
 
-/// Sound that comes separately from the video.
+/// The sound for some of the qualities, for example in one language.
 #[derive(Debug, PartialEq)]
 pub(super) struct Rendition {
     /// The group it belongs to, which variants name.
     pub(super) group: String,
-    /// Its media playlist.
-    pub(super) url: Url,
+    /// Its media playlist; `None` = it is in the video itself.
+    pub(super) url: Option<Url>,
     /// To be taken unless the user prefers another one, like another language.
     pub(super) default: bool,
 }
@@ -74,11 +78,19 @@ impl MediaPlaylist {
         self.segments.iter().any(|segment| segment.source.encryption.is_some())
     }
 
-    /// The extension of the joined file: `mp4` for fragmented MP4, else `ts` (MPEG-TS).
+    /// The extension of the joined file: `mp4` for fragmented MP4, `aac` or `mp3` for sound
+    /// without a container, else `ts` (MPEG-TS).
     pub(super) fn container(&self) -> &'static str {
+        if !self.maps.is_empty() {
+            return "mp4";
+        }
         let first = self.segments.first().and_then(|segment| extension(&segment.source.url));
-        let fragmented = !self.maps.is_empty() || matches!(first.as_deref(), Some("m4s" | "mp4" | "cmfv"));
-        if fragmented { "mp4" } else { "ts" }
+        match first.as_deref() {
+            Some("m4s" | "mp4" | "cmfv") => "mp4",
+            Some("aac") => "aac",
+            Some("mp3") => "mp3",
+            _ => "ts",
+        }
     }
 }
 
@@ -184,6 +196,8 @@ struct Parser<'a> {
     variant: Option<Attributes<'a>>,
     duration: f64,
     range: Option<RangeTag>,
+    /// The server does not have the segment.
+    gap: bool,
 
     // Tags for every address after them.
     /// The number of the first segment.
@@ -207,6 +221,7 @@ impl<'a> Parser<'a> {
             variant: None,
             duration: 0.0,
             range: None,
+            gap: false,
             sequence: 0,
             key: None,
             map: None,
@@ -230,7 +245,10 @@ impl<'a> Parser<'a> {
             "EXT-X-MAP" => self.add_map(&Attributes::parse(value))?,
             "EXTINF" => self.duration = parse_duration(value),
             "EXT-X-BYTERANGE" => self.range = RangeTag::parse(value),
+            "EXT-X-GAP" => self.gap = true,
             "EXT-X-ENDLIST" => self.media.ended = true,
+            // Such a list never changes, even if it does not say that it has ended.
+            "EXT-X-PLAYLIST-TYPE" => self.media.ended |= value.trim() == "VOD",
             // Tags that do not matter here, and comments.
             _ => {}
         }
@@ -255,19 +273,19 @@ impl<'a> Parser<'a> {
             bandwidth: attributes.get("BANDWIDTH").and_then(|value| value.parse().ok()).unwrap_or(0),
             resolution: attributes.get("RESOLUTION").map(str::to_owned),
             audio_group: attributes.get("AUDIO").map(str::to_owned),
+            has_picture: attributes.get("RESOLUTION").is_some() || !attributes.get("CODECS").is_some_and(is_sound),
         });
         Ok(())
     }
 
     fn add_rendition(&mut self, attributes: &Attributes<'_>) -> Result<()> {
-        // Sound without an address is in the video itself.
-        let ("AUDIO", Some(link)) = (attributes.get("TYPE").unwrap_or_default(), attributes.get("URI")) else {
+        if attributes.get("TYPE") != Some("AUDIO") {
             return Ok(());
-        };
+        }
         if self.audio.len() >= MAX_VARIANTS {
             return Err(error("too many variants"));
         }
-        let url = self.resolve(link)?;
+        let url = attributes.get("URI").map(|link| self.resolve(link)).transpose()?;
         self.audio.push(Rendition {
             group: attributes.get("GROUP-ID").unwrap_or_default().to_owned(),
             url,
@@ -295,6 +313,12 @@ impl<'a> Parser<'a> {
     fn add_segment(&mut self, link: &str) -> Result<()> {
         if self.media.segments.len() >= MAX_SEGMENTS {
             return Err(error("too many segments"));
+        }
+        if std::mem::take(&mut self.gap) {
+            // There is nothing to fetch, but it has a number like the others.
+            self.sequence = self.sequence.wrapping_add(1);
+            (self.duration, self.range) = (0.0, None);
+            return Ok(());
         }
         let url = self.resolve(link)?;
         let range = match self.range.take() {
@@ -325,6 +349,12 @@ impl<'a> Parser<'a> {
             Err(error("the playlist has no segments"))
         }
     }
+}
+
+/// Whether codecs, like `avc1.4d401e,mp4a.40.2`, are only for sound.
+fn is_sound(codecs: &str) -> bool {
+    let codecs = codecs.to_ascii_lowercase();
+    codecs.split(',').all(|codec| SOUND_CODECS.iter().any(|sound| codec.trim().starts_with(sound)))
 }
 
 /// The values of a tag: `KEY=VALUE,KEY="quoted, value"`.
@@ -452,9 +482,35 @@ mod tests {
         assert_eq!(variants[0].url.as_str(), "https://cdn.example.com/video/low/index.m3u8");
         assert_eq!((variants[0].bandwidth, variants[0].resolution.as_deref()), (800_000, Some("640x360")));
         assert_eq!((variants[0].audio_group.as_deref(), variants[1].audio_group.as_deref()), (None, Some("aud")));
-        assert_eq!(audio.len(), 1, "only sound that has an address of its own");
+        assert_eq!(audio.len(), 2, "only sound");
         assert_eq!((audio[0].group.as_str(), audio[0].default), ("aud", true));
-        assert_eq!(audio[0].url.as_str(), "https://cdn.example.com/video/audio/en.m3u8");
+        assert_eq!(audio[0].url.as_ref().unwrap().as_str(), "https://cdn.example.com/video/audio/en.m3u8");
+        assert_eq!((audio[1].group.as_str(), audio[1].url.as_ref()), ("in video", None));
+    }
+
+    #[test]
+    fn some_variants_have_no_picture() {
+        let has_picture = |attributes: &str| {
+            let text = format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1{attributes}\na.m3u8\n");
+            let Playlist::Master { variants, .. } = parse(&text, &base()).unwrap() else { panic!("a media playlist") };
+            variants[0].has_picture
+        };
+        assert!(!has_picture(",CODECS=\"mp4a.40.2\"") && !has_picture(",CODECS=\"mp4a.40.2, Opus\""));
+        assert!(has_picture("") && has_picture(",CODECS=\"\"") && has_picture(",CODECS=\"avc1.4d401e,mp4a.40.2\""));
+        assert!(has_picture(",CODECS=\"mp4a.40.2\",RESOLUTION=640x360"), "the list of codecs is not complete");
+    }
+
+    #[test]
+    fn segments_that_the_server_does_not_have() {
+        let playlist = media(
+            "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:5\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n\
+            #EXTINF:4,\na.ts\n#EXTINF:4,\n#EXT-X-GAP\nb.ts\n#EXTINF:4,\nc.ts\n",
+        );
+        let numbers: Vec<u128> =
+            playlist.segments.iter().map(|segment| u128::from_be_bytes(segment.source.encryption.as_ref().unwrap().iv)).collect();
+        assert_eq!(numbers, [5, 7], "the others keep their numbers, which the encryption needs");
+        assert!((playlist.duration() - 8.0).abs() < 1e-9);
+        assert!(playlist.ended, "it says that it is complete, although it has no end");
     }
 
     #[test]
@@ -487,7 +543,8 @@ mod tests {
     fn containers() {
         let container = |segment: &str| media(&format!("#EXTM3U\n#EXTINF:1,\n{segment}\n")).container();
         assert_eq!(container("a.ts"), "ts");
-        assert_eq!(container("a.aac?x=.mp4"), "ts");
+        assert_eq!(container("a.aac?x=.mp4"), "aac");
+        assert_eq!(container("a.mp3"), "mp3");
         assert_eq!(container("a.M4S?token=1"), "mp4");
         assert_eq!(container("a.cmfv"), "mp4");
     }

@@ -154,8 +154,9 @@ Compared to the original:
   a password, is not on its command line, where other programs could read it.
 * **Archives**: extracted with Windows' own `tar.exe` into a new folder next to the archive
   (never over existing files). The listing is checked first and archives with absolute paths,
-  `..` or drive letters are refused; links that come out of an archive are deleted, free space
-  is watched while extracting, and extracted files get Mark-of-the-Web and the virus scan.
+  `..` or drive letters are refused; links, and names that Windows cannot handle, are left out
+  (the rest is extracted, and the user is told what is missing), free space is watched while
+  extracting, and extracted files get Mark-of-the-Web and the virus scan.
 * **Clipboard**: only the text format is read, at most 4,096 characters, and nothing is added
   without a click on the popup; the popup never takes focus from the app you are typing in.
   What password managers mark as private is not looked at.
