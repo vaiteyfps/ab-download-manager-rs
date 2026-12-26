@@ -27,7 +27,7 @@ component ChipButton inherits Pressable {
     }
     Rectangle {
         border-radius: 17px;
-        background: Theme.gradient;
+        background: Theme.gradient-fill;
         opacity: root.chip.selected ? 1 : 0;
         animate opacity {
             duration: Motion.normal;
@@ -117,6 +117,74 @@ component Chips inherits TouchArea {
     }
 }
 
+// The small picture of a finished file, which comes in softly. Rust has rounded its corners.
+component Preview inherits Rectangle {
+    in property <DownloadRow> download;
+    property <image> picture: Downloads.preview(root.download.id, round(root.width / 1phx), Downloads.previews);
+    property <bool> shown: root.picture.width > 0;
+    property <float> here: root.shown ? 1 : 0;
+    animate here {
+        duration: 360ms;
+        easing: ease-out;
+    }
+    visible: root.shown;
+    opacity: root.here;
+    Image {
+        width: root.width;
+        height: root.height;
+        source: root.picture;
+        accessible-role: none;
+    }
+    Rectangle {
+        border-radius: root.width * 0.28;
+        border-width: 1px;
+        border-color: Theme.dark ? #ffffff26 : #10182826;
+    }
+    if root.download.kind == FileKind.video: Rectangle {
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: #05060aa6;
+        Icon {
+            glyph: Glyph.play;
+            size: 10px;
+            tint: #ffffff;
+        }
+    }
+}
+
+// A tick that draws itself on a green tile, while `drawn` goes from 0 to 1.
+component Tick inherits Rectangle {
+    in property <float> drawn;
+    property <float> pop: clamp(root.drawn / 0.4, 0, 1);
+    // It gets a little too large, and falls back.
+    property <float> size: 0.55 + 0.45 * root.pop + 0.22 * Math.sin(root.pop * 180deg);
+    property <float> pen: clamp((root.drawn - 0.25) / 0.6, 0, 1);
+    property <float> down: min(1, root.pen / 0.34);
+    property <float> up: max(0, (root.pen - 0.34) / 0.66);
+    Rectangle {
+        width: root.width * root.size;
+        height: self.width;
+        border-radius: self.width * 0.28;
+        opacity: min(1, root.pop * 2);
+        background: @linear-gradient(150deg, #22c990 0%, #05966a 100%);
+        drop-shadow-color: Theme.good.with-alpha(0.55);
+        drop-shadow-blur: 14px;
+        if root.pen > 0: Path {
+            width: parent.width * 0.62;
+            height: self.width;
+            viewbox-width: 24;
+            viewbox-height: 24;
+            stroke: #ffffff;
+            stroke-width: 3px;
+            stroke-line-cap: round;
+            MoveTo { x: 4; y: 13; }
+            LineTo { x: 4 + 5.5 * root.down; y: 13 + 5.5 * root.down; }
+            LineTo { x: 4 + 5.5 * root.down + 10.5 * root.up; y: 13 + 5.5 * root.down - 12 * root.up; }
+        }
+    }
+}
+
 component Card inherits Rectangle {
     in property <DownloadRow> download;
     in property <int> index;
@@ -134,10 +202,38 @@ component Card inherits Rectangle {
     // Not here yet: it comes in when its turn is up.
     property <bool> waiting: false;
     property <float> here: root.waiting ? 0 : 1;
-    property <float> flash: 0;
-    property <DownloadState> state: root.download.state;
 
-    height: 88px;
+    // A card becomes a row in the block of its day: from 0 to 1.
+    property <float> flat: root.download.joined ? 1 : 0;
+    animate flat {
+        duration: Motion.calm ? 0ms : 340ms;
+        easing: cubic-bezier(0.3, 0, 0.1, 1);
+    }
+    property <length> head: root.download.heading != "" ? 34px : 0px;
+    property <length> above: 5px * (1 - root.flat) + (root.download.first ? 5px * root.flat : 0px);
+    property <length> below: 5px * (1 - root.flat) + (root.download.last ? 7px * root.flat : 0px);
+    property <length> body: 78px - 20px * root.flat;
+
+    // The moment of finishing, from 0 to 1: the bar fills up and melts, a tick is drawn, and light runs
+    // across the card. Rust lets the download settle a little later.
+    property <float> moment: root.download.finishing ? 1 : 0;
+    animate moment { duration: root.download.finishing ? 1500ms : 0ms; }
+    property <float> melted: !root.done ? 0 : root.download.finishing ? clamp((root.moment - 0.3) / 0.2, 0, 1) : 1;
+    property <float> sweep: clamp((root.moment - 0.32) / 0.55, 0, 1);
+    property <float> flash: Math.sin(clamp((root.moment - 0.2) / 0.8, 0, 1) * 180deg);
+    // The tick makes room for the file's own picture when the card settles.
+    property <float> ticked: root.download.finishing ? 1 : 0;
+    animate ticked { duration: root.download.finishing ? 0ms : 300ms; }
+
+    property <bool> lit: root.running && root.download.progress > 0;
+    // In step with the bar.
+    property <float> arrived: clamp(root.download.progress, 0, 1);
+    animate arrived {
+        duration: 480ms;
+        easing: ease-out;
+    }
+
+    height: root.head + root.above + root.body + root.below;
     accessible-role: list-item;
     accessible-label: root.download.name + ", " + root.download.status;
     accessible-item-selectable: true;
@@ -146,13 +242,13 @@ component Card inherits Rectangle {
     accessible-action-default => { root.opened(); }
 
     init => {
-        if (root.arriving) {
+        if (root.arriving || root.download.settling) {
             root.waiting = true;
             arrive.running = true;
         }
     }
     arrive := Timer {
-        interval: 16ms + min(root.index, 9) * 28ms;
+        interval: root.arriving ? 16ms + min(root.index, 9) * 28ms : 16ms;
         running: false;
         triggered => {
             self.running = false;
@@ -163,27 +259,19 @@ component Card inherits Rectangle {
         duration: root.waiting ? 0ms : 320ms;
         easing: ease-out;
     }
-    // A download that has just finished lights up for a moment.
-    changed state => {
-        if (root.state == DownloadState.done) {
-            root.flash = 1;
-            fade.running = true;
-        }
-    }
-    fade := Timer {
-        interval: 650ms;
-        running: false;
-        triggered => {
-            self.running = false;
-            root.flash = 0;
-        }
-    }
-    animate flash {
-        duration: 500ms;
-        easing: ease-out;
-    }
 
+    if root.download.heading != "": Text {
+        x: 18px;
+        y: root.index == 0 ? 6px : 11px;
+        text: root.download.heading;
+        color: Theme.muted;
+        font-size: Theme.small;
+        font-weight: 600;
+        opacity: root.here;
+    }
     touch := TouchArea {
+        y: root.head;
+        height: parent.height - root.head;
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down) {
                 root.pressed-at(event, { x: self.absolute-position.x + self.mouse-x, y: self.absolute-position.y + self.mouse-y });
@@ -194,32 +282,126 @@ component Card inherits Rectangle {
     Rectangle {
         // Beside it there is room for its shadow.
         x: 12px;
-        y: 5px + (1 - root.here) * 14px;
+        y: root.head + root.above + (1 - root.here) * 14px;
         width: root.width - 26px;
-        height: root.height - 10px;
+        height: root.body;
         opacity: root.here;
-        border-radius: Theme.radius-card;
-        background: root.download.selected ? Theme.surface.mix(Theme.accent, Theme.dark ? 0.84 : 0.92) : root.hovered ? Theme.surface-2 : Theme.surface;
-        border-width: 1px;
+        border-top-left-radius: !root.download.joined || root.download.first ? Theme.radius-card : 0px;
+        border-top-right-radius: self.border-top-left-radius;
+        border-bottom-left-radius: !root.download.joined || root.download.last ? Theme.radius-card : 0px;
+        border-bottom-right-radius: self.border-bottom-left-radius;
+        background: root.download.joined ? Theme.surface : root.download.selected ? Theme.surface.mix(Theme.accent, Theme.dark ? 0.84 : 0.92) : root.hovered ? Theme.surface-2 : @linear-gradient(180deg, Theme.surface.mix(#8c9cff, Theme.dark ? 0.94 : 1) 0%, Theme.surface 100%);
+        border-width: root.download.joined ? 0px : 1px;
         border-color: root.flash > 0 ? Theme.good.with-alpha(root.flash) : root.download.selected ? Theme.accent-ink.with-alpha(0.8) : root.hovered ? Theme.line-2 : Theme.line;
-        drop-shadow-color: root.flash > 0 ? Theme.good.with-alpha(0.45 * root.flash) : Theme.shadow.with-alpha(root.hovered ? 0.3 : 0);
+        drop-shadow-color: root.flash > 0 ? Theme.good.with-alpha(0.45 * root.flash) : Theme.shadow.with-alpha(root.hovered && !root.download.joined ? 0.3 : 0);
         drop-shadow-blur: 10px;
         drop-shadow-offset-y: 4px;
         animate background, drop-shadow-color { duration: Motion.quick; }
 
-        HorizontalLayout {
-            padding-left: 15px;
-            padding-right: 12px;
-            spacing: 16px;
-            cross-axis-alignment: center;
-            KindTile {
-                kind: root.download.kind;
-                glow: root.running && !root.asleep ? Motion.pulse(2000ms) : root.flash;
+        // In a block, the light of the mouse and of the selection keeps a distance from its edges.
+        if root.download.joined: Rectangle {
+            x: 5px;
+            y: 3px;
+            width: parent.width - 10px;
+            height: parent.height - 6px;
+            border-radius: 12px;
+            background: root.download.selected ? Theme.accent.with-alpha(Theme.dark ? 0.2 : 0.1) : root.hovered ? Theme.hover : transparent;
+            border-width: 1px;
+            border-color: root.download.selected ? Theme.accent-ink.with-alpha(0.6) : transparent;
+            animate background, border-color { duration: Motion.quick; }
+        }
+        if root.download.joined && !root.download.first: Rectangle {
+            x: 74px;
+            y: 0;
+            width: parent.width - 90px;
+            height: 1px;
+            background: Theme.line;
+        }
+        // What has arrived lights up the card, brightest where the download is.
+        if root.lit: Rectangle {
+            property <length> front: column.x + column.width * root.arrived - 1px;
+            property <float> breath: root.asleep ? 1 : 0.85 + 0.15 * Motion.pulse(2400ms);
+            // On white, only a bright colour looks like light.
+            property <color> light: (root.download.state == DownloadState.running ? #22d3ee : #c084fc).with-alpha(Theme.dark ? 0.6 : 0.42);
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: Theme.radius-card - 1px;
+            clip: true;
+            Rectangle {
+                x: 0;
+                width: parent.front;
+                background: @linear-gradient(90deg, Theme.accent.with-alpha(0.03) 0%, Theme.accent.with-alpha(0.19 * parent.breath) 100%);
             }
-            VerticalLayout {
+            Rectangle {
+                x: parent.front;
+                width: 90px;
+                background: @linear-gradient(90deg, Theme.accent.with-alpha(0.19 * parent.breath) 0%, Theme.accent.with-alpha(0.06 * parent.breath) 45%, Theme.accent.with-alpha(0) 100%);
+            }
+            // The lamp at the head of the bar. Only its shadow is in view.
+            Rectangle {
+                x: -200px;
+                y: 41px - self.height / 2;
+                width: 76px;
+                height: 34px;
+                border-radius: 17px;
+                background: #ffffff;
+                drop-shadow-color: parent.light.transparentize(1 - parent.breath);
+                drop-shadow-blur: 42px;
+                drop-shadow-offset-x: parent.front + 200px - self.width / 2;
+            }
+        }
+        // The upper edge catches the light.
+        if Theme.dark && (!root.download.joined || root.download.first): Rectangle {
+            x: Theme.radius-card;
+            y: 0;
+            width: parent.width - 2 * Theme.radius-card;
+            height: 1px;
+            background: @linear-gradient(90deg, #ffffff00 0%, #ffffff2e 20%, #ffffff2e 80%, #ffffff00 100%);
+        }
+        if root.sweep > 0 && root.sweep < 1: Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: Theme.radius-card - 1px;
+            clip: true;
+            Rectangle {
+                width: 300px;
+                x: (parent.width + self.width) * root.sweep - self.width;
+                background: @linear-gradient(100deg, Theme.good.with-alpha(0) 0%, Theme.good.with-alpha(0.16) 45%, (Theme.dark ? #7df2c6 : Theme.good).with-alpha(0.24) 62%, Theme.good.with-alpha(0) 100%);
+            }
+        }
+
+        HorizontalLayout {
+            padding-left: 15px + 3px * root.flat;
+            padding-right: 12px;
+            spacing: 16px + 2px * root.flat;
+            cross-axis-alignment: center;
+            Rectangle {
+                width: tile.size;
+                height: tile.size;
+                tile := KindTile {
+                    kind: root.download.kind;
+                    size: 48px - 10px * root.flat;
+                    glow: root.running && !root.asleep ? Motion.pulse(2000ms) : 0;
+                    opacity: 1 - root.ticked * clamp(root.moment * 6 - 0.6, 0, 1);
+                }
+                if root.download.joined && root.download.has-preview: Preview {
+                    width: 38px;
+                    height: 38px;
+                    download: root.download;
+                }
+                if root.ticked > 0: Tick {
+                    drawn: root.download.finishing ? clamp((root.moment - 0.08) / 0.5, 0, 1) : 1;
+                    opacity: root.ticked;
+                }
+            }
+            column := VerticalLayout {
                 horizontal-stretch: 1;
-                spacing: 7px;
                 HorizontalLayout {
+                    height: 23px;
                     spacing: 14px;
                     Text {
                         text: root.download.name;
@@ -227,33 +409,44 @@ component Card inherits Rectangle {
                         color: Theme.text;
                         font-size: Theme.strong;
                         font-weight: 600;
+                        vertical-alignment: center;
                         overflow: elide;
                     }
-                    if !root.done && root.download.percent != "": Text {
+                    if root.melted < 1 && root.download.percent != "": Text {
+                        property <bool> large: root.running || root.done;
                         text: root.download.percent;
-                        color: root.running ? Theme.text : Theme.muted;
-                        font-size: Theme.body;
-                        font-weight: 600;
+                        color: root.done ? Theme.good : root.running ? Theme.text : Theme.muted;
+                        opacity: 1 - root.melted;
+                        font-family: Theme.number-font;
+                        font-size: self.large ? 17px : Theme.body;
+                        font-weight: self.large ? 700 : 600;
                         horizontal-alignment: right;
+                        vertical-alignment: center;
                     }
                 }
-                if !root.done: Bar {
-                    value: root.download.progress;
-                    state: root.download.state;
-                    asleep: root.asleep;
+                Rectangle {
+                    height: 18px - 14px * root.melted;
+                    if root.melted < 1: Bar {
+                        y: 5px;
+                        value: root.download.progress;
+                        state: root.download.state;
+                        asleep: root.asleep;
+                        opacity: 1 - root.melted;
+                    }
                 }
                 HorizontalLayout {
                     spacing: 7px;
                     Text {
                         text: root.download.status;
-                        color: States.tint(root.download.state);
+                        color: root.lit ? States.tint(root.download.state).mix(Theme.text, 0.75) : States.tint(root.download.state);
                         font-size: Theme.small;
                         font-weight: 600;
                     }
                     Text {
                         text: root.download.detail != "" ? "·  " + root.download.detail : "";
                         horizontal-stretch: 1;
-                        color: root.download.state == DownloadState.failed ? Theme.bad : Theme.muted;
+                        // The light behind it takes some of its contrast.
+                        color: root.download.state == DownloadState.failed ? Theme.bad : root.lit ? Theme.muted.mix(Theme.text, 0.65) : Theme.muted;
                         font-size: Theme.small;
                         overflow: elide;
                     }
@@ -489,14 +682,7 @@ export component DownloadsPage inherits Rectangle {
     property <int> settled;
 
     public function focus-list() { keys.focus(); }
-    public function show-row(row: int) {
-        let top = row * 88px;
-        if (row >= 0 && top < -rows.content-y) {
-            rows.content-y = -top;
-        } else if (row >= 0 && top + 88px > rows.visible-height - rows.content-y) {
-            rows.content-y = rows.visible-height - top - 88px;
-        }
-    }
+    public function show-row(row: int) { rows.ensure-row-visible(row, ScrollBehavior.instant); }
 
     init => { settle.running = true; }
     // What somebody has typed is for the download that was selected until this press. So the press only
@@ -565,9 +751,9 @@ export component DownloadsPage inherits Rectangle {
                     } else if (event.text == Key.DownArrow) {
                         Downloads.move(1, event.modifiers.shift);
                     } else if (event.text == Key.PageUp) {
-                        Downloads.move(-floor(rows.visible-height / 88px), event.modifiers.shift);
+                        Downloads.page(rows.visible-height, false, event.modifiers.shift);
                     } else if (event.text == Key.PageDown) {
-                        Downloads.move(floor(rows.visible-height / 88px), event.modifiers.shift);
+                        Downloads.page(rows.visible-height, true, event.modifiers.shift);
                     } else if (event.text == Key.Home) {
                         Downloads.move(-1000000, event.modifiers.shift);
                     } else if (event.text == Key.End) {

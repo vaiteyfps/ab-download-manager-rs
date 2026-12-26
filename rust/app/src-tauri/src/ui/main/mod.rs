@@ -20,6 +20,7 @@ use super::generated::{
     Theme, Toasts,
 };
 use super::message::{Agreed, Answer, Question};
+use super::previews::{Of, Previews};
 use super::taskbar::{Progress, Taskbar};
 use super::window::{self, Entrance, Place};
 use super::{spawn, text};
@@ -35,13 +36,18 @@ use menus::next_entry;
 use models::update_rows;
 use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::event::WindowEvent;
-use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, PhysicalPosition, PhysicalSize, Timer, TimerMode, VecModel};
+use slint::{CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, PhysicalPosition, PhysicalSize, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 /// The size of the window when it opens for the first time, in logical pixels.
 const SIZE: (f32, f32) = (1180.0, 740.0);
+/// So long a download that has finished stays where it is. The card shows it meanwhile (see
+/// downloads.slint).
+const FINISHING: Duration = Duration::from_millis(1700);
+/// And so long it takes to come in at its new place.
+const SETTLING: Duration = Duration::from_millis(450);
 
 /// What stays the same when the window is closed and opened again.
 #[derive(Default)]
@@ -65,6 +71,7 @@ struct Main {
     /// The downloads the rows below belong to.
     shown: RefCell<Vec<DownloadId>>,
     rows: Rc<VecModel<DownloadRow>>,
+    previews: Rc<Previews>,
     speeds: RefCell<Speeds>,
     /// Takes a sample of the speed every second, while something is going on.
     sampling: Timer,
@@ -110,7 +117,8 @@ pub(super) fn show() {
 
 pub(super) fn downloads_changed(changed: Vec<DownloadSnapshot>, removed: &[DownloadId]) {
     with(|main| {
-        main.list.borrow_mut().downloads_changed(changed, removed);
+        let finished = main.list.borrow_mut().downloads_changed(changed, removed);
+        main.let_settle(finished);
         main.show_list();
         main.show_live();
         main.show_details();
@@ -193,6 +201,7 @@ impl Main {
             list: RefCell::new(List::new(view, manager.list(), manager.queues(), &settings)),
             shown: RefCell::default(),
             rows: Rc::default(),
+            previews: Previews::new(previews_changed(&window)),
             speeds: RefCell::default(),
             sampling: Timer::default(),
             limit: Cell::new(manager.speed_limit_now()),
@@ -268,6 +277,16 @@ impl Main {
                 }
             }
         });
+
+        let main = Rc::downgrade(self);
+        downloads.on_page(move |height, down, extend| {
+            let by = main.upgrade().map_or(0, |main| main.list.borrow().page(height, down));
+            if let Some(main) = main.upgrade() {
+                main.window.global::<Downloads>().invoke_move(i32::try_from(by).unwrap_or(0), extend);
+            }
+        });
+        let main = Rc::downgrade(self);
+        downloads.on_preview(move |id, size, _| main.upgrade().map_or_default(|main| main.preview(id, size)));
 
         let menus = self.window.global::<Menus>();
         menus.on_open(self.handler_with(|main, kind| main.open_menu(kind)));
@@ -398,6 +417,39 @@ impl Main {
         if !downloads.get_chips().iter().eq(chips.iter().cloned()) {
             downloads.set_chips(super::list(chips));
         }
+    }
+
+    /// Let the downloads that have just finished show it, and then go to their place.
+    fn let_settle(self: &Rc<Self>, finished: Vec<DownloadId>) {
+        if finished.is_empty() {
+            return;
+        }
+        if !super::platform::animations_are_on() {
+            let mut list = self.list.borrow_mut();
+            list.settle(&finished);
+            list.end_settling(&finished);
+            return;
+        }
+        let settle = self.handler(move |main| {
+            main.list.borrow_mut().settle(&finished);
+            main.show_list();
+            let finished = finished.clone();
+            let end = main.handler(move |main| {
+                main.list.borrow_mut().end_settling(&finished);
+                main.show_list();
+            });
+            Timer::single_shot(SETTLING, end);
+        });
+        Timer::single_shot(FINISHING, settle);
+    }
+
+    /// The small picture of a finished download, for a card in view.
+    fn preview(&self, id: i32, size: i32) -> Image {
+        let (Ok(id), Ok(size @ 1..)) = (DownloadId::try_from(id), u32::try_from(size)) else { return Image::default() };
+        let list = self.list.borrow();
+        let Some(download) = list.get(id) else { return Image::default() };
+        let of = Of { id, finished: download.complete_time.unwrap_or(download.last_try), size };
+        self.previews.picture(of, || download.folder.join(&download.name))
     }
 
     // ---------------------------------------------------------------- what is going on
@@ -542,6 +594,17 @@ fn native_event(main: &Weak<Main>, event: &WindowEvent) {
             main.paint_lights();
         }),
         _ => {}
+    }
+}
+
+/// Makes the cards in view ask for their previews again.
+fn previews_changed(window: &MainWindow) -> impl Fn() + 'static {
+    let window = window.as_weak();
+    move || {
+        if let Some(window) = window.upgrade() {
+            let downloads = window.global::<Downloads>();
+            downloads.set_previews(downloads.get_previews().wrapping_add(1));
+        }
     }
 }
 

@@ -20,6 +20,7 @@ mod message;
 mod pace;
 mod platform;
 mod power;
+mod previews;
 mod progress;
 mod recovery;
 #[cfg(test)]

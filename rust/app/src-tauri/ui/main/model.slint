@@ -143,6 +143,7 @@ export global Toasts {
 // ---------------------------------------------------------------- the downloads
 
 export struct DownloadRow {
+    id: int,
     name: string,
     kind: FileKind,
     state: DownloadState,
@@ -154,6 +155,19 @@ export struct DownloadRow {
     rate: string,
     date: string,
     selected: bool,
+    // The heading above it, if a new day begins with it.
+    heading: string,
+    // It has finished and lies in one block with those around it, instead of being a card of its own.
+    joined: bool,
+    // Whether it begins and ends its block.
+    first: bool,
+    last: bool,
+    // It has just finished, and shows that for a moment.
+    finishing: bool,
+    // After that it has come to its place among the finished ones.
+    settling: bool,
+    // Windows may have a small picture of the file.
+    has-preview: bool,
 }
 
 export struct Chip {
@@ -190,6 +204,12 @@ export global Downloads {
     callback press-right();
     // Move the selection up or down.
     callback move(by: int, extend: bool);
+    // Move it by as many rows as fit into this height.
+    callback page(height: length, down: bool, extend: bool);
+    // The small picture of a file, `size` physical pixels wide and high. It is empty until it is there. Then
+    // `previews` goes up, and everybody asks again.
+    in-out property <int> previews;
+    pure callback preview(id: int, size: int, previews: int) -> image;
 }
 
 // The panel about what is going on.

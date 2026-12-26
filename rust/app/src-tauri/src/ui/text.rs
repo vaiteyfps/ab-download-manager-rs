@@ -6,6 +6,9 @@ use url::Url;
 
 const KB: u64 = 1024;
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const MONTH_NAMES: [&str; 12] =
+    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 const MINUTES_PER_DAY: u32 = 24 * 60;
 
 /// A number of bytes, like the original app writes them: "465.35 MB", "1.1 GB", "512 B".
@@ -61,6 +64,30 @@ fn date_seen_from(then: LocalDateTime, now: LocalDateTime) -> String {
         1 => format!("Yesterday, {hour:02}:{minute:02}"),
         _ if year == now.year => format!("{month_name} {day}, {hour:02}:{minute:02}"),
         _ => format!("{month_name} {day}, {year}"),
+    }
+}
+
+/// The heading that a moment belongs under in a list by day, and what is left to say about it there:
+/// "Yesterday" and "14:05", or "November" and "Nov 3, 14:05".
+pub(super) fn heading(millis: i64) -> (String, String) {
+    heading_seen_from(sys::local_date_time(millis), sys::local_date_time(sys::now_millis()))
+}
+
+fn heading_seen_from(then: LocalDateTime, now: LocalDateTime) -> (String, String) {
+    let LocalDateTime { year, month, day, hour, minute } = then;
+    let that_day = sys::days_from_civil(year, month, day);
+    let days_ago = sys::days_from_civil(now.year, now.month, now.day) - that_day;
+    // The first of January 1970 was a Thursday.
+    let weekday = WEEKDAYS.get((that_day + 3).rem_euclid(7) as usize).copied().unwrap_or_default();
+    let month = MONTH_NAMES.get(month as usize - 1).copied().unwrap_or_default();
+    let time = format!("{hour:02}:{minute:02}");
+    match days_ago {
+        // The clock of the PC may have been wrong.
+        ..=0 => ("Today".into(), time),
+        1 => ("Yesterday".into(), time),
+        2..=6 => (weekday.into(), time),
+        _ if year == now.year => (month.into(), date_seen_from(then, now)),
+        _ => (format!("{month} {year}"), date_seen_from(then, now)),
     }
 }
 
@@ -162,6 +189,23 @@ mod tests {
         assert_eq!(date_seen_from(at(2026, 12, 31), now), "Yesterday, 09:05");
         assert_eq!(date_seen_from(at(2026, 12, 16), now), "Dec 16, 2026");
         assert_eq!(date_seen_from(at(2026, 12, 16), at(2026, 12, 20)), "Dec 16, 09:05");
+    }
+
+    #[test]
+    fn a_list_by_day_has_headings() {
+        let at = |year, month, day| LocalDateTime { year, month, day, hour: 9, minute: 5 };
+        let now = at(2026, 12, 25);
+        for (then, heading, rest) in [
+            (at(2026, 12, 26), "Today", "09:05"),
+            (now, "Today", "09:05"),
+            (at(2026, 12, 24), "Yesterday", "09:05"),
+            (at(2026, 12, 23), "Wednesday", "09:05"),
+            (at(2026, 12, 19), "Saturday", "09:05"),
+            (at(2026, 12, 18), "December", "Dec 18, 09:05"),
+            (at(2025, 12, 31), "December 2025", "Dec 31, 2025"),
+        ] {
+            assert_eq!(heading_seen_from(then, now), (heading.into(), rest.into()));
+        }
     }
 
     #[test]

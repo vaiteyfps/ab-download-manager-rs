@@ -18,6 +18,8 @@ export component Bar inherits Rectangle {
         duration: 480ms;
         easing: ease-out;
     }
+    // The light at its head.
+    in property <bool> lamp: root.moving && !root.unknown && root.value > 0;
     // Read only while the bar is on the move, so a resting bar costs nothing.
     property <float> phase: root.moving && (root.unknown || root.value > 0.01) ? Motion.wave(1800ms) : 0;
 
@@ -44,6 +46,7 @@ export component Bar inherits Rectangle {
         background: root.state == DownloadState.running ? Theme.gradient : root.state == DownloadState.busy ? Theme.busy : root.state == DownloadState.done ? Theme.good : root.state == DownloadState.failed ? Theme.bad : root.state == DownloadState.queued ? Theme.info.with-alpha(0.8) : Theme.faint;
         drop-shadow-color: root.state == DownloadState.running ? Theme.accent.with-alpha(Theme.dark ? 0.7 : 0.4) : transparent;
         drop-shadow-blur: 12px;
+        animate background { duration: Motion.slow; }
         // Light runs along what has arrived.
         if root.moving && !root.unknown && root.phase > 0: Rectangle {
             border-radius: root.height / 2;
@@ -54,6 +57,16 @@ export component Bar inherits Rectangle {
                 background: @linear-gradient(90deg, #ffffff00 0%, #ffffff73 50%, #ffffff00 100%);
             }
         }
+    }
+    if root.lamp: Rectangle {
+        x: clamp(fill.width - 6px, 0px, root.width - 6px);
+        y: (root.height - self.height) / 2;
+        width: 10px;
+        height: 10px;
+        border-radius: 5px;
+        background: #ffffff;
+        drop-shadow-color: root.state == DownloadState.running ? Theme.accent-2 : Theme.busy;
+        drop-shadow-blur: 14px;
     }
 }
 

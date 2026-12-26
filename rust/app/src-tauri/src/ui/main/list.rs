@@ -6,14 +6,16 @@ use crate::ui::generated::FileKind;
 use abdm_core::scan::ScanResult;
 use abdm_core::sys;
 use abdm_core::{Category, DownloadId, DownloadSnapshot, DownloadStatus, Queue, QueueId, Settings};
+use slint::SharedString;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 /// What the downloads are sorted by.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum SortBy {
+    /// When it was finished, or tried last. The list has a heading for each day then.
     #[default]
-    LastTry,
+    Date,
     Name,
     Size,
     Progress,
@@ -23,11 +25,11 @@ pub(super) enum SortBy {
 }
 
 impl SortBy {
-    pub(super) const ALL: [Self; 7] = [Self::LastTry, Self::Name, Self::Size, Self::Progress, Self::TimeLeft, Self::Speed, Self::Site];
+    pub(super) const ALL: [Self; 7] = [Self::Date, Self::Name, Self::Size, Self::Progress, Self::TimeLeft, Self::Speed, Self::Site];
 
     pub(super) fn name(self) -> &'static str {
         match self {
-            Self::LastTry => "Last try",
+            Self::Date => "Date",
             Self::Name => "Name",
             Self::Size => "Size",
             Self::Progress => "Progress",
@@ -48,7 +50,7 @@ impl SortBy {
         let progress = |download: &DownloadSnapshot| status::progress(download).unwrap_or(-1.0);
         let left = |download: &DownloadSnapshot| download.eta_seconds.unwrap_or(u64::MAX);
         match self {
-            Self::LastTry => a.last_try.cmp(&b.last_try),
+            Self::Date => one.date.cmp(&other.date),
             Self::Name => one.name.cmp(&other.name),
             Self::Size => size(a).cmp(&size(b)),
             Self::Progress => progress(a).total_cmp(&progress(b)),
@@ -94,15 +96,55 @@ struct Entry {
     name: String,
     /// The site it comes from.
     site: String,
+    /// When it was finished, or tried last.
+    date: i64,
+    /// The heading of its day, and its date under that.
+    heading: SharedString,
+    date_there: SharedString,
+    /// It has finished a moment ago, and shows that before it goes to its place among the others.
+    is_finishing: bool,
+    /// It has just gone to that place, and comes in softly there.
+    is_settling: bool,
     /// How it looks while it is not selected.
     row: DownloadRow,
 }
 
 impl Entry {
     fn new(download: DownloadSnapshot) -> Self {
-        Self { name: download.name.to_lowercase(), site: text::host(&download.link), row: row(&download, false), download }
+        let date = date(&download);
+        let (heading, date_there) = text::heading(date);
+        Self {
+            name: download.name.to_lowercase(),
+            site: text::host(&download.link),
+            date,
+            heading: heading.into(),
+            date_there: date_there.into(),
+            is_finishing: false,
+            is_settling: false,
+            row: row(&download, false),
+            download,
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.download.status == DownloadStatus::Completed && !self.is_finishing
+    }
+
+    /// Whether it belongs above all days: something goes on with it, or it was left unfinished today.
+    /// So it stays where it is when it is paused.
+    fn is_now(&self) -> bool {
+        match self.row.state {
+            _ if self.is_finishing => true,
+            DownloadState::Running | DownloadState::Busy | DownloadState::Queued => true,
+            DownloadState::Done => false,
+            DownloadState::Waiting | DownloadState::Paused | DownloadState::Failed => self.heading == TODAY,
+        }
     }
 }
+
+/// The headings of the list by day that this file has to know.
+const NOW: &str = "Now";
+const TODAY: &str = "Today";
 
 pub(super) struct List {
     pub(super) view: View,
@@ -155,13 +197,50 @@ impl List {
         &self.queues
     }
 
-    pub(super) fn downloads_changed(&mut self, changed: Vec<DownloadSnapshot>, removed: &[DownloadId]) {
-        self.downloads.extend(changed.into_iter().map(|download| (download.id, Entry::new(download))));
+    /// Returns the downloads that have just finished. They stay where they are, for the moment of
+    /// finishing, until [`List::settle`] is called.
+    pub(super) fn downloads_changed(&mut self, changed: Vec<DownloadSnapshot>, removed: &[DownloadId]) -> Vec<DownloadId> {
+        let mut finished = Vec::new();
+        for download in changed {
+            let id = download.id;
+            let mut entry = Entry::new(download);
+            if entry.row.state == DownloadState::Done
+                && let Some(before) = self.downloads.get(&id)
+            {
+                let has_just_finished = matches!(before.row.state, DownloadState::Running | DownloadState::Busy);
+                entry.is_finishing = before.is_finishing || has_just_finished;
+                if has_just_finished {
+                    finished.push(id);
+                }
+            }
+            self.downloads.insert(id, entry);
+        }
         for id in removed {
             self.downloads.remove(id);
             self.selected.remove(id);
         }
         self.arrange();
+        finished
+    }
+
+    /// The moment of finishing is over: these downloads go to their place among the finished ones.
+    pub(super) fn settle(&mut self, finished: &[DownloadId]) {
+        for id in finished {
+            if let Some(entry) = self.downloads.get_mut(id) {
+                entry.is_finishing = false;
+                entry.is_settling = true;
+            }
+        }
+        self.arrange();
+    }
+
+    /// They are there. From now on they are like all others.
+    pub(super) fn end_settling(&mut self, finished: &[DownloadId]) {
+        for id in finished {
+            if let Some(entry) = self.downloads.get_mut(id) {
+                entry.is_settling = false;
+            }
+        }
     }
 
     pub(super) fn queues_changed(&mut self, queues: Vec<Queue>) {
@@ -242,21 +321,20 @@ impl List {
         shown.or_else(|| self.queues.first())
     }
 
-    fn is_on_shelf(&self, download: &DownloadSnapshot) -> bool {
-        let is_done = download.status == DownloadStatus::Completed;
+    fn is_on_shelf(&self, entry: &Entry) -> bool {
         match self.view.shelf {
             Shelf::All => true,
-            Shelf::Done => is_done,
-            Shelf::Active | Shelf::Queues => !is_done,
+            Shelf::Done => entry.is_done(),
+            Shelf::Active | Shelf::Queues => !entry.is_done(),
         }
     }
 
-    fn passes(&self, download: &DownloadSnapshot, filter: &Filter) -> bool {
-        self.is_on_shelf(download)
+    fn passes(&self, entry: &Entry, filter: &Filter) -> bool {
+        self.is_on_shelf(entry)
             && match filter {
                 Filter::None => true,
-                Filter::Category(name) => self.category_of(download).is_some_and(|category| category.name == *name),
-                Filter::Queue(id) => download.queue_id == *id,
+                Filter::Category(name) => self.category_of(&entry.download).is_some_and(|category| category.name == *name),
+                Filter::Queue(id) => entry.download.queue_id == *id,
             }
     }
 
@@ -276,11 +354,12 @@ impl List {
     fn arrange(&mut self) {
         self.renew_dates();
         let View { filter, sort, ascending, .. } = &self.view;
-        let mut shown: Vec<&Entry> =
-            self.downloads.values().filter(|entry| self.passes(&entry.download, filter) && self.is_found(entry)).collect();
+        let mut shown: Vec<&Entry> = self.downloads.values().filter(|entry| self.passes(entry, filter) && self.is_found(entry)).collect();
         shown.sort_by(|a, b| {
             let order = sort.compare(a, b).then(a.download.id.cmp(&b.download.id));
-            if *ascending { order } else { order.reverse() }
+            let order = if *ascending { order } else { order.reverse() };
+            // What is going on is on top of the days, whichever way they go.
+            if *sort == SortBy::Date { b.is_now().cmp(&a.is_now()).then(order) } else { order }
         });
         self.order = shown.into_iter().map(|entry| entry.download.id).collect();
     }
@@ -290,7 +369,7 @@ impl List {
         let today = today();
         if std::mem::replace(&mut self.day, today) != today {
             for entry in self.downloads.values_mut() {
-                entry.row = row(&entry.download, false);
+                *entry = Entry { is_finishing: entry.is_finishing, ..Entry::new(entry.download.clone()) };
             }
         }
     }
@@ -299,7 +378,7 @@ impl List {
     /// each chip.
     fn counts(&self) -> HashMap<Filter, usize> {
         let mut counts = HashMap::new();
-        for download in self.all().filter(|download| self.is_on_shelf(download)) {
+        for download in self.downloads.values().filter(|entry| self.is_on_shelf(entry)).map(|entry| &entry.download) {
             let own = match self.view.shelf {
                 Shelf::Queues => Some(Filter::Queue(download.queue_id)),
                 _ => self.category_of(download).map(|category| Filter::Category(category.name.clone())),
@@ -348,11 +427,44 @@ impl List {
 
     /// The downloads that are shown, with their rows.
     pub(super) fn rows(&self) -> Vec<(DownloadId, DownloadRow)> {
-        let row = |id: &DownloadId| {
-            let row = self.downloads.get(id)?.row.clone();
-            Some((*id, DownloadRow { selected: self.selected.contains(id), ..row }))
+        let entries: Vec<&Entry> = self.order.iter().filter_map(|id| self.downloads.get(id)).collect();
+        let is_by_day = self.view.sort == SortBy::Date;
+        // What an entry is under, if the list has headings. Finished ones under the same heading are joined.
+        let heading = |entry: &Entry| match entry {
+            _ if !is_by_day => SharedString::default(),
+            entry if entry.is_now() => NOW.into(),
+            entry => entry.heading.clone(),
         };
-        self.order.iter().filter_map(row).collect()
+        let mut rows: Vec<(DownloadId, DownloadRow)> = Vec::with_capacity(entries.len());
+        let mut above: Option<(SharedString, bool)> = None;
+        for entry in entries {
+            let id = entry.download.id;
+            let (heading, joined) = (heading(entry), entry.is_done());
+            let is_new_day = above.as_ref().is_none_or(|(above, _)| *above != heading);
+            let is_first = is_new_day || !joined || !above.as_ref().is_some_and(|(_, joined)| *joined);
+            if is_first && let Some((_, row)) = rows.last_mut() {
+                row.last = true;
+            }
+            let date = if is_by_day && !entry.is_now() { &entry.date_there } else { &entry.row.date };
+            rows.push((
+                id,
+                DownloadRow {
+                    selected: self.selected.contains(&id),
+                    heading: if is_new_day { heading.clone() } else { SharedString::default() },
+                    joined,
+                    finishing: entry.is_finishing,
+                    settling: entry.is_settling,
+                    first: is_first,
+                    date: date.clone(),
+                    ..entry.row.clone()
+                },
+            ));
+            above = Some((heading, joined));
+        }
+        if let Some((_, row)) = rows.last_mut() {
+            row.last = true;
+        }
+        rows
     }
 
     // ---------------------------------------------------------------- the selection
@@ -435,10 +547,33 @@ impl List {
         Some(row)
     }
 
+    /// How many rows above or below the selection the next page is, for a list this high (in logical pixels).
+    pub(super) fn page(&self, height: f32, down: bool) -> isize {
+        let from = self.anchor.and_then(|anchor| self.row_of(anchor)).unwrap_or(0);
+        let mut left = height;
+        let mut fits = |id: &&DownloadId| {
+            left -= if self.downloads.get(*id).is_some_and(Entry::is_done) { ROW_HEIGHT } else { CARD_HEIGHT };
+            left >= 0.0
+        };
+        let (above, below) = self.order.split_at(from.min(self.order.len()));
+        let count = if down { below.iter().take_while(&mut fits).count() } else { above.iter().rev().take_while(&mut fits).count() };
+        let count = isize::try_from(count.max(1)).unwrap_or(isize::MAX);
+        if down { count } else { -count }
+    }
+
     fn range_to(&self, row: usize) -> Vec<DownloadId> {
         let from = self.anchor.and_then(|anchor| self.row_of(anchor)).unwrap_or(row);
         self.order.get(from.min(row)..=from.max(row)).unwrap_or_default().to_vec()
     }
+}
+
+/// About how high a card and a joined row are (see downloads.slint), in logical pixels.
+const CARD_HEIGHT: f32 = 88.0;
+const ROW_HEIGHT: f32 = 56.0;
+
+/// When a download was finished, or tried last.
+fn date(download: &DownloadSnapshot) -> i64 {
+    download.complete_time.filter(|_| status::state(download) == DownloadState::Done).unwrap_or(download.last_try)
 }
 
 /// Year, month and day.
@@ -485,18 +620,21 @@ pub(super) fn row(download: &DownloadSnapshot, selected: bool) -> DownloadRow {
         }
     }
     details.retain(|detail| !detail.is_empty());
-    let date = download.complete_time.filter(|_| state == DownloadState::Done).unwrap_or(download.last_try);
+    let kind = file_kind::of_download(download);
     DownloadRow {
+        id: i32::try_from(download.id).unwrap_or(-1),
         name: download.name.as_str().into(),
-        kind: file_kind::of_download(download),
+        kind,
         state,
         progress: status::progress(download).unwrap_or(-1.0),
         percent: status::percent(download).unwrap_or_default().into(),
         status: status::words(download).into(),
         detail: details.join("  ·  ").into(),
-        rate: if state == DownloadState::Running { text::rate(download.speed).into() } else { slint::SharedString::default() },
-        date: text::date(date).into(),
+        rate: if state == DownloadState::Running { text::rate(download.speed).into() } else { SharedString::default() },
+        date: text::date(date(download)).into(),
         selected,
+        has_preview: state == DownloadState::Done && matches!(kind, FileKind::Picture | FileKind::Video),
+        ..DownloadRow::default()
     }
 }
 
@@ -554,12 +692,80 @@ mod tests {
         list.search("C.Z");
         assert_eq!(names(&list), ["c.zip"], "it is found by its new name");
         // At midnight the rows are made anew.
-        list.downloads.get_mut(&1).unwrap().row.date = "Today".into();
+        list.downloads.get_mut(&1).unwrap().date_there = "09:99".into();
         list.arrange();
-        assert_eq!(list.rows()[0].1.date, "Today");
+        assert_eq!(list.rows()[0].1.date, "09:99");
         list.day = (1999, 12, 31);
         list.arrange();
-        assert_ne!(list.rows()[0].1.date, "Today");
+        assert_ne!(list.rows()[0].1.date, "09:99");
+    }
+
+    /// The heading, name and place in its block of each row: "Today|a.zip|first".
+    fn blocks(list: &List) -> Vec<String> {
+        let place = |row: &DownloadRow| match (row.joined, row.first, row.last) {
+            (false, ..) => "card",
+            (_, true, true) => "alone",
+            (_, true, _) => "first",
+            (_, _, true) => "last",
+            _ => "middle",
+        };
+        list.rows().into_iter().map(|(_, row)| format!("{}|{}|{}", row.heading, row.name, place(&row))).collect()
+    }
+
+    #[test]
+    fn the_list_has_a_heading_for_each_day() {
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+        let now = sys::now_millis();
+        let with = |id, name: &str, status, date| DownloadSnapshot { id, name: name.into(), status, last_try: date, ..download() };
+        let downloads = vec![
+            with(1, "old", DownloadStatus::Completed, now - DAY),
+            with(2, "stopped", DownloadStatus::Paused, now - DAY + 1),
+            with(3, "b", DownloadStatus::Completed, now - 1),
+            with(4, "a", DownloadStatus::Completed, now),
+            with(5, "runs", DownloadStatus::Downloading, now - 9 * DAY),
+            with(6, "failed", DownloadStatus::Error, now),
+        ];
+        let mut list = List::new(View::default(), downloads, Vec::new(), &Settings::default());
+        let expected = ["Now|failed|card", "|runs|card", "Today|a|first", "|b|last", "Yesterday|stopped|card", "|old|alone"];
+        assert_eq!(blocks(&list), expected);
+        list.sort_by(SortBy::Date);
+        let expected = ["Now|runs|card", "|failed|card", "Yesterday|old|alone", "|stopped|card", "Today|b|first", "|a|last"];
+        assert_eq!(blocks(&list), expected, "the oldest first");
+        list.sort_by(SortBy::Name);
+        assert_eq!(blocks(&list), ["|a|first", "|b|last", "|failed|card", "|old|alone", "|runs|card", "|stopped|card"]);
+    }
+
+    #[test]
+    fn a_finished_download_stays_for_a_moment() {
+        let now = sys::now_millis();
+        let at = |id, status| DownloadSnapshot { id, name: format!("{id}"), status, last_try: now, ..download() };
+        let running = vec![at(1, DownloadStatus::Downloading), at(2, DownloadStatus::Downloading), at(3, DownloadStatus::Completed)];
+        let mut list = List::new(View::default(), running, Vec::new(), &Settings::default());
+        list.show_shelf(Shelf::Active);
+        assert_eq!(list.downloads_changed(vec![at(2, DownloadStatus::Completed)], &[]), [2]);
+        assert_eq!(blocks(&list), ["Now|2|card", "|1|card"], "it is where it was");
+        assert!(list.rows()[0].1.finishing);
+        assert!(list.downloads_changed(vec![at(2, DownloadStatus::Completed)], &[]).is_empty(), "it finishes once");
+        assert!(list.rows()[0].1.finishing);
+        list.settle(&[2, 77]);
+        assert_eq!(blocks(&list), ["Now|1|card"]);
+        list.show_shelf(Shelf::All);
+        assert_eq!(blocks(&list), ["Now|1|card", "Today|3|first", "|2|last"]);
+        assert!(!list.rows()[2].1.finishing && list.rows()[2].1.settling);
+        list.end_settling(&[2, 77]);
+        assert!(!list.rows()[2].1.settling);
+    }
+
+    #[test]
+    fn a_page_is_as_long_as_its_rows() {
+        let now = sys::now_millis();
+        let status = |id| if id > 10 { DownloadStatus::Paused } else { DownloadStatus::Completed };
+        let downloads = (1..=20).map(|id| DownloadSnapshot { id, status: status(id), last_try: now, ..download() }).collect();
+        let mut list = List::new(View::default(), downloads, Vec::new(), &Settings::default());
+        assert_eq!(list.page(450.0, true), 5, "cards");
+        list.press(15, Keys::default());
+        assert_eq!((list.page(450.0, true), list.page(450.0, false)), (5, -6), "lower rows, and some of each");
+        assert_eq!(list.page(10.0, false), -1);
     }
 
     #[test]

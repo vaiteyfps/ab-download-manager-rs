@@ -73,5 +73,7 @@ export component Scroll inherits Rectangle {
 // it by its name.)
 export component ListView inherits Scroll {
     accessible-role: list;
+    // The compiler writes what it does.
+    public function ensure-row-visible(row: int, behavior: ScrollBehavior) {}
     @children
 }

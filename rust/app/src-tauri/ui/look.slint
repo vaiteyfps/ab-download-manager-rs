@@ -25,7 +25,9 @@ export global Theme {
     out property <color> accent-ink: dark ? #a98bfa : #6d28d9;
     out property <color> on-accent: #ffffff;
     out property <brush> gradient: @linear-gradient(120deg, accent 0%, accent-2 100%);
-    // Behind white words.
+    // Behind white words. The right end of `gradient` is too bright for them.
+    out property <color> fill: dark ? #8250f0 : accent;
+    out property <brush> gradient-fill: @linear-gradient(120deg, fill 0%, (dark ? #0a7fa6 : accent-2) 100%);
     out property <color> fill-bad: #e11d48;
     out property <color> accent-soft: accent.with-alpha(dark ? 0.16 : 0.1);
 

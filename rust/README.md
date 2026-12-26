@@ -182,8 +182,11 @@ off, changes the categories and their file types, and lets a category use any ot
 **The main window** has a rail (All, Active, Done, Queues, Schedule, Settings, More) and a strip
 that grows while something downloads: it shows the speed of all downloads together, how long
 they still take, and a graph of the last minute. Chips choose a file type or a queue, and the
-search looks at names, addresses and folders. Each download is a card with its progress and its
-buttons. The details of a download (address, folder, parts, connections, speed limit, queue, virus
+search looks at names, addresses and folders. The list goes by day: under "Now" is a card for each
+download that goes on or was left unfinished today, and finished ones lie together under "Today",
+"Yesterday" and so on. A light moves along with each running download, and one that finishes shows it
+before it goes to its place. Finished pictures and videos show a preview. Windows makes it, in a
+process of its own, so a harmful file does not get into the app. The details of a download (address, folder, parts, connections, speed limit, queue, virus
 scan, why it failed and what to do about it) open beside the list. Several downloads can be
 selected and started, paused, moved to a queue or deleted together.
 
