@@ -1,0 +1,118 @@
+/// One file over one connection, which goes on where it was after any interruption.
+///
+/// The bytes are in `<file>.abdm-part` and the progress in `<file>.abdm-state`. What the progress says
+/// is there was on the disk before it was said, so a crash can lose the last moment but never lies.
+namespace abdm.fetch
+
+const PIECE: u64 = 65_536
+const SAVE_EVERY: u64 = 1_048_576
+
+@derive(std.Json, Eq, std.Show)
+pub struct Progress {
+    pub etag: str = ""
+    pub length: u64 = 0
+    pub done: u64 = 0
+}
+
+@derive(Eq, std.Show)
+pub enum Error {
+    Refused { status: u64 }
+    /// The connection ended before everything was there.
+    CutOff { done: u64 }
+    Http { why: abdm.http.Error }
+    Disk { why: std.sys.IoError }
+}
+
+pub fn part_name(file: str) -> str { "$file.abdm-part" }
+pub fn state_name(file: str) -> str { "$file.abdm-state" }
+
+/// Where a download is that was interrupted. Anything that does not fit together starts anew.
+pub fn saved(file: str) -> Progress needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(state_name(file)) ?? ""
+    let progress = std.json.decode<Progress>(text) ?? Progress {}
+    let stat = std.sys.Fs.stat(part_name(file)) catch { _ => return Progress {} }
+    if progress.etag.is_empty() || stat.len < progress.done { Progress {} } else { progress }
+}
+
+/// The first byte that "bytes 500-999/1000" is about.
+pub fn first_byte(range: str) -> Option<u64> {
+    if !range.starts_with("bytes ") { return .None }
+    let rest = range[6..range.len()]
+    let dash = (try rest.find("-")).ok() ?? return .None
+    (try std.num.parse_u64(rest[0..dash])).ok()
+}
+
+/// Get `address` into `file`. Returns how many bytes were loaded this time.
+pub fn run(address: str, file: str) -> u64 needs { abdm.http.WinHttp, std.sys.Fs } fails { Error } {
+    let progress = saved(file)
+    let headers = if progress.done > 0 {
+        "Range: bytes=${progress.done}-\r\nIf-Range: ${progress.etag}\r\n"
+    } else { "" }
+    let answer = abdm.http.get(address, headers) catch { why => fail .Http { why } }
+    defer abdm.http.Response.close(move answer)
+    let goes_on = answer.status == 206 && (first_byte(answer.range ?? "") ?? 0) == progress.done && progress.done > 0
+    if !goes_on {
+        if answer.status != 200 { fail .Refused { status: answer.status } }
+        progress = Progress { etag: answer.etag.clone() ?? "", length: answer.length ?? 0, done: 0 }
+    }
+    receive(answer, file, mut progress)?
+}
+
+priv fn receive(answer: abdm.http.Response, file: str, mut progress: Progress) -> u64 needs { abdm.http.WinHttp, std.sys.Fs } fails { Error } {
+    let begun = progress.done
+    let fd = std.sys.Fs.open(part_name(file), .ReadWriteCreate) catch { why => fail .Disk { why } }
+    {
+        defer std.sys.Fs.close_quiet(move fd)
+        let piece = Vec.filled<u8>(PIECE, 0)
+        let safe = progress.done
+        while true {
+            let got = abdm.http.Response.read(answer, mut piece.items.slice_mut(0, PIECE)) catch { why => fail .Http { why } }
+            if got == 0 { break }
+            write_all_at(fd, progress.done, piece.view_of()[0..got]) catch { why => fail .Disk { why } }
+            progress.done += got
+            if progress.done - safe >= SAVE_EVERY {
+                save(fd, file, progress) catch { why => fail .Disk { why } }
+                safe = progress.done
+            }
+        }
+        save(fd, file, progress) catch { why => fail .Disk { why } }
+        if progress.length > 0 && progress.done < progress.length { fail .CutOff { done: progress.done } }
+        std.sys.Fs.truncate(fd, progress.done) catch { why => fail .Disk { why } }
+    }
+    std.sys.Fs.rename(part_name(file), file) catch { why => fail .Disk { why } }
+    std.sys.Fs.remove(state_name(file)) catch { why => fail .Disk { why } }
+    progress.done - begun
+}
+
+priv fn write_all_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let written: u64 = 0
+    while written < bytes.len {
+        written += std.sys.Fs.write_at(fd, at + written, bytes[written..bytes.len])?
+    }
+}
+
+/// First the bytes, then the word that they are there.
+priv fn save(fd: std.os.Fd, file: str, progress: Progress) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.write_durable(state_name(file), std.bytes.of_str(std.json.encode(progress)).view_of(), .Stable)?
+}
+
+test "a range says where it begins" {
+    assert first_byte("bytes 500-999/1000") == .Some(500)
+    assert first_byte("items 5-9") == .None
+    assert first_byte("bytes x-9/10") == .None
+}
+
+test "progress that does not fit starts anew" {
+    provide { std.sys.MemFs } {
+        assert saved("a").done == 0
+        std.sys.write_text(state_name("a"), "{\"etag\":\"x\",\"length\":9,\"done\":5}")?
+        assert saved("a").done == 0
+        std.sys.write_text(part_name("a"), "1234")?
+        assert saved("a").done == 0
+        std.sys.write_text(part_name("a"), "123456")?
+        assert saved("a").done == 5
+        std.sys.write_text(state_name("a"), "{\"etag\":")?
+        assert saved("a").done == 0
+    }
+}

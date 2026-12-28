@@ -1,0 +1,9 @@
+Package {
+    name: "abdm"
+    version: "0.1.0"
+    entry: "abdm.main"
+    ffi: Ffi {
+        symbols: ["WinHttp*", "GetLastError"]
+        windows: Link { libs: ["winhttp"] }
+    }
+}

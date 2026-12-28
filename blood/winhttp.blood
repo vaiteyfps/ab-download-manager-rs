@@ -1,0 +1,110 @@
+/// HTTP and HTTPS through WinHTTP, which belongs to Windows. So the encryption, the check of
+/// certificates and the list of trusted authorities are those of Windows, and not Blood's own
+/// (which nobody has audited yet).
+namespace abdm.http
+
+pub extern service WinHttp {
+    fn open(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    fn connect(session: u64, @ptr host: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect"
+    fn open_request(connection: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referrer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest"
+    fn add_headers(request: u64, @ptr headers: [u16], length: u32, how: u32) -> i32 = "WinHttpAddRequestHeaders"
+    fn send(request: u64, headers: u64, headers_length: u32, body: u64, body_length: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest"
+    fn receive(request: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    fn query(request: u64, what: u32, name: u64, @ptr mut into: [u16], mut bytes: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
+    fn read(request: u64, @ptr mut into: [u8], length: u32, mut got: u32) -> i32 = "WinHttpReadData"
+    fn set_option(handle: u64, option: u32, mut value: u32, length: u32) -> i32 = "WinHttpSetOption"
+    fn set_timeouts(handle: u64, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts"
+    fn close(handle: u64) -> i32 = "WinHttpCloseHandle"
+    fn last_error() -> u32 = "GetLastError"
+}
+
+const AUTOMATIC_PROXY: u32 = 4
+const SECURE: u32 = 0x0080_0000
+const ADD: u32 = 0x2000_0000
+const OPTION_SECURE_PROTOCOLS: u32 = 84
+const TLS_1_2_AND_1_3: u32 = 0x0000_2800
+const STATUS: u32 = 19
+const CONTENT_LENGTH: u32 = 5
+const CONTENT_RANGE: u32 = 53
+const ETAG: u32 = 54
+
+/// Why an answer did not come. `code` is the number Windows gives for it.
+@derive(Eq, std.Show)
+pub enum Error {
+    BadAddress
+    Windows { step: str, code: u32 }
+}
+
+/// An answer whose content can be read now.
+pub linear struct Response {
+    priv session: u64
+    priv connection: u64
+    priv request: u64
+    pub status: u64
+    pub length: Option<u64>
+    pub range: Option<str>
+    pub etag: Option<str>
+}
+
+priv fn failed(step: str) -> Error needs { WinHttp } { .Windows { step: step.clone(), code: WinHttp.last_error() } }
+
+priv fn header(request: u64, what: u32) -> Option<str> needs { WinHttp } {
+    let text = Vec.filled<u16>(1024, 0)
+    let bytes: u32 = 2048
+    if WinHttp.query(request, what, 0, mut text.items.slice_mut(0, 1024), mut bytes, 0) == 0 { return .None }
+    .Some(std.utf16.utf16_to_utf8_lossy(text.view_of()[0..bytes.to_u64() / 2]))
+}
+
+/// Ask for `address`, with these header lines ("Name: value\r\n" each).
+pub fn get(address: str, headers: str) -> Response needs { WinHttp } fails { Error } {
+    let url = std.url.parse(address) catch { _ => fail .BadAddress }
+    let secure = url.scheme == "https"
+    if !secure && url.scheme != "http" { fail .BadAddress }
+    let port: u16 = url.port ?? (if secure { 443 } else { 80 })
+    let path = if url.path.is_empty() { "/" } else { url.path.clone() }
+    if url.query is .Some(query) { path = "$path?$query" }
+
+    let session = WinHttp.open(std.sys.utf8_to_utf16_nul("Mozilla/5.0").view_of(), AUTOMATIC_PROXY, 0, 0, 0)
+    if session == 0 { fail failed("open") }
+    errdefer hang_up(session)
+    // Old kinds of encryption are never used, whatever Windows would still allow.
+    let protocols = TLS_1_2_AND_1_3
+    if WinHttp.set_option(session, OPTION_SECURE_PROTOCOLS, mut protocols, 4) == 0 { fail failed("protocols") }
+    let _ = WinHttp.set_timeouts(session, 15_000, 15_000, 30_000, 30_000)
+    let connection = WinHttp.connect(session, std.sys.utf8_to_utf16_nul(url.host).view_of(), port, 0)
+    if connection == 0 { fail failed("connect") }
+    errdefer hang_up(connection)
+    let request = WinHttp.open_request(
+        connection, std.sys.utf8_to_utf16_nul("GET").view_of(), std.sys.utf8_to_utf16_nul(path).view_of(), 0, 0, 0,
+        if secure { SECURE } else { 0 },
+    )
+    if request == 0 { fail failed("request") }
+    errdefer hang_up(request)
+    if !headers.is_empty() && WinHttp.add_headers(request, std.sys.utf8_to_utf16_nul(headers).view_of(), std.u32.MAX, ADD) == 0 {
+        fail failed("headers")
+    }
+    if WinHttp.send(request, 0, 0, 0, 0, 0, 0) == 0 { fail failed("send") }
+    if WinHttp.receive(request, 0) == 0 { fail failed("receive") }
+    let status = std.num.parse_u64(header(request, STATUS) ?? "") ?? 0
+    let length: Option<u64> = match header(request, CONTENT_LENGTH) {
+        .Some(text) => (try std.num.parse_u64(text)).ok()
+        .None => .None
+    }
+    Response { session, connection, request, status, length, range: header(request, CONTENT_RANGE), etag: header(request, ETAG) }
+}
+
+priv fn hang_up(handle: u64) needs { WinHttp } { let _ = WinHttp.close(handle) }
+
+/// Fill `into` as far as possible. 0 means that the answer is over.
+pub fn Response.read(r: Response, mut into: [u8]) -> u64 needs { WinHttp } fails { Error } {
+    let got: u32 = 0
+    if WinHttp.read(r.request, mut into, into.len.to_u32(), mut got) == 0 { fail failed("read") }
+    got.to_u64()
+}
+
+pub fn Response.close(move r: Response) needs { WinHttp } {
+    let Response { session, connection, request, .. } = move r
+    hang_up(request)
+    hang_up(connection)
+    hang_up(session)
+}
