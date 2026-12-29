@@ -22,19 +22,27 @@ pub(crate) fn default_file() -> PathBuf {
 
 /// Make a new key and save it in a new file. An existing key is never overwritten.
 pub(crate) fn create(path: &Path) -> Result<SigningKey> {
+    let mut seed = [0; 32];
+    OsRng.fill_bytes(&mut seed);
+    let key = SigningKey::from_bytes(&seed);
+    save(path, &key)?;
+    Ok(key)
+}
+
+/// Save a key in a new file, for this Windows account. An existing key is never overwritten.
+pub(crate) fn save(path: &Path, key: &SigningKey) -> Result<()> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
-    let mut seed = [0; 32];
-    OsRng.fill_bytes(&mut seed);
-    let protected = protect(&hex::encode(seed));
+    let protected = protect(&hex::encode(key.to_bytes()));
     if cfg!(windows) && !protected.starts_with("dpapi:") {
         return Err("DPAPI encryption failed".into());
     }
     let mut file =
         File::create_new(path).map_err(|e| format!("{}: {e} (a key already exists? it is never overwritten)", path.display()))?;
     file.write_all(protected.as_bytes())?;
-    Ok(SigningKey::from_bytes(&seed))
+    file.sync_all()?;
+    Ok(())
 }
 
 /// Read the key from its file.

@@ -3,10 +3,13 @@
 //! ```text
 //! abdm-release keygen [--key FILE]       create the signing key (once)
 //! abdm-release pubkey [--key FILE]       print the public key to compile into the app
+//! abdm-release backup --out FILE [--key FILE]     lock a copy of the signing key with a password
+//! abdm-release restore --from FILE [--key FILE]  get the signing key back from such a copy
 //! abdm-release sign --installer FILE --version X.Y.Z [--notes TEXT] [--out latest.json] [--key FILE]
 //! abdm-release check [--repo OWNER/NAME] [--current X.Y.Z]   verify the live release (token: ABDM_UPDATE_TOKEN)
 //! ```
 
+mod backup;
 mod signing_key;
 
 use abdm_core::http::build_client;
@@ -15,6 +18,7 @@ use abdm_core::{DEFAULT_UPDATE_REPO, ProxySettings};
 use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::ffi::OsStr;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,7 +26,7 @@ use std::{env, fs};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: abdm-release keygen | pubkey | sign --installer FILE --version X.Y.Z [--notes TEXT] [--out FILE] | check [--repo O/N] [--current X.Y.Z] (token in ABDM_UPDATE_TOKEN)";
+const USAGE: &str = "usage: abdm-release keygen | pubkey | backup --out FILE | restore --from FILE | sign --installer FILE --version X.Y.Z [--notes TEXT] [--out FILE] | check [--repo O/N] [--current X.Y.Z] (token in ABDM_UPDATE_TOKEN)";
 
 fn main() -> ExitCode {
     match run(&Arguments(env::args().skip(1).collect())) {
@@ -39,6 +43,8 @@ fn run(arguments: &Arguments) -> Result<()> {
     match arguments.command() {
         Some("keygen") => create_key(&key_file),
         Some("pubkey") => print_public_key(&key_file),
+        Some("backup") => back_up(arguments, &key_file),
+        Some("restore") => restore(arguments, &key_file),
         Some("sign") => sign(arguments, &key_file),
         Some("check") => check(arguments, &key_file),
         _ => Err(USAGE.into()),
@@ -73,6 +79,35 @@ fn create_key(key_file: &Path) -> Result<()> {
 
 fn print_public_key(key_file: &Path) -> Result<()> {
     println!("{}", hex::encode(signing_key::load(key_file)?.verifying_key().to_bytes()));
+    Ok(())
+}
+
+/// Ask for a new password, and save a copy of the key that opens with it.
+fn back_up(arguments: &Arguments, key_file: &Path) -> Result<()> {
+    let output = Path::new(arguments.required("--out")?);
+    let key = signing_key::load(key_file)?;
+    println!("Choose a password for the backup of the signing key, with at least {} characters.", backup::MIN_LENGTH);
+    println!("Nothing is shown while you type. Without this password, the backup is of no use to anybody.");
+    let password = rpassword::prompt_password("Password: ")?;
+    if rpassword::prompt_password("The same once more: ")? != password {
+        return Err("the two passwords are not the same; nothing was saved".into());
+    }
+    let text = backup::lock(&key, &password)?;
+    let mut file =
+        fs::File::create_new(output).map_err(|e| format!("{}: {e} (an existing file is never overwritten)", output.display()))?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    println!("saved and checked: {}", output.display());
+    Ok(())
+}
+
+/// Ask for the password of a backup, and make its key the one of this Windows account.
+fn restore(arguments: &Arguments, key_file: &Path) -> Result<()> {
+    let text = fs::read_to_string(arguments.required("--from")?)?;
+    let key = backup::open(&text, &rpassword::prompt_password("Password of the backup: ")?)?;
+    signing_key::save(key_file, &key)?;
+    println!("signing key: {}", key_file.display());
+    println!("public key:  {}", hex::encode(key.verifying_key().to_bytes()));
     Ok(())
 }
 

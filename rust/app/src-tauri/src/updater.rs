@@ -24,7 +24,7 @@ pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The key a new version must be signed with (Ed25519; `abdm-release keygen` made it, and its
 /// secret half never left the publisher's PC).
-const PUBLIC_KEY: &str = "08fa20992e5787293c952ab455dd4b2be49dcbefe013b4838dc6c70e40401d53";
+const PUBLIC_KEY: &str = "9e328aae96be4f32bfe80c72fc23ce98c4e2f693e3b05f350c1f847307db3c79";
 const FIRST_CHECK_AFTER: Duration = Duration::from_mins(1);
 const CHECK_EVERY: Duration = Duration::from_hours(12);
 /// How often the background check looks whether it is time, and whether it is still wanted.

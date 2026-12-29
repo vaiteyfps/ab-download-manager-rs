@@ -300,8 +300,16 @@ cargo run -p abdm-release -- keygen   # put the printed public key in app/src-ta
 powershell -ExecutionPolicy Bypass -File build-installer.ps1 -Notes "What changed" -Publish
 ```
 
-The signing key only decrypts for the Windows account that created it, so it cannot be copied
-to another PC as it is. If that account is lost, installed copies can only be updated by
-installing a new build by hand.
+The signing key only decrypts for the Windows account that created it: a copy of the file is of no use on
+another PC, or after Windows was installed anew. So make a backup that opens with a password right after
+`keygen`, and keep it somewhere else:
+
+```powershell
+cargo run -p abdm-release -- backup --out signing-key-backup.txt     # asks for a password
+cargo run -p abdm-release -- restore --from signing-key-backup.txt   # on another PC, or later
+```
+
+Without the key, installed copies can only be updated by installing a new build by hand. (That happened
+after 0.11.0: versions up to it do not accept the updates that came later.)
 
 Not yet ported: translations, Android.

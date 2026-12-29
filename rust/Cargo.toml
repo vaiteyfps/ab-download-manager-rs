@@ -38,6 +38,10 @@ subtle = "2.6"
 rand = "0.8"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
+# Only for the backup of the publisher's signing key (tools/abdm-release).
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+rpassword = "7"
 # Only to verify yt-dlp's RSA release signature (no keys, no encryption).
 rsa = { version = "0.10", default-features = false, features = ["pkcs1v15", "std"] }
 
