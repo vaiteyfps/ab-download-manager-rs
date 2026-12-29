@@ -18,6 +18,30 @@ A fast, secure download manager for Windows, rewritten in Rust. Based on [AB Dow
 
 Download the newest `x64-setup.exe` from [Releases](https://github.com/vaiteyfps/ab-download-manager-rs/releases/latest). After that, the app updates itself from Settings → Updates and about.
 
+## Browser extension
+
+The free extension of the original AB Download Manager sends downloads from your browser to this app. You need both.
+
+| Browser | Get it |
+|---|---|
+| Chrome, Edge, Brave and other Chromium browsers | [Chrome Web Store](https://chromewebstore.google.com/detail/bbobopahenonfdgjgaleledndnnfhooj) |
+| Firefox | [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/ab-download-manager/) |
+
+**Set it up:**
+
+1. Install this app and start it once.
+2. Open the link for your browser above, and add the extension. Edge asks first whether you allow extensions from other stores.
+3. Keep the app running. You can close its window: it stays in the notification area.
+4. Click any download. The "Add download" window of the app opens instead of the browser's own download.
+
+**If nothing happens:**
+
+- Look at Settings → Browser in the app. It says there whether it is ready for the extension.
+- The port must be the same in the app and in the options of the extension. It is 15151 unless you change it.
+- The original AB Download Manager uses the same port, so only one of the two can run.
+
+**To add downloads without a window in Firefox**, copy the API key from Settings → Browser into the options of the extension. In Chrome and Edge, that works without a key.
+
 ## Source code
 
 The Rust code and the build instructions are in [`rust`](rust/README.md). The other folders are the original Kotlin app.
