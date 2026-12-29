@@ -1,4 +1,7 @@
-# AB Download Manager in Blood (an experiment)
+# AB Download Manager in Blood (experimental)
+
+> **Experimental.** This only downloads one file from the command line. It has no window, no queues and no
+> updates. The real app is the Rust version on the branch `rust-rewrite`.
 
 A rewrite of the app in [Blood](https://github.com/anomalyco/blood) 0.0.26, which is early pre-alpha.
 The Rust version in `../rust` is the one to use.
