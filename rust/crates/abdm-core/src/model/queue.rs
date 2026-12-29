@@ -87,6 +87,21 @@ impl Schedule {
         self.start_enabled && self.start_minute == minute && self.days.contains(weekday)
     }
 
+    /// Whether a queue that was running may still run at this time. Only one that starts and also stops
+    /// by itself has hours.
+    pub fn is_open_at(&self, weekday: u8, minute: u32) -> bool {
+        let (start, stop) = (self.start_minute, self.stop_minute);
+        if !self.start_enabled || !self.stop_enabled || start == stop {
+            return true;
+        }
+        let today = self.days.contains(weekday);
+        if start < stop {
+            today && (start..stop).contains(&minute)
+        } else {
+            (today && minute >= start) || (self.days.contains(day_before(weekday)) && minute < stop)
+        }
+    }
+
     /// Whether the queue stops at `minute` on `weekday`. A stop time earlier than the start
     /// time belongs to the night after a selected day, so it also applies the day after.
     pub fn stops_at(&self, weekday: u8, minute: u32) -> bool {
@@ -117,6 +132,11 @@ mod tests {
         assert!(night.stops_at(1, 6 * 60), "the morning after Monday night");
         assert!(!night.stops_at(2, 6 * 60));
         assert!(!Schedule::default().starts_at(0, 150), "off by default");
+
+        assert!(day.is_open_at(0, 9 * 60) && !day.is_open_at(0, 17 * 60) && !day.is_open_at(1, 12 * 60));
+        assert!(night.is_open_at(0, 23 * 60) && night.is_open_at(1, 5 * 60));
+        assert!(!night.is_open_at(1, 23 * 60) && !night.is_open_at(0, 5 * 60) && !night.is_open_at(1, 6 * 60));
+        assert!(Schedule { stop_enabled: false, ..day }.is_open_at(3, 0), "it has no end");
     }
 
     #[test]

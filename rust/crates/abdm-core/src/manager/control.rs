@@ -2,11 +2,13 @@
 
 use super::state::{Running, State};
 use super::{DownloadManager, ManagerEvent};
-use crate::model::{DownloadId, DownloadItem, DownloadStatus, MAX_CONNECTIONS, QueueId};
+use crate::http::{RequestSpec, validate_link};
+use crate::model::{DownloadId, DownloadItem, DownloadKind, DownloadStatus, Interrupted, MAX_CONNECTIONS, NewAddress, QueueId};
 use crate::sync::lock;
 use crate::{Error, Result, extract, files, sys};
 use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
+use url::Url;
 
 /// How long a download may take to stop (it saves its progress first).
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -113,7 +115,7 @@ impl DownloadManager {
             item.server_etag = None;
             item.server_last_modified = None;
             item.hls_progress = None;
-            item.received = false;
+            (item.received, item.renewed) = (false, false);
             (item.arrived_as, item.sound, item.extracted) = (None, None, None);
             if let Some(media) = &mut item.media {
                 (media.downloaded, media.total) = (0, None);
@@ -204,8 +206,77 @@ impl DownloadManager {
         self.emit_changed(waiting);
     }
 
+    /// Go on with what was running when the app was closed, or crashed. What the user had paused stays
+    /// paused, and a queue that would not run at this time does not either. The app calls this once,
+    /// after its start. Returns how many downloads there were.
+    pub fn go_on(self: &Arc<Self>) -> usize {
+        let now = sys::local_now();
+        let (mut running, mut in_queue) = (Vec::new(), Vec::new());
+        {
+            let mut state = self.state();
+            let State { items, queues, .. } = &mut *state;
+            let is_open = |queue| queues.get(&queue).is_some_and(|queue| queue.schedule.is_open_at(now.weekday, now.minute));
+            for item in items.values_mut() {
+                let was = item.interrupted.take();
+                if !matches!(item.status, DownloadStatus::Added | DownloadStatus::Paused) {
+                    continue;
+                }
+                match was {
+                    Some(Interrupted::Running) => running.push(item.id),
+                    Some(Interrupted::InQueue) if is_open(item.queue_id) => in_queue.push(item.id),
+                    _ => {}
+                }
+            }
+        }
+        for id in &running {
+            if let Err(e) = self.start(*id) {
+                tracing::warn!("download {id} did not go on: {e}");
+            }
+        }
+        self.start_in_turn(&in_queue);
+        running.len() + in_queue.len()
+    }
+
+    /// Give a download a new address, because the old one does not work any more, and go on where it
+    /// stopped. Before that, the engine makes sure that the same file is there.
+    pub async fn renew(self: &Arc<Self>, id: DownloadId, new: NewAddress) -> Result<()> {
+        let request = RequestSpec::new(&new.link, &new.headers)?.user_agent(new.user_agent.as_deref())?;
+        let check = |item: &DownloadItem| {
+            let fits = item.kind == DownloadKind::Http && item.status != DownloadStatus::Completed && !item.received;
+            fits.then_some(()).ok_or_else(|| Error::InvalidArgument("this download cannot get a new address".into()))
+        };
+        check(&self.item(id).ok_or(Error::NotFound(id))?)?;
+        self.stop_for_good(id).await?;
+        {
+            let mut state = self.state();
+            if state.running.contains_key(&id) {
+                return Err(Error::InvalidArgument("the download is still busy; try again in a moment".into()));
+            }
+            let item = state.item_mut(id)?;
+            check(item)?;
+            let is_same_server = Url::parse(&item.link).is_ok_and(|old| old.origin() == request.url.origin());
+            match request.sign_in {
+                Some((username, password)) => (item.username, item.password) = (Some(username), password),
+                // Another server must not hear the password of this one.
+                None if !is_same_server => (item.username, item.password) = (None, None),
+                None => {}
+            }
+            item.link = request.url.into();
+            item.headers = new.headers;
+            item.user_agent = new.user_agent.or(item.user_agent.take());
+            item.download_page = new.download_page.filter(|page| validate_link(page).is_ok()).or(item.download_page.take());
+            item.renewed = true;
+        }
+        self.start(id)
+    }
+
     /// Stop everything, and wait until all progress is saved. For closing the app.
     pub async fn shutdown(&self) {
+        {
+            let mut state = self.state();
+            let under_way = state.under_way();
+            state.before_closing.get_or_insert(under_way);
+        }
         self.pause_all();
         let running: Vec<DownloadId> = self.state().running.keys().copied().collect();
         futures_util::future::join_all(running.into_iter().map(|id| self.stop(id))).await;

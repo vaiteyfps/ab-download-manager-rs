@@ -318,6 +318,38 @@ component VideoTools inherits Panel {
     }
 }
 
+component GetExtension inherits Panel {
+    VerticalLayout {
+        padding: 18px;
+        spacing: 12px;
+        Text {
+            text: "Catch downloads from your browser";
+            color: Theme.text;
+            font-size: Theme.strong;
+            font-weight: 600;
+        }
+        Text {
+            text: "1.  Get the free AB Download Manager extension for your browser.\n2.  Keep this app running. It may be closed to the notification area.\n3.  Click any download. It opens here instead of in the browser.";
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: start;
+            Button {
+                text: "Chrome, Edge and Brave";
+                glyph: Glyph.globe;
+                clicked => { Preferences.get-extension(false); }
+            }
+            Button {
+                text: "Firefox";
+                glyph: Glyph.globe;
+                clicked => { Preferences.get-extension(true); }
+            }
+        }
+    }
+}
+
 component BrowserKey inherits Panel {
     VerticalLayout {
         padding: 18px;
@@ -542,6 +574,8 @@ export component SettingsPage inherits Rectangle {
                 }
                 if root.section == Section.browser: VerticalLayout {
                     padding-top: 14px;
+                    spacing: 14px;
+                    GetExtension { }
                     BrowserKey { }
                 }
                 if root.section == Section.updates: VerticalLayout {

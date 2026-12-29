@@ -2,6 +2,7 @@
 //! window.
 
 use crate::app::app;
+use crate::incoming::is_web_link;
 use abdm_core::extract::ExtractResult;
 use abdm_core::scan::ScanResult;
 use abdm_core::{DownloadId, DownloadItem, DownloadStatus};
@@ -117,6 +118,14 @@ pub(crate) fn open_or_show(id: DownloadId) -> Result<(), OpenError> {
 
 fn open_path(path: &Path) -> Result<(), OpenError> {
     Ok(app().handle.opener().open_path(path.to_string_lossy(), None::<&str>)?)
+}
+
+/// Open a website in the user's browser. Only a web address: Windows would start programs, too.
+pub(crate) fn open_website(link: &str) -> Result<(), OpenError> {
+    if !is_web_link(link) {
+        return Err(OpenError::Gone);
+    }
+    Ok(app().handle.opener().open_url(link, None::<&str>)?)
 }
 
 fn reveal(path: &Path) -> Result<(), OpenError> {

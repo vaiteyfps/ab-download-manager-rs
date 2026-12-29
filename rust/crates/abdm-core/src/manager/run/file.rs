@@ -9,8 +9,8 @@ use crate::retry::{persistently, unless_stopped};
 use crate::transfer::{Transfer, cover, initial_parts};
 use crate::{Error, Result, sys};
 use reqwest::Client;
-use std::fs::OpenOptions;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use url::Url;
@@ -23,7 +23,7 @@ impl Run {
         let ask = || http::probe(&self.client, &request, or_whole);
         let mut info = persistently(&self.cancel, self.settings.max_retries, ask).await?;
         self.refuse_a_page(&request, &info).await?;
-        let saved = self.saved_parts(&info).await?;
+        let saved = self.saved_parts(&request, &info).await?;
         let is_new = saved.is_none();
         self.record(&info).await?;
         let mut result = self.transfer(&request, &info, saved).await;
@@ -53,17 +53,49 @@ impl Run {
 
     /// The saved progress, if there is any and the server could go on with it. Fails if that is not
     /// possible this time: what is there is only thrown away when the user says so.
-    async fn saved_parts(&self, info: &ProbeInfo) -> Result<Option<Vec<Part>>> {
+    async fn saved_parts(&mut self, request: &RequestSpec, info: &ProbeInfo) -> Result<Option<Vec<Part>>> {
         let (manager, id, temp) = (Arc::clone(&self.manager), self.id, self.item.temp_path());
         let parts = files::blocking(move || Ok(if temp.exists() { manager.storage.load_parts(id) } else { Ok(None) })).await??;
         let has_progress = parts.as_ref().is_some_and(|parts| parts.iter().any(|part| part.downloaded() > 0));
         if !has_progress || self.item.resume_support == Some(false) {
             return Ok(None);
         }
+        if self.item.renewed {
+            // Another server marks and dates the same file in its own way. So its content decides.
+            if !info.resume_support {
+                return Err(Error::ResumeNotSupported);
+            }
+            if self.item.content_length != info.content_length || !self.is_same_file(request, info, parts.as_deref()).await? {
+                return Err(Error::FileChanged);
+            }
+            self.change(|item| item.renewed = false)?;
+            return Ok(parts);
+        }
         if is_another_version(&self.item, info) {
             return Err(Error::FileChanged);
         }
         if info.resume_support { Ok(parts) } else { Err(Error::ResumeNotSupported) }
+    }
+
+    /// Whether what has arrived already is also at the new address: samples of it are compared.
+    async fn is_same_file(&self, request: &RequestSpec, info: &ProbeInfo, parts: Option<&[Part]>) -> Result<bool> {
+        let address = Url::parse(&info.final_url).map_or_else(|_| request.clone(), |address| request.for_url(&address));
+        for (from, length) in samples(parts.unwrap_or_default()) {
+            let temp = self.item.temp_path();
+            let ours = files::blocking(move || read_at(&temp, from, length)).await?;
+            let ask = || async {
+                let response = http::send(&self.client, address.get_range(&self.client, from, Some(from + length as u64 - 1))).await?;
+                match response.status().as_u16() {
+                    206 => http::read_limited(response, length).await,
+                    200 => Err(Error::ResumeNotSupported),
+                    status => Err(Error::HttpStatus(status)),
+                }
+            };
+            if persistently(&self.cancel, self.settings.max_retries, ask).await?.as_ref() != Some(&ours) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Keep what the server said about the file. A new download also takes the name the server
@@ -185,6 +217,29 @@ fn complete(temp: &Path, size: u64) -> io::Result<u64> {
     sys::set_sparse(&file, false);
     file.sync_all()?;
     Ok(length)
+}
+
+/// Pieces of what has arrived, to compare them: the beginning and the end of up to eight parts, spread
+/// over the whole file. Where each begins, and how long it is.
+fn samples(parts: &[Part]) -> Vec<(u64, usize)> {
+    const SAMPLE: u64 = 32 * 1024;
+    const PARTS: usize = 8;
+    let begun: Vec<&Part> = parts.iter().filter(|part| part.downloaded() > 0).collect();
+    let step = begun.len().div_ceil(PARTS).max(1);
+    let ends = |part: &&Part| {
+        let length = part.downloaded().min(SAMPLE);
+        let (first, last) = ((part.from, length as usize), (part.current - length, length as usize));
+        std::iter::once(first).chain((last != first).then_some(last))
+    };
+    begun.iter().step_by(step).flat_map(ends).collect()
+}
+
+fn read_at(file: &Path, from: u64, length: usize) -> io::Result<Vec<u8>> {
+    let mut file = File::open(file)?;
+    file.seek(io::SeekFrom::Start(from))?;
+    let mut bytes = vec![0; length];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Whether the server has another version of the file than the one that was begun. The same mark

@@ -45,6 +45,9 @@ cargo build --release -p abdm-app --features tauri/custom-protocol
 
 ## Browser extension
 
+How to install it and set it up is in the [README of the project](../README.md#browser-extension), and
+Settings → Browser has the links.
+
 The official extension ([ab-download-manager-browser-integration](https://github.com/amir1376/ab-download-manager-browser-integration))
 works unchanged while the app is running: click-to-download, link grabbing and the context
 menu all go through `POST /add`, `/ping` and `/queues`. Paste the app's API key into the
@@ -172,6 +175,15 @@ Compared to the original:
 stay busy; pause and go on, also after a crash or a power cut; speed limits for each download and
 for all together; checksums; a virus scan; archives that are extracted when they are finished.
 Links come from the browser extension, the clipboard, `abdm://` links or by hand, one or many.
+
+**After a restart**: what was running or waiting in a running queue goes on by itself when the app starts
+again, whether it was closed, updated or crashed. What you paused stays paused, and a queue outside of
+its hours does not start. Settings → General turns this off.
+
+**Links that expire**: "Get a new address" (in the menu of a download, its details, and the window about
+a failure) opens the website. Click the download there again, and the unfinished one goes on with the new
+link. A copied link works, too. Before that, the app compares samples of what is there already with the
+new address, so two different files are never mixed.
 
 **Folders for each kind of file**: downloads go into folders like `Downloads\Compressed`,
 `Documents`, `Music`, `Video`, `Programs` and `Images`, by their file type, as in IDM and the

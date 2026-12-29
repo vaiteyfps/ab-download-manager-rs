@@ -78,6 +78,9 @@ fn start(tauri: &tauri::App) -> Result<(), Box<dyn Error + Send + Sync>> {
         spawn(app.updater.check_regularly());
         spawn(app.browser.keep_open());
     }
+    if app.manager.settings().app.go_on_at_start {
+        app.manager.go_on();
+    }
     let arguments: Vec<String> = std::env::args().collect();
     Launch::from_arguments(&arguments).carry_out();
     Ok(())

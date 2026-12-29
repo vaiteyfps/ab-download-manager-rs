@@ -2,7 +2,7 @@
 
 use super::super::failures::explain;
 use super::super::generated::{Details, Fact, PartRow};
-use super::super::{status, text, texts};
+use super::super::{renew, status, text, texts};
 use super::list::row;
 use super::models::update;
 use super::{Command, DownloadId, DownloadSnapshot, Glyph, Main, to_i32};
@@ -98,6 +98,7 @@ impl Main {
         details.set_can_start(status::can_start(download));
         details.set_can_pause(status::can_pause(download));
         details.set_can_restart(status::can_restart(download));
+        details.set_can_renew(renew::is_possible(download));
         details.set_editable(download.status != DownloadStatus::Completed);
         details.set_connections(i32::try_from(download.connections).unwrap_or(1));
         let limit = download.speed_limit / 1024;

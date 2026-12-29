@@ -184,7 +184,8 @@ fn receive(request: AddDownloadsRequest) -> Result<(), String> {
     }
     // Several links come from a selection, with everything that was in it. The user is always asked
     // about them, as in the original app.
-    if !request.options.silent_add || links.len() > 1 {
+    // One link may be the new address of a download that waits for it. The windows know.
+    if !request.options.silent_add || links.len() > 1 || ui::renew::waiting().is_some() {
         return ui::incoming(links, left_out).map_err(|e| e.to_string());
     }
     let start = request.options.silent_start;

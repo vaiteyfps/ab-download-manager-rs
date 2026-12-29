@@ -1,6 +1,6 @@
 //! The entries of the main window's menus.
 
-use super::super::status;
+use super::super::{renew, status};
 use super::commands::{THEMES, WHEN_DONE};
 use super::{Command, Glyph, Main, MenuEntry, MenuKind, SortBy, to_i32, to_index};
 use crate::app::app;
@@ -111,6 +111,9 @@ fn download_menu(selected: &[&DownloadSnapshot], has_queues: bool) -> Vec<MenuEn
     if any(status::can_restart) {
         running.push(entry(Glyph::Refresh, "Start over", Command::Restart));
     }
+    if is_one && any(renew::is_possible) {
+        running.push(entry(Glyph::Link, "Get a new address…", Command::Renew));
+    }
     running.push(entry(Glyph::Download, "Download again…", Command::DownloadAgain));
     if has_queues && any(|download| download.status != DownloadStatus::Completed) {
         running.push(more(Glyph::Layers, "Move to queue", MenuKind::MoveToQueue));
@@ -162,8 +165,12 @@ mod tests {
         let running = DownloadSnapshot { status: DownloadStatus::Downloading, downloaded: 5, ..download() };
         let common = ["Copy address", "Details", "Delete…"];
         for (download, offered, missing) in [
-            (&new, vec!["Start", "Move to queue"], vec!["Open", "Pause", "Start over"]),
-            (&finished, vec!["Open", "Open with…", "Download again…"], vec!["Start", "Pause", "Start over", "Move to queue"]),
+            (&new, vec!["Start", "Get a new address…", "Move to queue"], vec!["Open", "Pause", "Start over"]),
+            (
+                &finished,
+                vec!["Open", "Open with…", "Download again…"],
+                vec!["Start", "Pause", "Start over", "Get a new address…", "Move to queue"],
+            ),
             (&running, vec!["Pause", "Start over"], vec!["Open", "Resume", "Start"]),
         ] {
             let titles = titles(&[download]);

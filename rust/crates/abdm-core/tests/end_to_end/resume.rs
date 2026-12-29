@@ -4,7 +4,7 @@ use crate::app::{App, wait_until};
 use crate::safety::fake_scanner;
 use crate::server::{Server, bytes};
 use abdm_core::scan::ScanResult;
-use abdm_core::{Activity, DownloadManager, DownloadStatus, FailureKind, NewDownload, Part};
+use abdm_core::{Activity, DownloadManager, DownloadStatus, FailureKind, MAIN_QUEUE_ID, NewAddress, NewDownload, Part, Schedule};
 use std::path::Path;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -23,6 +23,108 @@ async fn a_download_goes_on_after_a_restart_of_the_app() {
     app.start(id).unwrap();
     app.finished(id).await;
     assert_eq!(app.read("r.bin"), file);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_under_way_goes_on_when_the_app_starts_again() {
+    let file = bytes(3 * 1024 * 1024);
+    let (app, server) = (App::new(), Server::start(&file).await);
+    let slow = |name: &str, start| NewDownload { speed_limit: 100 * 1024, start, ..app.request(server.link(name)) };
+    let add = |name: &str, start| app.add(slow(name, start)).unwrap();
+    let night = app.create_queue("Night", 1).unwrap();
+    let (first, second) = (add("first.bin", false), add("second.bin", false));
+    let (runs, stopped, never) = (add("runs.bin", true), add("stopped.bin", true), add("never.bin", false));
+    for id in [first, second] {
+        app.move_to_queue(id, night).unwrap();
+    }
+    app.start_queue(night).unwrap();
+    for id in [first, runs, stopped] {
+        app.receiving(id).await;
+    }
+    app.paused(stopped).await;
+
+    let app = app.reopen().await;
+    assert!([first, second, runs].iter().all(|id| app.status(*id) != DownloadStatus::Downloading), "only when the app says so");
+    assert_eq!(app.go_on(), 3);
+    for id in [first, runs] {
+        assert_eq!(app.status(id), DownloadStatus::Downloading);
+    }
+    assert!(app.get(second).unwrap().queued, "it waits for its turn");
+    assert_eq!((app.status(stopped), app.status(never)), (DownloadStatus::Paused, DownloadStatus::Added));
+    assert_eq!(app.go_on(), 0, "only once");
+    assert!(!app.get(never).unwrap().queued);
+
+    // Closed again at once, nothing is forgotten. A queue outside of its hours waits for them.
+    let now = abdm_core::sys::local_now();
+    let hours = Schedule {
+        start_enabled: true,
+        start_minute: (now.minute + 120) % 1440,
+        stop_enabled: true,
+        stop_minute: (now.minute + 180) % 1440,
+        ..Schedule::default()
+    };
+    app.set_queue_schedule(night, hours).unwrap();
+    let app = app.reopen().await;
+    assert_eq!(app.go_on(), 1);
+    assert_eq!((app.status(runs), app.status(first)), (DownloadStatus::Downloading, DownloadStatus::Paused));
+    app.set_speed_limit(runs, 0).unwrap();
+    app.finished(runs).await;
+    assert_eq!(app.read("runs.bin"), file);
+    // What the user stops with everything else does not go on.
+    app.start_queue(MAIN_QUEUE_ID).unwrap();
+    app.pause_all();
+    assert_eq!(app.reopen().await.go_on(), 0);
+}
+
+/// Other marks and dates, another name, another server: only the content has to be the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_goes_on_at_a_new_address() {
+    let file = bytes(3 * 1024 * 1024);
+    let (app, old, new) = (App::new(), Server::start(&file).await, Server::start(&file).await);
+    new.change_file();
+    let request = NewDownload {
+        username: Some("me".into()),
+        password: Some("secret".into()),
+        speed_limit: 1024 * 1024,
+        ..app.request(old.link("a.bin?versioned=true"))
+    };
+    let id = app.add(request).unwrap();
+    wait_until("a megabyte arrives", || app.get(id).unwrap().downloaded > 1024 * 1024).await;
+    let before = app.paused(id).await.downloaded;
+    app.set_speed_limit(id, 0).unwrap();
+    app.renew(id, NewAddress { link: new.link("other-name?versioned=true&record=true"), ..NewAddress::default() }).await.unwrap();
+    let done = app.finished(id).await;
+    assert_eq!((app.read("a.bin"), done.name.as_str()), (file.clone(), "a.bin"));
+    let asked: u64 = new.recorded_ranges().iter().map(|(from, to)| to - from + 1).sum();
+    let missing = file.len() as u64 - before;
+    assert!((missing..missing + 1024 * 1024).contains(&asked), "{asked} bytes for {missing}");
+    assert_eq!(app.item(id).unwrap().username, None, "another server does not hear it");
+    assert!(app.renew(id, NewAddress { link: new.link("x"), ..NewAddress::default() }).await.is_err(), "it is finished");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_file_at_a_new_address_is_not_mixed_in() {
+    let file = bytes(2 * 1024 * 1024);
+    let mut other = file.clone();
+    other[10] ^= 1;
+    let (app, old) = (App::new(), Server::start(&file).await);
+    for (name, other) in [("same-size.bin", other), ("shorter.bin", file[..file.len() - 1].to_vec())] {
+        let new = Server::start(&other).await;
+        let id = app.begin_slowly(old.link(name));
+        app.receiving(id).await;
+        let before = app.paused(id).await.downloaded;
+        app.renew(id, NewAddress { link: new.link(name), ..NewAddress::default() }).await.unwrap();
+        assert_eq!(app.failed(id).await.kind, FailureKind::FileChanged, "{name}");
+        assert_eq!(app.get(id).unwrap().downloaded, before, "nothing is thrown away");
+        // The right address still helps.
+        app.set_speed_limit(id, 0).unwrap();
+        app.renew(id, NewAddress { link: old.link(name), ..NewAddress::default() }).await.unwrap();
+        app.finished(id).await;
+        assert_eq!(app.read(name), file);
+    }
+    let id = app.begin_slowly(old.link("invalid.bin"));
+    assert!(app.renew(id, NewAddress { link: "file:///C:/x".into(), ..NewAddress::default() }).await.is_err());
+    assert_eq!(app.status(id), DownloadStatus::Downloading, "it is left alone");
 }
 
 /// Whatever was on the disk at the moment of a crash is enough to go on, because the saved

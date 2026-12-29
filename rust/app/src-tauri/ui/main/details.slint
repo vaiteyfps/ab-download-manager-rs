@@ -361,6 +361,11 @@ export component DetailsPanel inherits Rectangle {
                         clicked => { Details.run(Command.pause); }
                     }
                     Rectangle { horizontal-stretch: 1; }
+                    if Details.can-renew: IconButton {
+                        glyph: Glyph.link;
+                        label: "Get a new address";
+                        clicked => { Details.run(Command.renew); }
+                    }
                     if Details.can-restart: IconButton {
                         glyph: Glyph.refresh;
                         label: "Start over";

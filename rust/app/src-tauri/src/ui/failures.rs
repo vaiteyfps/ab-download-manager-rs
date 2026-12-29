@@ -1,5 +1,6 @@
 //! What went wrong with a download, explained like in the original app.
 
+use super::renew;
 use abdm_core::{DownloadSnapshot, DownloadStatus, FailureKind};
 
 /// What the user can do about a failure here.
@@ -11,6 +12,8 @@ pub(super) enum WayOut {
     Retry,
     /// Begin again: what is there cannot be used.
     Restart,
+    /// Find the file at a new address, and go on there.
+    Renew,
 }
 
 /// A failure in plain words.
@@ -32,6 +35,8 @@ pub(super) fn explain(download: &DownloadSnapshot) -> Explanation {
     let message = download.failure.as_ref().map_or_default(|failure| failure.message.as_str());
     let kind = download.failure.as_ref().map_or(FailureKind::Other, |failure| failure.kind);
     let (title, what_happened, what_to_do, way_out) = texts(kind);
+    // Streams and video sites find their addresses themselves.
+    let way_out = if way_out == WayOut::Renew && !renew::is_possible(download) { WayOut::Retry } else { way_out };
     let what_happened = match kind {
         // The message names the threat.
         FailureKind::Threat if !message.is_empty() => message.to_owned(),
@@ -63,20 +68,20 @@ fn texts(kind: FailureKind) -> (&'static str, &'static str, &'static str, WayOut
         FailureKind::Unauthorized => (
             "Authentication Required",
             "The server requires authentication before allowing the download. Your current session does not have valid credentials.",
-            "Log in through your browser and download the file again from there, or enter the user name and password when you add the download.",
-            WayOut::None,
+            "Log in through your browser, and get a new address: click the download there again. It then goes on where it stopped.",
+            WayOut::Renew,
         ),
         FailureKind::Forbidden => (
             "Access Denied",
             "The server is blocking access to this file. This may be due to missing permissions, region restrictions, or expired access.",
-            "Ensure you have permission to access the file. If the link has expired, start the download again from the website.",
-            WayOut::Retry,
+            "The link has probably expired. Get a new address: click the download on the website again. It then goes on where it stopped.",
+            WayOut::Renew,
         ),
         FailureKind::NotFound => (
             "Not Found",
             "The requested file does not exist on the server. It may have been moved, renamed, or deleted.",
-            "Verify the download URL or check for an updated link on the source website.",
-            WayOut::None,
+            "Look for the file on the website, and get its new address: click the download there again. It then goes on where it stopped.",
+            WayOut::Renew,
         ),
         FailureKind::ProxyAuthentication => (
             "Proxy Authentication Required",
@@ -177,8 +182,8 @@ fn texts(kind: FailureKind) -> (&'static str, &'static str, &'static str, WayOut
         FailureKind::WebPage => (
             "Web Page Instead of the File",
             "The server sent a web page instead of the file. The link has probably expired, or the website wants you to sign in first.",
-            "Open the website in your browser, and start the download again from there.",
-            WayOut::Retry,
+            "Get a new address: click the download on the website again. It then goes on where it stopped.",
+            WayOut::Renew,
         ),
         FailureKind::Threat => (
             "Threat Found",
