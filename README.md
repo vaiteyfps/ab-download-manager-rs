@@ -42,9 +42,53 @@ The free extension of the original AB Download Manager sends downloads from your
 
 **To add downloads without a window in Firefox**, copy the API key from Settings → Browser into the options of the extension. In Chrome and Edge, that works without a key.
 
-## Source code
+## Build it yourself
 
-The Rust code and the build instructions are in [`rust`](rust/README.md). The other folders are the original Kotlin app.
+For Windows 10 or 11 (64 bit). Do these steps once, in PowerShell:
+
+**1. Install the tools.** The last one is about 7 GB, and Windows asks for permission.
+
+```powershell
+winget install Git.Git
+winget install Rustlang.Rustup
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+
+Then close PowerShell and open it again, so that it finds them.
+
+**2. Get the code.**
+
+```powershell
+git clone https://github.com/vaiteyfps/ab-download-manager-rs.git
+cd ab-download-manager-rs\rust
+rustup default stable
+```
+
+**3. Build the app and start it.** The first time takes several minutes, later ones less.
+
+```powershell
+cargo run --release --locked -p abdm-app
+```
+
+**4. Or make an installer,** as in the releases. It also lets the browser start the app when it is closed.
+
+```powershell
+cargo install tauri-cli --version "^2" --locked
+powershell -ExecutionPolicy Bypass -File build-installer.ps1
+```
+
+The file `…-setup.exe` is then in `target\release\bundle\nsis`. Windows warns when you start it ("More info", "Run anyway"), because it has no paid code signature.
+
+**If it does not work:**
+
+- `link.exe not found`: the Visual Studio Build Tools are missing, or "Desktop development with C++" was not chosen in them.
+- `cargo` or `git` is not recognized: open a new PowerShell window.
+- `requires rustc 1.100`: run `rustup update`.
+- The app says that the port is in use: close the original AB Download Manager, or another copy of this app.
+
+To get a newer version later: `git pull`, then step 3 or 4 again.
+
+More about the code, the tests and the security is in [`rust/README.md`](rust/README.md).
 
 ## License
 

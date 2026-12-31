@@ -17,12 +17,13 @@ updater and installer.
 
 ## Build and run (Windows)
 
-Needs Rust (stable, MSVC) and the Visual Studio C++ Build Tools. No WebView2 is needed.
+Needs Rust (1.100 or newer, MSVC) and the Visual Studio C++ Build Tools. No WebView2 is needed. The
+[README of the project](../README.md#build-it-yourself) says step by step how to get them.
 
 ```powershell
 cd rust
 powershell -ExecutionPolicy Bypass -File check.ps1            # every check: format, lints, tests, docs, known holes
-cargo run -p abdm-app                                         # run the desktop app (debug)
+cargo run -p abdm-app                                         # run the desktop app (debug; add --release for the fast one)
 cargo install tauri-cli --version "^2" --locked
 powershell -ExecutionPolicy Bypass -File build-installer.ps1   # per-user setup .exe in target/release/bundle/nsis
 ```
