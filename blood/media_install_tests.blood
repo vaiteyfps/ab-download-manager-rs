@@ -1,0 +1,19 @@
+namespace abdm.media
+
+test "downloads are hashed and limited" {
+    provide { std.sys.Host, Kept.Live, abdm.process.Processes, abdm.windows.Windows, abdm.live.Jobs.Live, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, std.tasks.PoolTasks } {
+        let (dir, raw) = (std.r#test.TempDir.keep(std.r#test.TempDir.new()?), abdm.raw.new())
+        let problem = ""
+        abdm.raw.with_server(raw) { port =>
+            scope {
+                let post = fork { abdm.net.run() }
+                let result = try limited_downloads(dir, "http://127.0.0.1:$port")
+                abdm.net.Post.finish()
+                std.tasks.Task.join_ok(move post)
+                if result is .Err(e) { problem = e.text() }
+            }
+        }?
+        assert problem == ""
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

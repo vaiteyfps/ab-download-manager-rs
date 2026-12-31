@@ -1,0 +1,37 @@
+/// The time.
+namespace abdm.clock
+
+const MINUTES_PER_DAY: i64 = 1440
+
+/// Milliseconds since 1970.
+pub fn now_millis() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// A minute of local time, counted since the beginning of 1970.
+@derive(Copy, Eq, std.Show)
+pub struct Minute { pub count: i64 }
+
+pub fn local_minute() -> Minute needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(t) ?? 0
+    Minute { count: (t.ns / 1_000_000_000 + offset) / 60 }
+}
+
+pub fn at(day: i64, minute: i64) -> Minute { Minute { count: day * MINUTES_PER_DAY + minute } }
+
+/// 0 = Monday ... 6 = Sunday. (1970 began on a Thursday.)
+pub fn Minute.weekday(m: Minute) -> u8 { ((m.count / MINUTES_PER_DAY + 3) % 7).to_u8() }
+pub fn Minute.of_day(m: Minute) -> u32 { (m.count % MINUTES_PER_DAY).to_u32() }
+pub fn Minute.back(m: Minute, minutes: i64) -> Minute { Minute { count: m.count - minutes } }
+
+test "days of the week" {
+    // 14 December 2026 is a Monday.
+    assert at(20_801, 0).weekday() == 0 && at(20_801, 1439).weekday() == 0 && at(20_807, 5).weekday() == 6
+    assert at(20_801, 61).of_day() == 61 && at(20_801, 0).back(1) == at(20_800, 1439)
+}
+
+test "the local time is that of Windows" {
+    provide { std.sys.Host } {
+        let here = std.time.local(std.sys.Clock.wall())?
+        assert local_minute().of_day() == here.time.hour.to_u32() * 60 + here.time.minute.to_u32()
+    }
+}

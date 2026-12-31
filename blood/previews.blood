@@ -1,0 +1,103 @@
+/// Small pictures of finished pictures and videos: the same that Explorer shows. Which of them a window has, and which it waits for.
+namespace abdm.previews
+
+/// So many pictures are kept. A window never shows as many at once.
+const MOST_KEPT: u64 = 120
+/// So many files wait at most. Who scrolls through a long list does not want to see all of them.
+const MOST_WAITING: u64 = 40
+
+/// What a preview is of. A file that was downloaded again is another one.
+@derive(Copy, Eq, std.Show)
+pub struct Of {
+    pub id: u64
+    pub finished: i64
+    /// The width and height of the preview, in physical pixels.
+    pub size: u32
+}
+
+struct Kept {
+    of: Of
+    /// Nothing while it is not there yet, or if there is none.
+    picture: Option<abdm.paint.Picture> = .None
+    last_used: u64
+}
+
+/// The previews of one window.
+pub struct Previews { kept: Vec<Kept> = [], waiting: Vec<Of> = [], is_loading: bool = false, uses: u64 = 0 }
+
+/// Where the preview of a file is kept, for `at`. If it is not there yet, it is on its way.
+pub fn Previews.ask(mut p: Previews, of: Of) -> u64 {
+    p.uses += 1
+    let now = p.uses
+    if p.kept.find_index({ k => k.of == of }) is .Some(i) { p.kept[i].last_used = now; return i }
+    if p.kept.len() >= MOST_KEPT { p.kept.retain({ k => now - k.last_used < MOST_KEPT / 2 }) }
+    p.waiting.push(of)
+    if p.waiting.len() > MOST_WAITING {
+        // It is asked for again when it comes back into view.
+        if p.waiting.try_remove(0) is .Some(forgotten) { p.kept.retain({ k => k.of != forgotten }) }
+    }
+    p.kept.push(Kept { of, last_used: now })
+    p.kept.len() - 1
+}
+
+pub fn Previews.is_there(p: Previews, at: u64) -> bool { p.kept[at].picture.is_some() }
+
+/// Paint a preview, with its top left corner at that of `area`.
+pub fn Previews.show(p: Previews, at: u64, mut c: abdm.paint.Canvas, area: abdm.paint.Rect) {
+    if p.kept[at].picture is .Some(picture) { let s = c.snapped(area); c.show(picture, s.0, s.1) }
+}
+
+/// The one to load now. They come one after the other, and what was asked for last is most likely still in view.
+pub fn Previews.next(mut p: Previews) -> Option<Of> {
+    if p.is_loading { return .None }
+    let next = (try p.waiting.pop()).ok()
+    p.is_loading = next.is_some()
+    next
+}
+
+/// What came of `next`. Without a picture, the icon stays: Windows cannot open every kind of file, and the file may be gone.
+/// Says whether there is something new to see.
+pub fn Previews.came(mut p: Previews, of: Of, move picture: Option<abdm.paint.Picture>) -> bool {
+    p.is_loading = false
+    if picture.is_none() { return false }
+    let .Some(i) = p.kept.find_index({ k => k.of == of }) else { return false }
+    p.kept[i].picture = move picture
+    true
+}
+
+// ------------------------------------------------------------------ tests
+
+priv fn one(id: u64) -> Of { Of { id, finished: 5, size: 38 } }
+priv fn dot(tag: u64) -> Option<abdm.paint.Picture> { .Some(abdm.paint.Picture { w: 1, h: 1, px: [0xFFFFFFFF], tag }) }
+
+test "previews come one after the other, the newest first" {
+    let p = Previews {}
+    assert p.next().is_none()
+    for id in 1..4u64 { let at = p.ask(one(id)); assert at == id - 1 && !p.is_there(at) }
+    assert p.ask(one(2)) == 1
+    assert p.next() == .Some(one(3)) && p.next().is_none()
+    assert p.came(one(3), dot(3)) && p.is_there(2)
+    // There is none of this one, and it is not asked for again.
+    assert p.next() == .Some(one(2)) && !p.came(one(2), .None)
+    assert p.ask(one(2)) == 1 && !p.is_there(1)
+    // It was downloaded again: that is another file.
+    assert p.next() == .Some(one(1)) && p.came(one(1), dot(1))
+    let again = p.ask(Of { id: 1, finished: 6, size: 38 })
+    assert !p.is_there(again) && p.next() == .Some(Of { id: 1, finished: 6, size: 38 })
+}
+
+test "only some previews are kept" {
+    let p = Previews {}
+    for id in 0..60u64 { let _ = p.ask(one(id)) }
+    assert p.waiting.len() == 40 && p.kept.len() == 40 && p.waiting[0] == one(20)
+    for _ in 0..40u32 { if p.next() is .Some(of) { let _ = p.came(of, dot(of.id + 1)) } }
+    for id in 60..500u64 {
+        let _ = p.ask(one(id))
+        if p.next() is .Some(of) { assert of == one(id) && p.came(of, dot(id)) }
+        assert p.kept.len() <= 120
+    }
+    let last = p.ask(one(499))
+    assert p.is_there(last) && !p.kept.any({ k => k.of == one(20) })
+    // One that is gone by now changes nothing.
+    assert !p.came(one(20), dot(1))
+}

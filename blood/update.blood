@@ -1,0 +1,358 @@
+/// Updates of the app itself, from the releases of its GitHub repository.
+///
+/// Next to the installer, a release has a `latest.json`: `{ "payload": "<base64 JSON>", "signature": "<base64 Ed25519 signature
+/// of the payload>" }`. The payload names the app, the version, the kind of PC it is for, and the installer with its size and
+/// SHA-256. The app trusts it only with the signature of the publisher, whose public key is built into the app, and only if it is
+/// for this kind of PC and newer than what is installed. Then it downloads exactly the file that is named, and checks its size and
+/// hash before anything runs it.
+///
+/// So nobody can send out an installer by taking over the GitHub account, the download servers or the network. That takes the
+/// private key, which never leaves the publisher's PC.
+///
+/// The releases of this version live next to those of the Rust version, as pre-releases whose tag begins with `blood-v`. Its
+/// manifests name another app, so neither version ever installs the other.
+namespace abdm.update
+
+/// Stands in every payload, so that a file signed for another app is of no use here.
+pub const APP_ID: str = "ab-download-manager-blood"
+const TARGET: str = "windows-x86_64"
+const TAG: str = "blood-v"
+/// The signed part of a release.
+const MANIFEST_NAME: str = "latest.json"
+const MOST_MANIFEST: u64 = 65536
+const MOST_RELEASES: u64 = 4_194_304
+/// Letters of the release notes that are kept.
+const MOST_NOTES: u64 = 4000
+const MOST_INSTALLER: u64 = 536_870_912
+const MOST_NAME: u64 = 200
+const AGENT: str = "ab-download-manager-blood-updater"
+
+pub bundle Tools = { abdm.net.WinHttp, abdm.net.Post, abdm.windows.Windows, abdm.process.Processes, std.sys.Fs, std.sys.Clock }
+
+priv fn failed(why: str) -> abdm.failure.Error { .Update { why: why.clone() } }
+
+/// A newer version that passed every check and is ready to be downloaded.
+@derive(Eq, std.Show)
+pub struct Info {
+    /// Like `1.2.3`.
+    pub version: str
+    /// What is new, as the publisher wrote it.
+    pub notes: str
+    /// When it was published, in seconds since 1970.
+    pub published: u64
+    /// The name of the installer, and its bytes.
+    pub file: str
+    pub size: u64
+    sha256: str
+    asset: u64
+}
+
+// ------------------------------------------------------------------ versions
+
+/// A version as https://semver.org has it.
+struct Version { numbers: Vec<u64>, before: Vec<str> }
+
+priv fn is_number(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    !text.is_empty() && text.len() < 19 && (text.len() == 1 || text.byte(0) != '0')
+}
+
+priv fn are_names(text: str) -> bool {
+    for part in text.split(".") {
+        if part.is_empty() { return false }
+        for b in std.bytes.of_str(part) { if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-') { return false } }
+    }
+    true
+}
+
+priv fn version(text: str) -> Option<Version> {
+    if text.len() > 100 { return .None }
+    let (rest, before): (str, Vec<str>) = (text.clone(), [])
+    if abdm.names.cut(rest, "+") is .Some(pair) { if !are_names(pair.1) { return .None }; rest = pair.0.clone() }
+    if abdm.names.cut(rest, "-") is .Some(pair) {
+        if !are_names(pair.1) { return .None }
+        for part in pair.1.split(".") { if part.byte(0) == '0' && part.len() > 1 && is_digits(part) { return .None }; before.push(part.clone()) }
+        rest = pair.0.clone()
+    }
+    let numbers: Vec<u64> = []
+    for part in rest.split(".") { if !is_number(part) { return .None }; numbers.push(std.num.parse_u64(part) ?? 0) }
+    if numbers.len() == 3 { .Some(Version { numbers, before }) } else { .None }
+}
+
+priv fn is_digits(text: str) -> bool { for b in std.bytes.of_str(text) { if b < '0' || b > '9' { return false } }; true }
+
+/// Whether the first is higher.
+priv fn Version.is_above(a: Version, b: Version) -> bool {
+    for i in 0..3u64 { if a.numbers[i] != b.numbers[i] { return a.numbers[i] > b.numbers[i] } }
+    // `1.0.0-beta` comes before `1.0.0`.
+    if a.before.is_empty() || b.before.is_empty() { return a.before.is_empty() && !b.before.is_empty() }
+    for i in 0..std.num.min(a.before.len(), b.before.len()) {
+        let (x, y) = (a.before[i].clone(), b.before[i].clone())
+        if x == y { continue }
+        // Numbers come before names. Without a zero in front, the longer number is the larger one.
+        if is_digits(x) && is_digits(y) { return if x.len() != y.len() { x.len() > y.len() } else { x > y } }
+        if is_digits(x) != is_digits(y) { return is_digits(y) }
+        return x > y
+    }
+    a.before.len() > b.before.len()
+}
+
+/// Whether `candidate` is a higher version than `current`. An older one is never installed, because it could bring back a security
+/// hole that has been closed.
+fn is_newer(candidate: str, current: str) -> bool {
+    let (.Some(a), .Some(b)) = (version(candidate), version(current)) else { return false }
+    a.is_above(b)
+}
+
+// ------------------------------------------------------------------ what the publisher signs
+
+@derive(std.Json, Eq, std.Show)
+struct Payload {
+    app: str
+    version: str
+    /// The kind of PC the installer is for.
+    target: str
+    file: str
+    size: u64
+    /// In lower-case hex.
+    sha256: str
+    notes: str = ""
+    pub_date: u64 = 0
+}
+
+/// `latest.json` itself. Both parts are base64.
+@derive(std.Json)
+struct Manifest { payload: str, signature: str }
+
+/// Read an Ed25519 public key, written in hex.
+fn public_key(hex: str) -> [u8; 32] fails { abdm.failure.Error } {
+    let (text, key): (str, [u8; 32]) = (hex.trim().clone(), [0u8; 32])
+    if text.len() != 64 { fail failed("invalid public key") }
+    for i in 0..32u64 {
+        let (high, low) = (abdm.names.hex(text.byte(2 * i)), abdm.names.hex(text.byte(2 * i + 1)))
+        if high > 15 || low > 15 { fail failed("invalid public key") }
+        key[i] = high * 16 + low
+    }
+    key
+}
+
+/// Check a `latest.json` with the publisher's key, and return what it says.
+fn verify_manifest(json: [u8], key: [u8; 32]) -> Payload fails { abdm.failure.Error } {
+    let manifest = std.json.decode_bytes<Manifest>(json) catch { _ => fail failed("malformed update manifest") }
+    let payload = std.enc.base64_decode_vec(std.bytes.of_str(manifest.payload.trim()).view_of(), .Standard) catch { _ => fail failed("malformed update manifest") }
+    let signature = std.enc.base64_decode_vec(std.bytes.of_str(manifest.signature.trim()).view_of(), .Standard) catch { _ => fail failed("malformed update signature") }
+    if signature.len() != 64 { fail failed("malformed update signature") }
+    // The signature comes first: what is in the payload is not even looked at without it.
+    if std.crypto.ed25519_verify_bytes(key, payload.view_of(), signature.view_of()) != .Valid { fail failed("the update is not signed by the publisher of this app; refusing it") }
+    let payload = std.json.decode_bytes<Payload>(payload.view_of()) catch { _ => fail failed("malformed update manifest") }
+    let why = problem(payload)
+    if !why.is_empty() { fail failed(why) }
+    payload
+}
+
+/// What is wrong with a payload, although it is signed.
+priv fn problem(p: Payload) -> str {
+    if p.app != APP_ID { "the update manifest is for a different app" }
+    else if !is_installer_name(p.file) { "invalid installer name in the update manifest" }
+    else if p.size < 1 || p.size > MOST_INSTALLER { "invalid installer size in the update manifest" }
+    else if !is_hash(p.sha256) { "invalid installer hash in the update manifest" }
+    else if version(p.version).is_none() { "invalid version in the update manifest" }
+    else { "" }
+}
+
+priv fn is_hash(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    text.len() == 64
+}
+
+/// The plain name of an `.exe` file, which cannot lead to another folder.
+priv fn is_installer_name(name: str) -> bool {
+    if name.len() > MOST_NAME || !name.lower().ends_with(".exe") || name.starts_with(".") || name.contains("..") { return false }
+    for b in std.bytes.of_str(name) {
+        let is_plain = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        if !is_plain && b != ' ' && b != '.' && b != '_' && b != '-' && b != '(' && b != ')' && b != '+' { return false }
+    }
+    true
+}
+
+// ------------------------------------------------------------------ asking GitHub
+
+/// What GitHub says about a release, as far as it matters here.
+@derive(std.Json)
+struct Release { tag_name: str = "", draft: bool = false, assets: Vec<Asset> = [] }
+@derive(std.Json)
+struct Asset { id: u64, name: str, size: u64 }
+
+priv fn Release.asset(r: Release, name: str) -> Option<Asset> {
+    for a in r.assets { if a.name == name { return .Some(a.clone()) } }
+    .None
+}
+
+/// Where updates come from: a repository on GitHub, which may be private.
+pub struct Source {
+    /// GitHub's API: `https://api.github.com` (tests have a server of their own).
+    base: str = "https://api.github.com"
+    /// `owner/name`.
+    repo: str
+    /// A read-only token, needed only for a private repository.
+    token: str = ""
+}
+
+/// Accept only `owner/name`, with the characters that GitHub allows: this becomes a part of the address that is asked.
+pub fn is_repo(repo: str) -> bool {
+    let parts = repo.split("/")
+    if parts.len() != 2 { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 100 || part == "." || part == ".." { return false }
+        for b in std.bytes.of_str(part) { if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-' || b == '_' || b == '.') { return false } }
+    }
+    true
+}
+
+/// The repository `owner/name` on github.com. An empty `token` stands for none.
+pub fn github(repo: str, token: str) -> Source fails { abdm.failure.Error } {
+    if !is_repo(repo) { fail failed("the update repository must look like owner/name") }
+    let token = token.trim().clone()
+    for b in std.bytes.of_str(token) { if b < 33 || b > 126 { fail failed("the GitHub token contains invalid characters") } }
+    Source { repo: repo.clone(), token }
+}
+
+/// The same with another server, for tests.
+pub fn Source.at(move s: Source, base: str) -> Source { Source { base: base.clone(), repo: s.repo.clone(), token: s.token.clone() } }
+
+priv fn Source.get(s: Source, client: abdm.net.Client, path: str, accept: str, stop: () -> bool) -> abdm.net.Response needs { Tools } fails { abdm.failure.Error } {
+    let headers: Vec<abdm.request.Header> = [
+        abdm.request.Header { name: "user-agent", value: AGENT.clone() }
+        abdm.request.Header { name: "accept", value: accept.clone() }
+        abdm.request.Header { name: "x-github-api-version", value: "2022-11-28" }
+    ]
+    // Only the API gets it: it is dropped when GitHub redirects to its download servers, which are another host.
+    if !s.token.is_empty() { headers.push(abdm.request.Header { name: "authorization", value: "Bearer ${s.token}" }) }
+    let answer = abdm.net.send(client, abdm.request.new("${s.base}/repos/${s.repo}/$path", headers)?, abdm.net.Ask {}, stop)?
+    let status = answer.status
+    if status >= 200 && status <= 299 { return answer }
+    answer.close()
+    fail s.explain(status)
+}
+
+/// What it means that GitHub did not answer with a success.
+priv fn Source.explain(s: Source, status: u64) -> abdm.failure.Error {
+    match status {
+        404 if s.token.is_empty() => failed("no release found (if the repository is private, add a read-only GitHub token in Settings)")
+        404 => failed("no release found in the update repository")
+        401 | 403 => failed("GitHub refused the request (check the token, or try again later)")
+        _ => .HttpStatus { status }
+    }
+}
+
+/// Everything in a reply that may not have more than `most` bytes.
+priv fn Source.read(s: Source, client: abdm.net.Client, path: str, accept: str, most: u64, stop: () -> bool) -> std.bytes.Bytes needs { Tools } fails { abdm.failure.Error } {
+    let answer = s.get(client, path, accept, stop)?
+    let body = try answer.read_all(most, stop)
+    answer.close()
+    match body? { .Some(bytes) => bytes, .None => fail failed("response too large") }
+}
+
+/// The highest release of this version of the app.
+priv fn newest(releases: Vec<Release>) -> Option<Release> {
+    let best: Option<Release> = .None
+    let best_version = ""
+    for r in releases {
+        if r.draft || !r.tag_name.starts_with(TAG) { continue }
+        let number = r.tag_name[TAG.len()..r.tag_name.len()].clone()
+        if version(number).is_none() { continue }
+        if best.is_none() || is_newer(number, best_version) { best = .Some(r.clone()); best_version = number }
+    }
+    best
+}
+
+/// Look for a version that is newer than `current`, signed with the publisher's key.
+pub fn check(client: abdm.net.Client, source: Source, current: str, key: str, stop: () -> bool) -> Option<Info> needs { Tools } fails { abdm.failure.Error } {
+    let key = public_key(key)?
+    let list = source.read(client, "releases?per_page=100", "application/vnd.github+json", MOST_RELEASES, stop)?
+    let releases = std.json.decode_bytes<Vec<Release>>(list.view_of()) catch { _ => fail failed("unexpected reply from GitHub") }
+    // The repository also has the releases of the Rust version.
+    let .Some(release) = newest(releases) else { return .None }
+    let .Some(manifest) = release.asset(MANIFEST_NAME) else { fail failed("the latest release has no signed update manifest") }
+    if manifest.size > MOST_MANIFEST { fail failed("update manifest too large") }
+    let json = source.read(client, "releases/assets/${manifest.id}", "application/octet-stream", MOST_MANIFEST, stop)?
+    let payload = verify_manifest(json.view_of(), key)?
+    if payload.target != TARGET || !is_newer(payload.version, current) { return .None }
+    let .Some(installer) = release.asset(payload.file) else { fail failed("the release does not contain the signed installer") }
+    if installer.size != payload.size { fail failed("the release does not contain the signed installer") }
+    .Some(Info {
+        version: payload.version.clone(), notes: shortened(payload.notes), published: payload.pub_date
+        file: payload.file.clone(), size: payload.size, sha256: payload.sha256.clone(), asset: installer.id
+    })
+}
+
+priv fn shortened(notes: str) -> str {
+    let (at, count) = (0u64, 0u64)
+    while at < notes.len() {
+        // Not in the middle of a letter.
+        if notes.byte(at) & 0xC0 != 0x80 { if count == MOST_NOTES { return notes[0..at].clone() }; count += 1 }
+        at += 1
+    }
+    notes.clone()
+}
+
+// ------------------------------------------------------------------ the installer
+
+/// Download the installer into `folder` and check it. The folder has to be a new one that only this update uses. `progress` is
+/// told the bytes so far, and all of them.
+pub fn download(client: abdm.net.Client, source: Source, info: Info, folder: str, progress: (u64, u64) -> (), stop: () -> bool) -> str needs { Tools } fails { abdm.failure.Error } {
+    let answer = source.get(client, "releases/assets/${info.asset}", "application/octet-stream", stop)?
+    let path = abdm.names.join(folder, info.file)
+    // Fails if there is a file already, which somebody else must have put there.
+    let fd: std.os.Fd = match try std.sys.Fs.open(path, .CreateNew) {
+        .Ok(fd) => fd
+        .Err(e) => { answer.close(); fail abdm.failure.of_file(e) }
+    }
+    let (received, piece, going) = (0u64, std.bytes.Bytes.new(), true)
+    let result: std.Result<(), abdm.failure.Error> = .Ok(())
+    while going {
+        piece.clear()
+        match try answer.read(mut piece, stop) {
+            .Ok(0) => going = false
+            .Ok(got) => {
+                received += got
+                if received > info.size { result = .Err(failed("the downloaded installer is larger than announced")) }
+                else if (try std.sys.Fs.write_all(fd, piece.view_of())) is .Err(e) { result = .Err(abdm.failure.of_file(e)) }
+                else { progress(received, info.size) }
+            }
+            .Err(e) => result = .Err(e.clone())
+        }
+        if result is .Err(_) { going = false }
+    }
+    answer.close()
+    let synced = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close_quiet(move fd)
+    if synced is .Err(e) { if result is .Ok(_) { result = .Err(abdm.failure.of_file(e)) } }
+    if result is .Ok(_) {
+        match try info.is_signed(path) {
+            .Ok(true) => ()
+            .Ok(false) => result = .Err(failed("the downloaded installer does not match the signed hash"))
+            .Err(e) => result = .Err(e.clone())
+        }
+    }
+    if result is .Err(_) { let _ = try std.sys.Fs.remove(path) }
+    result?
+    path
+}
+
+priv fn Info.is_signed(info: Info, path: str) -> bool needs { std.sys.Fs } fails { abdm.failure.Error } {
+    let about = std.sys.Fs.stat(path) catch { e => fail abdm.failure.of_file(e) }
+    about.len == info.size && abdm.checksum.sha256(path)? == info.sha256
+}
+
+/// Check an installer once more, and start it. It asks nothing, replaces the app and starts it again.
+pub fn start(path: str, info: Info) needs { Tools } fails { abdm.failure.Error } {
+    // From the check until it runs, others can read and start it, but not change it.
+    let held = abdm.windows.hold(path, 1)
+    if held == std.u64.MAX { fail failed("the installer cannot be opened: Windows error ${abdm.windows.Windows.last_error()}") }
+    defer { let _ = abdm.windows.Windows.close_handle(held) }
+    if !info.is_signed(path)? { fail failed("the installer changed on disk; refusing to run it") }
+    // It lives on when the app ends.
+    let code = abdm.process.start_apart(path, "/P /UPDATE /R")
+    if code != 0 { fail failed("the installer did not start: Windows error $code") }
+}

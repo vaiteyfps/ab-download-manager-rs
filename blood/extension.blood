@@ -1,0 +1,275 @@
+/// Who may use the API for the browser extension, and what it may ask for.
+///
+/// It works like AB Download Manager's own (same port, paths and JSON) and adds protections that the original
+/// does not have:
+///
+/// - it listens on this PC only, on both of its addresses (127.0.0.1 and `[::1]`);
+/// - web pages cannot use it: a request from a page is refused, so a malicious site cannot push downloads
+///   (browsers always send `Origin` with a POST to another site). No CORS headers are ever sent, so pages cannot
+///   read the answers either;
+/// - DNS rebinding does not help them: the `Host` header must name this PC;
+/// - the API key is compared in constant time. Without it, only the official extension in Chrome and its
+///   relatives can add a download without asking (it has a switch for that); for all others, the app asks the
+///   user. The key can be asked for on every request;
+/// - the size of a request, the time it takes, how many there are at once, the number of links and headers and the
+///   length of a link are limited, and a request that is sent twice is handled once.
+namespace abdm.extension
+
+/// The official extension in Chrome and its relatives: how they name it to a program that they start. The `Origin`
+/// of its requests is the same without the slash at the end.
+pub const CHROME: str = "chrome-extension://bbobopahenonfdgjgaleledndnnfhooj/"
+/// In Firefox. (There, the `Origin` of its requests is another one in every profile.)
+pub const FIREFOX: str = "firefox-integration@abdownloadmanager.com"
+
+/// The header that carries the API key.
+pub const API_KEY: str = "x-api-key"
+/// The header with which a program asks the app to prove that it knows the key: 32 to 128 random hex digits.
+pub const CHALLENGE: str = "x-abdm-challenge"
+/// The header with the app's proof (see `key_proof`).
+pub const PROOF: str = "x-abdm-proof"
+
+/// Proves on request that this is the app.
+pub const PING: str = "/ping"
+/// Adds downloads without asking, so it always needs the API key.
+pub const HEADLESS: str = "/start-headless-download"
+
+const PAGES_REFUSED: str = "web pages may not use this API"
+const NO_KEY_YET: str = "set an API key in the app settings first"
+
+// -------------------------------------------------------------- the key
+
+priv fn hex_text(bytes: [u8]) -> str {
+    let (digits, out) = ("0123456789abcdef", "")
+    for b in bytes { let (high, low) = ((b >> 4).to_u64(), (b & 15).to_u64()); out.push(digits[high..high + 1]); out.push(digits[low..low + 1]) }
+    out
+}
+
+/// 256 random bits as 64 hex digits: a new API key, a challenge, or a name that nobody can guess.
+pub fn random_token() -> str needs { std.sys.Random } fails { std.os.Errno } { hex_text(std.sys.Random.bytes(32)?.view_of()) }
+
+/// Proves that its maker knows `key`, without giving the key away: `hex(SHA-256(key || 0 || challenge || 0 || key))`.
+pub fn key_proof(key: str, challenge: str) -> str {
+    let (h, zero) = (std.crypto.Sha256.new(), Vec.filled<u8>(1, 0))
+    h.update(std.bytes.of_str(key).view_of())
+    h.update(zero.view_of())
+    h.update(std.bytes.of_str(challenge).view_of())
+    h.update(zero.view_of())
+    h.update(std.bytes.of_str(key).view_of())
+    let sum = h.finish()
+    hex_text(sum)
+}
+
+/// Whether two secrets are the same. Every wrong guess of the right length takes equally long, so nobody can work a
+/// secret out piece by piece.
+pub fn secrets_match(given: str, expected: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(given).view_of(), std.bytes.of_str(expected).view_of()) }
+
+test "tokens are random and long" {
+    provide { std.sys.Host } {
+        let (a, b) = (random_token()?, random_token()?)
+        assert a.len() == 64 && a != b
+    }
+}
+
+test "proofs have a fixed form" {
+    assert key_proof("key", "challenge") == "0617c19e078f76d7a4f8c17f8808f2588df97584e6965cb861692a8b43a8c970"
+    assert key_proof("key", "challenge") != key_proof("other", "challenge") && key_proof("key", "challenge") != key_proof("key", "other")
+}
+
+test "secrets are compared whole" { assert secrets_match("abc", "abc") && !secrets_match("abc", "abd") && !secrets_match("abc", "ab") && !secrets_match("", "abc") }
+
+// -------------------------------------------------------------- the guard
+
+/// The answer to a request that is turned down.
+@derive(Eq, std.Show)
+pub struct Refusal { pub status: u16, pub reason: str }
+
+pub fn bad_request(reason: str) -> Refusal { Refusal { status: 400, reason: reason.clone() } }
+
+/// What happens with a request that may pass.
+@derive(Eq, std.Show)
+pub enum Admission {
+    /// It goes on to the API.
+    Pass
+    /// It asks for a proof that the app knows the API key, which is this.
+    Prove { proof: str }
+}
+
+/// Checks requests on behalf of the server.
+pub struct Guard {
+    pub port: u16
+    pub api_key: str
+    /// Ask for the API key on every request.
+    pub api_key_enforced: bool = false
+}
+
+pub fn Guard.admit(g: Guard, path: str, r: abdm.web.Incoming) -> Admission fails { Refusal } {
+    g.check_sender(r)?
+    // A program (like the native-messaging host) can ask the app to prove that it knows the API key before it sends
+    // anything that matters. Another program that took the port while the app was closed then gets nothing. The proof
+    // does not give the key away, so it needs none itself.
+    if path == PING { if text(r, CHALLENGE) is .Some(challenge) { return .Prove { proof: g.prove(challenge)? } } }
+    if path == HEADLESS || g.api_key_enforced { g.check_key(r)? }
+    .Pass
+}
+
+/// Whether the user trusts the sender, so that downloads may be added without asking: those who have the API key, and
+/// the official extension. (Firefox gives it another origin in every profile, so there it needs the key.)
+pub fn Guard.is_trusted(g: Guard, r: abdm.web.Incoming) -> bool {
+    text(r, "origin") == .Some(CHROME[0..CHROME.len() - 1].clone()) || (try g.check_key(r)) is .Ok(_)
+}
+
+/// Browser extensions and local programs may send requests, web pages may not.
+priv fn Guard.check_sender(g: Guard, r: abdm.web.Incoming) fails { Refusal } {
+    let host = match text(r, "host") { .Some(host) => is_this_pc(host, g.port), .None => false }
+    if !host { fail Refusal { status: 403, reason: "forbidden host" } }
+    if r.header("origin") is .Some(_) {
+        let .Some(origin) = text(r, "origin") else { fail Refusal { status: 403, reason: "forbidden origin" } }
+        if !is_extension(origin) { fail Refusal { status: 403, reason: PAGES_REFUSED.clone() } }
+    } else {
+        // What a page loads without an `Origin` (images, scripts) is marked like this; extensions and local programs
+        // never are.
+        let site = text(r, "sec-fetch-site") ?? ""
+        if site == "cross-site" || site == "same-site" || site == "same-origin" { fail Refusal { status: 403, reason: PAGES_REFUSED.clone() } }
+    }
+    // Forms and links that lead here are marked like this; what an extension sends is not.
+    let mode = text(r, "sec-fetch-mode") ?? ""
+    if mode == "navigate" || mode == "nested-navigate" { fail Refusal { status: 403, reason: "navigation requests are not allowed" } }
+}
+
+priv fn Guard.check_key(g: Guard, r: abdm.web.Incoming) fails { Refusal } {
+    g.require_key()?
+    if !secrets_match(text(r, API_KEY) ?? "", g.api_key) { fail Refusal { status: 401, reason: "invalid API key" } }
+}
+
+priv fn Guard.prove(g: Guard, challenge: str) -> str fails { Refusal } {
+    let is_hex = challenge.len() >= 32 && challenge.len() <= 128
+    for i in 0..challenge.len() { if abdm.names.hex(challenge.byte(i)) > 15 { is_hex = false } }
+    if !is_hex { fail bad_request("invalid challenge") }
+    g.require_key()?
+    key_proof(g.api_key, challenge)
+}
+
+/// An empty key would let everybody in.
+priv fn Guard.require_key(g: Guard) fails { Refusal } { if g.api_key.is_empty() { fail Refusal { status: 403, reason: NO_KEY_YET.clone() } } }
+
+/// The value of a header, unless there is something in it that does not belong there.
+priv fn text(r: abdm.web.Incoming, name: str) -> Option<str> {
+    let value = r.header(name)?
+    for i in 0..value.len() { let b = value.byte(i); if (b < 32 && b != 9) || b > 126 { return .None } }
+    .Some(value)
+}
+
+/// Whether a `Host` header names this PC (and this port, if it names one). A page that points its own domain at
+/// 127.0.0.1 (DNS rebinding) still sends the name of that domain.
+priv fn is_this_pc(host: str, port: u16) -> bool {
+    let name = host.clone()
+    let given: Option<u64> = .None
+    if (try host.rfind(":")).ok() is .Some(at) {
+        let after = host[at + 1..host.len()].clone()
+        // Not a colon inside the brackets of an IPv6 address.
+        if !after.contains("]") {
+            name = host[0..at].clone()
+            given = (try std.num.parse_u64(after)).ok()
+        }
+    }
+    let name = name.lower()
+    (name == "127.0.0.1" || name == "localhost" || name == "[::1]") && (given ?? port.to_u64()) == port.to_u64()
+}
+
+/// Whether an `Origin` is that of a browser extension.
+priv fn is_extension(origin: str) -> bool {
+    let scheme = (abdm.names.cut(origin, "://") ?? ("", "")).0.lower()
+    for known in ["chrome-extension", "moz-extension", "safari-web-extension", "ms-browser-extension", "extension"] { if scheme == known { return true } }
+    false
+}
+
+test "origins" {
+    assert is_extension("chrome-extension://abcdef") && is_extension("moz-extension://1234-5678")
+    for page in ["https://evil.example", "http://localhost:3000", "null", "file://", ""] { assert !is_extension(page) }
+}
+
+test "hosts" {
+    for host in ["127.0.0.1:15151", "localhost:15151", "LocalHost:15151", "[::1]:15151", "localhost", "[::1]"] { assert is_this_pc(host, 15151) }
+    for host in ["127.0.0.1:9999", "evil.example:15151", "127.0.0.1.evil.example:15151", "localhost::15151", "::1", ""] { assert !is_this_pc(host, 15151) }
+}
+
+/// "pass", "proof ..." or the status.
+priv fn admitted(path: str, enforced: bool, headers: Vec<(str, str)>) -> str {
+    let r = abdm.web.Incoming { method: "POST", path: path.clone() }
+    for (name, value) in headers { r.headers.push(abdm.request.Header { name: name.clone(), value: value.clone() }) }
+    let g = Guard { port: 15151, api_key: "the key", api_key_enforced: enforced }
+    match try g.admit(path, r) { .Ok(.Pass) => "pass", .Ok(.Prove { proof }) => "proof $proof", .Err(e) => "${e.status}" }
+}
+
+test "a request without a host is refused" { assert admitted(PING, false, []) == "403" && admitted(PING, false, [("host", "localhost")]) == "pass" }
+
+test "unreadable headers are not trusted" {
+    assert admitted(PING, false, [("host", "localhost"), ("origin", "chrome-extension://\u{e9}")]) == "403"
+    assert admitted(HEADLESS, false, [("host", "localhost"), (API_KEY.clone(), "\u{e9}")]) == "401"
+}
+
+test "the key is asked for where it matters" {
+    assert admitted("/add", false, [("host", "localhost")]) == "pass" && admitted("/add", true, [("host", "localhost")]) == "401"
+    assert admitted(HEADLESS, false, [("host", "localhost")]) == "401" && admitted(HEADLESS, false, [("host", "localhost"), (API_KEY.clone(), "the key")]) == "pass"
+}
+
+test "only a ping gets a proof" {
+    let challenge = "0".repeat(32)
+    assert admitted(PING, true, [("host", "localhost"), (CHALLENGE.clone(), challenge.clone())]) == "proof ${key_proof("the key", challenge)}"
+    assert admitted("/add", true, [("host", "localhost"), (CHALLENGE.clone(), challenge)]) == "401"
+    for bad in ["0".repeat(31), "0".repeat(129), "x".repeat(32)] { assert admitted(PING, true, [("host", "localhost"), (CHALLENGE.clone(), bad.clone())]) == "400" }
+}
+
+// -------------------------------------------------------------- repeats
+
+/// How many requests are remembered.
+const KEEP: u64 = 256
+const LONGEST_ID: u64 = 128
+
+/// The last requests, by their `requestId`.
+///
+/// The extension gives each click an id. When one way into the app fails or takes too long (HTTP, native messaging, an
+/// `abdm://` link), it sends the same request with the same id over the next one. Such repeats are ignored.
+pub shareable service Recent {
+    /// Remember a request. `false` if it was here before: a repeat, to be ignored. A request without a usable id is
+    /// always new.
+    fn first_time(id: Option<str>) -> bool
+    /// Forget a request that failed, so that the next try is not taken for a repeat.
+    fn forget(id: Option<str>)
+}
+
+pub layer Recent.Live: Recent {
+    let ids: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn first_time(id: Option<str>) -> bool {
+        let id = id ?? ""
+        if id.is_empty() || id.len() > LONGEST_ID { return true }
+        std.sync.Shared.with_mutex<Vec<str>, bool>(ids) { mut ids =>
+            if ids.contains(id) { return false }
+            ids.push(id.clone())
+            if ids.len() > KEEP { let _ = try ids.remove(0) }
+            true
+        }
+    }
+    fn forget(id: Option<str>) {
+        let id = id ?? ""
+        std.sync.Shared.with_mutex<Vec<str>, ()>(ids) { mut ids => ids.retain { known => known != id } }
+    }
+}
+
+test "requests without a usable id are always new" {
+    provide { Recent.Live } {
+        let ids: Vec<Option<str>> = [.None, .Some(""), .Some("x".repeat(LONGEST_ID + 1))]
+        for id in ids { assert Recent.first_time(id) && Recent.first_time(id) }
+    }
+}
+
+test "only the last requests are remembered" {
+    provide { Recent.Live } {
+        for i in 0..KEEP + 1 { assert Recent.first_time(.Some("id-$i")) }
+        assert !Recent.first_time(.Some("id-$KEEP"))
+        // The oldest ids are dropped.
+        assert Recent.first_time(.Some("id-0"))
+        Recent.forget(.Some("id-$KEEP"))
+        assert Recent.first_time(.Some("id-$KEEP"))
+    }
+}

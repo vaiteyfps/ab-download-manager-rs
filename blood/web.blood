@@ -1,0 +1,143 @@
+/// The server side of HTTP, as far as the app needs it: one request per connection.
+namespace abdm.web
+
+/// The largest head of a request that is read.
+const MOST_HEAD: u64 = 65536
+
+pub struct Incoming {
+    pub method: str
+    /// The address as it was sent, with what comes after a "?".
+    pub path: str
+    pub headers: Vec<abdm.request.Header> = []
+    /// What has arrived of the body with the head.
+    pub rest: Vec<u8> = []
+}
+
+pub fn Incoming.header(r: Incoming, name: str) -> Option<str> {
+    for h in r.headers { if h.name == name { return .Some(h.value.clone()) } }
+    .None
+}
+
+/// The head of a request, or nothing if what arrives is not one.
+pub fn read_head(fd: std.os.Fd, limit: u64, stop: () -> bool) -> Option<Incoming> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let due = std.sys.Clock.now() + limit
+    // Whoever connects and says nothing, or only a little now and then, does not keep a task for ever.
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) { return .None }
+    let got = std.bytes.Bytes.new()
+    let end: Option<u64> = .None
+    while end is .None {
+        let from = if got.len() > 3 { got.len() - 3 } else { 0 }
+        if got.len() > MOST_HEAD { return .None }
+        match try std.sys.Net.recv_upto(fd, mut got, 16384) {
+            .Ok(count) => if count == 0 { return .None }
+            .Err(e) => {
+                if e.kind != .WouldBlock || stop() || std.sys.Clock.now() > due { return .None }
+                let _ = try std.tasks.sleep(std.time.millis(4))
+                continue
+            }
+        }
+        let bytes = got.view_of()
+        for i in from..bytes.len {
+            if i + 4 <= bytes.len && bytes[i] == '\r' && bytes[i + 1] == '\n' && bytes[i + 2] == '\r' && bytes[i + 3] == '\n' { end = .Some(i); break }
+        }
+    }
+    if (try std.sys.Net.set_nonblocking(fd, false)) is .Err(_) { return .None }
+    let at = end ?? 0
+    parse(std.text.from_utf8_lossy(got.view_range(0, at)), got.view_range(at + 4, got.len()).to_vec())
+}
+
+/// Take a head apart.
+pub fn parse(head: str, rest: Vec<u8>) -> Option<Incoming> {
+    let lines = head.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || !words[2].starts_with("HTTP/1.") || words[0].is_empty() || !words[1].starts_with("/") { return .None }
+    let r = Incoming { method: words[0].clone(), path: words[1].clone(), rest: rest.clone() }
+    for i in 1..lines.len() {
+        let pair = abdm.names.cut(lines[i], ":")?
+        r.headers.push(abdm.request.Header { name: pair.0.lower(), value: pair.1.trim().clone() })
+    }
+    .Some(r)
+}
+
+/// The value of a parameter after the "?".
+pub fn Incoming.parameter(r: Incoming, name: str) -> Option<str> {
+    let query = abdm.names.cut(r.path, "?")?
+    for part in query.1.split("&") {
+        let pair = abdm.names.cut(part, "=") ?? (part.clone(), "")
+        if pair.0 == name { return .Some(std.text.from_utf8_lossy(abdm.names.percent_decoded(pair.1.replace("+", " ")).view_of())) }
+    }
+    .None
+}
+
+/// What comes of reading the body of a request.
+pub enum Body { Whole { bytes: Vec<u8> }, TooLarge, Broken }
+
+/// Fills `into` until it holds `count` bytes. `false` if the other side ends, or the time is up.
+priv fn fill(fd: std.os.Fd, mut into: std.bytes.Bytes, count: u64, due: u64, stop: () -> bool) -> bool needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    while into.len() < count {
+        match try std.sys.Net.recv_upto(fd, mut into, 65536) {
+            .Ok(got) => if got == 0 { return false }
+            .Err(e) => {
+                if e.kind != .WouldBlock || stop() || std.sys.Clock.now() > due { return false }
+                let _ = try std.tasks.sleep(std.time.millis(4))
+            }
+        }
+    }
+    true
+}
+
+/// The body of a request, of at most `most` bytes, until `due`.
+pub fn read_body(fd: std.os.Fd, r: Incoming, most: u64, due: u64, stop: () -> bool) -> Body needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let got = std.bytes.Bytes.new()
+    got.push_bytes(r.rest.view_of())
+    let is_chunked = (r.header("transfer-encoding") ?? "").lower() == "chunked"
+    let given: Option<u64> = try std.num.parse_u64(r.header("content-length") ?? "0")
+    let .Some(length) = given else { return .Broken }
+    if length > most { return .TooLarge }
+    // Some programs ask first whether they may send a longer body.
+    if (r.header("expect") ?? "").lower() == "100-continue" { let _ = try std.sys.Net.send(fd, "HTTP/1.1 100 Continue\r\n\r\n") }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) { return .Broken }
+    let out: Body = if is_chunked { read_chunks(fd, mut got, most, due, stop) } else if fill(fd, mut got, length, due, stop) { .Whole { bytes: got.view_range(0, length).to_vec() } } else { .Broken }
+    if (try std.sys.Net.set_nonblocking(fd, false)) is .Err(_) { return .Broken }
+    out
+}
+
+/// A body in chunks, each after its length.
+priv fn read_chunks(fd: std.os.Fd, mut got: std.bytes.Bytes, most: u64, due: u64, stop: () -> bool) -> Body needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while true {
+        let (size, digits): (u64, u64) = (0, 0)
+        while true {
+            if !fill(fd, mut got, at + 1, due, stop) { return .Broken }
+            let digit = abdm.names.hex(got.view_of()[at])
+            if digit > 15 { break }
+            // What is so long is refused before its number can be too large.
+            digits += 1
+            if digits > 8 { return .TooLarge }
+            size = size * 16 + digit.to_u64()
+            at += 1
+        }
+        if digits == 0 { return .Broken }
+        // The rest of the line says nothing that matters.
+        let line = at
+        while true {
+            if !fill(fd, mut got, at + 1, due, stop) || at - line > 256 { return .Broken }
+            at += 1
+            if got.view_of()[at - 1] == 10 { break }
+        }
+        if size == 0 { return .Whole { bytes: out } }
+        if out.len() + size > most { return .TooLarge }
+        if !fill(fd, mut got, at + size + 2, due, stop) { return .Broken }
+        out.push_bytes(got.view_range(at, at + size))
+        at += size + 2
+    }
+    .Broken
+}
+
+test "requests are taken apart" {
+    let r = parse("GET /a/b?name=x+y%21&z HTTP/1.1\r\nHost: x\r\nRange: bytes=1-", [7]) ?? Incoming { method: "", path: "" }
+    assert r.method == "GET" && r.header("range") == .Some("bytes=1-") && r.rest == [7]
+    assert r.parameter("name") == .Some("x y!") && r.parameter("z") == .Some("") && r.parameter("q") is .None
+    assert parse("nonsense", []) is .None && parse("GET x HTTP/1.1", []) is .None && parse("GET / HTTP/1.1\r\nno colon", []) is .None
+}

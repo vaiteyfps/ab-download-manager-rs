@@ -1,0 +1,245 @@
+/// What the manager knows: the lists, and what is running.
+namespace abdm.manager
+
+/// Something changed; everyone who shows it should look again.
+@derive(Copy, Eq, std.Show)
+pub enum Event {
+    /// A download was added, or something about it changed (status, progress, name...).
+    Changed { id: u64 }
+    Removed { id: u64 }
+    /// A queue was added, changed, removed, started or stopped.
+    QueuesChanged
+    SettingsChanged
+    /// Everything is finished: nothing runs and nothing waits in a running queue, at least one download finished
+    /// since that was last so, and the last one was not paused by the user.
+    AllDone
+    /// Another speed limit is in force (the setting, or a rule of the speed schedule).
+    SpeedLimitChanged
+}
+
+/// How many events can wait for a slow receiver before it misses some.
+const EVENTS: u64 = 4096
+
+/// A download that is running.
+pub struct Running {
+    pub id: u64
+    /// Tells this run from an earlier one of the same download.
+    pub run: u64
+    pub meter: abdm.speed.Meter = abdm.speed.Meter {}
+    /// It was told to stop.
+    pub stopping: bool = false
+}
+
+/// Everything that can change while the app runs.
+pub struct World {
+    pub settings: abdm.settings.Settings = abdm.settings.Settings {}
+    /// In the order of their ids.
+    pub items: Vec<abdm.item.Item> = []
+    pub queues: Vec<abdm.queue.Queue> = []
+    pub running: Vec<Running> = []
+    /// How far the downloads are that do not run.
+    pub saved_parts: Map<u64, Vec<abdm.parts.Part>> = Map.new<u64, Vec<abdm.parts.Part>>()
+    /// Downloads the user paused: a running queue leaves them alone until the user starts them, or the queue, again.
+    pub held: Set<u64> = Set.new<u64>()
+    /// Downloads that were last started by a queue.
+    pub by_queue: Set<u64> = Set.new<u64>()
+    /// What was running when the app began to close. From then on, everything is stopped.
+    pub before_closing: Option<Map<u64, abdm.item.Interrupted>> = .None
+    next_id: u64 = 1
+    next_run: u64 = 1
+    /// Downloads whose work is to begin, and which run of them it is.
+    to_run: Vec<(u64, u64)> = []
+    events: Vec<Event> = []
+    /// How many events were there before those in the list.
+    events_before: u64 = 0
+
+    storage: abdm.storage.Storage = no_storage()
+    /// The lists will be saved at this time.
+    lists_due: Option<u64> = .None
+    settings_due: bool = false
+    /// These could not be saved: the ticker tries again.
+    lists_failed: bool = false
+    settings_failed: bool = false
+    /// When the lists were saved the last time.
+    last_saved: Option<u64> = .None
+    /// The regular save of all progress is due.
+    parts_due: bool = false
+
+    /// A download has finished since nothing was running the last time.
+    finished_since_idle: bool = false
+    /// Downloads that are being added and will start in a moment, or that have just ended, so that the next one of
+    /// their queue will.
+    starting: u32 = 0
+    /// The limit for all downloads together that is in force, and whether a rule of the schedule set it.
+    pub limit_now: (u64, bool) = no_limit()
+    /// Somebody has looked at a video page, so yt-dlp may be updated if that is due.
+    tools_due: bool = false
+    scanner: Option<abdm.scan.Scanner> = .None
+    client: Option<abdm.net.Client> = .None
+    /// Everything is saved, and the tasks may end.
+    closed: bool = false
+}
+
+priv fn no_storage() -> abdm.storage.Storage { abdm.storage.none() }
+priv fn no_limit() -> (u64, bool) { (0, false) }
+priv fn empty() -> World { World {} }
+
+priv fn is_unfinished(s: abdm.item.Status) -> bool { s == .Added || s == .Paused }
+
+pub fn World.emit(mut w: World, e: Event) {
+    w.events.push(e)
+    if w.events.len() > EVENTS { w.events.drop_front(EVENTS / 2); w.events_before += EVENTS / 2 }
+}
+
+pub fn World.place(w: World, id: u64) -> Option<u64> {
+    let (low, high) = (0u64, w.items.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if w.items[middle].id == id { return .Some(middle) }
+        if w.items[middle].id < id { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
+
+pub fn World.item(w: World, id: u64) -> Option<abdm.item.Item> { match w.place(id) { .Some(i) => .Some(w.items[i].clone()), .None => .None } }
+pub fn World.queue(w: World, id: u64) -> Option<u64> { w.queues.find_index { q => q.id == id } }
+pub fn World.run_of(w: World, id: u64) -> Option<u64> { w.running.find_index { r => r.id == id } }
+pub fn World.is_running(w: World, id: u64) -> bool { w.run_of(id) is .Some(_) }
+
+/// Everything as it was saved. What was running then is paused now.
+pub fn World.load(mut w: World, items: Vec<abdm.item.Item>, queues: Vec<abdm.queue.Queue>) {
+    let (seen, sorted): (Set<u64>, Vec<abdm.item.Item>) = (Set.new<u64>(), [])
+    for item in items { if seen.insert(item.id) { sorted.push(item.clone()) } }
+    sorted.sort_by_key { d => d.id }
+    let lists: Vec<abdm.queue.Queue> = []
+    for q in queues { if lists.find_index({ other => other.id == q.id }) is .None { lists.push(q.clone()) } }
+    if lists.find_index({ q => q.id == abdm.queue.MAIN }) is .None { lists.push(abdm.queue.new(abdm.queue.MAIN, "Main", 2)) }
+    lists.sort_by_key { q => q.id }
+    for i in 0..sorted.len() {
+        if sorted[i].status == .Downloading {
+            sorted[i].status = .Paused
+            // Until 0.11.0, nothing else told that it was running.
+            if sorted[i].interrupted is .None { sorted[i].interrupted = .Some(.Running) }
+        }
+        let queue = sorted[i].queue_id
+        if lists.find_index({ q => q.id == queue }) is .None { sorted[i].queue_id = abdm.queue.MAIN }
+    }
+    // Every download is in its queue, once.
+    for i in 0..lists.len() {
+        lists[i].active = false
+        let (id, listed, order): (u64, Set<u64>, Vec<u64>) = (lists[i].id, Set.new<u64>(), [])
+        for wanted in lists[i].items { if sorted.find_index({ d => d.id == wanted && d.queue_id == id }) is .Some(_) { if listed.insert(wanted) { order.push(wanted) } } }
+        for d in sorted { if d.queue_id == id { if listed.insert(d.id) { order.push(d.id) } } }
+        lists[i].items = order
+    }
+    w.next_id = if sorted.is_empty() { 1 } else { sorted[sorted.len() - 1].id + 1 }
+    w.items = sorted
+    w.queues = lists
+}
+
+/// Put a new download on the list and in its queue, and give it its id.
+pub fn World.insert(mut w: World, item: abdm.item.Item) -> u64 fails { abdm.failure.Error } {
+    let .Some(q) = w.queue(item.queue_id) else { fail .QueueNotFound { id: item.queue_id } }
+    let id = w.next_id
+    w.next_id += 1
+    w.queues[q].items.push(id)
+    let new = item.clone()
+    new.id = id
+    w.items.push(new)
+    id
+}
+
+/// Take a download off the list. If it runs, the caller stops it.
+pub fn World.remove(mut w: World, id: u64) -> abdm.item.Item fails { abdm.failure.Error } {
+    let .Some(i) = w.place(id) else { fail .NotFound { id } }
+    let item = w.items[i].clone()
+    w.items.retain { d => d.id != id }
+    w.running.retain { r => r.id != id }
+    let _ = w.saved_parts.shift_remove(id)
+    let _ = w.held.remove(id)
+    let _ = w.by_queue.remove(id)
+    for q in 0..w.queues.len() { w.queues[q].items.retain { other => other != id } }
+    item
+}
+
+/// Move a download to the end of another queue.
+pub fn World.move_to_queue(mut w: World, id: u64, queue: u64) fails { abdm.failure.Error } {
+    let .Some(to) = w.queue(queue) else { fail .QueueNotFound { id: queue } }
+    let .Some(i) = w.place(id) else { fail .NotFound { id } }
+    w.items[i].queue_id = queue
+    for q in 0..w.queues.len() { w.queues[q].items.retain { other => other != id } }
+    w.queues[to].items.push(id)
+}
+
+/// Would a queue start this download when it is its turn?
+pub fn World.can_wait(w: World, id: u64) -> bool {
+    if w.held.contains(id) || w.is_running(id) { return false }
+    match w.place(id) { .Some(i) => is_unfinished(w.items[i].status), .None => false }
+}
+
+pub fn World.is_active(w: World, queue: u64) -> bool { match w.queue(queue) { .Some(q) => w.queues[q].active, .None => false } }
+
+/// The downloads that run, and those that wait in a running queue.
+pub fn World.under_way(w: World) -> Map<u64, abdm.item.Interrupted> {
+    let out = Map.new<u64, abdm.item.Interrupted>()
+    for q in w.queues { if q.active { for id in q.items { if w.can_wait(id) { out.insert(id, .InQueue) } } } }
+    for r in w.running {
+        // One that was paused a moment ago may still be about to stop.
+        if r.stopping { continue }
+        let in_queue = w.by_queue.contains(r.id) && (match w.place(r.id) { .Some(i) => w.is_active(w.items[i].queue_id), .None => false })
+        out.insert(r.id, if in_queue { .InQueue } else { .Running })
+    }
+    out
+}
+
+/// How many downloads of a queue run.
+pub fn World.running_in(w: World, q: u64) -> u64 {
+    let n: u64 = 0
+    for id in w.queues[q].items { if w.is_running(id) { n += 1 } }
+    n
+}
+
+/// Whether a running queue may start one more download now.
+pub fn World.has_room(w: World, queue: u64) -> bool {
+    match w.queue(queue) { .Some(q) => w.queues[q].active && w.running_in(q) < w.queues[q].max_concurrent.to_u64(), .None => false }
+}
+
+/// Nothing runs, and no queue is waiting to start more.
+pub fn World.is_idle(w: World) -> bool { w.running.is_empty() && w.queues.find_index({ q => q.active }) is .None }
+
+/// Whether a download other than `own` in this folder has this name (in lower case).
+pub fn World.names_in(w: World, folder: str, own: Option<u64>) -> Vec<str> {
+    let (out, wanted): (Vec<str>, str) = ([], spelled(folder))
+    for d in w.items {
+        if own == .Some(d.id) || spelled(d.folder) != wanted { continue }
+        out.push(d.name.lower())
+        if d.sound is .Some(sound) { out.push(sound.lower()) }
+    }
+    out
+}
+
+/// A folder as Windows compares them: it does not care about upper and lower case.
+priv fn spelled(folder: str) -> str {
+    let out = folder.replace("/", "\\").lower()
+    while out.len() > 3 && out.ends_with("\\") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// Say so when everything is finished. `finished`: the last download ended by itself (a pause does not count).
+pub fn World.announce_idle(mut w: World, finished: bool) {
+    if !w.is_idle() || w.starting > 0 { return }
+    let was = w.finished_since_idle
+    w.finished_since_idle = false
+    if was && finished { w.emit(.AllDone) }
+}
+
+/// Ask for the lists to be saved. The first change is saved at once, and what follows within a second together.
+pub fn World.save_soon(mut w: World, now: u64) {
+    if w.lists_due is .Some(_) { return }
+    w.lists_due = .Some(match w.last_saved { .Some(last) => std.num.max(now, last + 1_000_000_000), .None => now })
+}
+
+test "folders can be spelled in several ways" {
+    assert spelled("C:\\Users\\Films") == spelled("C:/users/films/") && spelled("C:\\Übung") == spelled("c:\\übung")
+    assert spelled("C:\\Films") != spelled("C:\\Filme") && spelled("C:\\Films") != spelled("C:\\Films\\New")
+}

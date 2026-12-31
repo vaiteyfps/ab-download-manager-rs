@@ -1,0 +1,212 @@
+/// Settings in display order. Use stable identities when dependent rows appear or disappear.
+namespace abdm.home
+
+@derive(Copy, Eq, std.Show)
+pub enum Section { General, Folders, Downloads, Speed, Connection, Video, Browser, Updates }
+
+@derive(Copy, Eq, std.Show)
+pub enum Setting { Theme, CloseToTray, StartWithWindows, GoOnAtStart, ClipboardWatch, DeepLinks, ProgressWindow, CompleteWindow, NotifyOnComplete, NotifyOnError, SoundWhenDone, Folder, CategorySubfolders, DefaultConnections, DynamicPartCreation, Extract, DeleteArchive, ScanDownloads, MarkOfTheWeb, Preallocate, FreeSpace, PreventSleep, Limit, MaxRetries, Part, Agent, Proxy, Address, Username, Password, AutoUpdate, Integration, Port, ApiKeyEnforced, AutoCheck, Repo, Token }
+
+@derive(Copy, Eq, std.Show)
+enum Control { Toggle, Choice, Stepper, Folder, Number, Entry, Secret }
+
+struct Item {
+    key: Setting, title: str, hint: str, group: str = "", kind: Control
+    value: u32 = 0, minimum: u32 = 0, maximum: u32 = 0, options: Vec<str> = []
+    text: str = "", placeholder: str = "", unit: str = ""
+}
+
+fn limit_text(bytes: u64) -> str { if bytes == 0 { "" } else { "${bytes/1024}" } }
+fn scaled(text: str, unit: u64) -> u64 {
+    let n = abdm.words.parse_number(text) ?? 0
+    if n > 18446744073709551615u64/unit { 18446744073709551615u64 } else { n*unit }
+}
+
+fn items(section: Section, s: abdm.settings.Settings) -> Vec<Item> {
+    match section {
+        .General => [
+            Item { key: .Theme, title: "Theme", hint: "", kind: .Choice, group: "Look", options: ["Windows","Light","Dark"], value: match s.app.theme { .System => 0, .Light => 1, .Dark => 2 } },
+            Item { key: .CloseToTray, title: "Keep running when the window is closed", hint: "The app stays in the notification area, ready for your browser.", kind: .Toggle, group: "Start and close", value: if s.app.close_to_tray { 1 } else { 0 } },
+            Item { key: .StartWithWindows, title: "Start with Windows", hint: "Quietly, in the notification area.", kind: .Toggle, value: if s.app.start_with_windows { 1 } else { 0 } },
+            Item { key: .GoOnAtStart, title: "Go on with downloads after a restart", hint: "What was running when the app was closed goes on by itself. What you paused stays paused.", kind: .Toggle, value: if s.app.go_on_at_start { 1 } else { 0 } },
+            Item { key: .ClipboardWatch, title: "Offer to download links you copy", hint: "Links to files and to videos. What you copy never leaves this PC.", kind: .Toggle, group: "Links", value: if s.app.clipboard_watch { 1 } else { 0 } },
+            Item { key: .DeepLinks, title: "Open abdm:// links", hint: "The app always asks before it adds anything.", kind: .Toggle, value: if s.app.deep_links { 1 } else { 0 } },
+            Item { key: .ProgressWindow, title: "Show the progress of each download in its own window", hint: "For the downloads you start yourself.", kind: .Toggle, group: "Windows and news", value: if s.app.progress_window { 1 } else { 0 } },
+            Item { key: .CompleteWindow, title: "Show a window when a download has finished or failed", hint: "Never over a game or a presentation.", kind: .Toggle, value: if s.app.complete_window { 1 } else { 0 } },
+            Item { key: .NotifyOnComplete, title: "Notify me when a download finishes", hint: "", kind: .Toggle, value: if s.app.notify_on_complete { 1 } else { 0 } },
+            Item { key: .NotifyOnError, title: "Notify me when a download fails", hint: "", kind: .Toggle, value: if s.app.notify_on_error { 1 } else { 0 } },
+            Item { key: .SoundWhenDone, title: "Play a sound when all downloads are finished", hint: "", kind: .Toggle, value: if s.app.sound_when_done { 1 } else { 0 } }
+        ]
+        .Folders => [
+            Item { key: .Folder, title: "Downloads go to", hint: s.default_folder.clone(), kind: .Folder, group: "Where files go" },
+            Item { key: .CategorySubfolders, title: "Sort downloads into folders", hint: "Compressed, Documents, Music, Video, Programs and so on, each in its own folder.", kind: .Toggle, value: if s.category_subfolders { 1 } else { 0 } }
+        ]
+        .Downloads => [
+            Item { key: .DefaultConnections, title: "Connections per download", hint: "More of them are often faster. Some servers do not like many.", kind: .Stepper, group: "Speed", value: s.default_connections, minimum: 1, maximum: abdm.settings.MOST_CONNECTIONS },
+            Item { key: .DynamicPartCreation, title: "Keep every connection busy", hint: "One that is finished takes over half of what another one still has to do.", kind: .Toggle, value: if s.dynamic_part_creation { 1 } else { 0 } },
+            Item { key: .Extract, title: "Extract archives when they are finished", hint: "zip, 7z, rar and tar, each into a folder with its name.", kind: .Toggle, group: "Archives", value: if s.extract.enabled { 1 } else { 0 } },
+            Item { key: .DeleteArchive, title: "Delete the archive after that", hint: "Only if everything in it could be extracted.", kind: .Toggle, value: if s.extract.delete_archive { 1 } else { 0 } },
+            Item { key: .ScanDownloads, title: "Scan finished files for viruses", hint: "With Microsoft Defender, before you open them.", kind: .Toggle, group: "Safety", value: if s.scan_downloads { 1 } else { 0 } },
+            Item { key: .MarkOfTheWeb, title: "Mark files as from the internet", hint: "Windows is more careful with them then.", kind: .Toggle, value: if s.mark_of_the_web { 1 } else { 0 } },
+            Item { key: .Preallocate, title: "Reserve the disk space at the start", hint: "Only useful when the disk is nearly full: Windows then writes large files twice.", kind: .Toggle, group: "Disk and energy", value: if s.preallocate { 1 } else { 0 } },
+            Item { key: .FreeSpace, title: "Always keep this much disk space free", hint: "Downloads stop before there is less.", kind: .Number, text: "${s.min_free_space/1048576}", placeholder: "0", unit: "MB" },
+            Item { key: .PreventSleep, title: "Keep the PC awake while downloading", hint: "The screen may still turn off.", kind: .Toggle, value: if s.prevent_sleep { 1 } else { 0 } }
+        ]
+        .Speed => [
+            Item { key: .Limit, title: "Limit all downloads together", hint: "Leave it empty for no limit.", kind: .Number, text: limit_text(s.global_speed_limit), placeholder: "no limit", unit: "KB/s" }
+        ]
+        .Connection => [
+            Item { key: .MaxRetries, title: "Tries after an error", hint: "How often a connection is tried again before the download fails.", kind: .Stepper, group: "Connections", value: s.max_retries, minimum: 0, maximum: 100 },
+            Item { key: .Part, title: "Smallest part", hint: "Files are not split into parts smaller than this.", kind: .Number, text: "${s.min_part_size/1024}", placeholder: "512", unit: "KB" },
+            Item { key: .Agent, title: "Browser name", hint: "What servers are told about this app (the user agent).", kind: .Entry, text: s.default_user_agent.clone() ?? "", placeholder: "the app's own", unit: "" },
+            Item { key: .Proxy, title: "Proxy", hint: "", kind: .Choice, group: "Proxy", options: ["Windows","None","This one"], value: match s.proxy.mode { .System => 0, .None => 1, .Manual => 2 } },
+            Item { key: .Address, title: "Address", hint: "For example http://proxy:8080. It is used as soon as there is one.", kind: .Entry, text: s.proxy.url.clone(), placeholder: "http://proxy:8080", unit: "" },
+            Item { key: .Username, title: "User name", hint: "", kind: .Entry, text: s.proxy.username.clone(), placeholder: "", unit: "" },
+            Item { key: .Password, title: "Password", hint: "", kind: .Secret, text: s.proxy.password.clone(), placeholder: "", unit: "" }
+        ]
+        .Video => [
+            Item { key: .AutoUpdate, title: "Keep yt-dlp up to date", hint: "Video sites change often. The app looks at most once a day, when you add a video.", kind: .Toggle, group: "Options", value: if s.media.auto_update { 1 } else { 0 } }
+        ]
+        .Browser => [
+            Item { key: .Integration, title: "Take downloads from the browser extension", hint: "Only programs on this PC can reach the app.", kind: .Toggle, value: if s.integration.enabled { 1 } else { 0 } },
+            Item { key: .Port, title: "Port", hint: "The extension uses the same one.", kind: .Number, text: "${s.integration.port}", placeholder: "15151", unit: "" },
+            Item { key: .ApiKeyEnforced, title: "Ask for the API key every time", hint: "Then the key below also belongs into the settings of the extension. In Firefox it always does if downloads are to be added silently; in Chrome and Edge that works without it.", kind: .Toggle, value: if s.integration.api_key_enforced { 1 } else { 0 } }
+        ]
+        .Updates => [
+            Item { key: .AutoCheck, title: "Look for updates by itself", hint: "Twice a day. An update is only installed if its publisher signed it.", kind: .Toggle, group: "Updates", value: if s.updates.auto_check { 1 } else { 0 } },
+            Item { key: .Repo, title: "Repository", hint: "Where updates come from, on GitHub.", kind: .Entry, text: s.updates.repo.clone(), placeholder: "owner/name", unit: "" },
+            Item { key: .Token, title: "GitHub token", hint: "Only needed while the repository is private.", kind: .Secret, text: s.updates.token.clone(), placeholder: "", unit: "" }
+        ]
+    }
+}
+
+fn enabled(key: Setting, s: abdm.settings.Settings) -> bool {
+    match key {
+        .DeleteArchive => s.extract.enabled
+        .Username | .Password | .Address => s.proxy.mode == .Manual
+        .Port | .ApiKeyEnforced => s.integration.enabled
+        _ => true
+    }
+}
+
+fn problem(key: Setting, text: str) -> str {
+    match key {
+        .FreeSpace | .Limit => if abdm.words.parse_number(text).is_none() { return "A whole number." }
+        .Part => if (abdm.words.parse_number(text) ?? 0) == 0 { return "A number from 1." }
+        .Port => {
+            let port = abdm.words.parse_number(text) ?? 0
+            if port < 1024 || port > 65535 { return "A number from 1024 to 65535." }
+        }
+        .Agent => {
+            for c in text.chars() { let n: u32 = c; if n < 32 || (n >= 127 && n <= 159) { return "One line of text." } }
+        }
+        .Address => {
+            if (try std.url.parse(text.trim())).ok() is .Some(u) {
+                if !u.host.is_empty() && (u.scheme == "http" || u.scheme == "https") { return "" }
+                // Windows itself (WinHTTP) knows no others.
+                if u.scheme == "socks5" || u.scheme == "socks5h" { return "This version cannot use SOCKS proxies. Write one like http://proxy:8080." }
+            }
+            return "An address like http://proxy:8080."
+        }
+        _ => ()
+    }
+    ""
+}
+
+/// Replay a validated change on the latest settings, including after an asynchronous save.
+pub fn apply_setting(mut s: abdm.settings.Settings, key: Setting, value: u32, text: str) {
+    match key {
+        .Theme => s.app.theme = match value { 1 => .Light, 2 => .Dark, _ => .System }
+        .CloseToTray => s.app.close_to_tray = value != 0
+        .StartWithWindows => s.app.start_with_windows = value != 0
+        .GoOnAtStart => s.app.go_on_at_start = value != 0
+        .ClipboardWatch => s.app.clipboard_watch = value != 0
+        .DeepLinks => s.app.deep_links = value != 0
+        .ProgressWindow => s.app.progress_window = value != 0
+        .CompleteWindow => s.app.complete_window = value != 0
+        .NotifyOnComplete => s.app.notify_on_complete = value != 0
+        .NotifyOnError => s.app.notify_on_error = value != 0
+        .SoundWhenDone => s.app.sound_when_done = value != 0
+        .Folder => s.default_folder = text.clone()
+        .CategorySubfolders => s.category_subfolders = value != 0
+        .DefaultConnections => s.default_connections = value
+        .DynamicPartCreation => s.dynamic_part_creation = value != 0
+        .Extract => s.extract.enabled = value != 0
+        .DeleteArchive => s.extract.delete_archive = value != 0
+        .ScanDownloads => s.scan_downloads = value != 0
+        .MarkOfTheWeb => s.mark_of_the_web = value != 0
+        .Preallocate => s.preallocate = value != 0
+        .FreeSpace => s.min_free_space = scaled(text,1048576)
+        .PreventSleep => s.prevent_sleep = value != 0
+        .Limit => s.global_speed_limit = scaled(text,1024)
+        .MaxRetries => s.max_retries = value
+        .Part => s.min_part_size = scaled(text,1024)
+        .Agent => s.default_user_agent = if text.trim().len() == 0 { .None } else { .Some(text.trim().clone()) }
+        .Proxy => s.proxy.mode = match value { 1 => .None, 2 => .Manual, _ => .System }
+        .Address => { s.proxy.url = text.trim().clone(); s.proxy.mode = .Manual }
+        .Username => s.proxy.username = text.clone()
+        .Password => s.proxy.password = text.clone()
+        .AutoUpdate => s.media.auto_update = value != 0
+        .Integration => s.integration.enabled = value != 0
+        .Port => s.integration.port = (abdm.words.parse_number(text) ?? 0).to_u16()
+        .ApiKeyEnforced => s.integration.api_key_enforced = value != 0
+        .AutoCheck => s.updates.auto_check = value != 0
+        .Repo => s.updates.repo = text.trim().clone()
+        .Token => s.updates.token = text.trim().clone()
+    }
+}
+
+priv fn read_item(section: Section, key: Setting, s: abdm.settings.Settings) -> Item {
+    let rows = items(section,s)
+    for r in rows { if r.key == key { return r.clone() } }
+    rows[0].clone()
+}
+
+test "every setting changes only itself" {
+    let start = abdm.settings.Settings {}
+    let seen: Vec<abdm.settings.Settings> = [start.clone()]
+    let sections: Vec<Section> = [.General, .Folders, .Downloads, .Speed, .Connection, .Video, .Browser, .Updates]
+    for section in sections {
+        for row in items(section,start) {
+            let s = start.clone()
+            match row.kind {
+                .Folder => continue
+                .Toggle => {
+                    apply_setting(mut s,row.key,1-row.value,"")
+                    assert read_item(section,row.key,s).value != row.value
+                }
+                .Choice => {
+                    let n = row.options.len().to_u32()
+                    while n > 0 { n -= 1; apply_setting(mut s,row.key,n,""); assert read_item(section,row.key,s).value == n }
+                    apply_setting(mut s,row.key,row.options.len().to_u32()-1,"")
+                }
+                .Stepper => {
+                    apply_setting(mut s,row.key,row.maximum,"")
+                    assert read_item(section,row.key,s).value == row.maximum
+                }
+                _ => {
+                    let text = if row.kind == .Number { "4321" } else if row.key == .Address { "http://proxy:8080" } else { "some text" }
+                    assert problem(row.key,text) == ""
+                    apply_setting(mut s,row.key,0,text)
+                    assert read_item(section,row.key,s).text == text
+                }
+            }
+            assert !seen.contains(s)
+            seen.push(s)
+        }
+    }
+    assert seen.len() == 37
+}
+
+test "the browser page says that Firefox needs the key" {
+    let r = read_item(.Browser,.ApiKeyEnforced,abdm.settings.Settings {})
+    assert r.title.contains("API key") && r.hint.contains("Firefox") && r.hint.contains("silently")
+}
+
+test "what cannot be used is refused" {
+    assert problem(.Port,"15151") == "" && problem(.Port,"80") != "" && problem(.Port,"65536") != "" && problem(.Port,"") != ""
+    assert problem(.Address,"socks5h://127.0.0.1:1080").contains("SOCKS") && problem(.Address,"http://proxy:8080") == "" && problem(.Address,"ftp://x") != "" && problem(.Address,"") != ""
+    assert problem(.Part,"1") == "" && problem(.Part,"0") != ""
+    assert problem(.Limit,"") == "" && problem(.Limit,"fast") != ""
+    assert problem(.Agent,"two\nlines") != ""
+}

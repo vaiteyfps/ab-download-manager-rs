@@ -1,0 +1,88 @@
+/// Soft light in the accent colours, behind the content of the main window.
+///
+/// A gradient would show steps there, because only a few shades lie between its two ends. So the light is painted once, pixel by
+/// pixel, with a little noise that hides them.
+namespace abdm.lights
+
+/// The pictures of the light in the main window.
+pub struct Lights {
+    /// In the top left corner of the window.
+    pub above: abdm.paint.Picture
+    /// In its bottom right corner.
+    pub below: abdm.paint.Picture
+    /// At the left of the panel about what is going on.
+    pub panel: abdm.paint.Picture
+}
+
+/// One light. Lengths are in logical pixels.
+@derive(Copy)
+struct Light {
+    x: f64
+    y: f64
+    /// It fades to nothing over this distance.
+    reach: f64
+    colour: u32
+    /// From 0 to 1, in the middle.
+    strength: f64
+}
+
+/// Paint them for a screen with `scale` physical pixels for each logical one.
+priv fn light(k: f64, colour: u32, x: f64, y: f64, reach: f64, strength: f64) -> Light { Light { x,y,reach,colour,strength: strength*k } }
+
+pub fn new(t: abdm.theme.Theme, scale: f64) -> Lights {
+    let k = if t.dark { 1.0 } else { 0.42 }
+
+    Lights {
+        above: paint(820.0, 460.0, scale, [light(k, t.accent, 60.0, -40.0, 500.0, 0.34), light(k, t.accent_2, 520.0, -120.0, 300.0, 0.16)], t.window)
+        // In a small window it reaches over the first one, so the rest of it is clear.
+        below: paint(640.0, 420.0, scale, [light(k, t.accent_2, 640.0, 460.0, 420.0, 0.2), light(k, t.accent, 330.0, 520.0, 320.0, 0.2)], 0)
+        panel: paint(470.0, 198.0, scale, [light(k, t.accent, 0.0, 30.0, 440.0, 0.44), light(k, t.accent_2, 250.0, 260.0, 210.0, 0.2)], t.surface)
+    }
+}
+
+/// Paint lights in a picture of this size, on a surface or on nothing.
+priv fn paint(width: f64, height: f64, scale: f64, lights: Vec<Light>, surface: u32) -> abdm.paint.Picture {
+    let (w, h) = (std.f64.ceil(width * scale).to_u64(), std.f64.ceil(height * scale).to_u64())
+    let px = Vec.with_capacity<u32>(w * h)
+    let tag = abdm.paint.tagged(w * 7919 + h, surface.to_u64())
+    for l in lights { tag = abdm.paint.tagged(tag, l.colour.to_u64() ^ std.f64.to_bits(l.strength + scale)) }
+    let base = parts(surface)
+    for y in 0..h {
+        for x in 0..w {
+            let (r, g, b, a) = base
+            for l in lights {
+                let (right, down) = ((x.to_f64() / scale - l.x) / l.reach, (y.to_f64() / scale - l.y) / l.reach)
+                // Falls off smoothly, and reaches 0 without an edge.
+                let rest = 1.0 - std.f64.min(right * right + down * down, 1.0)
+                let strength = l.strength * rest * rest
+                if strength == 0.0 { continue }
+                let to = parts(l.colour)
+                r += (to.0 - r) * strength
+                g += (to.1 - g) * strength
+                b += (to.2 - b) * strength
+                a += (255.0 - a) * strength
+            }
+            // Evenly spread values from 0 to 1 that differ from each pixel to the next ("interleaved gradient noise").
+            let n = fraction(52.982918 * fraction(0.06711056 * x.to_f64() + 0.00583715 * y.to_f64()))
+            px.push(whole(a + n) << 24 | whole(r + n) << 16 | whole(g + n) << 8 | whole(b + n))
+        }
+    }
+    abdm.paint.Picture { w, h, px, tag }
+}
+
+priv fn fraction(x: f64) -> f64 { x - std.f64.floor(x) }
+priv fn whole(x: f64) -> u32 { std.f64.clamp(x, 0.0, 255.0).to_u32() }
+/// Red, green, blue and opacity.
+priv fn parts(c: u32) -> (f64, f64, f64, f64) { ((c >> 16 & 255).to_f64(), (c >> 8 & 255).to_f64(), (c & 255).to_f64(), (c >> 24).to_f64()) }
+
+test "light fades into the surface" {
+    let light = Light { x: 0.0, y: 0.0, reach: 40.0, colour: 0xFF8B5CF6, strength: 0.5 }
+    let p = paint(50.0, 50.0, 1.5, [light], 0xFF0B0C12)
+    assert p.w == 75 && p.h == 75 && p.px[75 * 75 - 1] == 0xFF0B0C12
+    let red = p.px[0] >> 16 & 255
+    assert red >= 74 && red <= 76 && (p.px[0] & 255) > 130
+    let clear = paint(50.0, 50.0, 1.0, [light], 0)
+    assert clear.px[0] >> 24 >= 127 && clear.px[0] >> 24 <= 128 && clear.px[2499] == 0
+    // No colour is stronger than its opacity.
+    for c in clear.px { assert (c & 255) <= c >> 24 }
+}

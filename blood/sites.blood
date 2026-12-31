@@ -1,0 +1,54 @@
+/// Video sites: looking at a page, and the helper programs yt-dlp and FFmpeg.
+namespace abdm.manager
+
+/// Whether the app is closing, so that nothing long should go on.
+priv fn is_closing() -> bool needs { Store } {
+    let out = false
+    Store.change { mut w => out = w.before_closing is .Some(_) || w.closed }
+    out
+}
+
+/// What a web page offers (its title and the qualities). Also keeps yt-dlp up to date, in the background.
+pub fn probe_media(link: str, stop: () -> bool) -> abdm.media.Info needs { Core } fails { abdm.failure.Error } {
+    let info = try abdm.media.probe(link, media_proxy(), { => stop() || is_closing() })
+    Store.change { mut w => if w.settings.media.auto_update { w.tools_due = true } }
+    Store.ring()
+    info?
+}
+
+/// The work that `probe_media` leaves for the background.
+priv fn update_media_tools() needs { Core } {
+    if (try client()) is .Ok(c) { abdm.media.update_if_due(c, { => is_closing() }) }
+}
+
+/// Which helper programs are installed.
+pub fn media_tools_status() -> abdm.media.ToolsStatus needs { Core } { abdm.media.status() }
+
+/// Fetch, check and install yt-dlp and FFmpeg, or update yt-dlp.
+pub fn install_media_tools(progress: (str, u64, Option<u64>) -> ()) -> abdm.media.ToolsStatus needs { Core } fails { abdm.failure.Error } {
+    abdm.media.install_all(client()?, progress, { => is_closing() })?
+}
+
+/// Delete the helper programs.
+pub fn uninstall_media_tools() needs { Core } fails { abdm.failure.Error } { abdm.media.uninstall({ => is_closing() })? }
+
+/// The proxy for yt-dlp, with its sign-in. Without one in the settings it connects directly or through the one in the
+/// environment.
+priv fn media_proxy() -> Option<str> needs { Store } {
+    let proxy = settings().proxy
+    if proxy.mode != .Manual || proxy.url.is_empty() { return .None }
+    if (try std.url.parse(proxy.url)) is .Err(_) { return .None }
+    .Some(if proxy.username.is_empty() { proxy.url.clone() } else { abdm.request.with_sign_in(proxy.url, .Some(proxy.username.clone()), .Some(proxy.password.clone())) })
+}
+
+test "the proxy for yt-dlp has its sign-in" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        assert media_proxy() is .None
+        Store.change { mut w => w.settings.proxy = abdm.settings.Proxy { mode: .Manual, url: "http://proxy:8080" } }
+        assert media_proxy() == .Some("http://proxy:8080")
+        Store.change { mut w => { w.settings.proxy.username = "me"; w.settings.proxy.password = "p@ss:w%41\"" } }
+        assert media_proxy() == .Some("http://me:p%40ss%3Aw%2541%22@proxy:8080/")
+        Store.change { mut w => w.settings.proxy.mode = .System }
+        assert media_proxy() is .None
+    }
+}

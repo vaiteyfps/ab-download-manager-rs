@@ -1,0 +1,153 @@
+/// Everything that a button, a key or a menu of the main window can ask for, and the entries of its menus.
+namespace abdm.menus
+
+@derive(Copy, Eq, std.Show)
+pub enum Command {
+    None, Add, AddFromClipboard, StartQueue, StopQueue, PauseAll
+    // For the selected downloads:
+    Activate, Open, OpenWith, ShowInFolder, ShowExtracted, CopyLink, Details, Resume, Pause, Toggle, Restart, Renew, DownloadAgain, MoveToQueue, Delete
+    DeleteFinished, SelectAll, SelectNone, SortBy, WhenDone, Theme, ShowSchedule, ShowSettings, CheckForUpdates, InstallUpdate, DismissUpdate, ShowAbout, Quit
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Menu { None, Download, More, Sort, MoveToQueue, WhenDone, Theme }
+
+pub struct Entry {
+    pub title: str
+    pub glyph: abdm.icons.Glyph
+    pub shortcut: str = ""
+    pub checked: bool = false
+    pub disabled: bool = false
+    pub danger: bool = false
+    /// Begins a new group.
+    pub apart: bool = false
+    /// The menu behind this entry. Without one, the entry does `command`.
+    pub opens: Menu = .None
+    pub command: Command = .None
+    /// Of several choices, which one this is.
+    pub argument: u64 = 0
+}
+
+priv fn entry(glyph: abdm.icons.Glyph, title: str, command: Command) -> Entry { Entry { glyph, title: title.clone(), command } }
+/// An entry with another menu behind it.
+priv fn more(glyph: abdm.icons.Glyph, title: str, opens: Menu) -> Entry { Entry { glyph, title: title.clone(), opens } }
+pub fn choice(glyph: abdm.icons.Glyph, title: str, command: Command, argument: u64, checked: bool) -> Entry { Entry { glyph, title: title.clone(), command, argument, checked } }
+/// The first entry of a new group.
+priv fn apart(move e: Entry) -> Entry { let e = e; e.apart = true; e }
+priv fn enabled(move e: Entry, enabled: bool) -> Entry { let e = e; e.disabled = !enabled; e }
+priv fn key(move e: Entry, shortcut: str) -> Entry { let e = e; e.shortcut = shortcut.clone(); e }
+
+/// What can be done with the selected downloads. What makes no sense for them is left out.
+pub fn download_menu(selected: Vec<abdm.manager.Snapshot>, has_queues: bool) -> Vec<Entry> {
+    let (completed, extracted, start, received, pause, restart, renew, unfinished) = (false, false, false, false, false, false, false, false)
+    for d in selected {
+        if d.status == .Completed { completed = true } else { unfinished = true }
+        if abdm.state.is_extracted(d) { extracted = true }
+        if abdm.state.can_start(d) { start = true }
+        if d.downloaded > 0 { received = true }
+        if abdm.state.can_pause(d) { pause = true }
+        if abdm.state.can_restart(d) { restart = true }
+        if abdm.state.can_renew(d) { renew = true }
+    }
+    let one = selected.len() == 1
+    let all: Vec<Entry> = []
+    if completed {
+        all.push(enabled(key(entry(.Open, "Open", .Open), "Enter"), one))
+        all.push(enabled(entry(.Program, "Open with…", .OpenWith), one))
+    }
+    all.push(enabled(entry(.Folder, "Show in folder", .ShowInFolder), one))
+    if one && extracted { all.push(entry(.BoxOpen, "Show extracted files", .ShowExtracted)) }
+    all.push(key(entry(.Link, if one { "Copy address" } else { "Copy addresses" }, .CopyLink), "Ctrl+C"))
+
+    let first = all.len()
+    if start { all.push(key(entry(.Play, if received { "Resume" } else { "Start" }, .Resume), "Space")) }
+    if pause { all.push(entry(.Pause, "Pause", .Pause)) }
+    if restart { all.push(entry(.Refresh, "Start over", .Restart)) }
+    if one && renew { all.push(entry(.Link, "Get a new address…", .Renew)) }
+    all.push(entry(.Download, "Download again…", .DownloadAgain))
+    if has_queues && unfinished { all.push(more(.Layers, "Move to queue", .MoveToQueue)) }
+    all[first].apart = true
+
+    all.push(apart(enabled(key(entry(.Info, "Details", .Details), "Alt+Enter"), one)))
+    let delete = apart(key(entry(.Trash, "Delete…", .Delete), "Del"))
+    delete.danger = true
+    all.push(delete)
+    all
+}
+
+pub fn more_menu(is_running: bool, has_finished: bool) -> Vec<Entry> {
+    [
+        key(entry(.Plus, "Add download…", .Add), "Ctrl+N")
+        entry(.Clipboard, "Add links from the clipboard…", .AddFromClipboard)
+        apart(enabled(entry(.Pause, "Pause all downloads", .PauseAll), is_running))
+        enabled(entry(.TrashDone, "Delete finished downloads…", .DeleteFinished), has_finished)
+        more(.Power, "When all downloads finish", .WhenDone)
+        apart(more(.Moon, "Theme", .Theme))
+        entry(.Sparkle, "Check for updates", .CheckForUpdates)
+        entry(.Info, "About", .ShowAbout)
+        apart(entry(.Close, "Exit", .Quit))
+    ]
+}
+
+pub fn sort_menu(sort: abdm.listing.SortBy, ascending: bool) -> Vec<Entry> {
+    let (all, i): (Vec<Entry>, u64) = ([], 0)
+    for s in abdm.listing.sorts() {
+        let is_current = s == sort
+        all.push(choice(if !is_current { .None } else if ascending { .ChevronUp } else { .ChevronDown }, s.name(), .SortBy, i, is_current))
+        i += 1
+    }
+    all
+}
+
+/// The next entry of a menu that can be chosen, `by` steps from `from`, around the ends. -1 is none.
+pub fn next_entry(entries: Vec<Entry>, from: i64, by: i64) -> i64 {
+    let count = entries.len().to_i64()
+    for step in 1..=count {
+        let at = if from < 0 && by < 0 { -step } else { from + by * step }
+        let index = (at % count + count) % count
+        if !entries[index.to_u64()].disabled { return index }
+    }
+    -1
+}
+
+// ------------------------------------------------------------------ tests
+
+/// The entries that can be chosen, each between two bars.
+priv fn titles(selected: Vec<abdm.manager.Snapshot>) -> str {
+    let t = "|"
+    for e in download_menu(selected, true) { if !e.disabled { t = "$t${e.title}|" } }
+    t
+}
+
+test "a menu only offers what makes sense" {
+    let fresh = abdm.state.sample()
+    let finished = abdm.state.sample()
+    finished.status = .Completed
+    let running = abdm.state.sample()
+    running.status = .Downloading
+    running.downloaded = 5
+    let checks: Vec<(abdm.manager.Snapshot, str, str)> = [
+        (fresh, "Start,Get a new address…,Move to queue", "Open,Pause,Start over")
+        (finished.clone(), "Open,Open with…,Download again…", "Start,Pause,Start over,Get a new address…,Move to queue")
+        (running.clone(), "Pause,Start over", "Open,Resume,Start")
+    ]
+    for (d, offered, missing) in checks {
+        let t = titles([d.clone()])
+        for title in "$offered,Copy address,Details,Delete…".split(",") { assert t.contains("|$title|") }
+        for title in missing.split(",") { assert !t.contains("|$title|") }
+    }
+    let both = titles([finished, running])
+    assert both.contains("|Copy addresses|") && !both.contains("|Details|") && !both.contains("|Open|")
+}
+
+test "groups begin where the kind of entry changes" {
+    let first = ""
+    for e in download_menu([abdm.state.sample()], false) { if e.apart { first = "$first${e.title}|" } }
+    assert first == "Start|Details|Delete…|"
+}
+
+test "arrow keys skip what cannot be chosen" {
+    let entries: Vec<Entry> = [enabled(entry(.None, "", .None), false), entry(.None, "", .None), enabled(entry(.None, "", .None), false), entry(.None, "", .None)]
+    for (from, by, to) in [(-1i64, 1i64, 1i64), (1, 1, 3), (3, 1, 1), (-1, -1, 3), (1, -1, 3)] { assert next_entry(entries, from, by) == to }
+    assert next_entry([enabled(entry(.None, "", .None), false)], -1, 1) == -1 && next_entry([], -1, 1) == -1
+}

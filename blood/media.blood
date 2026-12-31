@@ -1,0 +1,69 @@
+/// Video and audio from web pages (YouTube and about 1,800 other sites) through yt-dlp, with FFmpeg to join separate video and
+/// audio streams.
+///
+/// Neither program comes with the app. They are fetched from their official GitHub releases when the user turns video downloads
+/// on:
+/// * yt-dlp is used only if the release's `SHA2-256SUMS` carries a valid OpenPGP signature from yt-dlp's signing key (built into
+///   this app) and `yt-dlp.exe` matches its line there;
+/// * FFmpeg (yt-dlp's own Windows builds) must match the release's SHA-256 list.
+///
+/// The programs' hashes are recorded when they are installed and checked again before every run. yt-dlp always runs with
+/// `--ignore-config --no-plugin-dirs`, so no configuration file or plugin on the PC can add commands to it, the page's address is
+/// passed after `--`, and the whole process tree (yt-dlp and the FFmpeg it starts) is ended when a download stops.
+namespace abdm.media
+
+/// The formats to choose from when a video is added, under the names they are saved with: the best video there is, video with at
+/// most so many lines, the best audio as it is published (usually `.m4a`), and that converted to MP3 (which needs FFmpeg).
+pub fn formats() -> Vec<str> { ["best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "audio", "mp3"] }
+
+/// The most lines the video may have; nothing = as many as there are, or no video at all.
+pub fn height(format: str) -> Option<u32> {
+    match format { "2160p" => .Some(2160), "1440p" => .Some(1440), "1080p" => .Some(1080), "720p" => .Some(720), "480p" => .Some(480), "360p" => .Some(360), _ => .None }
+}
+
+/// Whether there is only sound.
+pub fn is_audio(format: str) -> bool { format == "audio" || format == "mp3" }
+
+/// The extension the file will most likely get (the real one is known when it is done).
+pub fn likely_extension(format: str) -> str { if format == "mp3" { "mp3" } else if format == "audio" { "m4a" } else { "mp4" } }
+
+/// What a page offers.
+pub struct Info {
+    /// The title of the video or playlist.
+    pub title: str = ""
+    /// How long it is, in seconds.
+    pub duration: Option<f64> = .None
+    /// Who published it.
+    pub uploader: Option<str> = .None
+    /// The site, as yt-dlp names it ("Youtube", "Vimeo"...).
+    pub site: str = ""
+    /// The address of a preview picture.
+    pub thumbnail: Option<str> = .None
+    /// The heights the video comes in, the largest first.
+    pub heights: Vec<u32> = []
+    /// The heights it comes in as one stream with sound (all that works without FFmpeg).
+    pub combined_heights: Vec<u32> = []
+    /// Whether there is sound.
+    pub has_audio: bool = false
+    /// The link leads to a playlist or channel, not to a single video.
+    pub playlist: bool = false
+    /// How many videos the playlist has.
+    pub playlist_count: Option<u64> = .None
+}
+
+/// Which helper programs are installed: the version of each.
+@derive(Eq, std.Show)
+pub struct ToolsStatus { pub ytdlp: Option<str> = .None, pub ffmpeg: Option<str> = .None }
+
+/// Whether everything is there.
+pub fn ToolsStatus.ready(s: ToolsStatus) -> bool { s.ytdlp is .Some(_) && s.ffmpeg is .Some(_) }
+
+priv fn problem(why: str) -> abdm.failure.Error { .Media { why: why.clone() } }
+
+test "formats have stable names" {
+    let heights: Vec<Option<u32>> = [.None, .Some(2160), .Some(1440), .Some(1080), .Some(720), .Some(480), .Some(360), .None, .None]
+    for i in 0..9u64 { assert height(formats()[i]) == heights[i] }
+    assert likely_extension("audio") == "m4a" && likely_extension("mp3") == "mp3" && likely_extension("best") == "mp4" && likely_extension("720p") == "mp4"
+    let saved = std.json.decode<abdm.item.Media>("{\"format\":\"720p\",\"title\":\"T\",\"downloaded\":5,\"total\":null}")?
+    assert saved == abdm.item.Media { format: "720p", title: "T", downloaded: 5 }
+}

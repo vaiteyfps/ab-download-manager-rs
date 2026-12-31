@@ -1,0 +1,119 @@
+/// A web server with one file, for the tests, which misbehaves on request: how is said after the "?" of a link.
+namespace abdm.site
+
+pub struct Site {
+    pub file: Vec<u8>
+    pub requests: std.sync.Atomic<u64>
+    pub version: std.sync.Atomic<u64>
+    pub sending: std.sync.Atomic<u64>
+    pub refused: std.sync.Atomic<u64>
+    pub over: std.sync.Atomic<bool>
+    /// Bytes that were asked for with "record".
+    pub recorded: std.sync.Atomic<u64>
+}
+
+pub fn new(move file: Vec<u8>) -> Site {
+    Site {
+        file, requests: std.sync.Atomic.new(0), version: std.sync.Atomic.new(1), sending: std.sync.Atomic.new(0)
+        refused: std.sync.Atomic.new(0), over: std.sync.Atomic.new(false), recorded: std.sync.Atomic.new(0)
+    }
+}
+
+/// Bytes that look random and are always the same: those of the Rust tests.
+@overflow(wrap)
+pub fn bytes(count: u64) -> Vec<u8> {
+    let x: u32 = 0x1234_5678
+    let out: Vec<u8> = []
+    for _ in 0..count {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        out.push((x & 255).to_u8())
+    }
+    out
+}
+
+/// Answer requests until `stop` is called.
+pub fn Site.run(s: Site, listener: std.os.Fd) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } {
+    let queue = std.sync.Channel.unbounded<std.os.Fd>()
+    scope {
+        let workers = fork { std.tasks.for_n_unordered(20, 20) { _ => s.work(queue) } }
+        while !s.over.load(.SeqCst) {
+            match try std.sys.Net.accept(listener) { .Ok(fd) => match queue.try_send(move fd) { .Ok(_) => (), .Err(.Full { item }) | .Err(.Closed { item }) => { let _ = try std.sys.Net.close(move item) } }, .Err(_) => break }
+        }
+        std.sync.Channel.close(queue)
+        std.tasks.Task.join_ok(move workers)
+    }
+    std.sync.Channel.close_drain(move queue) { move fd => { let _ = try std.sys.Net.close(move fd) } }
+}
+
+/// Let `run` end: it notices when somebody connects.
+pub fn Site.stop(s: Site, port: u16) needs { std.sys.Net } {
+    s.over.store(true, .SeqCst)
+    match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) { .Ok(fd) => { let _ = try std.sys.Net.close(move fd) }, .Err(_) => () }
+}
+
+priv fn Site.work(s: Site, queue: std.sync.Channel<std.os.Fd>) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } {
+    while true {
+        match try queue.recv() { .Ok(fd) => s.answer(move fd), .Err(_) => return }
+    }
+}
+
+priv fn Site.answer(s: Site, move fd: std.os.Fd) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } {
+    if abdm.web.read_head(fd, 10_000_000_000, { => s.over.load(.SeqCst) }) is .Some(r) { let _ = try s.serve(fd, r, s.file) }
+    let _ = try std.sys.Net.close(move fd)
+}
+
+priv fn number(r: abdm.web.Incoming, name: str) -> Option<u64> { (try std.num.parse_u64(r.parameter(name) ?? "")).ok() }
+
+priv fn head(fd: std.os.Fd, status: u64, lines: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, "HTTP/1.1 $status X\r\nConnection: close\r\n$lines\r\n")?
+}
+
+pub fn Site.serve(s: Site, fd: std.os.Fd, r: abdm.web.Incoming, file: Vec<u8>) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+    let count = s.requests.fetch_add(1, .SeqCst) + 1
+    let etag = "\"v${s.version.load(.SeqCst)}\""
+    let size = file.len()
+    let asked: Option<(u64, Option<u64>)> = .None
+    if r.header("range") is .Some(range) {
+        let pair = abdm.names.cut(range[6..range.len()], "-") ?? ("0", "")
+        asked = .Some((std.num.parse_u64(pair.0) ?? 0, (try std.num.parse_u64(pair.1)).ok()))
+    }
+    if number(r, "no_parts") is .Some(status) { if asked is .Some(_) { head(fd, status, "Content-Length: 0\r\n")?; return } }
+    let versioned = r.parameter("versioned") is .Some(_)
+    let outdated = versioned && (r.header("if-range") ?? etag) != etag
+    // The link check asks for everything from the first byte on, and hangs up after the headers.
+    let is_check = match asked { .Some(range) => range.0 == 0 && range.1 is .None, .None => false }
+    let now = s.sending.fetch_add(1, .SeqCst) + 1
+    let is_counted = true
+    defer { if is_counted { let _ = s.sending.fetch_sub(1, .SeqCst) } }
+    if !is_check && now > (number(r, "max") ?? std.u64.MAX) {
+        let _ = s.refused.fetch_add(1, .SeqCst)
+        head(fd, number(r, "refuse_with") ?? 503, "Content-Length: 0\r\n")?
+        return
+    }
+    let (from, to, lines, status) = (0u64, size, "", 200u64)
+    if asked is .Some(range) {
+        if r.parameter("no_ranges") is .None && !outdated {
+            from = range.0
+            to = std.num.min(match range.1 { .Some(last) => last + 1, .None => size }, size)
+            status = 206
+            lines.push("Content-Range: bytes $from-${to - 1}/$size\r\n")
+        }
+    }
+    if !is_check && r.parameter("record") is .Some(_) { let _ = s.recorded.fetch_add(to - from, .SeqCst) }
+    if r.parameter("disposition") is .Some(text) { lines.push("Content-Disposition: $text\r\n") }
+    if versioned { lines.push("ETag: $etag\r\n") }
+    if r.parameter("no_length") is .None { lines.push("Content-Length: ${to - from}\r\n") }
+    head(fd, status, lines)?
+    let flaky = number(r, "flaky") ?? 0
+    let end = if flaky > 0 && count % flaky == 0 && !is_check && to - from > 65536 { from + (to - from) / 2 } else { to }
+    while from < end {
+        let next = std.num.min(from + 16384, end)
+        // Before the client can know that this was all, and ask for more.
+        if next == end { is_counted = false; let _ = s.sending.fetch_sub(1, .SeqCst) }
+        std.sys.Net.send(fd, file.view_of()[from..next])?
+        from = next
+        if r.parameter("slow") is .Some(_) { let _ = try std.tasks.sleep(std.time.millis(5)) }
+    }
+}

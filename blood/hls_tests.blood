@@ -1,0 +1,388 @@
+namespace abdm.hls
+
+priv fn check(what: str, is_so: bool) { if !is_so { let _ = dbg(what.clone()); assert what == "" } }
+
+priv fn base() -> std.url.Url { std.url.parse("https://cdn.example.com/video/master.m3u8?token=1") ?? std.url.parse_bytes(std.bytes.of_str("https://x.com/").view_of()) ?? base() }
+priv fn at(link: str) -> std.url.Url { std.url.parse(link) ?? base() }
+priv fn read(text: str) -> Playlist { read_from(text, base()) }
+priv fn read_from(text: str, from: std.url.Url) -> Playlist { match try parse(text, from) { .Ok(p) => p, .Err(e) => { check(e.text(), false); .Media(MediaPlaylist {}) } } }
+priv fn media(text: str) -> MediaPlaylist { match read(text) { .Media(m) => m.clone(), .Master { .. } => { check("a master playlist", false); MediaPlaylist {} } } }
+priv fn refusal(text: str) -> str { match try parse(text, base()) { .Ok(_) => "accepted", .Err(e) => e.text() } }
+
+test "master playlists" {
+    let text = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English, US\",DEFAULT=YES,URI=\"audio/en.m3u8\"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"in video\",NAME=\"English\"\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"sub\",URI=\"en.vtt\"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS=\"avc1.4d401e,mp4a.40.2\"\nlow/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,AUDIO=\"aud\"\nhttps://other.example.net/hi.m3u8\n"
+    assert read(text) == .Master {
+        variants: [
+            Variant { url: "https://cdn.example.com/video/low/index.m3u8", bandwidth: 800_000, resolution: .Some("640x360") },
+            Variant { url: "https://other.example.net/hi.m3u8", bandwidth: 5_000_000, resolution: .Some("1920x1080"), audio_group: .Some("aud") },
+        ]
+        // Only sound.
+        audio: [Rendition { group: "aud", url: .Some("https://cdn.example.com/video/audio/en.m3u8"), default: true }, Rendition { group: "in video" }]
+    }
+}
+
+priv fn has_picture(list: str) -> bool { match read("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1$list\na.m3u8\n") { .Master { variants, .. } => variants[0].has_picture, _ => { check("a media playlist", false); false } } }
+
+test "some variants have no picture" {
+    assert !has_picture(",CODECS=\"mp4a.40.2\"") && !has_picture(",CODECS=\"mp4a.40.2, Opus\"")
+    assert has_picture("") && has_picture(",CODECS=\"\"") && has_picture(",CODECS=\"avc1.4d401e,mp4a.40.2\"")
+    // The list of codecs is not complete.
+    assert has_picture(",CODECS=\"mp4a.40.2\",RESOLUTION=640x360")
+}
+
+priv fn iv_of(s: Segment) -> Option<(u64, u64)> { match s.source.encryption { .Some(e) => .Some(e.iv), .None => .None } }
+
+test "segments that the server does not have" {
+    let m = media("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:5\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n#EXTINF:4,\na.ts\n#EXTINF:4,\n#EXT-X-GAP\nb.ts\n#EXTINF:4,\nc.ts\n")
+    // The others keep their numbers, which the encryption needs.
+    assert m.segments.len() == 2 && iv_of(m.segments[0]) == .Some((0, 5)) && iv_of(m.segments[1]) == .Some((0, 7))
+    // It says that it is complete, although it has no end.
+    assert m.duration() == 8.0f64 && m.ended
+}
+
+test "media playlists with keys, ranges and maps" {
+    let m = media("\u{feff}#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"720@0\"\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x000102030405060708090a0b0c0d0e0f\n#EXTINF:6.0,\n#EXT-X-BYTERANGE:1000@720\nmain.mp4\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:4.5,title\n#EXT-X-BYTERANGE:500\nmain.mp4\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:2,\nseg3.m4s\n#EXT-X-ENDLIST\n")
+    assert m.segments.len() == 3 && m.keys == ["https://cdn.example.com/video/key.bin"]
+    assert m.maps == [Source { url: "https://cdn.example.com/video/init.mp4", range: .Some(ByteRange { start: 0, length: 720 }) }]
+    assert m.segments[0].map == .Some(0) && m.segments[2].map == .Some(0)
+    // The second one goes on after the range before it.
+    assert m.segments[0].source.range == .Some(ByteRange { start: 720, length: 1000 }) && m.segments[1].source.range == .Some(ByteRange { start: 1720, length: 500 }) && m.segments[2].source.range is .None
+    // Without a start value, it is the number of the segment.
+    assert iv_of(m.segments[0]) == .Some((0x0001_0203_0405_0607, 0x0809_0a0b_0c0d_0e0f)) && iv_of(m.segments[1]) == .Some((0, 8)) && iv_of(m.segments[2]) is .None
+    assert m.ended && m.is_encrypted() && m.container() == "mp4" && m.duration() == 12.5f64
+}
+
+test "containers" {
+    for (segment, container) in [("a.ts", "ts"), ("a.aac?x=.mp4", "aac"), ("a.mp3", "mp3"), ("a.M4S?token=1", "mp4"), ("a.cmfv", "mp4")] { assert media("#EXTM3U\n#EXTINF:1,\n$segment\n").container() == container }
+}
+
+test "impossible ranges are refused" {
+    let max = std.u64.MAX
+    for bad in ["#EXTM3U\n#EXTINF:1,\n#EXT-X-BYTERANGE:2@$max\na.ts\n", "#EXTM3U\n#EXTINF:1,\n#EXT-X-BYTERANGE:$max@$max\na.ts\n", "#EXTM3U\n#EXTINF:1,\n#EXT-X-BYTERANGE:9@0\na.ts\n#EXTINF:1,\n#EXT-X-BYTERANGE:$max\na.ts\n", "#EXTM3U\n#EXT-X-MAP:URI=\"i.mp4\",BYTERANGE=\"5@$max\"\n#EXTINF:1,\na.ts\n"] {
+        assert refusal(bad) == "invalid byte range"
+    }
+    // A huge number for a segment is fine: it only starts over.
+    assert refusal("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:$max\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n") == "accepted"
+}
+
+test "ranges are cut out of a whole file" {
+    let r = ByteRange { start: 5, length: 4 }
+    assert r.last() == 8 && r.end() == 9 && ByteRange { start: 5, length: 0 }.last() == 5
+    // The file "0123456789abcdef", in pieces of 3 bytes.
+    let (file, cut, i) = ("0123456789abcdef", "", 0u64)
+    while i < file.len() {
+        let piece = file[i..std.num.min(i + 3, file.len())].clone()
+        let (from, to) = r.cut(piece.len(), i)
+        cut.push(piece[from..to])
+        i += 3
+    }
+    assert cut == "5678" && r.cut(10, 0) == (5, 9)
+    let (before, after) = (r.cut(4, 0), r.cut(3, 9))
+    assert before.0 == before.1 && after.0 == after.1
+}
+
+test "DRM is refused" {
+    for key in ["METHOD=SAMPLE-AES,URI=\"skd://x\"", "METHOD=AES-128,URI=\"https://k/\",KEYFORMAT=\"com.widevine\"", "METHOD=AES-128,URI=\"skd://x\""] { assert refusal("#EXTM3U\n#EXT-X-KEY:$key\n#EXTINF:1,\na.ts\n").contains("DRM") }
+    assert refusal("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\",IV=0xzz\n#EXTINF:1,\na.ts\n") == "invalid key IV"
+    assert refusal("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\",IV=0x${"0".repeat(34)}\n#EXTINF:1,\na.ts\n") == "invalid key IV length"
+}
+
+test "what is no playlist is refused" {
+    assert refusal("<html>") == "not an HLS playlist" && refusal("") == "not an HLS playlist" && refusal("#EXTM3U\n") == "the playlist has no segments"
+    for link in ["file:///C:/Windows/win.ini", "ftp://x.com/a.ts"] { assert refusal("#EXTM3U\n#EXTINF:1,\n$link\n").contains("unsupported URL") }
+}
+
+test "counts are limited" {
+    let variant = "#EXT-X-STREAM-INF:BANDWIDTH=1\na.m3u8\n"
+    assert refusal("#EXTM3U\n${variant.repeat(MAX_VARIANTS)}") == "accepted" && refusal("#EXTM3U\n${variant.repeat(MAX_VARIANTS + 1)}") == "too many variants"
+    assert refusal("#EXTM3U\n${"#EXT-X-MEDIA:TYPE=AUDIO,URI=a\n".repeat(MAX_VARIANTS + 1)}") == "too many variants"
+    assert refusal("#EXTM3U\n${"a\n".repeat(MAX_SEGMENTS + 1)}") == "too many segments"
+    assert refusal("#EXTM3U\n${"#EXT-X-MAP:URI=a\n".repeat(MAX_SEGMENTS + 1)}") == "too many segments"
+}
+
+test "a small playlist does not need much memory" {
+    let from = at("https://x.com/${"a".repeat(60_000)}/v.m3u8")
+    assert (try parse("#EXTM3U\n${"b\n".repeat(100)}", from)) is .Ok(_)
+    for line in ["b\n", "#EXT-X-KEY:METHOD=AES-128,URI=k\nb\n"] {
+        let why = match try parse("#EXTM3U\n${line.repeat(600)}", from) { .Ok(_) => "", .Err(e) => e.text() }
+        assert why == "the addresses in the playlist are too long"
+    }
+}
+
+test "live streams have no end" { assert !media("#EXTM3U\n#EXTINF:1,\na.ts\n").ended }
+
+test "attributes are read" {
+    let list = attributes("BANDWIDTH=1 ,name=\"a, b\",URI=\"x.m3u8\", DEFAULT=YES")
+    assert list.get_cloned("BANDWIDTH") == .Some("1") && list.get_cloned("NAME") == .Some("a, b") && list.get_cloned("URI") == .Some("x.m3u8") && list.get_cloned("DEFAULT") == .Some("YES") && list.get_cloned("AUDIO") is .None
+    assert attributes("URI=\"never closed").get_cloned("URI") == .Some("never closed") && attributes("no value").is_empty()
+}
+
+// ---- plans
+
+priv fn variant(name: str, bandwidth: u64, resolution: Option<str>, group: Option<str>) -> Variant { Variant { url: "https://x.com/$name", bandwidth, resolution: resolution.clone(), audio_group: group.clone() } }
+priv fn rendition(name: str, group: str, default: bool) -> Rendition { Rendition { group: group.clone(), url: .Some("https://x.com/$name"), default } }
+
+test "the best quality with sound is taken" {
+    let (low, high) = (variant("low", 800_000, .None, .None), variant("high", 5_000_000, .None, .Some("aud")))
+    let sound = [rendition("de", "aud", false), rendition("en", "aud", true), rendition("fr", "other", true)]
+    let sound: Vec<Rendition> = [sound[0].clone(), sound[1].clone(), sound[2].clone()]
+    // The best one lacks its sound.
+    assert best([low.clone(), high.clone()], sound) == .Some(low.clone())
+    // Its group has no address: the sound is in the video.
+    assert best([low.clone(), high.clone()], []) == .Some(high.clone())
+    assert best([high.clone()], sound) == .Some(high.clone()) && best([], sound) is .None
+    let radio = variant("radio", 128_000, .None, .None)
+    radio.has_picture = false
+    // A picture is more important than the sound.
+    assert best([radio.clone(), high.clone()], sound) == .Some(high) && best([radio.clone()], sound) == .Some(radio)
+}
+
+priv fn list_with(token: u32) -> Vec<Variant> { [variant("$token/360.m3u8?t=$token", 800_000, .Some("640x360"), .None), variant("$token/1080.m3u8?t=$token", 5_000_000, .Some("1920x1080"), .None)] }
+
+test "a chosen quality is found again" {
+    let (before, after) = (list_with(1), list_with(2))
+    for i in 0..2u64 {
+        // At another address; chosen in an older version of the app; and that version did not save which quality it was.
+        assert chosen(after, marked_address(before[i])) == .Some(after[i].clone())
+        assert chosen(before, before[i].url) == .Some(before[i].clone())
+        assert chosen(after, before[i].url) is .None
+    }
+    assert chosen(after, marked_address(variant("360.m3u8", 700_000, .Some("640x360"), .None))) is .None
+}
+
+test "separate sound is the default or the first" {
+    let video = variant("video", 1, .None, .Some("aud"))
+    assert separate_sound(video, [rendition("de", "aud", false), rendition("en", "aud", true)]) == .Some("https://x.com/en")
+    assert separate_sound(video, [rendition("de", "aud", false), rendition("fr", "aud", false)]) == .Some("https://x.com/de")
+    assert separate_sound(video, [rendition("fr", "other", true)]) is .None
+    assert separate_sound(variant("video", 1, .None, .None), [rendition("en", "aud", true)]) is .None
+    // English is in the video, and other languages come separately.
+    assert separate_sound(video, [rendition("de", "aud", false), Rendition { group: "aud", default: true }]) is .None
+    assert separate_sound(video, [rendition("de", "aud", false), Rendition { group: "aud" }]) is .None
+    assert separate_sound(video, [rendition("de", "aud", true), Rendition { group: "aud" }]) == .Some("https://x.com/de")
+}
+
+test "labels" {
+    let sound: Vec<Rendition> = [rendition("en", "aud", true)]
+    assert label(variant("a", 5_000_000, .Some("1920x1080"), .None), sound) == "1080p (5000 kbps)"
+    assert label(variant("a", 5_000_000, .Some("1920x1080"), .Some("aud")), sound) == "1080p + sound file (5000 kbps)"
+    assert label(variant("a", 96_000, .None, .Some("aud")), sound) == "96 kbps + sound file"
+    assert label(variant("a", 5_000_000, .Some("HD"), .None), sound) == "HD (5000 kbps)"
+    assert label(variant("a", 96_000, .None, .None), sound) == "96 kbps" && label(variant("a", 0, .None, .None), sound) == "Default"
+    let radio = variant("a", 96_000, .None, .None)
+    radio.has_picture = false
+    assert label(radio, sound) == "Sound only (96 kbps)"
+}
+
+// ---- the work folder
+
+priv fn track(link: str, playlist: str) -> Track { match read_from(playlist, at(link)) { .Media(m) => Track { suffix: "", url: at(link).href(), playlist: m.clone() }, _ => { check("a master playlist", false); Track { suffix: "", url: "", playlist: MediaPlaylist {} } } } }
+/// Two segments, a new map, and two more.
+priv fn video(link: str) -> Track { track(link, "#EXTM3U\n#EXT-X-MAP:URI=\"i0\"\ns0\ns1\n#EXT-X-MAP:URI=\"i1\"\ns2\ns3\n#EXT-X-ENDLIST\n") }
+
+test "the names are those of the Rust version" {
+    assert Piece { is_map: true, track: 0, index: 3 }.name() == "t0-map3.seg" && Piece { is_map: false, track: 1, index: 12 }.name() == "t1-0000012.seg"
+    assert describe_plan([video("https://x.com/v.m3u8?token=1#a"), track("https://x.com/a.m3u8", "#EXTM3U\ns0\n")]) == "https://x.com/v.m3u8#a 4 2\nhttps://x.com/a.m3u8 1 0\n"
+}
+
+test "pieces are joined in order" {
+    let t = video("https://x.com/v.m3u8")
+    let out = ""
+    for piece in in_order(0, t.playlist) { out.push(" ${piece.source([t.clone()]).url}") }
+    assert out == " https://x.com/i0 https://x.com/s0 https://x.com/s1 https://x.com/i1 https://x.com/s2 https://x.com/s3"
+}
+
+test "a stream goes on with what is there" {
+    provide { std.sys.Host, abdm.windows.Windows } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        let folder = "$dir\\.abdm-hls-1"
+        let (missing, done, bytes) = open(folder, [video("https://x.com/v.m3u8?token=1")])?
+        assert missing.len() == 6 && done == 0 && bytes == 0
+        for (name, text) in [("t0-map0.seg", "init"), ("t0-0000002.seg", "segment"), ("t0-0000003.part", "half")] { std.sys.write_text("$folder\\$name", text)? }
+        let (missing, done, bytes) = open(folder, [video("https://x.com/v.m3u8?token=2")])?
+        assert done == 2 && bytes == 11 && missing == [Piece { is_map: true, track: 0, index: 1 }, Piece { is_map: false, track: 0, index: 0 }, Piece { is_map: false, track: 0, index: 1 }, Piece { is_map: false, track: 0, index: 3 }]
+        // The pieces of another stream are not used, and only the plan is left. While another program keeps one, nothing begins.
+        let held = abdm.windows.hold("$folder\\t0-map0.seg", 0)
+        assert (try open(folder, [video("https://x.com/other.m3u8")])) is .Err(_)
+        let _ = abdm.windows.Windows.close_handle(held)
+        let (_, done, _) = open(folder, [video("https://x.com/other.m3u8")])?
+        assert done == 0 && std.sys.Fs.list(folder)?.len() == 1
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+// ---- with a server
+
+/// Ten thousand bytes, of which no two parts look alike.
+priv fn content() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..5000u64 { out.push((i >> 8).to_u8()); out.push((i & 255).to_u8()) }
+    out
+}
+
+priv const KEY: u8 = 9
+const MASTER: str = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",URI=\"sound.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,AUDIO=\"aud\"\nhigh.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nmaster.m3u8\n"
+
+/// The files of the test server, "pieces/<name>".
+priv fn file_named(name: str) -> Option<Vec<u8>> needs { abdm.crypt.Cng } {
+    let key = Vec.filled<u8>(16, KEY)
+    .Some(match name {
+        "video" => content()
+        "short" => { let all = content(); all.truncate(9999); all }
+        "key" => key
+        "key15" => Vec.filled<u8>(15, KEY)
+        "key17" => Vec.filled<u8>(17, KEY)
+        "wrong" => Vec.filled<u8>(16, 1)
+        "e0" => abdm.crypt.encrypt(key.view_of(), (0, 7), std.bytes.of_str("Hello, ").view_of())
+        "e1" => abdm.crypt.encrypt(key.view_of(), (0, 8), std.bytes.of_str("world").view_of())
+        "large" => Vec.filled<u8>(MAX_PIECE_BYTES + 1, 0)
+        "s0" => Vec.filled<u8>(1, 0)
+        "s20" => Vec.filled<u8>(20, 5)
+        "page" => std.bytes.of_str("<!DOCTYPE html><title>Expired</title>")
+        "master.m3u8" => std.bytes.of_str(MASTER)
+        "low.m3u8" => std.bytes.of_str("#EXTM3U\n#EXTINF:4,\n0.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n#EXTINF:2.5,\n1.ts\n#EXT-X-ENDLIST\n")
+        "high.m3u8" | "sound.m3u8" => std.bytes.of_str("#EXTM3U\n#EXTINF:4,\n0.m4s\n")
+        "gone.m3u8" => std.bytes.of_str("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=96000\nnowhere.m3u8\n")
+        "large.m3u8" => Vec.filled<u8>(MAX_PLAYLIST_BYTES + 1, '#')
+        "binary.m3u8" => { let out = std.bytes.of_str("#EXTM3U\n"); out.push(255); out.push(10); out }
+        _ => return .None
+    })
+}
+
+/// "pieces/<name>" with ranges, "whole/<name>" without them, and "busy-pieces/<name>" refuses every file once.
+pub fn answer(raw: abdm.raw.Raw, asked: abdm.raw.Asked, way: str, name: str) needs { std.sys.Net, std.tasks.Tasks, abdm.crypt.Cng } {
+    if way == "busy-pieces" {
+        let place: u64 = match name { "key" => 0, "e0" => 8, _ => 16 }
+        if raw.value.fetch_add(1 << place, .SeqCst) >> place & 255 == 0 { asked.head("503 Service Unavailable", "Content-Length: 0\n"); return }
+    }
+    if name == "key" { let _ = raw.gone.fetch_add(1, .SeqCst) }
+    let .Some(file) = file_named(name) else { asked.head("404 Not Found", "Content-Length: 0\n"); return }
+    if way == "whole" { asked.whole(raw, file, "") } else { asked.good(raw, file, "") }
+}
+
+bundle Trying = { Tools, std.sys.Net }
+
+/// Run a test with the server, a client, and a folder.
+priv fn with_server(body: (str, str, abdm.net.Client, abdm.raw.Raw) -> ()) needs { Trying, std.sys.Env } fails { std.sys.IoError, abdm.failure.Error } {
+    let (dir, raw) = (std.r#test.TempDir.keep(std.r#test.TempDir.new()?), abdm.raw.new())
+    let client = abdm.net.client(abdm.settings.Proxy { mode: .None })?
+    abdm.raw.with_server(raw) { port =>
+        scope {
+            let post = fork { abdm.net.run() }
+            body("http://127.0.0.1:$port", dir, client, raw)
+            client.close()
+            abdm.net.Post.finish()
+            std.tasks.Task.join_ok(move post)
+        }
+    }?
+    std.sys.Fs.remove_tree(dir)?
+}
+
+priv fn job(link: str, folder: str, id: u64, client: abdm.net.Client) -> Job needs { Trying } fails { abdm.failure.Error } {
+    abdm.live.begin(id, 1, 0, std.sys.Clock.now())
+    Job { id, client: client.clone(), request: abdm.request.new(link, [])?, work_dir: "$folder\\work$id", connections: 3, max_retries: 2, min_free_space: 0 }
+}
+
+/// Download a playlist. Returns the failure, or what the joined file holds, and then the counts.
+priv fn get(link: str, folder: str, id: u64, client: abdm.net.Client, playlist: str) -> str needs { Trying } fails { abdm.failure.Error } {
+    let (j, t) = (job(link, folder, id, client)?, track(link, playlist))
+    let result = try j.download([t.clone()])
+    let counts = ""
+    abdm.live.change(id) { mut l => counts = "${l.segments_done}/${l.segments} ${l.stream_bytes} ${l.connections}" }
+    if result is .Err(e) {
+        // What counts as downloaded is exactly what is there.
+        let (pieces, bytes): (u64, u64) = (0, 0)
+        for one in abdm.windows.found_in(abdm.windows.units(j.work_dir)) ?? [] { if one.name.ends_with(".seg") { pieces += 1; bytes += one.size } }
+        check("counted $counts, there: $pieces, $bytes", counts.starts_with("$pieces/") && counts.ends_with(" $bytes 0"))
+        return "${e.text()}|$counts"
+    }
+    let file = "$folder\\$id.out"
+    let size = j.join(0, t, file)?
+    let bytes = std.sys.Fs.read(file) ?? []
+    check("size", size == bytes.len())
+    "${if bytes == content() { "content" } else { std.text.from_utf8_lossy(bytes.view_of()) }}|$counts"
+}
+
+priv fn expect(what: str, result: std.Result<str, abdm.failure.Error>, wanted: str) { let got = match result { .Ok(text) => text, .Err(e) => "failed: ${e.text()}" }; check("$what: $got", got == wanted) }
+
+const RANGES: str = "#EXTM3U\n#EXT-X-MAP:URI=\"video\",BYTERANGE=\"100@0\"\n#EXT-X-BYTERANGE:4000@100\nvideo\n#EXT-X-BYTERANGE:5900\nvideo\n#EXT-X-ENDLIST\n"
+const ENCRYPTED: str = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\ne0\ne1\n#EXT-X-ENDLIST\n"
+
+test "pieces are downloaded and joined" {
+    provide { std.sys.Host, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, std.tasks.PoolTasks } {
+        with_server { link, dir, client, raw =>
+            for (id, way) in [(1u64, "pieces"), (2, "whole")] { expect("ranges, $way", try get("$link/$way/v.m3u8", dir, id, client, RANGES), "content|3/3 10000 0") }
+            expect("encrypted", try get("$link/busy-pieces/v.m3u8", dir, 3, client, ENCRYPTED), "Hello, world|2/2 12 0")
+            check("the key is loaded once", raw.gone.load(.SeqCst) == 1)
+            // A file that is too short.
+            let result = try get("$link/whole/v.m3u8", dir, 4, client, RANGES.replace("video", "short"))
+            check("too short", (match result { .Ok(text) => text.starts_with("${abdm.failure.Error.RangeMismatch.text()}|"), .Err(_) => false }))
+            // Joining leaves a whole file or none.
+            let (j, t) = (match try job("$link/pieces/v.m3u8", dir, 5, client) { .Ok(j) => j, .Err(_) => return }, track("$link/pieces/v.m3u8", "#EXTM3U\ns0\ns1\n#EXT-X-ENDLIST\n"))
+            let to = "$dir\\video.ts.abdm-part"
+            let _ = try std.sys.Fs.make_dir_all(j.work_dir)
+            let _ = try std.sys.write_text("${j.work_dir}\\t0-0000000.seg", "Hello, ")
+            check("a piece is missing", (try j.join(0, t, to)) is .Err(_) && !(std.sys.Fs.exists(to) ?? true))
+            let _ = try std.sys.write_text("${j.work_dir}\\t0-0000001.seg", "world")
+            let _ = try std.sys.write_text(to, "left by a crash while joining")
+            check("joined", (try j.join(0, t, to)) == .Ok(12) && (std.sys.Fs.read_text(to) ?? "") == "Hello, world")
+        }?
+    }
+}
+
+test "bad pieces are refused" {
+    assert is_web_page(std.bytes.of_str("\r\n<HTML lang=en>").view_of()) && !is_web_page(std.bytes.of_str("<ht").view_of()) && !is_web_page(std.bytes.of_str("G<html>").view_of())
+    provide { std.sys.Host, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, std.tasks.PoolTasks } {
+        with_server { link, dir, client, raw =>
+            let from = "$link/pieces/v.m3u8"
+            for (id, key, why) in [(1u64, "key15", "invalid encryption key (expected 16 bytes)"), (2, "key17", "invalid encryption key (expected 16 bytes)"), (3, "wrong", "could not decrypt a segment (wrong key?)")] {
+                expect(key, try get(from, dir, id, client, "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"$key\"\ns20\n#EXT-X-ENDLIST\n"), "$why|0/1 0 0")
+            }
+            expect("large", try get(from, dir, 4, client, "#EXTM3U\nlarge\n#EXT-X-ENDLIST\n"), "segment too large|0/1 0 0")
+            let page = match try get(from, dir, 5, client, "#EXTM3U\ns0\npage\n#EXT-X-ENDLIST\n") { .Ok(text) => text, .Err(e) => e.text() }
+            check(page, page.contains("a web page instead") && !(std.sys.Fs.exists("$dir\\work5\\t0-0000001.seg") ?? true))
+            // Live streams, before there is a folder; and a pause.
+            let (j, live) = (match try job(from, dir, 6, client) { .Ok(j) => j, .Err(_) => return }, track(from, "#EXTM3U\ns0\n"))
+            check("live", (match try j.download([live]) { .Err(e) => e.text().contains("live streams are not supported"), .Ok(_) => false }) && !(std.sys.Fs.exists(j.work_dir) ?? true))
+            abdm.live.stop(6)
+            check("paused", (try j.download([track(from, "#EXTM3U\ns0\n#EXT-X-ENDLIST\n")])) == .Err(.Cancelled))
+        }?
+    }
+}
+
+priv fn planned(link: str, client: abdm.net.Client, variant: Option<str>) -> str needs { Trying } {
+    let request = match try abdm.request.new(link, []) { .Ok(r) => r, .Err(e) => return e.text() }
+    match try plan(client, request, variant, { => false }) {
+        .Ok(tracks) => { let out = ""; for t in tracks { out.push("${abdm.names.file_name(t.url)}${t.suffix}.${t.container()} ") }; out }
+        .Err(e) => e.text()
+    }
+}
+
+test "streams are planned and described" {
+    provide { std.sys.Host, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, std.tasks.PoolTasks } {
+        with_server { link, dir, client, raw =>
+            let from = "$link/pieces"
+            for (name, variant, wanted) in [
+                ("master", "", "low.m3u8.ts "), ("master", "high", "high.m3u8.mp4 sound.m3u8 (audio).mp4 "), ("master", "other", "the chosen quality is no longer offered")
+                ("master", "master", "nested master playlists are not supported"), ("low", "", "low.m3u8.ts ")
+                ("nowhere", "", "server responded with HTTP 404"), ("large", "", "playlist too large"), ("binary", "", "playlist is not valid UTF-8"),
+            ] {
+                let got = planned("$from/$name.m3u8", client, if variant.is_empty() { .None } else { .Some("$from/$variant.m3u8") })
+                check("$name $variant: $got", got == wanted)
+            }
+            let about = Map.new<str, Stream>()
+            for name in ["master", "low", "high", "gone"] {
+                match try inspect(client, abdm.request.new("$from/$name.m3u8", []) ?? abdm.request.Request { url: base() }, { => false }) { .Ok(s) => { about.insert(name.clone(), s) }, .Err(e) => { check("$name: ${e.text()}", false) } }
+            }
+            let (master, low) = (about.get_cloned("master") ?? Stream {}, Stream { duration: .Some(6.5f64), container: "ts", encrypted: true })
+            let labels = ""
+            for q in master.qualities { labels.push("${q.label}|") }
+            check(labels, labels == "1080p + sound file (5000 kbps)|360p (800 kbps)|1 kbps|" && master.qualities[1].uri.ends_with("/low.m3u8#800000-640x360"))
+            master.qualities = []
+            check("the one that would be taken", master == low && about.get_cloned("low") == .Some(low))
+            check("live", about.get_cloned("high") == .Some(Stream { container: "mp4" }))
+            let gone = about.get_cloned("gone") ?? Stream {}
+            check("still worth showing", gone.qualities.len() == 1 && gone.duration is .None && gone.container == "ts")
+        }?
+    }
+}

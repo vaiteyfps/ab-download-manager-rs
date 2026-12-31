@@ -1,0 +1,295 @@
+/// Helper programs: yt-dlp, FFmpeg, Windows' `tar.exe` and Microsoft Defender. They have no window, get nothing of this
+/// app but the end of a pipe to write to, and end, with everything they have started, together with it.
+namespace abdm.process
+
+pub shareable extern service Processes {
+    fn create_process(@ptr program: [u16], @ptr mut line: [u16], process: u64, thread: u64, inherit: i32, flags: u32, environment: u64, folder: u64, @ptr startup: [u64], @ptr mut made: [u64]) -> i32 = "CreateProcessW"
+    fn create_pipe(mut read: u64, mut write: u64, security: u64, size: u32) -> i32 = "CreatePipe"
+    fn set_handle(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation"
+    fn peek(pipe: u64, into: u64, size: u32, got: u64, mut available: u32, left: u64) -> i32 = "PeekNamedPipe"
+    fn begin_list(at: u64, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList"
+    fn update_list(at: u64, flags: u32, attribute: u64, value: u64, size: u64, old: u64, returned: u64) -> i32 = "UpdateProcThreadAttribute"
+    fn end_list(at: u64) = "DeleteProcThreadAttributeList"
+    fn create_job(security: u64, name: u64) -> u64 = "CreateJobObjectW"
+    fn set_job(job: u64, kind: i32, @ptr limits: [u64], size: u32) -> i32 = "SetInformationJobObject"
+    fn put_in_job(job: u64, process: u64) -> i32 = "AssignProcessToJobObject"
+    fn end_job(job: u64, code: u32) -> i32 = "TerminateJobObject"
+    fn end_process(process: u64, code: u32) -> i32 = "TerminateProcess"
+    fn resume(thread: u64) -> u32 = "ResumeThread"
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn exit_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    fn system_folder(@ptr mut into: [u16], size: u32) -> u32 = "GetSystemDirectoryW"
+    fn variable(@ptr name: [u16], @ptr mut into: [u16], size: u32) -> u32 = "GetEnvironmentVariableW"
+    fn environment() -> u64 = "GetEnvironmentStringsW"
+    fn free_environment(at: u64) -> i32 = "FreeEnvironmentStringsW"
+}
+
+/// What this needs.
+pub bundle Tools = { Processes, abdm.windows.Windows, std.sys.Clock }
+
+/// Not visible, stopped until it is in its job, with a list of what it inherits, and with an environment in UTF-16.
+const FLAGS: u32 = 0x0800_0000 | 4 | 0x0008_0000 | 0x400
+const HANDLE_LIST: u64 = 0x0002_0002
+/// How long to wait before looking again whether a program has said something.
+const PAUSE: u32 = 15
+
+pub struct Program {
+    /// Its complete path: it is never looked for.
+    pub path: str
+    pub args: Vec<str> = []
+    /// The folder it works in; empty = that of this app.
+    pub folder: str = ""
+    /// Its whole environment ("NAME=value"); none = that of this app.
+    pub environment: Option<Vec<str>> = .None
+    /// Its error messages come with the rest of what it says.
+    pub with_errors: bool = false
+    /// The file that it reads as its input; empty = nothing. Unlike a name in its arguments, it can have any letters.
+    pub input: str = ""
+    /// Text that it reads as its input. Unlike its arguments, other programs cannot see it.
+    pub given: str = ""
+    /// Its error messages come separately (see `run_apart`).
+    pub errors_apart: bool = false
+}
+
+/// A program that runs.
+pub linear struct Child { process: u64, job: u64, output: u64, errors: u64 }
+
+/// Windows' own `System32` folder (never taken from `PATH`).
+pub fn system_folder() -> Option<str> needs { Processes } {
+    let into = Vec.filled<u16>(512, 0)
+    let length = Processes.system_folder(mut into[0..512], 512).to_u64()
+    if length == 0 || length >= 512 { .None } else { .Some(std.utf16.utf16_to_utf8_lossy(into[0..length])) }
+}
+
+/// The value of an environment variable.
+pub fn variable(name: str) -> Option<str> needs { Processes } {
+    let into = Vec.filled<u16>(32767, 0)
+    let length = Processes.variable(std.sys.utf8_to_utf16_nul(name).view_of(), mut into[0..32767], 32767).to_u64()
+    if length == 0 || length >= 32767 { .None } else { .Some(std.utf16.utf16_to_utf8_lossy(into[0..length])) }
+}
+
+/// One argument as programs read it again: in quotes if it has to be, with every quote in it marked.
+priv fn quoted(arg: str) -> str {
+    if !arg.is_empty() && !arg.contains(" ") && !arg.contains("\t") && !arg.contains("\"") { return arg.clone() }
+    let (out, slashes) = ("\"", 0u64)
+    for i in 0..arg.len() {
+        let b = arg.byte(i)
+        if b == '\\' { slashes += 1; continue }
+        // Before a quote, backslashes count twice.
+        out.push("\\".repeat(if b == '"' { slashes * 2 + 1 } else { slashes }))
+        slashes = 0
+        out.push_byte(b)
+    }
+    out.push("\\".repeat(slashes * 2))
+    out.push("\"")
+    out
+}
+
+/// Text in Windows' own memory, which stays where it is. Free it with `Windows.free`.
+priv fn kept(text: Vec<u16>) -> u64 needs { abdm.windows.Windows } {
+    let bytes = std.bytes.Bytes.new()
+    for unit in text { bytes.push_byte((unit & 255).to_u8()); bytes.push_byte((unit >> 8).to_u8()) }
+    let at = abdm.windows.Windows.allocate(0x40, bytes.len())
+    if at != 0 { abdm.windows.Windows.put(at, bytes.view_of(), bytes.len()) }
+    at
+}
+
+/// Start a program. Fails with the reason.
+pub fn start(p: Program) -> Child needs { Tools } fails { abdm.failure.Error } {
+    let line = quoted(p.path)
+    for arg in p.args { line.push(" "); line.push(quoted(arg)) }
+    if p.path.contains("\0") || line.contains("\0") || p.folder.contains("\0") { fail .Io { why: "the program could not be started: a zero in its arguments", full: false } }
+    let input: u64 = 0
+    if !p.input.is_empty() {
+        input = abdm.windows.hold(p.input, 7)
+        if input == std.u64.MAX { fail .Io { why: "Windows error ${abdm.windows.Windows.last_error()}", full: false } }
+    }
+    if !p.given.is_empty() { input = filled_pipe(p.given)? }
+    let (read, write, read_errors, errors): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let is_ready = Processes.create_pipe(mut read, mut write, 0, 65536) != 0 && (!p.errors_apart || Processes.create_pipe(mut read_errors, mut errors, 0, 65536) != 0)
+    // Nothing to read, and nowhere for its messages.
+    let nul = abdm.windows.Windows.create_file(std.sys.utf8_to_utf16_nul("NUL").view_of(), 0xC000_0000, 3, 0, 3, 0, 0)
+    let started: std.Result<(u64, u64), abdm.failure.Error> = if is_ready { try start_with(p, line, nul, write, input, errors) } else { .Err(could_not_start()) }
+    for handle in [write, errors, input, nul] { if handle != 0 && handle != std.u64.MAX { let _ = abdm.windows.Windows.close_handle(handle) } }
+    match started {
+        .Ok(pair) => Child { process: pair.0, job: pair.1, output: read, errors: read_errors }
+        .Err(e) => { for handle in [read, read_errors] { if handle != 0 { let _ = abdm.windows.Windows.close_handle(handle) } }; fail e }
+    }
+}
+
+priv fn could_not_start() -> abdm.failure.Error needs { abdm.windows.Windows } {
+    .Io { why: "the program could not be started: Windows error ${abdm.windows.Windows.last_error()}", full: false }
+}
+
+/// Returns the process and its job.
+priv fn start_with(p: Program, line: str, nul: u64, write: u64, input: u64, errors: u64) -> (u64, u64) needs { Processes, abdm.windows.Windows } fails { abdm.failure.Error } {
+    if nul == std.u64.MAX { fail could_not_start() }
+    let job = Processes.create_job(0, 0)
+    if job == 0 { fail could_not_start() }
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION: everything in the job ends when it is closed.
+    let limits = Vec.filled<u64>(18, 0)
+    limits[2] = 0x2000
+    let inherited: Vec<u64> = []
+    for handle in [nul, write, input, errors] { if handle != 0 { let _ = Processes.set_handle(handle, 1, 1); inherited.push(handle) } }
+    let size_of_handles = inherited.len() * 8
+    // Only these are inherited, whatever else is open at this moment.
+    let handles = abdm.windows.Windows.allocate(0x40, size_of_handles)
+    let both = std.bytes.Bytes.new()
+    for handle in inherited { for i in 0..8u64 { both.push_byte((handle >> (i * 8) & 255).to_u8()) } }
+    abdm.windows.Windows.put(handles, both.view_of(), size_of_handles)
+    let size: u64 = 0
+    let _ = Processes.begin_list(0, 1, 0, mut size)
+    let list = abdm.windows.Windows.allocate(0x40, size)
+    let folder = if p.folder.is_empty() { 0 } else { kept(std.sys.utf8_to_utf16_nul(p.folder)) }
+    let environment: u64 = 0
+    if p.environment is .Some(lines) {
+        let all: Vec<u16> = []
+        for one in lines { for unit in std.sys.utf8_to_utf16_nul(one) { all.push(unit) } }
+        all.push(0)
+        environment = kept(all)
+    }
+    let is_ready = Processes.set_job(job, 9, limits.view_of(), 144) != 0 && Processes.begin_list(list, 1, 0, mut size) != 0
+    let (made, result) = (Vec.filled<u64>(3, 0), 0i32)
+    if is_ready {
+        if Processes.update_list(list, 0, HANDLE_LIST, handles, size_of_handles, 0, 0) != 0 {
+            // STARTUPINFOEXW: its size, STARTF_USESTDHANDLES, the handles, and the list.
+            let startup = Vec.filled<u64>(14, 0)
+            startup[0] = 112
+            startup[7] = 0x100u64 << 32
+            startup[10] = if input != 0 { input } else { nul }
+            startup[11] = write
+            startup[12] = if errors != 0 { errors } else if p.with_errors { write } else { nul }
+            startup[13] = list
+            let units = std.sys.utf8_to_utf16_nul(line)
+            let count = units.len()
+            result = Processes.create_process(std.sys.utf8_to_utf16_nul(p.path).view_of(), mut units[0..count], 0, 0, 1, FLAGS, environment, folder, startup.view_of(), mut made[0..3])
+        }
+        if result == 0 { let e = could_not_start(); Processes.end_list(list); let _ = abdm.windows.Windows.close_handle(job); fail e }
+        Processes.end_list(list)
+    }
+    for at in [handles, list, folder, environment] { if at != 0 { let _ = abdm.windows.Windows.free(at) } }
+    if result == 0 { let e = could_not_start(); let _ = abdm.windows.Windows.close_handle(job); fail e }
+    let is_contained = Processes.put_in_job(job, made[0]) != 0
+    if is_contained { let _ = Processes.resume(made[1]) } else { let _ = Processes.end_process(made[0], 1) }
+    let _ = abdm.windows.Windows.close_handle(made[1])
+    if !is_contained {
+        let _ = abdm.windows.Windows.close_handle(made[0])
+        let _ = abdm.windows.Windows.close_handle(job)
+        fail .Io { why: "the program could not be started: it could not be contained", full: false }
+    }
+    (made[0], job)
+}
+
+/// Wait for more of what it says. Returns 0 once it has ended and everything was read.
+pub fn Child.read(c: Child, mut into: std.bytes.Bytes, stop: () -> bool) -> u64 needs { Tools } fails { abdm.failure.Error } {
+    let piece = Vec.filled<u8>(32768, 0)
+    loop {
+        let available: u32 = 0
+        if Processes.peek(c.output, 0, 0, 0, mut available, 0) == 0 { return 0 }
+        if available > 0 {
+            let got: u32 = 0
+            if abdm.windows.Windows.read_file(c.output, mut piece[0..32768], 32768, mut got, 0) == 0 { return 0 }
+            into.push_bytes(piece[0..got.to_u64()])
+            return got.to_u64()
+        }
+        if stop() { fail .Cancelled }
+        abdm.windows.Windows.sleep(PAUSE)
+    }
+}
+
+/// Wait until it has ended. Returns its exit code.
+pub fn Child.wait(c: Child, stop: () -> bool) -> u32 needs { Tools } fails { abdm.failure.Error } {
+    while Processes.wait(c.process, 50) != 0 { if stop() { fail .Cancelled } }
+    let code: u32 = 0
+    let _ = Processes.exit_code(c.process, mut code)
+    code
+}
+
+/// End it, and everything it has started, if it still runs.
+pub fn Child.end(move c: Child) needs { Tools } {
+    let Child { process, job, output, errors } = move c
+    let _ = Processes.end_job(job, 1)
+    // Its files are only free once it is really gone.
+    let _ = Processes.wait(process, 5000)
+    for handle in [process, job, output, errors] { if handle != 0 { let _ = abdm.windows.Windows.close_handle(handle) } }
+}
+
+/// Everything that is in a pipe now. Returns nothing once its other end is closed and it is empty.
+priv fn waiting_in(pipe: u64) -> Option<Vec<u8>> needs { Processes, abdm.windows.Windows } {
+    let available: u32 = 0
+    if Processes.peek(pipe, 0, 0, 0, mut available, 0) == 0 { return .None }
+    if available == 0 { return .Some([]) }
+    let (piece, got): (Vec<u8>, u32) = (Vec.filled<u8>(32768, 0), 0)
+    if abdm.windows.Windows.read_file(pipe, mut piece[0..32768], 32768, mut got, 0) == 0 { return .None }
+    piece.truncate(got.to_u64())
+    .Some(piece)
+}
+
+/// Run a program with `errors_apart` to its end. Returns its exit code, what it said, and its error messages. Once it has
+/// said more than `most` bytes, it is ended; of the messages, only the first `most_errors` bytes are kept.
+pub fn run_apart(p: Program, most: u64, most_errors: u64, stop: () -> bool) -> (u32, std.bytes.Bytes, std.bytes.Bytes) needs { Tools } fails { abdm.failure.Error } {
+    let child = start(p)?
+    let (said, errors, is_open, is_stopped) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), true, false)
+    while is_open && !is_stopped && said.len() <= most {
+        let (one, other) = (waiting_in(child.output), waiting_in(child.errors))
+        is_open = one is .Some(_) || other is .Some(_)
+        let count: u64 = 0
+        if one is .Some(bytes) { count += bytes.len(); said.push_bytes(bytes.view_of()) }
+        if other is .Some(bytes) { count += bytes.len(); errors.push_bytes(bytes.view_of()[0..std.num.min(bytes.len(), most_errors - errors.len())]) }
+        // Also while it says a lot.
+        is_stopped = stop()
+        if count == 0 && is_open && !is_stopped { abdm.windows.Windows.sleep(PAUSE) }
+    }
+    let code: std.Result<u32, abdm.failure.Error> = if is_stopped { .Err(.Cancelled) } else if said.len() > most { .Ok(1) } else { try child.wait(stop) }
+    child.end()
+    (code?, said, errors)
+}
+
+/// Run a program to its end. Returns its exit code and the last `most` bytes of what it said.
+pub fn run(p: Program, most: u64, stop: () -> bool) -> (u32, std.bytes.Bytes) needs { Tools } fails { abdm.failure.Error } {
+    let child = start(p)?
+    let (said, result): (std.bytes.Bytes, std.Result<u64, abdm.failure.Error>) = (std.bytes.Bytes.new(), .Ok(1))
+    while (match result { .Ok(got) => got > 0, .Err(_) => false }) {
+        result = try child.read(mut said, stop)
+        if said.len() > most * 2 { let kept = std.bytes.Bytes.new(); kept.push_bytes(said.view_of()[said.len() - most..said.len()]); said = kept }
+    }
+    let code: std.Result<u32, abdm.failure.Error> = match result { .Ok(_) => try child.wait(stop), .Err(e) => .Err(e) }
+    child.end()
+    (code?, said)
+}
+
+test "arguments arrive as they are" {
+    assert quoted("a") == "a" && quoted("") == "\"\"" && quoted("a b") == "\"a b\""
+    assert quoted("C:\\a b\\") == "\"C:\\a b\\\\\"" && quoted("say \"x\\\"") == "\"say \\\"x\\\\\\\"\""
+}
+
+test "a program says something, and ends" {
+    provide { std.sys.Host, Processes, abdm.windows.Windows } {
+        let cmd = abdm.names.join(system_folder() ?? "", "cmd.exe")
+        let (code, said) = run(Program { path: cmd.clone(), args: ["/d", "/c", "echo hello&exit 3"] }, 1000, { => false })?
+        assert code == 3 && std.text.from_utf8_lossy(said.view_of()).trim() == "hello"
+        // It is ended, with everything it has started, and nobody waits for it.
+        let start = std.sys.Clock.now()
+        let result = try run(Program { path: cmd.clone(), args: ["/d", "/c", "ping -n 60 127.0.0.1"] }, 1000, { => std.sys.Clock.now() > start + 300_000_000 })
+        assert result is .Err(.Cancelled) && std.sys.Clock.now() - start < 3_000_000_000
+        assert (try run(Program { path: "C:\\no such program.exe" }, 10, { => false })) is .Err(.Io { .. })
+    }
+}
+
+/// Start a program that goes on when this one ends. It gets nothing of this one, so whoever waits for this one's connection to
+/// close does not wait for it, too. Returns Windows' error, or 0.
+pub fn start_apart(path: str, args: str) -> u32 needs { Processes, abdm.windows.Windows } {
+    let (startup, made) = (Vec.filled<u64>(13, 0), Vec.filled<u64>(3, 0))
+    startup[0] = 104
+    let units = std.sys.utf8_to_utf16_nul("${quoted(path)} $args")
+    // DETACHED_PROCESS and CREATE_NEW_PROCESS_GROUP. Browsers run their helpers in a job, which ends with all programs in it. Not
+    // every job lets a new program leave (CREATE_BREAKAWAY_FROM_JOB).
+    for flags in [0x0100_0208u32, 0x208] {
+        let (line, count) = (units.clone(), units.len())
+        if Processes.create_process(std.sys.utf8_to_utf16_nul(path).view_of(), mut line[0..count], 0, 0, 0, flags, 0, 0, startup.view_of(), mut made[0..3]) != 0 {
+            for handle in [made[0], made[1]] { let _ = abdm.windows.Windows.close_handle(handle) }
+            return 0
+        }
+    }
+    abdm.windows.Windows.last_error()
+}

@@ -1,0 +1,387 @@
+/// The progress window of a download: how far it is, its options, and the pieces of its file. "Download Completed" takes its
+/// place when the download is finished.
+namespace abdm.progress
+
+pub const WIDTH: f64 = 450.0
+/// How high it is, without the pieces and with them.
+pub const HEIGHT: f64 = 283.0
+const PIECES: f64 = 150.0
+/// The speed limit that is suggested, in KB/s.
+const USUAL_LIMIT: str = "500"
+/// A limit is taken over when nothing was typed for this long.
+const PAUSE: f64 = 600.0
+
+pub enum Wish {
+    /// Pause, or go on.
+    Toggle
+    /// Why has it failed?
+    Explain
+    /// Limit its speed to so many KB/s, as they were typed. Nothing: no limit.
+    Limit { text: Option<str> }
+    ShowCompleted { on: bool }
+    WhenDone { index: u64 }
+}
+
+@derive(Eq, std.Show)
+pub struct Info { pub title: str, pub text: str, pub tone: abdm.compact.Tone = .Plain }
+
+@derive(Copy, Eq, std.Show)
+pub enum PieceState {
+    /// Nobody works on it.
+    Idle
+    Connecting, Receiving
+    /// It was stopped part-way.
+    Disconnected
+    Finished
+}
+
+/// A piece as a row of the table.
+@derive(Eq, std.Show)
+pub struct Row { pub number: u64, pub state: PieceState, pub received: str, pub size: str }
+
+pub struct Progress {
+    pub id: u64
+    pub wishes: Vec<Wish> = []
+    d: abdm.manager.Snapshot
+    info: Vec<Info> = []
+    states: Vec<PieceState> = []
+    rows: Vec<Row> = []
+    problem: str = ""
+    /// The speed limit that the window shows, in bytes per second.
+    limit: u64 = 0
+    limited: bool = false
+    limit_text: str = "500"
+    limit_problem: str = ""
+    pub show_completed: bool = true
+    pub when_done: u64 = 0
+    is_in_settings: bool = false
+    show_pieces: bool = false
+    unrolled: f64 = 0.0
+    /// Somebody types a limit, and it is taken over then.
+    typing: f64 = -1.0
+    is_warning: bool = false
+    above: abdm.compact.Above = abdm.compact.Above {}
+}
+
+pub fn progress(d: abdm.manager.Snapshot, show_completed: bool, when_done: u64) -> Progress {
+    let w = Progress { id: d.id, d: d.clone(), show_completed, when_done }
+    w.show_limit(d.speed_limit)
+    w.take_in(d)
+    w
+}
+
+/// The download has changed.
+pub fn Progress.take_in(mut w: Progress, d: abdm.manager.Snapshot) {
+    w.d = d.clone()
+    w.info = info(d)
+    w.states = []
+    for part in d.parts { w.states.push(state_of(part, is_receiving(d))) }
+    w.rows = rows(d, w.states)
+    w.problem = if d.status == .Error { abdm.explain.why(d).title } else { "" }
+}
+
+/// The limit can be changed in the main window as well.
+pub fn Progress.follow_limit(mut w: Progress, limit: u64) { if w.limit != limit { w.show_limit(limit) } }
+/// Show a speed limit in bytes per second. 0: none.
+priv fn Progress.show_limit(mut w: Progress, limit: u64) {
+    w.limit = limit
+    w.limited = limit >= 1024
+    w.limit_text = if w.limited { "${limit / 1024}" } else { USUAL_LIMIT.clone() }
+}
+/// What came of a wish for another limit.
+pub fn Progress.limit_set(mut w: Progress, limit: u64, problem: str) { if problem.is_empty() { w.limit = limit }; w.limit_problem = problem.clone() }
+
+/// A limit in bytes per second, as it was typed. Nothing: it cannot be read.
+pub fn limit_of(text: Option<str>) -> Option<u64> {
+    match text {
+        .None => .Some(0)
+        .Some(text) => match abdm.words.parse_number(text) { .Some(n) if n > 0 => .Some(std.num.min(n, 18014398509481983) * 1024), _ => .None }
+    }
+}
+
+/// The title of the window: "39%-name".
+pub fn Progress.title(w: Progress) -> str { caption(w.d) }
+priv fn caption(d: abdm.manager.Snapshot) -> str { match abdm.state.progress(d) { .Some(p) => "${(p * 100.0 + 1e-6).to_u32()}%-${d.name}", .None => d.name.clone() } }
+
+/// The window makes room for the pieces at once, and they unroll into it. So the window changes its size only once.
+pub fn Progress.height(w: Progress) -> f64 { HEIGHT + if w.show_pieces || w.unrolled > 0.0 { PIECES } else { 0.0 } }
+
+// -------------------------------------------------------------- what it shows
+
+/// Where the download stands, in the words of the original app.
+fn words(d: abdm.manager.Snapshot) -> str {
+    match d.status {
+        .Downloading => match d.activity {
+            .Scanning => "Scanning for viruses", .Extracting => "Extracting", .Converting => "Converting"
+            .Receiving => if d.downloaded == 0 && d.speed == 0 { "Resuming" } else { "Downloading" }
+        }
+        .Completed => if d.activity == .Extracting { "Extracting" } else { "Finished" }
+        .Error => "Error", .Paused => "Paused", .Added => "IDLE"
+    }
+}
+
+fn info(d: abdm.manager.Snapshot) -> Vec<Info> {
+    let is_running = d.status == .Downloading
+    let received = abdm.words.size(d.downloaded)
+    let rows: Vec<Info> = [Info { title: "Name", text: d.name.clone() }, Info { title: "Status", text: words(d) }]
+    let has_failed = d.status == .Error && d.failure.is_some()
+    if has_failed { if d.failure is .Some(f) { rows.push(Info { title: "Error", text: f.message.clone(), tone: .Bad }) } }
+    rows.push(Info { title: "Size", text: match d.content_length { .Some(n) => abdm.words.size(n), .None => "unknown" } })
+    rows.push(Info { title: "Downloaded", text: match d.segments { .Some((done, total)) => "$received ($done of $total pieces)", .None => received.clone() } })
+    rows.push(Info { title: "Speed", text: abdm.words.rate(if is_running { d.speed } else { 0 }) })
+    // Otherwise it is empty, and the reason above takes its room.
+    if !has_failed { rows.push(Info { title: "Remaining Time", text: match d.eta_seconds { .Some(s) if is_running => abdm.words.left(s), _ => "" } }) }
+    let (can_resume, tone): (str, abdm.compact.Tone) = match d.resume_support { .Some(true) => ("Yes", .Good), .Some(false) => ("No", .Bad), .None => ("Unknown", .Plain) }
+    rows.push(Info { title: "Resume Support", text: can_resume, tone })
+    if d.scan is .Some(o) {
+        if o.result == "threat" { rows.push(Info { title: "Virus Scan", text: "Threat found: ${o.detail}", tone: .Bad }) }
+        if o.result == "clean" { rows.push(Info { title: "Virus Scan", text: "No threats found", tone: .Good }) }
+    }
+    if d.extracted is .Some(o) {
+        rows.push(if o.result == "extracted" { Info { title: "Extracted To", text: o.detail.clone() } } else { Info { title: "Extract", text: "Failed: ${o.detail}", tone: .Bad } })
+    }
+    rows
+}
+
+fn is_receiving(d: abdm.manager.Snapshot) -> bool { d.status == .Downloading && d.activity == .Receiving }
+
+fn state_of(part: abdm.manager.PartProgress, is_receiving: bool) -> PieceState {
+    let has_begun = part.current > part.from
+    if part.current >= part.to { .Finished }
+    else if is_receiving && part.busy { if has_begun { .Receiving } else { .Connecting } }
+    else if !is_receiving && has_begun { .Disconnected } else { .Idle }
+}
+
+/// Why there are no pieces to show, when there are none.
+fn no_pieces(d: abdm.manager.Snapshot) -> str {
+    match d.kind {
+        .Hls => "A stream comes in many small pieces, one after the other."
+        .Media => "yt-dlp fetches this video. It does not say how it goes about it."
+        .Http => if is_receiving(d) && d.downloaded > 0 { "The server does not say how large the file is. So it comes in one piece." } else { "Nothing is being received at the moment." }
+    }
+}
+
+/// The pieces that somebody works on or, once the download has stopped, has worked on.
+fn rows(d: abdm.manager.Snapshot, states: Vec<PieceState>) -> Vec<Row> {
+    let (size, rows): (f64, Vec<Row>) = ((d.content_length ?? 0).to_f64(), [])
+    for i in 0..d.parts.len() {
+        let (part, state) = (d.parts[i], states[i])
+        if state == .Idle || state == .Finished { continue }
+        rows.push(Row {
+            number: i + 1, state, received: abdm.words.size((std.f64.max(part.current - part.from, 0.0) * size + 1e-6).to_u64())
+            size: if size > 0.0 { abdm.words.size((std.f64.max(part.to - part.from, 0.0) * size + 1e-6).to_u64()) } else { "Unknown" }
+        })
+    }
+    rows
+}
+
+// -------------------------------------------------------------- the window
+
+pub fn Progress.show(mut w: Progress, mut p: abdm.pane.Pane) -> abdm.small.Reply needs { abdm.letters.Gdi } {
+    w.above.begin(mut p)
+    if w.is_warning && p.take(.Escape).is_some() { w.is_warning = false; p.again(0.0) }
+    let reply = abdm.compact.frame(mut p, caption(w.d), false, false)
+    let c = abdm.compact.of(p)
+    let room = p.w - 32.0
+    // The two tabs. The open one is one with what is under it.
+    p.canvas.fill_plain(abdm.paint.rect(16.0, 32.0, room, 181.0), 6.0, c.surface)
+    let (first, second) = (tab_width(mut p, "Info"), tab_width(mut p, "Settings"))
+    let x = p.go("tab/x", if w.is_in_settings { first } else { 0.0 }, abdm.theme.NORMAL, .Out)
+    let width = p.go("tab/w", if w.is_in_settings { second } else { first }, abdm.theme.NORMAL, .Out)
+    p.canvas.fill_part(abdm.paint.rect(25.0 + x, 33.0, width, 50.0), 6.0, abdm.paint.rect(25.0 + x, 33.0, width, 30.0), abdm.paint.plain(c.background))
+    if tab(mut p, "tab/info", 25.0, first, "Info", .CompactInfo, !w.is_in_settings) { w.is_in_settings = false; p.again(0.0) }
+    if tab(mut p, "tab/settings", 25.0 + first, second, "Settings", .CompactSettings, w.is_in_settings) { w.is_in_settings = true; p.again(0.0) }
+    let inside = abdm.paint.rect(17.0, 62.0, room - 2.0, 150.0)
+    p.canvas.fill_part(abdm.paint.rect(inside.x, inside.y - 20.0, inside.w, 170.0), 5.0, inside, abdm.paint.plain(c.background))
+    if w.is_in_settings { w.show_settings(mut p, inside) } else { w.show_info(mut p, inside) }
+
+    bar(mut p, abdm.paint.rect(16.0, 221.0, room, 14.0), abdm.state.progress(w.d) ?? -1.0, abdm.state.of(w.d))
+
+    // The buttons.
+    let y = 243.0
+    let glyph: abdm.icons.Glyph = if w.show_pieces { .CompactChevronUp } else { .CompactChevronDown }
+    if abdm.compact.flat_button(mut p, "pieces", 16.0, y, "Part Info", glyph, c.text, true) { w.show_pieces = !w.show_pieces; p.again(0.0) }
+    if !w.problem.is_empty() {
+        let a = abdm.compact.arriving(mut p, "problem")
+        if abdm.compact.icon_button(mut p, "explain", 24.0 + abdm.compact.flat_width(mut p, "Part Info", glyph), y + 2.0, .CompactQuestion, w.problem, c.bad, false) { w.wishes.push(.Explain) }
+        abdm.compact.arrived(mut p, a)
+    }
+    let close = p.w - 16.0 - abdm.compact.flat_width(mut p, "Close", .None)
+    let is_running = w.d.status == .Downloading
+    let (text, icon): (str, abdm.icons.Glyph) = if is_running { ("Pause", .CompactPause) } else { ("Resume", .CompactResume) }
+    // The server cannot go on with it: what is there is lost when it is paused.
+    let loses = is_running && w.d.resume_support == .Some(false)
+    let can_toggle = w.d.status != .Completed && w.d.activity == .Receiving
+    let toggle = close - abdm.compact.flat_width(mut p, text, icon)
+    if abdm.compact.flat_button(mut p, "toggle", toggle, y, text, icon, if loses { c.bad } else { c.text }, can_toggle) { if loses { w.is_warning = true; p.again(0.0) } else { w.wishes.push(.Toggle) } }
+    if abdm.compact.flat_button(mut p, "close", close, y, "Close", .None, c.text, true) { reply = .No }
+
+    w.unrolled = p.go("unrolled", if w.show_pieces { PIECES } else { 0.0 }, abdm.theme.NORMAL, .Out)
+    if w.unrolled > 8.0 {
+        let area = abdm.paint.rect(16.0, 283.0, room, 142.0)
+        let old = p.canvas.clip_to(abdm.paint.rect(area.x, area.y, area.w, w.unrolled - 8.0))
+        w.show_table(mut p, area)
+        p.canvas.unclip(old)
+    }
+    w.above.end(mut p)
+    if w.is_warning { w.warn(mut p, y) }
+    if p.take(.Escape).is_some() { reply = .No }
+    reply
+}
+
+priv fn tab_width(mut p: abdm.pane.Pane, text: str) -> f64 needs { abdm.letters.Gdi } { 44.0 + p.letters.width(text, abdm.compact.body()) }
+
+priv fn tab(mut p: abdm.pane.Pane, id: str, x: f64, w: f64, text: str, glyph: abdm.icons.Glyph, selected: bool) -> bool needs { abdm.letters.Gdi } {
+    let (c, area) = (abdm.compact.of(p), abdm.paint.rect(x, 33.0, w, 29.0))
+    let done = p.press(id, area, true)
+    let ink = c.faded(p.go("$id/ink", if selected { 1.0 } else if p.hover(id) { 0.9 } else { 0.75 }, abdm.theme.QUICK, .Out))
+    p.icon(glyph, 16.0, x + 12.0, area.y + 6.5, ink)
+    p.line(text, abdm.compact.body(), abdm.paint.rect(x + 32.0, area.y, w, area.h), .Left, ink)
+    if abdm.compact.is_focused(p, id) { p.canvas.fill_plain(abdm.paint.rect(x + 12.0, area.bottom() - 3.0, w - 24.0, 1.0), 0.0, c.blue) }
+    done
+}
+
+priv fn Progress.show_info(w: Progress, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi } {
+    let (c, font, old) = (abdm.compact.of(p), abdm.compact.body(), p.canvas.clip_to(area))
+    let a = abdm.compact.arriving(mut p, "info")
+    let s = abdm.compact.scroll(mut p, "info", abdm.paint.rect(area.x + a.off(-12.0), area.y, area.w, area.h), 14.0 + w.info.len().to_f64() * 19.0, 0.0)
+    let (x, room) = (s.area.x + 16.0, area.w - 32.0)
+    for i in 0..w.info.len() {
+        let y = s.y + 10.0 + i.to_f64() * 19.0
+        p.line("${w.info[i].title}:", font, abdm.paint.rect(x, y, room * 0.3, font.height()), .Left, c.faded(0.75))
+        p.line(w.info[i].text, font, abdm.paint.rect(x + room * 0.3, y, room * 0.7, font.height()), .Left, c.ink(w.info[i].tone))
+    }
+    abdm.compact.scrolled(mut p, "info", s, 12.0, 0.0)
+    abdm.compact.arrived(mut p, a)
+    p.canvas.unclip(old)
+}
+
+priv fn Progress.show_settings(mut w: Progress, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi } {
+    let (c, font, small, old) = (abdm.compact.of(p), abdm.compact.body(), abdm.compact.small(), p.canvas.clip_to(area))
+    let a = abdm.compact.arriving(mut p, "settings")
+    let room = area.w - 12.0
+    let (size, unit): ((f64, f64), f64) = ((18.0, 18.0), p.letters.width("KB/s", font))
+    // What rolls out under the first option.
+    let words = room - 32.0 - 12.0 - 120.0 - unit
+    let limit_height = 8.0 + std.f64.max(26.0, if w.limit_problem.is_empty() { 0.0 } else { p.lines_height(w.limit_problem, small, words) })
+    let here = p.fade("limit/open", w.limited, abdm.theme.NORMAL)
+    let done_hint = "Show the \"Download Completed\" window when a download finishes"
+    let first = abdm.compact.option_height(mut p, room, "Speed limit", "Speed limit for this download", size)
+    let second = abdm.compact.option_height(mut p, room, "Show Completion Dialog", done_hint, size)
+    let third = abdm.compact.option_height(mut p, room, "When all downloads finish", "", (140.0, 24.0))
+    let s = abdm.compact.scroll(mut p, "settings", abdm.paint.rect(area.x + a.off(12.0), area.y, area.w, area.h), first + limit_height * here + second + third, 0.0)
+    let (x, y) = (s.area.x, s.y)
+
+    let row = abdm.compact.option_row(mut p, x, y, room, "Speed limit", "Speed limit for this download", size)
+    if abdm.compact.tick(mut p, "limited", row.x, row.y, 18.0, "", w.limited) { w.limited = !w.limited; w.ask_limit(); p.again(0.0) }
+    y += row.h
+    if here > 0.0 {
+        let (clip, before) = (p.canvas.clip_to(abdm.paint.rect(x, y, room, limit_height * here)), p.canvas.opacity)
+        p.canvas.opacity = before * here
+        let high = limit_height - 8.0
+        let right = x + room - 16.0
+        p.line("KB/s", font, abdm.paint.rect(right - unit, y, unit + 0.5, high), .Left, c.text)
+        let news = p.field("limit", abdm.paint.rect(right - unit - 126.0, y + (high - 26.0) / 2.0, 120.0, 26.0), w.limit_text, abdm.pane.FieldLook { placeholder: USUAL_LIMIT.clone(), number: true })
+        if news.edited { w.limit_text = news.text.clone(); w.typing = p.now + PAUSE }
+        if news.accepted { w.ask_limit() }
+        if !w.limit_problem.is_empty() { let _ = p.lines(w.limit_problem, small, x + 16.0, y + (high - p.lines_height(w.limit_problem, small, words)) / 2.0, words, c.bad) }
+        p.canvas.opacity = before
+        p.canvas.unclip(clip)
+        y += limit_height * here
+    }
+    if w.typing >= 0.0 { if p.now >= w.typing { w.ask_limit() } else { p.again(w.typing - p.now) } }
+
+    let row = abdm.compact.option_row(mut p, x, y, room, "Show Completion Dialog", done_hint, size)
+    if abdm.compact.tick(mut p, "completed", row.x, row.y, 18.0, "", w.show_completed) { w.show_completed = !w.show_completed; w.wishes.push(.ShowCompleted { on: w.show_completed }); p.again(0.0) }
+    y += row.h
+    let row = abdm.compact.option_row(mut p, x, y, room, "When all downloads finish", "", (140.0, 24.0))
+    if w.above.select(mut p, "when done", row.x, row.y, 140.0, ["Do nothing", "Sleep", "Hibernate", "Shut down"], w.when_done) is .Some(i) { w.when_done = i; w.wishes.push(.WhenDone { index: i }) }
+    abdm.compact.scrolled(mut p, "settings", s, 12.0, 0.0)
+    abdm.compact.arrived(mut p, a)
+    p.canvas.unclip(old)
+}
+
+priv fn Progress.ask_limit(mut w: Progress) { w.typing = -1.0; w.wishes.push(.Limit { text: if w.limited { .Some(w.limit_text.clone()) } else { .None } }) }
+
+/// The bar. `value` is from 0 to 1, or below 0 while nobody knows how much there will be.
+priv fn bar(mut p: abdm.pane.Pane, area: abdm.paint.Rect, value: f64, state: abdm.state.State) {
+    let c = abdm.compact.of(p)
+    let tint = match state { .Busy => c.busy, .Done => c.good, .Failed => c.bad, _ => c.caution }
+    let brush: abdm.paint.Brush = if state == .Running { c.gradient(1.0) } else { .Linear { angle: 90.0, stops: [(0.0, tint), (1.0, abdm.pane.brighter(tint, 1.0 / 1.4 - 1.0))] } }
+    p.canvas.fill_plain(area, 6.0, c.faded(0.1))
+    let shown = p.go("bar", std.f64.clamp(value, 0.0, 1.0), abdm.compact.GLIDE, .Out)
+    if value < 0.0 && (state == .Running || state == .Busy) {
+        // A stripe that grows out of the left end and runs into the right one.
+        let old = p.canvas.opacity
+        if p.calm { p.canvas.opacity = old * 0.4; p.canvas.fill(area, 6.0, brush) } else {
+            let phase = p.wave(2000.0)
+            let length = if phase < 0.25 { phase * 3.0 } else { 1.0 - phase }
+            p.canvas.fill_part(area, 6.0, abdm.paint.rect(area.x + area.w * phase * (1.0 - length), area.y, area.w * phase * length, area.h), brush)
+        }
+        p.canvas.opacity = old
+        return
+    }
+    let fill = abdm.paint.rect(area.x, area.y, area.w * shown, area.h)
+    p.canvas.fill_part(area, 6.0, fill, brush)
+    if shown >= 1.0 {
+        let a = abdm.compact.arriving(mut p, "bar/done")
+        let cell = abdm.paint.rect(fill.right() - 13.0, fill.y + 1.0, 12.0, 12.0)
+        p.canvas.fill_plain(cell, 6.0, c.text)
+        p.icon_in(.CompactCheck, 10.0, cell, c.background)
+        abdm.compact.arrived(mut p, a)
+    }
+}
+
+const COLUMNS: [(f64, f64); 4] = [(15.0, 22.0), (39.0, 88.0), (142.0, 76.0), (236.0, 76.0)]
+
+priv fn cells(mut p: abdm.pane.Pane, x: f64, y: f64, h: f64, texts: Vec<str>, ink: u32) needs { abdm.letters.Gdi } {
+    for i in 0..4u64 { p.line(texts[i], abdm.compact.body(), abdm.paint.rect(x + COLUMNS[i].0, y, COLUMNS[i].1, h), .Left, ink) }
+}
+
+fn name_of(state: PieceState) -> str { match state { .Receiving => "Receiving Data", .Connecting => "Send Get", .Disconnected => "Disconnected", .Finished => "Completed", .Idle => "IDLE" } }
+
+priv fn Progress.show_table(w: Progress, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi } {
+    let (c, font) = (abdm.compact.of(p), abdm.compact.body())
+    p.canvas.fill_plain(area, 6.0, c.surface)
+    // The file from its first byte to its last one.
+    let strip = abdm.paint.rect(area.x, area.y, area.w, 8.0)
+    let whole = abdm.paint.rect(area.x, area.y, area.w, 30.0)
+    p.canvas.fill_part(whole, 6.0, strip, abdm.paint.plain(c.faded(0.145)))
+    for i in 0..w.d.parts.len() {
+        let part = w.d.parts[i]
+        let wide = p.go("piece/$i", std.f64.max(part.current - part.from, 0.0), abdm.compact.GLIDE, .Out) * area.w
+        let colour: u32 = match w.states[i] { .Receiving => 0xFF00FF00, .Connecting => 0xFFFFFF00, .Finished => 0xFF00FFFF, .Disconnected => 0xFFFF0000, .Idle => 0xFF0000FF }
+        if wide > 0.0 { p.canvas.fill_part(whole, 6.0, abdm.paint.rect(area.x + area.w * part.from, area.y, wide, 8.0), abdm.paint.plain(abdm.paint.with_alpha(colour, 0.5))) }
+    }
+    let head = area.y + 8.0
+    cells(mut p, area.x, head, 25.0, ["#", "Status", "Downloaded", "Total"], c.faded(0.75))
+    for x in [128.0f64, 221.0, 314.0] { p.canvas.fill_plain(abdm.paint.rect(area.x + x, head + 4.0, 1.0, 17.0), 0.0, c.line) }
+    let list = abdm.paint.rect(area.x, head + 25.0, area.w, area.h - 33.0)
+    if w.rows.is_empty() {
+        let lines = p.letters.wrapped(no_pieces(w.d), font, list.w - 32.0)
+        let top = list.y + (list.h - lines.len().to_f64() * font.height()) / 2.0
+        for i in 0..lines.len() { p.line(lines[i], font, abdm.paint.rect(list.x + 16.0, top + i.to_f64() * font.height(), list.w - 32.0, font.height()), .Middle, c.faded(0.75)) }
+        return
+    }
+    let s = abdm.compact.scroll(mut p, "table", list, w.rows.len().to_f64() * 18.0, 25.0)
+    for i in 0..w.rows.len() {
+        let (row, y) = (w.rows[i].clone(), s.y + i.to_f64() * 18.0)
+        if !p.canvas.is_hidden(abdm.paint.rect(list.x, y, list.w, 18.0)) { cells(mut p, area.x, y, 18.0, ["${row.number}", name_of(row.state), row.received.clone(), row.size.clone()], c.text) }
+    }
+    abdm.compact.scrolled(mut p, "table", s, 12.0, 25.0)
+}
+
+/// Pausing this download means that it begins again.
+priv fn Progress.warn(mut w: Progress, mut p: abdm.pane.Pane, above: f64) needs { abdm.letters.Gdi } {
+    let (c, font) = (abdm.compact.of(p), abdm.compact.body())
+    let text = "This download cannot be resumed. If you stop it now, it will start again from the beginning."
+    let words = p.lines_height(text, font, 138.0)
+    let h = 35.0 + 14.0 + words + 8.0 + 28.0 + 14.0 + 2.0
+    let area = abdm.paint.rect(p.w - 186.0, std.f64.max(4.0, above - h - 4.0), 170.0, h)
+    if abdm.compact.outside(mut p, "warning", area) { w.is_warning = false; p.again(0.0) }
+    p.modal()
+    let (a, y) = abdm.compact.sheet(mut p, "warning", area, "Warning", font)
+    let _ = p.lines(text, font, area.x + 16.0, y + 14.0, 138.0, c.text)
+    if abdm.compact.button_in(mut p, "stop", abdm.paint.rect(area.x + 16.0, y + 22.0 + words, 138.0, 28.0), "Stop anyway", abdm.compact.ButtonLook { ink: c.bad }) { w.is_warning = false; w.wishes.push(.Toggle); p.again(0.0) }
+    abdm.compact.arrived(mut p, a)
+}

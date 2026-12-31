@@ -1,0 +1,321 @@
+/// What the extension and scripts send: the JSON of the original app.
+namespace abdm.extension
+
+/// So many links fit into the window that shows them.
+pub const MOST_ITEMS: u64 = 500
+const LONGEST_LINK: u64 = 16384
+const MOST_HEADERS: u64 = 64
+
+/// One link.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Source {
+    /// What it leads to: "http" for a file (also when nothing is said), "hls" for a video stream, or something this app
+    /// does not know. Upper and lower case are the same.
+    @std.Json(rename: "type") pub kind: str = "http"
+    /// The address.
+    pub link: str
+    /// The headers the browser would send, with its cookies.
+    pub headers: Option<Map<str, str>> = .None
+    /// The page the link was on.
+    pub download_page: Option<str> = .None
+    /// The file name the browser would use.
+    pub suggested_name: Option<str> = .None
+}
+
+priv fn Source.is_within_limits(s: Source) -> bool {
+    !s.link.is_empty() && s.link.len() <= LONGEST_LINK && (match s.headers { .Some(h) => h.len(), .None => 0 }) <= MOST_HEADERS
+}
+
+/// How the links of a `Request` are to be added.
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct Options {
+    /// Add them without showing them to the user first.
+    pub silent_add: bool = false
+    /// Start them right away (only with `silent_add`).
+    pub silent_start: bool = false
+}
+
+/// How many links of a request are missing among its items.
+@derive(Eq, Copy, std.Show)
+pub struct LeftOut {
+    /// They cannot be used, or were there twice.
+    pub unusable: u64 = 0
+    /// There were too many.
+    pub too_many: u64 = 0
+}
+
+/// Links from the browser.
+@derive(Eq)
+pub struct Request {
+    pub items: Vec<Source>
+    pub options: Options = Options {}
+    /// The same for every try to send this request (see `Recent`).
+    pub request_id: Option<str> = .None
+    pub left_out: LeftOut = LeftOut {}
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Body { items: Vec<Source>, options: Options = Options {}, request_id: Option<str> = .None }
+
+/// Read and check the JSON of a `Request`: the body of `/add`, which is also what an `abdm://add` link carries. A link that
+/// cannot be used, one that is there twice and what is too much are left out, because the user wants the others.
+pub fn read_request(json: str) -> Request fails { Refusal } {
+    let request: Request = match read_body(json) {
+        .Some(r) => r
+        .None => match read_body(without_half_characters(json)) { .Some(r) => r, .None => fail bad_request("invalid request body") }
+    }
+    let (count, seen) = (request.items.len(), Set.new<str>())
+    let kept: Vec<Source> = []
+    for item in request.items {
+        if !item.is_within_limits() || seen.contains(item.link) { continue }
+        let _ = seen.insert(item.link.clone())
+        kept.push(item.clone())
+    }
+    let usable = kept.len()
+    kept.truncate(MOST_ITEMS)
+    request.left_out = LeftOut { unusable: count - usable, too_many: usable - kept.len() }
+    request.items = kept
+    if request.items.is_empty() { fail bad_request("no usable links") }
+    request
+}
+
+/// The two forms: the older one is only the list of links.
+priv fn read_body(json: str) -> Option<Request> {
+    match try std.json.decode<Body>(json) {
+        .Ok(b) => .Some(Request { items: b.items.clone(), options: b.options, request_id: b.request_id.clone() })
+        .Err(_) => match try std.json.decode<Vec<Source>>(json) { .Ok(items) => .Some(Request { items }), .Err(_) => .None }
+    }
+}
+
+/// The same JSON with `\ufffd` in place of every half of a character. Pages cut off long titles, also in the middle of an
+/// emoji, and browsers then write its first half (`\ud83d`).
+priv fn without_half_characters(json: str) -> str {
+    let (out, from, i) = ("", 0u64, 0u64)
+    while i < json.len() {
+        if json.byte(i) != 92 { i += 1; continue }
+        let unit = utf16_unit(json, i)
+        if unit < 0xD800 || unit > 0xDFFF {
+            // What follows the backslash belongs to it, also another backslash.
+            i += 2
+        } else if unit < 0xDC00 && utf16_unit(json, i + 6) >= 0xDC00 && utf16_unit(json, i + 6) <= 0xDFFF {
+            i += 12
+        } else {
+            out.push(json[from..i])
+            out.push("\\ufffd")
+            i += 6
+            from = i
+        }
+    }
+    out.push(json[from..json.len()])
+    out
+}
+
+/// The number in `\uXXXX`, or 0.
+priv fn utf16_unit(json: str, at: u64) -> u32 {
+    if at + 6 > json.len() || json.byte(at) != 92 || json.byte(at + 1) != 'u' { return 0 }
+    let out: u32 = 0
+    for i in at + 2..at + 6 {
+        let digit = abdm.names.hex(json.byte(i))
+        if digit > 15 { return 0 }
+        out = out * 16 + digit.to_u32()
+    }
+    out
+}
+
+/// A complete download from a script, which is added without asking.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Task {
+    pub download_source: Source
+    /// Where the file goes.
+    pub folder: Option<str> = .None
+    /// The name of the file.
+    pub name: Option<str> = .None
+    /// The queue it belongs to.
+    pub queue_id: Option<u64> = .None
+    /// A category of the original app; this one goes by the kind of file.
+    pub category_id: Option<u64> = .None
+    /// Start the download right away.
+    pub start_download: bool = false
+    /// Start its queue instead.
+    pub start_queue: bool = false
+}
+
+/// Read and check the JSON of a `Task`.
+pub fn read_task(json: str) -> Task fails { Refusal } {
+    match try std.json.decode<Task>(json) {
+        .Ok(task) => if task.download_source.is_within_limits() { task } else { fail bad_request("invalid item") }
+        .Err(_) => fail bad_request("invalid request body")
+    }
+}
+
+/// The download that a link becomes when nobody chooses anything, or nothing if this app cannot download it.
+pub fn Source.download(s: Source) -> Option<abdm.manager.NewDownload> {
+    let kind: abdm.item.Kind = match s.kind.lower() { "http" => .Http, "hls" => .Hls, _ => return .None }
+    if !is_web_link(s.link) { return .None }
+    // The title of a page can have a slash in it. It is not a path.
+    let name: Option<str> = match s.suggested_name { .Some(name) => .Some(name.replace("/", "_").replace("\\", "_")), .None => .None }
+    .Some(abdm.manager.NewDownload { link: s.link.trim().clone(), headers: s.headers.clone() ?? Map.new<str, str>(), download_page: s.download_page.clone(), name, kind: .Some(kind) })
+}
+
+/// Whether `link` is a web address. Everything else (magnet links, files on this PC) cannot be downloaded.
+pub fn is_web_link(link: str) -> bool { match try std.url.parse(link.trim()) { .Ok(url) => url.scheme == "http" || url.scheme == "https", .Err(_) => false } }
+
+// -------------------------------------------------------------- `abdm://` links
+
+/// `abdm://` links, as the original app has them: `abdm://add?data=<JSON>` or `abdm://add?b64=true&data=<base64 of the JSON>`,
+/// where the JSON is what the browser extension would send to the API.
+///
+/// Any web page can open such a link, so nothing in it is trusted: its downloads are always shown to the user first, whatever
+/// it asks for, cookies and passwords in it are dropped, and its size is limited.
+const LONGEST_DEEP_LINK: u64 = 262_144
+
+/// Whether a command-line argument is one of our links.
+pub fn is_deep_link(argument: str) -> bool { argument.len() > 5 && argument.lower().starts_with("abdm:") }
+
+/// Read an `abdm://` link. The refusal is for the user.
+pub fn read_deep_link(link: str) -> Request fails { Refusal } {
+    if link.len() > LONGEST_DEEP_LINK { fail bad_request("it is too long") }
+    let .Ok(url) = try std.url.parse(link) else { fail bad_request("it is malformed") }
+    if url.scheme != "abdm" { fail bad_request("it is not an abdm:// link") }
+    // The action is the host in `abdm://add?...` and the path in `abdm:add?...`.
+    let action = if url.host.is_empty() { url.path.replace("/", "") } else { url.host.clone() }
+    if action.lower() != "add" { fail bad_request("unsupported action \"$action\"") }
+    let query = url.query ?? ""
+    let .Some(data) = last_value(query, "data") else { fail bad_request("it has no data") }
+    let coded = (last_value(query, "b64") ?? "").lower()
+    if coded == "true" || coded == "1" || coded == "yes" || coded == "on" { data = decoded(data)? }
+    let request = read_request(data)?
+    request.options = Options {}
+    for i in 0..request.items.len() {
+        let kept = Map.new<str, str>()
+        if request.items[i].headers is .Some(headers) { for name in headers.keys() { if !abdm.request.is_secret(name) { let _ = kept.insert(name.clone(), headers.get_cloned(name) ?? "") } } }
+        request.items[i].headers = .Some(kept)
+    }
+    request
+}
+
+/// The last value with this name after the "?".
+priv fn last_value(query: str, name: str) -> Option<str> {
+    let out: Option<str> = .None
+    for part in query.split("&") {
+        let pair = abdm.names.cut(part, "=") ?? (part.clone(), "")
+        if form_text(pair.0) == name { out = .Some(form_text(pair.1)) }
+    }
+    out
+}
+
+priv fn form_text(text: str) -> str { std.text.from_utf8_lossy(abdm.names.percent_decoded(text.replace("+", " ")).view_of()) }
+
+/// Text in any of the usual kinds of base64.
+priv fn decoded(data: str) -> str fails { Refusal } {
+    let plain = data.replace(" ", "").replace("\n", "").replace("\r", "").replace("\t", "")
+    let kinds: Vec<std.enc.Base64> = [.Standard, .Url, .StandardNoPad, .UrlNoPad]
+    for kind in kinds {
+        if (try std.enc.base64_decode_vec(std.bytes.of_str(plain).view_of(), kind)).ok() is .Some(bytes) {
+            match try std.text.from_utf8(bytes) { .Ok(text) => return text, .Err(_) => fail bad_request("its text is invalid") }
+        }
+    }
+    fail bad_request("its base64 data is invalid")
+}
+
+// -------------------------------------------------------------- tests
+
+priv fn got(json: str) -> Request { match try read_request(json) { .Ok(r) => r, .Err(e) => { assert e.reason == ""; Request { items: [] } } } }
+priv fn refused(json: str) -> str { match try read_request(json) { .Ok(r) => "${r.items.len()}", .Err(e) => e.reason } }
+
+test "requests of the extension" {
+    let r = got("{\"items\":[{\"type\":\"http\",\"link\":\"https://x/a.zip\",\"headers\":{\"Cookie\":\"a\"},\"downloadPage\":\"https://x/\",\"suggestedName\":\"a.zip\"}],\n \"options\":{\"silentAdd\":true},\"requestId\":\"r1\"}")
+    let item = r.items[0]
+    assert item.kind == "http" && item.link == "https://x/a.zip" && (item.headers ?? Map.new<str, str>()).get_cloned("Cookie") == .Some("a")
+    assert item.download_page == .Some("https://x/") && item.suggested_name == .Some("a.zip") && r.options.silent_add && !r.options.silent_start && r.request_id == .Some("r1")
+}
+
+test "a bare list of links is enough" {
+    let r = got("[{\"link\":\"https://x/a.zip\",\"headers\":null}]")
+    assert r.items[0].kind == "http" && r.items[0].headers is .None && !r.options.silent_add && r.request_id is .None
+}
+
+priv fn kind_of(name: str) -> Option<abdm.item.Kind> { match got("[{\"type\":\"$name\",\"link\":\"https://x/a\"}]").items[0].download() { .Some(d) => d.kind, .None => .None } }
+
+test "kinds" {
+    assert kind_of("http") == .Some(.Http) && kind_of("HLS") == .Some(.Hls) && kind_of("magnet") is .None
+    for wrong in ["1", "null"] { assert refused("[{\"type\":$wrong,\"link\":\"https://x/a\"}]") == "invalid request body" }
+}
+
+priv fn many(count: u64) -> str { let list: Vec<str> = []; for i in 0..count { list.push("{\"link\":\"https://x/$i\"}") }; "[${std.text.join(list, ",")}]" }
+priv fn with_headers(count: u64) -> str { let list: Vec<str> = []; for i in 0..count { list.push("\"X-$i\":\"1\"") }; "[{\"link\":\"https://x/a\",\"headers\":{${std.text.join(list, ",")}}}]" }
+priv fn with_link(length: u64) -> str { "[{\"link\":\"${"x".repeat(length)}\"}]" }
+
+test "limits" {
+    assert refused(many(MOST_ITEMS)) == "500" && refused(many(MOST_ITEMS + 1)) == "500" && got(many(MOST_ITEMS + 7)).left_out == LeftOut { too_many: 7 }
+    assert refused("[]") == "no usable links" && refused("{oops") == "invalid request body" && refused("{}") == "invalid request body" && refused("{\"items\":[]}") == "no usable links"
+    assert refused(with_link(LONGEST_LINK)) == "1" && refused(with_link(LONGEST_LINK + 1)) == "no usable links" && refused(with_link(0)) == "no usable links"
+    assert refused(with_headers(MOST_HEADERS)) == "1" && refused(with_headers(MOST_HEADERS + 1)) == "no usable links"
+}
+
+test "one odd link does not spoil the others" {
+    // In a selection, a picture and its title lead to the same file, and a `data:` link is far too long.
+    let list: Vec<str> = []
+    for link in ["https://x/a.zip", "data:text/csv;base64,${"QUJD".repeat(LONGEST_LINK)}", "https://x/a.zip", "https://x/b.zip"] { list.push("{\"link\":\"$link\"}") }
+    let r = got("[${std.text.join(list, ",")}]")
+    assert r.items.len() == 2 && r.items[0].link == "https://x/a.zip" && r.items[1].link == "https://x/b.zip" && r.left_out == LeftOut { unusable: 2 }
+}
+
+test "half an emoji is replaced" {
+    for (json, text) in [("cats \\ud83d", "cats \u{fffd}"), ("\\ud83d\\ud83d\\ude00 \\ude00!", "\u{fffd}\u{1f600} \u{fffd}!"), ("\\\\ud83d \\ud83dx", "\\ud83d \u{fffd}x")] {
+        assert got("[{\"link\":\"https://x/a\",\"description\":\"$json\",\"suggestedName\":\"$json\"}]").items[0].suggested_name == .Some(text.clone())
+        assert got(without_half_characters("[{\"link\":\"https://x/a\",\"suggestedName\":\"$json\"}]")).items[0].suggested_name == .Some(text.clone())
+    }
+}
+
+test "downloads from scripts" {
+    let task = read_task("{\"downloadSource\":{\"type\":\"http\",\"link\":\"https://x/b\"},\"folder\":\"C:/D\",\"startDownload\":true}")?
+    assert task.start_download && !task.start_queue && task.folder == .Some("C:/D") && task.queue_id is .None
+    assert (try read_task("{\"downloadSource\":{\"link\":\"\"}}")) == .Err(bad_request("invalid item")) && (try read_task("{\"link\":\"https://x/b\"}")) == .Err(bad_request("invalid request body"))
+}
+
+test "a slash in a title does not cut off the name" {
+    // The extension names a video after the title of its page.
+    let d = got("[{\"type\":\"hls\",\"link\":\"https://example.com/v.m3u8\",\"suggestedName\":\"AC/DC - Live-1920p.ts\"}]").items[0].download()
+    assert (match d { .Some(d) => d.name ?? "", .None => "" }) == "AC_DC - Live-1920p.ts"
+}
+
+test "only web addresses are downloads" {
+    for link in ["https://example.com/a.zip", " http://example.com/a.zip "] { assert is_web_link(link) }
+    for link in ["magnet:?xt=urn:btih:0123456789abcdef", "file:///C:/Windows/notepad.exe", "example.com/a.zip", ""] { assert !is_web_link(link) }
+}
+
+priv fn form_coded(text: str) -> str {
+    let (digits, out) = ("0123456789ABCDEF", "")
+    for i in 0..text.len() { let b = text.byte(i); out.push("%"); let (high, low) = ((b >> 4).to_u64(), (b & 15).to_u64()); out.push(digits[high..high + 1]); out.push(digits[low..low + 1]) }
+    out
+}
+
+test "plain links lose their secrets and always ask" {
+    let r = read_deep_link("abdm://add?data=${form_coded("{\"items\":[{\"link\":\"https://example.com/a.zip\",\"headers\":{\"Cookie\":\"sid=1\",\"Referer\":\"https://example.com/\"}}],\"options\":{\"silentAdd\":true,\"silentStart\":true}}")}")?
+    assert r.items[0].link == "https://example.com/a.zip" && !r.options.silent_add && !r.options.silent_start
+    let headers = r.items[0].headers ?? Map.new<str, str>()
+    assert headers.len() == 1 && headers.get_cloned("Referer") is .Some(_)
+}
+
+test "base64 links" {
+    let json = std.bytes.of_str("[{\"link\":\"https://example.com/b.iso?a=~~~\"}]")
+    for data in [std.enc.base64_str(json.view_of(), .Standard), std.enc.base64_str(json.view_of(), .UrlNoPad)] {
+        for link in ["ABDM://add?b64=true&data=${form_coded(data)}", "abdm:add?data=${form_coded(data)}&b64=1"] { assert read_deep_link(link)?.items[0].link == "https://example.com/b.iso?a=~~~" }
+    }
+}
+
+test "the extension's link keeps its request id" {
+    // What it opens when it cannot reach the app (`abdm://add?data=<encodeURIComponent(JSON.stringify(request))>`).
+    let r = read_deep_link("abdm://add?data=${form_coded("{\"requestId\":\"6f1c2a9e-1111-4c4c-9f9f-123456789abc\",\"items\":[{\"link\":\"https://cdn.example.com/setup.exe\",\"downloadPage\":\"https://example.com/\",\"headers\":null,\"description\":null,\"suggestedName\":null,\"type\":\"http\"}],\"options\":{\"silentAdd\":false,\"silentStart\":false}}")}")?
+    assert r.request_id == .Some("6f1c2a9e-1111-4c4c-9f9f-123456789abc") && r.items[0].link == "https://cdn.example.com/setup.exe"
+}
+
+test "bad links are refused" {
+    for link in ["abdm://delete?data=x", "abdm://add", "abdm://add?data=notjson", "abdm://add?data=%7B%22items%22%3A%5B%5D%7D", "https://add?data=x", "abdm://add?data=${"a".repeat(LONGEST_DEEP_LINK)}"] { assert (try read_deep_link(link)) is .Err(_) }
+    assert is_deep_link("AbDm://x") && !is_deep_link("abdm") && !is_deep_link("abdm:") && !is_deep_link("\u{e9}")
+}

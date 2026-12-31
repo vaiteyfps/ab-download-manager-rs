@@ -1,0 +1,17 @@
+/// Pictures as files, to look at while the app is made.
+namespace abdm.bitmap
+
+/// Write what was painted as a BMP file.
+pub fn write(path: str, c: abdm.paint.Canvas) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = c.w * c.h * 4
+    let bytes = Vec.with_capacity<u8>(size + 54)
+    for b in [66u8, 77] { bytes.push(b) }
+    for n in [(size + 54).to_u32(), 0, 54, 40, c.w.to_u32(), std.u32.MAX - c.h.to_u32() + 1, 1 | 32 << 16, 0, size.to_u32(), 2835, 2835, 0, 0] { for i in 0..4u32 { bytes.push((n >> (i * 8) & 255).to_u8()) } }
+    for p in c.px { for i in 0..4u32 { bytes.push((p >> (i * 8) & 255).to_u8()) } }
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Keep what a test has drawn, to look at, if the variable ABDM_PICTURES names a folder.
+pub fn keep(name: str, p: abdm.pane.Pane) needs { std.sys.Fs, abdm.process.Processes } {
+    if abdm.process.variable("ABDM_PICTURES") is .Some(folder) { let _ = try write(abdm.names.join(folder, "$name.bmp"), p.canvas) }
+}

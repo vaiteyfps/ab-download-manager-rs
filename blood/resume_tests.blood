@@ -1,0 +1,384 @@
+/// Going on after a pause, a restart of the app, or a crash; and the last steps of a download.
+namespace abdm.manager
+
+test "a download goes on after a restart of the app" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let id = app.slowly(app.file(4_194_304, "r.bin"))
+            wait_until("half a megabyte arrives", { => downloaded(id) > 512 * 1024 })
+            let before = paused(id).downloaded
+            check("not all", before < 4_194_304)
+            app.reopen(raw) { => () }
+            check("as before: ${status(id)} ${downloaded(id)} of $before", status(id) == .Paused && downloaded(id) == before)
+            ok(try set_speed_limit(id, 0))
+            ok(try start(id))
+            let _ = finished(id)
+            check("content", app.read("r.bin") == abdm.site.bytes(4_194_304))
+        }?
+    }
+}
+
+test "what was under way goes on when the app starts again" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let night = new_queue("Night", 1)
+            let ids: Vec<u64> = []
+            for (name, starts) in [("first.bin", false), ("second.bin", false), ("runs.bin", true), ("stopped.bin", true), ("never.bin", false)] {
+                let r = app.want(app.file(3_145_728, name))
+                r.speed_limit = 100 * 1024
+                r.start = starts
+                ids.push(added(r))
+            }
+            let (first, second, running, stopped, never) = (ids[0], ids[1], ids[2], ids[3], ids[4])
+            for id in [first, second] { ok(try move_to_queue(id, night)) }
+            ok(try start_queue(night))
+            for id in [first, running, stopped] { receiving(id) }
+            let _ = paused(stopped)
+            app.reopen(raw) { => () }
+            for id in [first, second, running] { check("only when the app says so", !runs(id)) }
+            check("three", go_on() == 3)
+            check("they run", runs(first) && runs(running))
+            check("it waits for its turn", is_queued(second))
+            check("the others do not", status(stopped) == .Paused && status(never) == .Added)
+            check("only once", go_on() == 0 && !is_queued(never))
+            // Closed again at once, nothing is forgotten. A queue outside of its hours waits for them.
+            let now = abdm.clock.local_minute().of_day()
+            ok(try set_queue_schedule(night, abdm.queue.Schedule { start_enabled: true, start_minute: (now + 120) % 1440, stop_enabled: true, stop_minute: (now + 180) % 1440 }))
+            app.reopen(raw) { => () }
+            check("one", go_on() == 1)
+            check("not the queue", runs(running) && status(first) == .Paused)
+            ok(try set_speed_limit(running, 0))
+            let _ = finished(running)
+            check("content", app.read("runs.bin") == abdm.site.bytes(3_145_728))
+            // What the user stops with everything else does not go on.
+            ok(try start_queue(0))
+            pause_all()
+            app.reopen(raw) { => () }
+            check("none", go_on() == 0)
+        }?
+    }
+}
+
+// Other marks and dates, another name, another server: only the content has to be the same.
+test "a download goes on at a new address" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            set { mut s => s.dynamic_part_creation = false }
+            let r = app.want(app.file(3_145_728, "a.bin?versioned=true"))
+            r.username = .Some("me")
+            r.password = .Some("secret")
+            r.speed_limit = 1024 * 1024
+            let id = added(r)
+            wait_until("a megabyte arrives", { => downloaded(id) > 1024 * 1024 })
+            let before = paused(id).downloaded
+            ok(try set_speed_limit(id, 0))
+            raw.site.version.store(2, .SeqCst)
+            let new = app.file(3_145_728, "other-name?versioned=true&record=true").replace("127.0.0.1", "localhost")
+            ok(try renew(id, NewAddress { link: new.clone() }))
+            check("name", finished(id).name == "a.bin" && app.read("a.bin") == abdm.site.bytes(3_145_728))
+            let (asked, missing) = (raw.site.recorded.load(.SeqCst), 3_145_728 - before)
+            // (And samples of what is there, to compare them.)
+            check("$asked bytes for $missing", asked >= missing && asked <= missing + 12 * 32768)
+            check("another server does not hear it", (match item(id) { .Some(d) => d.username is .None, .None => false }))
+            check("it is finished", (try renew(id, NewAddress { link: new })) is .Err(_))
+        }?
+    }
+}
+
+test "another file at a new address is not mixed in" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            for (name, other) in [("same-size.bin", app.link("changed/x")), ("shorter.bin", app.file(2_097_151, "x"))] {
+                let id = app.slowly(app.file(BIG, name))
+                // The byte that differs is in the first part.
+                wait_until("the beginning arrives", { => downloaded(id) > 400_000 && running_parts(id).find_index({ p => p.from == 0 && p.downloaded() > 0 }) is .Some(_) })
+                let before = paused(id).downloaded
+                ok(try renew(id, NewAddress { link: other.clone() }))
+                check(name, failed(id) == .FileChanged)
+                check("nothing is thrown away", downloaded(id) == before)
+                // The right address still helps.
+                ok(try set_speed_limit(id, 0))
+                ok(try renew(id, NewAddress { link: app.file(BIG, name) }))
+                wait_until("it is there", { => status(id) == .Completed })
+                check("content", app.read(name) == abdm.site.bytes(BIG))
+            }
+            let id = app.slowly(app.file(BIG, "invalid.bin"))
+            check("refused", (try renew(id, NewAddress { link: "file:///C:/x" })) is .Err(_))
+            check("it is left alone", runs(id))
+        }?
+    }
+}
+
+// Whatever was on the disk at the moment of a crash is enough to go on, because the saved progress never claims more than
+// what is in the unfinished file.
+test "a download goes on after a crash" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            set { mut s => s.dynamic_part_creation = false }
+            // It takes about 15 seconds, so that its progress is saved before it is finished.
+            let r = app.want(app.file(3_145_728, "crash.bin"))
+            r.connections = .Some(2)
+            r.speed_limit = 200 * 1024
+            let id = added(r)
+            wait_until("progress is saved", { => saved_bytes(app, id) > 0 })
+            // A copy of what is on the disk now stands for the crash. The unfinished file comes last: it only ever gains bytes.
+            let (parts, list) = (app.saved("parts\\$id.json"), app.saved("downloads.json"))
+            let begun = std.sys.Fs.read(app.path("crash.bin.abdm-part")) ?? []
+            let there = saved_bytes(app, id)
+            app.reopen(raw) { =>
+                app.save("parts\\$id.json", parts)
+                app.save("downloads.json", list.replace("/crash.bin\"", "/crash.bin?record=true\"").replace("\"speed_limit\":204800", "\"speed_limit\":0"))
+                std.sys.Fs.write(app.path("crash.bin.abdm-part"), begun) ?? ()
+            }
+            check("${status(id)}, ${downloaded(id)} bytes", status(id) == .Paused && downloaded(id) == there && there < 3_145_728)
+            ok(try start(id))
+            let _ = finished(id)
+            check("content", app.read("crash.bin") == abdm.site.bytes(3_145_728))
+            // Every byte that was missing was asked for once, so nothing that had arrived before was asked for again.
+            let asked = raw.site.recorded.load(.SeqCst)
+            check("$asked asked, $there there", asked == 3_145_728 - there)
+        }?
+    }
+}
+
+/// What the saved progress says.
+priv fn saved_bytes(app: App, id: u64) -> u64 needs { Core } {
+    let sum: u64 = 0
+    for p in (match try std.json.decode<Vec<abdm.parts.Part>>(app.saved("parts\\$id.json")) { .Ok(list) => list, .Err(_) => [] }) { sum += p.downloaded() }
+    sum
+}
+
+test "only the checks are left when everything had arrived" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            // A scan that takes a minute.
+            set { mut s => s.scan_downloads = true }
+            fake_scanner("ping -n 60 127.0.0.1 > nul")
+            let id = app.go(app.file(200_000, "a.bin"))
+            wait_until("the scan runs", { => (match get(id) { .Some(d) => d.activity == .Scanning, .None => false }) })
+            app.reopen(raw) { => () }
+            check("paused", status(id) == .Paused)
+            let requests = raw.site.requests.load(.SeqCst)
+            fake_scanner("exit 0")
+            ok(try start(id))
+            let d = finished(id)
+            check("clean", d.name == "a.bin" && (match d.scan { .Some(o) => o.result == "clean", .None => false }))
+            check("nothing was downloaded again", raw.site.requests.load(.SeqCst) == requests && app.read("a.bin") == abdm.site.bytes(200_000))
+        }?
+    }
+}
+
+test "a file that changed meanwhile is not mixed up" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let id = app.slowly(app.file(BIG, "v.bin?versioned=true"))
+            receiving(id)
+            let _ = paused(id)
+            raw.site.version.store(2, .SeqCst)
+            // Trying again cannot help...
+            for _ in 0..2u32 {
+                ok(try start(id))
+                check("changed", failed(id) == .FileChanged && message(id).contains("changed"))
+            }
+            check("not there", !app.is_there("v.bin"))
+            // ...but starting over does.
+            ok(try set_speed_limit(id, 0))
+            ok(try restart(id))
+            check("fine now", finished(id).failure is .None && app.read("v.bin") == abdm.site.bytes(BIG))
+            check("a finished file is not thrown away", (try restart(id)) is .Err(_))
+        }?
+    }
+}
+
+// The file changes while a connection waits before it tries again. The server then answers with the new file, from its
+// beginning.
+test "a file that changes during the download is noticed" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let r = app.want(app.file(BIG, "w.bin?versioned=true&flaky=2"))
+            r.connections = .Some(2)
+            let id = added(r)
+            receiving(id)
+            // Less than the shortest wait, which is a second.
+            sleep(200)
+            raw.site.version.store(2, .SeqCst)
+            check("changed", failed(id) == .FileChanged && !app.is_there("w.bin"))
+        }?
+    }
+}
+
+// A crash right before a finished file gets its name, right after that, and when it had to take another name because
+// somebody else had put a file there.
+test "a crash does not make a second copy" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            for (is_moved, is_taken) in [(false, false), (true, false), (false, true), (true, true)] {
+                let id = app.get_all(app.file(300_000, "a.bin")).id
+                let requests = raw.site.requests.load(.SeqCst)
+                let name = if is_taken { "a (1).bin" } else { "a.bin" }
+                std.sys.Fs.rename(app.path("a.bin"), app.path(if is_moved { name } else { "a.bin.abdm-part" })) ?? ()
+                if is_taken { app.write("a.bin", "the user's own file") }
+                app.reopen_with(raw) { mut d => { d.status = .Downloading; d.received = true; d.arrived_as = .Some("a.bin.abdm-part"); d.name = name.clone() } }
+                check("everything is there", status(id) == .Paused && downloaded(id) == 300_000)
+                ok(try start(id))
+                check("name", finished(id).name == name && app.read(name) == abdm.site.bytes(300_000) && app.names().len() == (if is_taken { 2 } else { 1 }))
+                check("nothing is downloaded again (moved: $is_moved, taken: $is_taken)", raw.site.requests.load(.SeqCst) == requests)
+                ok(try remove(id, true))
+                if is_taken { std.sys.Fs.remove(app.path("a.bin")) ?? () }
+            }
+        }?
+    }
+}
+
+// The same moment, but the user removes the download. The file with its name is not its own.
+test "removing does not touch the files of others" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            for is_moved in [false, true] {
+                let id = app.get_all(app.file(1000, "a.bin")).id
+                if !is_moved {
+                    std.sys.Fs.rename(app.path("a.bin"), app.path("a.bin.abdm-part")) ?? ()
+                    app.write("a.bin", "the user's own file")
+                }
+                app.reopen_with(raw) { mut d => { d.status = .Downloading; d.received = true; d.arrived_as = .Some("a.bin.abdm-part") } }
+                ok(try remove(id, true))
+                let wanted: Vec<str> = if is_moved { [] } else { ["a.bin"] }
+                check("names", app.names() == wanted)
+                if !is_moved { std.sys.Fs.remove(app.path("a.bin")) ?? () }
+            }
+        }?
+    }
+}
+
+test "a finished file is like any other" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let id = app.slowly(app.file(3_000_000, "a.bin"))
+            receiving(id)
+            // Not on every disk.
+            let was_sparse = (abdm.windows.attributes(app.path("a.bin.abdm-part")) ?? 0) & 0x200 != 0
+            let _ = finished(id)
+            check("not sparse", !was_sparse || (abdm.windows.attributes(app.path("a.bin")) ?? 0) & 0x200 == 0)
+        }?
+    }
+}
+
+// The user, or a program that cleans up, deletes the unfinished file while it is downloaded.
+test "a file that was deleted is not complete" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let id = app.slowly(app.file(2_000_000, "a.bin"))
+            receiving(id)
+            std.sys.Fs.remove(app.path("a.bin.abdm-part")) ?? ()
+            let _ = failed(id)
+            check("no empty file with its name: ${app.names()}", app.names().is_empty())
+            ok(try set_speed_limit(id, 0))
+            ok(try start(id))
+            let _ = finished(id)
+            check("content", app.read("a.bin") == abdm.site.bytes(2_000_000))
+        }?
+    }
+}
+
+// A virus scanner or a backup reads the file when it is to get its final name.
+test "another program holds the file at the end" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let id = app.slowly(app.file(1_000_000, "a.bin"))
+            receiving(id)
+            let held = abdm.windows.hold(app.path("a.bin.abdm-part"), 3)
+            wait_until("everything has arrived", { => (match item(id) { .Some(d) => d.received, .None => false }) })
+            sleep(1000)
+            check("it waits", runs(id))
+            let _ = abdm.windows.Windows.close_handle(held)
+            let _ = finished(id)
+            check("names", app.names() == ["a.bin"])
+        }?
+    }
+}
+
+test "a file with a threat is really deleted" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            fake_scanner("echo Threat : Test/Fake&exit 2")
+            let id = app.go(app.file(1000, "bad.exe"))
+            check("a threat", failed(id) == .Threat)
+            // Starting over does not leave it beside the new one.
+            ok(try restart(id))
+            let _ = failed(id)
+            check("one", app.names() == ["bad.exe"])
+            // If it cannot be deleted, the user hears of it, and can try again.
+            let held = abdm.windows.hold(app.path("bad.exe"), 1)
+            let why = match try remove(id, false) { .Ok(_) => "", .Err(e) => e.text() }
+            check(why, why.contains("\"bad.exe\" could not be deleted") && status(id) == .Error)
+            let _ = abdm.windows.Windows.close_handle(held)
+            ok(try remove(id, false))
+            check("gone", get(id) is .None && app.names().is_empty())
+        }?
+    }
+}
+
+// Two files are checked at the same time. A third one waits for its turn.
+test "waiting for a scan can be stopped" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            fake_scanner("ping -n 60 127.0.0.1 > nul")
+            let ids: Vec<u64> = []
+            for i in 0..3u32 { ids.push(app.go(app.file(1000, "$i.bin"))) }
+            for id in ids { wait_until("it is checked, or waits for it", { => (match get(id) { .Some(d) => d.activity == .Scanning, .None => false }) }) }
+            let start = std.sys.Clock.now()
+            for id in ids { ok(try remove(id, false)) }
+            check("it took ${seconds_since(start)}", seconds_since(start) < 8.0f64)
+            check("files that were not checked do not stay", app.names().is_empty())
+        }?
+    }
+}
+
+// Two downloads with the same name, into one folder that is written in two ways, and into one that a download only goes to
+// when it starts.
+test "two downloads never share a file" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            set { mut s => s.category_subfolders = false }
+            let pairs: Vec<(u64, bool)> = []
+            for (folder, is_other) in [("Films", false), ("films", true), ("", false), ("", true)] {
+                let r = app.want(if is_other { app.link("reversed/x") } else { app.file(1_000_000, "x") })
+                r.name = .Some("setup.exe")
+                r.start = false
+                r.speed_limit = 1_000_000
+                r.folder = if folder.is_empty() { .None } else { .Some(app.path(folder)) }
+                if pairs.len() == 3 { set { mut s => s.default_folder = app.path("New") } }
+                pairs.push((added(r), is_other))
+            }
+            for pair in pairs { ok(try start(pair.0)) }
+            for pair in pairs {
+                let d = finished(pair.0)
+                let file = abdm.site.bytes(1_000_000)
+                if pair.1 { file.reverse() }
+                check(d.name, (std.sys.Fs.read(abdm.names.join(d.folder, d.name)) ?? []) == file)
+            }
+            for folder in ["Films", "New"] {
+                check(folder, app.is_there("$folder\\setup.exe") && app.is_there("$folder\\setup (1).exe") && (std.sys.Fs.list(app.path(folder)) ?? []).len() == 2)
+            }
+        }?
+    }
+}
+
+// Saved progress that makes no sense harms neither the download nor the app.
+test "damaged progress is thrown away" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let r = app.want(app.file(50_000, "a.bin"))
+            r.start = false
+            let id = added(r)
+            app.reopen(raw) { =>
+                app.write("a.bin.abdm-part", "x")
+                app.save("parts\\$id.json", "[{\"from\":10,\"to\":20,\"current\":5}]")
+            }
+            let _ = get(id)
+            ok(try start(id))
+            let _ = finished(id)
+            check("content", app.read("a.bin") == abdm.site.bytes(50_000))
+        }?
+    }
+}

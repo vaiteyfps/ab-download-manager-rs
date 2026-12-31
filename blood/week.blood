@@ -1,0 +1,24 @@
+/// Days of the week and times of day, for schedules. Times are counted in minutes after midnight.
+namespace abdm.week
+
+pub const DAY: u32 = 1440
+
+/// 0 = Monday ... 6 = Sunday. Saved as a list of these numbers.
+pub fn all() -> Vec<u8> { [0, 1, 2, 3, 4, 5, 6] }
+
+/// The day before.
+pub fn before(day: u8) -> u8 { (day + 6) % 7 }
+
+/// In the order of the week, each day once, and nothing that is not a day.
+pub fn sorted(days: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for day in 0..7u8 { if days.contains(day) { out.push(day) } }
+    out
+}
+
+/// Whether a time is between two others on these days. An end before the start is on the next day.
+pub fn is_between(days: Vec<u8>, start: u32, end: u32, day: u8, minute: u32) -> bool {
+    let today = days.contains(day)
+    if start <= end { return today && minute >= start && minute < end }
+    (today && minute >= start) || (days.contains(before(day)) && minute < end)
+}

@@ -1,0 +1,197 @@
+/// The small windows in the app's own look: the offer to download a copied link, the countdown to what the PC does when all
+/// downloads are finished, and messages.
+namespace abdm.small
+
+pub const TITLE: f64 = 32.0
+
+/// What was done in a small window.
+@derive(Copy, Eq, std.Show)
+pub enum Reply { None, Yes, No, Never, Move, Minimize, ToggleSize }
+
+/// The title bar of a small window.
+pub fn title_bar(mut p: abdm.pane.Pane, text: str) -> Reply needs { abdm.letters.Gdi } {
+    let th = p.theme
+    title_bar_in(mut p, text, abdm.letters.small(), abdm.home.Caption { text: th.muted, away: th.faint, hover: th.hover, window: th.window }, false, false)
+}
+
+/// The same in other colours. A window whose size can be changed has a button for that, too.
+pub fn title_bar_in(mut p: abdm.pane.Pane, text: str, font: abdm.letters.Font, c: abdm.home.Caption, can_maximize: bool, is_maximized: bool) -> Reply needs { abdm.letters.Gdi } {
+    let buttons = if can_maximize { 147.0 } else { 98.0 }
+    p.region("move", abdm.paint.rect(0.0, 0.0, p.w - buttons, TITLE))
+    let reply: Reply = .None
+    if can_maximize && p.double_clicked("move") { p.release(); reply = .ToggleSize } else if p.pressed("move") { p.release(); reply = .Move }
+    p.icon(.Logo, 16.0, 16.0, 8.0, 0)
+    p.line(text, font, abdm.paint.rect(40.0, 0.0, p.w - buttons - 48.0, TITLE), .Left, if p.active { c.text } else { c.away })
+    match abdm.home.caption_buttons(mut p, p.w, 49.0, TITLE, c, can_maximize, is_maximized, false, false) { .Minimize => .Minimize, .Close => .No, .Maximize => .ToggleSize, _ => reply }
+}
+
+// -------------------------------------------------------------- messages
+
+pub struct Message { pub question: abdm.home.Question = abdm.home.Question {}, pub option: bool = false }
+
+priv fn heading() -> abdm.letters.Font { abdm.letters.body().sized(17.0).weighing(600) }
+
+/// How high its window is.
+pub fn Message.height(m: Message, mut p: abdm.pane.Pane) -> f64 needs { abdm.letters.Gdi } { TITLE + 104.0 + std.f64.max(48.0, m.words_height(mut p)) }
+
+priv fn Message.words_height(m: Message, mut p: abdm.pane.Pane) -> f64 needs { abdm.letters.Gdi } {
+    let q = m.question
+    p.lines_height(q.title, heading(), 326.0) + 6.0 + p.lines_height(q.text, abdm.letters.body(), 326.0) + if q.option.is_empty() { 0.0 } else { 16.0 + p.tick_height(q.option, 326.0) }
+}
+
+pub fn Message.show(mut m: Message, mut p: abdm.pane.Pane) -> Reply needs { abdm.letters.Gdi } {
+    let (q, th) = (m.question.clone(), p.theme)
+    p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, p.w, p.h), 0.0, th.window)
+    let reply = title_bar(mut p, "AB Download Manager")
+    let y = TITLE + 24.0
+    p.canvas.fill_plain(abdm.paint.rect(24.0, y, 48.0, 48.0), 15.0, abdm.paint.with_alpha(if q.danger { th.bad } else { th.accent }, 0.15))
+    p.icon(q.glyph, 24.0, 36.0, y + 12.0, if q.danger { th.bad } else { th.accent_ink })
+    let below = y + p.lines(q.title, heading(), 90.0, y, 326.0, th.text) + 6.0
+    below += p.lines(q.text, abdm.letters.body(), 90.0, below, 326.0, th.muted)
+    if !q.option.is_empty() && p.tick("tick", 90.0, below + 16.0, 326.0, q.option, m.option, true) { m.option = !m.option }
+    let (line, kind): (f64, abdm.pane.Kind) = (p.h - 58.0, if q.danger { .Danger } else { .Primary })
+    let w = p.button_width(q.yes, .None, kind)
+    if !q.no.is_empty() {
+        let v = p.button_width(q.no, .None, .Plain)
+        if p.button("no", abdm.paint.rect(p.w - 24.0 - w - 10.0 - v, line, v, 34.0), q.no, .None, .Plain, true) { reply = .No }
+    }
+    if p.button("yes", abdm.paint.rect(p.w - 24.0 - w, line, w, 34.0), q.yes, .None, kind, true) { reply = .Yes }
+    if p.take(.Escape).is_some() { reply = .No } else if p.take(.Return).is_some() { reply = .Yes }
+    reply
+}
+
+// -------------------------------------------------------------- the countdown
+
+pub struct Countdown { pub heading: str = "", pub total: u32 = abdm.power.COUNTDOWN_SECONDS, since: f64 = -1.0 }
+
+pub const POWER_WIDTH: f64 = 420.0
+pub const POWER_HEIGHT: f64 = 192.0
+
+pub fn Countdown.show(mut c: Countdown, mut p: abdm.pane.Pane) -> Reply needs { abdm.letters.Gdi } {
+    let th = p.theme
+    if c.since < 0.0 { c.since = p.now }
+    let gone = std.f64.floor((p.now - c.since) / 1000.0)
+    let seconds = std.f64.max(c.total.to_f64() - gone, 0.0)
+    if seconds > 0.0 { p.again(std.f64.max(c.since + (gone + 1.0) * 1000.0 - p.now, 1.0)) }
+    p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, p.w, p.h), 0.0, th.window)
+    let reply = title_bar(mut p, "AB Download Manager")
+    // The ring empties evenly, though the number goes down by one each second.
+    let left = std.f64.clamp(p.go("left", seconds / c.total.to_f64(), 1000.0, .Linear), 0.0, 1.0)
+    let middle = TITLE + (p.h - TITLE) / 2.0
+    let ring = abdm.paint.rect(24.0, middle - 48.0, 96.0, 96.0)
+    p.canvas.fill(ring, 48.0, .Conic { stops: [(0.0, th.accent), (left, th.accent_2), (left, th.surface_3), (1.0, th.surface_3)] })
+    let inner = ring.inset(7.0)
+    p.canvas.fill_plain(inner, 41.0, th.window)
+    p.line("${seconds.to_u64()}", abdm.letters.display(34.0, 700), inner, .Middle, th.text)
+    let (small, big) = (abdm.letters.small(), abdm.letters.body().sized(16.0).weighing(600))
+    let words = "${c.heading}."
+    let b = p.lines_height(words, big, 254.0)
+    let y = middle - (small.height() + 3.0 + b + 14.0 + 34.0) / 2.0
+    p.write("All downloads are finished", small, 142.0, y, th.muted)
+    let _ = p.lines(words, big, 142.0, y + small.height() + 3.0, 254.0, th.text)
+    let w = p.button_width("Keep the PC on", .None, .Primary)
+    if p.button("keep", abdm.paint.rect(142.0, y + small.height() + 17.0 + b, w, 34.0), "Keep the PC on", .None, .Primary, true) { reply = .No }
+    if p.take(.Escape).is_some() { reply = .No }
+    reply
+}
+
+// -------------------------------------------------------------- the offer
+
+pub const CLIP_WIDTH: f64 = 404.0
+pub const CLIP_HEIGHT: f64 = 128.0
+/// It goes away by itself after this time.
+const LASTS: f64 = 12_000.0
+
+pub struct Clip { pub offer: abdm.clipboard.Offer, until: f64 = -1.0, pub over: bool = false }
+
+/// Yes: download it. No: not now. Never: do not offer links again.
+pub fn Clip.show(mut c: Clip, mut p: abdm.pane.Pane) -> Reply needs { abdm.letters.Gdi } {
+    let th = p.theme
+    // It waits while the mouse is on it.
+    if c.until < 0.0 || p.mouse.0 >= 0.0 { c.until = p.now + LASTS }
+    if p.now >= c.until { return .No }
+    if p.mouse.0 < 0.0 { p.again(c.until - p.now) }
+    let (name, kind): (str, abdm.state.FileKind) = match c.offer.what { .File { name } => (name.clone(), abdm.state.of_name(name)), .Video => ("Download the video of this page?", .Video) }
+    p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, p.w, p.h), 0.0, th.floating)
+    p.canvas.border(abdm.paint.rect(0.0, 0.0, p.w, p.h), 0.0, 1.0, th.line_2)
+    // It looks up from below.
+    let here = p.go_from("here", 0.0, 1.0, 380.0, .Glide)
+    p.canvas.fill(abdm.paint.rect(0.0, 0.0, p.w * here, 3.0), 0.0, th.gradient())
+    let y = 16.0 + (1.0 - here) * 26.0
+    p.tile(kind, 16.0, y, 48.0, 0.0)
+    let (strong, small) = (abdm.letters.strong().weighing(600), abdm.letters.small())
+    let width = p.w - 10.0 - 28.0 - 14.0 - 78.0
+    p.line(name, strong, abdm.paint.rect(78.0, y, width, strong.height()), .Left, th.text)
+    p.line(c.offer.host, small, abdm.paint.rect(78.0, y + strong.height() + 1.0, width, small.height()), .Left, th.muted)
+    let reply: Reply = .None
+    let w = p.button_width("Download", .Download, .Primary)
+    if p.button("download", abdm.paint.rect(78.0, y + 62.0, w, 34.0), "Download", .Download, .Primary, true) { reply = .Yes }
+    if p.link_in("never", 78.0 + w + 14.0, y + 62.0 + (34.0 - small.height()) / 2.0, "Don't offer again", th.muted) { reply = .Never }
+    if p.icon_button("dismiss", abdm.paint.rect(p.w - 38.0, y, 28.0, 28.0), .Close, "Not now", abdm.pane.IconLook { glyph_size: 12.0 }) { reply = .No }
+    reply
+}
+
+// -------------------------------------------------------------- tests
+
+priv fn once(mut p: abdm.pane.Pane, ms: f64, what: (mut abdm.pane.Pane) -> Reply) -> Reply needs { abdm.letters.Gdi } {
+    p.begin(ms)
+    let reply = what(mut p)
+    p.end()
+    reply
+}
+priv fn press(mut p: abdm.pane.Pane, key: abdm.pane.Key) { p.happen(.KeyDown { key, held: abdm.pane.Held {} }) }
+
+test "a message is answered with the keyboard" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.letters.Gdi } {
+        let p = abdm.pane.pane(440.0, 100.0, 1.0, abdm.theme.dark())
+        defer { p.letters.end() }
+        let m = Message { question: abdm.home.Question { title: "Delete \"setup.exe\"?", text: "The file stays on the disk unless you tick the box.", yes: "Delete", no: "Cancel", danger: true, option: "Also delete the file from the disk" } }
+        let height = m.height(mut p)
+        assert height > 184.0 && height < 260.0
+        p.resize(440.0, height, 1.0)
+        assert once(mut p, 0.0, { mut p => m.show(mut p) }) == .None
+        press(mut p, .Tab)
+        assert once(mut p, 1.0, { mut p => m.show(mut p) }) == .None
+        assert p.has_focus("tick")
+        press(mut p, .Space)
+        assert once(mut p, 2.0, { mut p => m.show(mut p) }) == .None
+        p.happen(.KeyUp { key: .Space })
+        assert once(mut p, 3.0, { mut p => m.show(mut p) }) == .None && m.option
+        press(mut p, .Escape)
+        assert once(mut p, 4.0, { mut p => m.show(mut p) }) == .No
+        p.set_focus("")
+        press(mut p, .Return)
+        assert once(mut p, 5.0, { mut p => m.show(mut p) }) == .Yes
+        abdm.bitmap.keep("message", p)
+    }
+}
+
+test "the countdown goes down by one each second" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.letters.Gdi } {
+        let p = abdm.pane.pane(POWER_WIDTH, POWER_HEIGHT, 1.0, abdm.theme.dark())
+        defer { p.letters.end() }
+        let c = Countdown { heading: "The PC will shut down" }
+        assert once(mut p, 100.0, { mut p => c.show(mut p) }) == .None && p.next == 1000.0
+        assert once(mut p, 20_099.0, { mut p => c.show(mut p) }) == .None && p.next <= 1.0
+        press(mut p, .Escape)
+        assert once(mut p, 21_100.0, { mut p => c.show(mut p) }) == .No
+        abdm.bitmap.keep("power", p)
+    }
+}
+
+test "the offer goes away by itself, but not under the mouse" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.letters.Gdi } {
+        let p = abdm.pane.pane(CLIP_WIDTH, CLIP_HEIGHT, 1.0, abdm.theme.dark())
+        defer { p.letters.end() }
+        let c = Clip { offer: abdm.clipboard.Offer { link: "https://example.com/setup.exe", host: "example.com", what: .File { name: "setup.exe" } } }
+        assert once(mut p, 0.0, { mut p => c.show(mut p) }) == .None
+        assert once(mut p, 500.0, { mut p => c.show(mut p) }) == .None
+        abdm.bitmap.keep("clip", p)
+        p.happen(.MouseMoved { x: 100.0, y: 20.0 })
+        assert once(mut p, 11_000.0, { mut p => c.show(mut p) }) == .None
+        assert once(mut p, 30_000.0, { mut p => c.show(mut p) }) == .None
+        p.happen(.MouseLeft)
+        assert once(mut p, 41_999.0, { mut p => c.show(mut p) }) == .None
+        assert once(mut p, 42_000.0, { mut p => c.show(mut p) }) == .No
+    }
+}

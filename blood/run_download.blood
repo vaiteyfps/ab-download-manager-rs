@@ -1,0 +1,125 @@
+/// One run of a download, from its start until it finishes, fails or is paused.
+namespace abdm.manager
+
+pub struct Run {
+    id: u64
+    /// The download, kept in step with the one on the list by `change`.
+    item: abdm.item.Item
+    /// The settings when it started.
+    settings: abdm.settings.Settings
+    client: abdm.net.Client
+}
+
+/// Do the work of a download that was just started.
+priv fn run_download(id: u64, run: u64) needs { Core } {
+    let (d, stopping, is_wanted) = (item(id), false, false)
+    Store.change { mut w => if w.run_of(id) is .Some(r) { stopping = w.running[r].stopping; is_wanted = w.running[r].run == run } }
+    if d is .Some(found) { if is_wanted {
+        if stopping { abdm.live.stop(id) }
+        let result: std.Result<(), abdm.failure.Error> = match try client() {
+            .Ok(c) => { let r = Run { id, item: found.clone(), settings: settings(), client: c }; try r.download() }
+            .Err(e) => .Err(e)
+        }
+        end_run(id, result)
+    } }
+    abdm.live.end(id, run)
+}
+
+/// Record how a run ended, and let its queue go on.
+priv fn end_run(id: u64, result: std.Result<(), abdm.failure.Error>) needs { Core } {
+    let (paused, succeeded) = (result == .Err(.Cancelled), result is .Ok(_))
+    // Not the end of everything, as long as its queue may start the next one.
+    Store.change { mut w => w.starting += 1 }
+    let queue = record_end(id, result)
+    // Otherwise it was removed meanwhile.
+    if queue is .Some(q) {
+        if succeeded { Store.change { mut w => w.finished_since_idle = true } }
+        save_soon()
+        emit(.Changed { id })
+        let _ = advance_queue(q)
+    }
+    Store.change { mut w => { w.starting -= 1; if queue is .Some(_) { w.announce_idle(!paused) } } }
+}
+
+/// Returns the queue of the download, or nothing if it is not on the list any more.
+priv fn record_end(id: u64, result: std.Result<(), abdm.failure.Error>) -> Option<u64> needs { Core } {
+    // The progress is on the disk before the download can be started again, and the regular save cannot put an older
+    // state over it.
+    let parts: Vec<abdm.parts.Part> = if result is .Ok(_) { [] } else { certain_progress(id) }
+    Store.lock(SAVING_PARTS)
+    defer Store.unlock(SAVING_PARTS)
+    let (is_there, storage) = (false, no_storage())
+    Store.change { mut w => { is_there = w.place(id) is .Some(_); storage = w.storage.clone() } }
+    if !is_there { return .None }
+    if result is .Ok(_) { storage.delete_parts(id) } else if !parts.is_empty() { let _ = try storage.save_parts(id, parts) }
+    let (now, queue): (i64, Option<u64>) = (abdm.clock.now_millis(), .None)
+    Store.change { mut w =>
+        w.running.retain { r => r.id != id }
+        if result is .Ok(_) { let _ = w.saved_parts.shift_remove(id) } else if !parts.is_empty() { w.saved_parts.insert(id, parts.clone()) }
+        if w.place(id) is .Some(i) {
+            match result {
+                .Ok(_) => {
+                    w.items[i].status = .Completed
+                    w.items[i].complete_time = .Some(now)
+                    w.items[i].error = .None
+                    w.items[i].error_code = .None
+                    w.items[i].received = false
+                    w.items[i].arrived_as = .None
+                }
+                .Err(.Cancelled) => { w.items[i].status = .Paused }
+                .Err(e) => {
+                    w.items[i].status = .Error
+                    w.items[i].error = .Some(e.text())
+                    w.items[i].error_code = .Some(e.kind().name())
+                }
+            }
+            queue = .Some(w.items[i].queue_id)
+        }
+    }
+    queue
+}
+
+/// How far a download is that has just stopped, as far as it is certain that the bytes are on the disk. If they cannot be
+/// flushed (its drive is gone, for example), only the progress that was saved before counts.
+priv fn certain_progress(id: u64) -> Vec<abdm.parts.Part> needs { Core } {
+    let .Some(d) = item(id) else { return [] }
+    if d.kind != .Http || d.received { return [] }
+    let parts = running_parts(id)
+    if parts.is_empty() || (try sync(d.temp_path())) is .Ok(_) { return parts }
+    let storage = no_storage()
+    Store.change { mut w => storage = w.storage.clone() }
+    (storage.load_parts(id) ?? .None) ?? []
+}
+
+pub fn Run.download(mut r: Run) needs { Core } fails { abdm.failure.Error } {
+    if r.finish_received()? { return }
+    // That was the archive before this one.
+    if r.item.extracted is .Some(_) { r.change { mut d => d.extracted = .None }? }
+    match r.item.kind {
+        .Http => r.download_file()?
+        .Hls => r.download_stream()?
+        .Media => r.download_from_site()?
+    }
+}
+
+/// The request for this download.
+pub fn Run.request(r: Run) -> abdm.request.Request fails { abdm.failure.Error } {
+    let d = r.item
+    let spec = abdm.request.new(d.link, header_list(d.headers))?
+    spec.set_sign_in(d.username, d.password)
+    spec.set_agent(if d.user_agent is .Some(_) { d.user_agent } else { r.settings.default_user_agent })?
+    spec.set_page(d.download_page)
+    spec
+}
+
+pub fn Run.connections(r: Run) -> u32 { std.num.clamp(r.item.connections ?? r.settings.default_connections, 1, abdm.settings.MOST_CONNECTIONS) }
+
+/// Change something about the download, here and on the list.
+pub fn Run.change(mut r: Run, f: (mut abdm.item.Item) -> ()) needs { Store, std.sys.Clock } fails { abdm.failure.Error } { r.item = change_item(r.id, f)? }
+
+pub fn Run.set_activity(r: Run, activity: abdm.live.Activity) needs { Store, abdm.live.Jobs } {
+    abdm.live.change(r.id) { mut j => j.activity = activity }
+    emit(.Changed { id: r.id })
+}
+
+pub fn Run.is_stopped(r: Run) -> bool needs { abdm.live.Jobs } { abdm.live.is_stopped(r.id) }

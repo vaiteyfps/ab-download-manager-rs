@@ -1,27 +1,84 @@
-# AB Download Manager RS
+# AB Download Manager in Blood
 
-A fast, secure download manager for Windows, rewritten in Rust. Based on [AB Download Manager](https://github.com/amir1376/ab-download-manager) by amir1376.
+> **Experimental.** The real app is the Rust version on the branch `rust-rewrite`. This one does the same, and is released only
+> as a pre-release, next to it.
 
-![The main window: running downloads on top, finished ones by day](assets/new-list-by-day.png)
+The app again, in [Blood](https://github.com/anomalyco/blood) 0.0.26, which is early pre-alpha. It has the windows, the
+settings, the files, the browser extension and the updates of the Rust version, module by module and with the same tests.
 
-## Features
+It can be installed next to the Rust version. Each has its own name, data (`%APPDATA%\dev.abdm-blood.app`) and updates. What
+the Rust version has registered with Windows and the browsers stays as it is: `abdm://` links and the start from the browser go
+on leading to it. The extension reaches the version that was started first, because both use port 15151. You can give one of them
+another port in its settings.
 
-- **Fast downloads** over several connections, with speed limits
-- **Nothing is lost:** downloads continue where they stopped, even after a crash or power cut
-- **Browser extension:** works with the official AB Download Manager extension
-- **Queues with a schedule**, and folders for each kind of file
-- **Video streams (HLS) and video sites**, through yt-dlp
-- **Security:** virus scan, checksums, and updates that only install if they're signed
-- **Light on memory:** native windows, no web view
+## Two ways to use it
 
-## Install
+- **Installer** (`…-setup.exe`): for the current user, without administrator rights. It updates itself. It has the switches of
+  the Rust version's installer: `/P`, `/S`, `/R`, `/UPDATE`, `/NS` and `/D=<folder>`.
+- **Portable** (`…-portable.zip`): unpack it anywhere and start `abdm-blood.exe`. The file `portable.txt` next to it makes the app
+  keep its data in a folder `data` there. It registers nothing by itself and does not update itself.
 
-Download the newest `x64-setup.exe` from [Releases](https://github.com/vaiteyfps/ab-download-manager-rs/releases/latest). After that, the app updates itself from Settings → Updates and about.
+Neither has a code signature of Windows, so SmartScreen warns when a file from the internet is started for the first time.
 
-## Source code
+## Build it yourself
 
-The Rust code and the build instructions are in [`rust`](rust/README.md). The other folders are the original Kotlin app.
+For Windows 10 or 11 (64 bit), in PowerShell.
+
+**1. Install the tools.** The last one is about 7 GB, and Windows asks for permission.
+
+```powershell
+winget install Git.Git
+winget install LLVM.LLVM
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+
+**2. Get Blood 0.0.26,** exactly this version, as the language still changes with each one. Download
+[blood-0.0.26-windows-x86_64.zip](https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip)
+(128 MB) and unpack it, for example to `C:\blood-0.0.26`.
+
+**3. Open a new PowerShell window** and tell it where they are. This counts until you close the window:
+
+```powershell
+$env:PATH = "C:\blood-0.0.26\bin;C:\Program Files\LLVM\bin;$env:PATH"
+blood --version
+```
+
+**4. Get the code:**
+
+```powershell
+git clone --single-branch -b blood-experimental https://github.com/vaiteyfps/ab-download-manager-rs.git abdm-blood
+cd abdm-blood\blood
+```
+
+**5. Build it.** This takes a minute or two.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build-installer.ps1 -Out C:\abdm-blood-build
+```
+
+`C:\abdm-blood-build` then has the portable version: unpack the zip file and start `abdm-blood.exe`.
+
+**An installer, too?** The script also makes `…-setup.exe` if it finds NSIS in `%LOCALAPPDATA%\tauri`. It gets there when you make
+the installer of the Rust version once (its README on the branch `rust-rewrite` says how).
+
+**If it does not work:**
+
+- `blood` was not found, or `llvm-rc` failed: do step 3 again, with the folder where you unpacked Blood.
+- `vcruntime140.dll was not found`: the Visual Studio Build Tools are missing, or "Desktop development with C++" was not chosen in them.
+
+## For changes to the code
+
+`blood check` looks for mistakes, and `blood test` runs the tests. The app is `abdm.main`, what browsers start is
+`abdm.host.main`, and `abdm.trial.main` is a test copy, which touches nothing of the user: it needs a data folder in
+`ABDM_BLOOD_DATA_DIR`.
+
+An update is a release
+ with a tag `blood-v<version>`, the installer, and a `latest.json` signed with the publisher's key. Its
+payload names the app `ab-download-manager-blood`, so neither version ever installs the other.
+
+HTTP and TLS come from Windows (WinHTTP), as do certificates and the protection of saved passwords (DPAPI).
 
 ## License
 
-Apache-2.0, like the original.
+Apache-2.0 (see [LICENSE](LICENSE)), like the original [AB Download Manager](https://github.com/amir1376/ab-download-manager) by
+amir1376. The installer's script is based on Tauri's, whose licences are in `blood/installer/tauri`.

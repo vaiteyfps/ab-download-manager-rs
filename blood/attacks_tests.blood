@@ -1,0 +1,106 @@
+/// Servers that try to end the app: one error in calculating, and it would be gone with everything it is doing.
+namespace abdm.manager
+
+const HUGE: str = "18446744073709551615"
+
+/// Answers that no honest server gives.
+pub fn answer_evil(raw: abdm.raw.Raw, asked: abdm.raw.Asked, how: str) needs { std.sys.Net, std.tasks.Tasks } {
+    let zeros = "Content-Length: 10"
+    let hello = std.bytes.of_str("0123456789")
+    match abdm.names.cut(how, "/") ?? (how.clone(), "") {
+        ("size", n) => { asked.head("200 OK", "Content-Length: $n"); asked.hang(raw) }
+        ("range", n) => { asked.head("206 Partial Content", "Content-Range: ${std.text.from_utf8_lossy(abdm.names.percent_decoded(n).view_of())}\n$zeros"); asked.body(raw, hello.view_of()) }
+        ("empty", n) => asked.head("416 Range Not Satisfiable", "Content-Range: bytes */$n\nContent-Length: 0")
+        ("status", n) => { asked.head("$n What", zeros); asked.body(raw, hello.view_of()) }
+        ("to", link) => asked.head("302 Found", "Location: ${std.text.from_utf8_lossy(abdm.names.percent_decoded(link).view_of())}\nContent-Length: 0")
+        ("echo", _) => { for h in asked.request.headers { if h.name.lower().starts_with("x-") { raw.flag.store(h.name.lower() != "x-a" || raw.flag.load(.SeqCst), .SeqCst) } }; asked.head("200 OK", zeros); asked.body(raw, hello.view_of()) }
+        ("far", _) => asked.head("302 Found", "Location: /${"a/".repeat(500_000)}\nContent-Length: 0")
+        ("headers", _) => { asked.head("200 OK", "${"x: y\n".repeat(200_000)}$zeros"); asked.body(raw, hello.view_of()) }
+        ("name", n) => { asked.head("200 OK", "Content-Disposition: attachment; filename*=UTF-8''$n\n$zeros"); asked.body(raw, hello.view_of()) }
+        ("plain", n) => { asked.head("200 OK", "Content-Disposition: ${std.text.from_utf8_lossy(abdm.names.percent_decoded(n).view_of())}\n$zeros"); asked.body(raw, hello.view_of()) }
+        ("list", n) => {
+            let body = match n {
+                "ranges" => "#EXTINF:1e308,\n#EXT-X-BYTERANGE:9223372036854775806@1\na.ts\n#EXTINF:1e308,\n#EXT-X-BYTERANGE:1\na.ts\n"
+                "ranges2" => "#EXT-X-BYTERANGE:$HUGE@$HUGE\na.ts\n"
+                "zero" => "#EXT-X-BYTERANGE:0@0\na.ts\n"
+                "number" => "#EXT-X-MEDIA-SEQUENCE:$HUGE\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\na.ts\nb.ts\n"
+                "odd" => "#\n#:\n#EXT-X-KEY\n#EXT-X-KEY:\n#EXT-X-KEY:=\n#EXT-X-MAP:URI=\"\n#EXTINF\n#EXTINF:\n#EXT-X-BYTERANGE:@\na.ts\n"
+                _ => "#EXT-X-STREAM-INF:BANDWIDTH=$HUGE,RESOLUTION=x,CODECS=\",\"\na.m3u8\n#EXT-X-STREAM-INF:RESOLUTION=\"\u{130}x\u{130}\"\nb.m3u8\n"
+            }
+            let text = "#EXTM3U\n$body#EXT-X-ENDLIST\n"
+            asked.head("200 OK", "Content-Type: application/vnd.apple.mpegurl\nContent-Length: ${text.len()}")
+            asked.body(raw, std.bytes.of_str(text).view_of())
+        }
+        _ => asked.head("404 Not Found", "Content-Length: 0")
+    }
+}
+
+/// Whether nothing is under way any more, while everything is looked at as the windows do it.
+priv fn is_quiet() -> bool needs { Core } {
+    let (totals, out) = (abdm.totals.Totals {}, true)
+    for d in list() { totals.add(d); if d.status == .Downloading { out = false }; let _ = abdm.state.progress(d) }
+    let _ = totals.progress()
+    out
+}
+
+test "impossible numbers do not end the app" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            set { mut s => s.max_retries = 0 }
+            for path in [
+                "size/$HUGE", "size/$HUGE", "size/$HUGE", "size/9223372036854775807", "size/9223372036854775808", "size/4611686018427387904", "size/99999999999999999999", "size/-1", "size/"
+                "range/bytes%200-18446744073709551614%2F$HUGE", "range/bytes%200-$HUGE%2F$HUGE", "range/bytes%200-9%2F5", "range/bytes%205-9%2F10", "range/bytes%200-9%2F9223372036854775807", "range/bytes%201-0%2F*", "range/bytes", "range/%2F", "range/bytes%20-%2F-", "range/bytes%200-9%2F*"
+                "empty/0", "empty/$HUGE", "empty/5", "status/0", "status/99999999999999999999", "status/299", "status/100", "status/206"
+            ] { let _ = try add(app.want(app.link("evil/$path"))) }
+            wait_until("everything has ended", { => is_quiet() })
+            for d in list() { check(d.link, d.status == .Error || d.downloaded <= 10) }
+            check("all are in the list", list().len() == 27)
+        }?
+    }
+}
+
+test "impossible addresses and names do not end the app" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            set { mut s => s.max_retries = 0 }
+            for path in [
+                "to/", "to/%2F%2F", "to/http:%2F%2F[", "to/http:%2F%2F[::1", "to/javascript:alert(1)", "to/file:%2F%2F%2FC:%2FWindows%2Fwin.ini", "to/%C4%B0%C4%B0", "to/https:%2F%2F%C4%B0%2F", "to/%2525%2500", "far/x", "headers/x"
+                "name/%C4%B0%C4%B0%C4%B0.zip", "name/%E2%84%AA%E2%84%AA.tar.gz", "name/%E1%BA%9E%E1%BA%9E.part1.rar", "name/%FF%FE", "name/%00", "name/..%5C..%5Cx", "name/${"%C4%B0".repeat(300)}", "name/a.${"%C4%B0".repeat(8)}", "name/COM%C2%B9.txt"
+                "plain/filename%3D%22", "plain/filename%3D%22%5C%22", "plain/filename%3D%27", "plain/%3D%3B%3D%3B%3D", "plain/filename%3D%3D%3FUTF-8%3FB%3F%3D%3F%3D", "plain/filename*%3D%27%27", "plain/filename*%3D%27"
+            ] { let r = app.want(app.link("evil/$path")); r.extract = .Some(true); let _ = try add(r) }
+            wait_until("everything has ended", { => is_quiet() })
+            for d in list() {
+                check(d.link, d.status == .Error || (d.downloaded == 10 && app.is_there(d.name) && !d.name.contains("\\") && !d.name.contains("/")))
+                if abdm.extract.is_archive(d.name) { check(d.name, extracted(d).starts_with("failed ") || extracted(d).contains("archive")) }
+            }
+        }?
+    }
+}
+
+test "impossible playlists do not end the app" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            set { mut s => s.max_retries = 0 }
+            for name in ["ranges", "ranges2", "zero", "number", "odd", "master"] {
+                let r = app.want(app.link("evil/list/$name"))
+                r.kind = .Some(.Hls)
+                if (try probe(r)) is .Ok(info) { if info.stream is .Some(s) { let _ = abdm.words.duration(s.duration ?? 0.0) } }
+                let _ = try add(r)
+            }
+            wait_until("everything has ended", { => is_quiet() })
+            check("all are in the list", list().len() == 6)
+        }?
+    }
+}
+
+test "letters outside of ASCII cannot smuggle in another header" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let r = app.want(app.link("evil/echo"))
+            // Cut to one byte, these would be the end of a line.
+            let _ = r.headers.insert("X-A", "1\u{010D}\u{010A}X-Evil: 2\u{560D}\u{560A}X-Worse: 3\u{85}X-Third: 4\u{2028}X-Fourth: 5")
+            let _ = finished(added(r))
+            check("only the one that was asked for", !raw.flag.load(.SeqCst))
+        }?
+    }
+}

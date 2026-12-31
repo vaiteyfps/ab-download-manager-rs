@@ -1,0 +1,345 @@
+/// Fields to type in.
+namespace abdm.pane
+
+/// What is typed into a field.
+struct Typing {
+    text: str
+    /// What was last given to the window, and what the window has stored.
+    shown: str
+    value: str
+    /// Where the cursor is, and where the selection begins, in bytes.
+    caret: u64
+    anchor: u64
+    shift: f64 = 0.0
+    undo: Vec<str> = []
+    redo: Vec<str> = []
+    has_focus: bool = false
+    /// The cursor blinks from here on.
+    blink: f64 = 0.0
+}
+
+/// How a field looks, and what may be typed into it.
+pub struct FieldLook {
+    pub placeholder: str = ""
+    pub glyph: abdm.icons.Glyph = .None
+    /// Shown after the text, like "KB/s".
+    pub unit: str = ""
+    pub number: bool = false
+    pub secret: bool = false
+    pub read_only: bool = false
+    pub disabled: bool = false
+    /// The text cannot be used as it is.
+    pub wrong: bool = false
+    pub pill: bool = false
+    /// Offers a button that empties it.
+    pub clearable: bool = false
+    /// This much of its right end is for other buttons.
+    pub buttons: f64 = 0.0
+}
+
+/// What came of a field in this picture.
+pub struct FieldNews {
+    /// What is in it now.
+    pub text: str
+    /// It was changed by typing.
+    pub edited: bool = false
+    /// Enter was pressed, or the keyboard went elsewhere, after a change.
+    pub entered: bool = false
+    /// Enter was pressed, with or without a change.
+    pub accepted: bool = false
+}
+
+/// The menu of a field: where it is open, and what makes sense in it.
+struct FieldMenu { id: str = "", x: f64 = 0.0, y: f64 = 0.0, can_change: bool = false, can_copy: bool = false, has_text: bool = false }
+
+/// Whether somebody is typing.
+pub fn Pane.is_typing(p: Pane) -> bool { p.fields.contains_str(p.focus) }
+/// What is in a field.
+pub fn Pane.text_of(p: Pane, id: str) -> str { match p.fields.get_view_str(id) { .Some(t) => t.text.clone(), .None => "" } }
+pub fn Pane.set_text(mut p: Pane, id: str, text: str) {
+    if p.fields.remove(id) is .Some(old) { let t = old; t.keep(); t.put(text); t.shown = text.clone(); p.fields.insert(id.clone(), t) }
+    p.again(0.0)
+}
+pub fn Pane.select_all_of(mut p: Pane, id: str) { if p.fields.remove(id) is .Some(old) { let t = old; t.anchor = 0; t.caret = t.text.len(); p.fields.insert(id.clone(), t) } }
+/// Put the keyboard into a field, with all of its text selected.
+pub fn Pane.type_into(mut p: Pane, id: str) { p.set_focus(id); p.wants_selected = id.clone(); p.again(0.0) }
+
+priv fn Typing.put(mut t: Typing, text: str) { t.text = text.clone(); t.caret = text.len(); t.anchor = text.len() }
+/// Remember the text, to come back to it.
+priv fn Typing.keep(mut t: Typing) {
+    if t.undo.is_empty() || t.undo[t.undo.len() - 1] != t.text { t.undo.push(t.text.clone()) }
+    if t.undo.len() > 100 { t.undo = t.undo.slice(1, t.undo.len()) }
+    t.redo = []
+}
+priv fn Typing.range(t: Typing) -> (u64, u64) { (std.num.min(t.caret, t.anchor), std.num.max(t.caret, t.anchor)) }
+priv fn Typing.chosen(t: Typing) -> str { let (a, b) = t.range(); t.text[a..b].clone() }
+/// Put a text in the place of the selection.
+priv fn Typing.insert(mut t: Typing, text: str) {
+    let (a, b) = t.range()
+    t.keep()
+    t.text = "${t.text[0..a]}$text${t.text[b..t.text.len()]}"
+    t.caret = a + text.len()
+    t.anchor = t.caret
+}
+
+/// Where the letter before or after this place begins, or the word.
+pub fn beside(text: str, at: u64, forward: bool, word: bool) -> u64 {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let i = at
+    if forward {
+        if word {
+            while i < n && bytes[i] != 32 { i += 1 }
+            while i < n && bytes[i] == 32 { i += 1 }
+            return i
+        }
+        if i < n { i += 1 }
+        while i < n && bytes[i] & 0xC0 == 0x80 { i += 1 }
+        return i
+    }
+    if word {
+        while i > 0 && bytes[i - 1] == 32 { i -= 1 }
+        while i > 0 && bytes[i - 1] != 32 { i -= 1 }
+        return i
+    }
+    if i > 0 { i -= 1 }
+    while i > 0 && bytes[i] & 0xC0 == 0x80 { i -= 1 }
+    i
+}
+
+const BODY: f64 = 13.0
+
+/// The text as it is written: a password shows only dots.
+priv fn written(text: str, secret: bool) -> str { if !secret { return text.clone() }; let dots = ""; for _ in 0..text.char_count() { dots = "$dots●" }; dots }
+
+/// How far the cursor is from the left end of the text.
+pub fn Pane.reach(mut p: Pane, text: str, at: u64, secret: bool) -> f64 needs { abdm.letters.Gdi } { p.letters.width(written(text[0..at].clone(), secret), p.field_font()) }
+priv fn Pane.field_font(p: Pane) -> abdm.letters.Font { if p.compact { abdm.compact.body() } else { abdm.letters.body() } }
+
+/// The place in the text that is closest to `x`.
+pub fn Pane.nearest(mut p: Pane, text: str, x: f64, secret: bool) -> u64 needs { abdm.letters.Gdi } {
+    let ends: Vec<u64> = []
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() { if bytes[i] & 0xC0 != 0x80 { ends.push(i) } }
+    ends.push(bytes.len())
+    let (low, high) = (0u64, ends.len() - 1)
+    while high - low > 1 { let middle = (low + high) / 2; if p.reach(text, ends[middle], secret) <= x { low = middle } else { high = middle } }
+    if high == low { return ends[low] }
+    let (a, b) = (p.reach(text, ends[low], secret), p.reach(text, ends[high], secret))
+    if x - a < b - x { ends[low] } else { ends[high] }
+}
+
+/// Only the digits of a text.
+priv fn digits_of(text: str) -> str {
+    let (bytes, digits) = (std.bytes.of_str(text), "")
+    for i in 0..bytes.len() { if bytes[i] >= 48 && bytes[i] <= 57 { digits = "$digits${text[i..i + 1]}" } }
+    digits
+}
+
+/// Everything the keyboard does to a field that has it. Returns whether Enter was pressed.
+pub fn Pane.type_keys(mut p: Pane, mut t: Typing, look: FieldLook) -> bool {
+    let before = (t.caret, t.anchor)
+    for (key, forward, far) in [(Key.Left, false, false), (Key.Right, true, false), (Key.Home, false, true), (Key.End, true, true)] {
+        while p.take(key) is .Some(held) {
+            let (a, b) = t.range()
+            let to = if far { if forward { t.text.len() } else { 0 } } else if a != b && !held.shift && !held.control { if forward { b } else { a } } else { beside(t.text, t.caret, forward, held.control) }
+            t.caret = to
+            if !held.shift { t.anchor = to }
+        }
+    }
+    if p.shortcut(65) { t.anchor = 0; t.caret = t.text.len() }
+    let (a, b) = t.range()
+    if p.shortcut(67) && a != b && !look.secret { p.copied = .Some(t.chosen()) }
+    if !look.read_only {
+        if p.shortcut(88) && a != b && !look.secret { p.copied = .Some(t.chosen()); t.insert("") }
+        if p.shortcut(86) { p.wants_paste = true }
+        if p.shortcut(90) && t.undo.len() > 0 {
+            let old = t.undo[t.undo.len() - 1].clone()
+            t.undo = t.undo.slice(0, t.undo.len() - 1)
+            t.redo.push(t.text.clone())
+            t.put(old)
+        }
+        if p.shortcut(89) && t.redo.len() > 0 {
+            let next = t.redo[t.redo.len() - 1].clone()
+            t.redo = t.redo.slice(0, t.redo.len() - 1)
+            t.undo.push(t.text.clone())
+            t.put(next)
+        }
+        for (key, forward) in [(Key.Backspace, false), (Key.Delete, true)] {
+            while p.take(key) is .Some(held) {
+                let (a, b) = t.range()
+                if a == b { t.anchor = beside(t.text, t.caret, forward, held.control) }
+                if t.anchor != t.caret { t.insert("") }
+            }
+        }
+        if p.typed.len() > 0 {
+            let text = if look.number { digits_of(p.typed) } else { p.typed.clone() }
+            if text.len() > 0 { t.insert(text) }
+        }
+    }
+    p.typed = ""
+    // Up and down mean nothing here, but nobody else should get them.
+    for key in [Key.Up, Key.Down, Key.Space] { while p.take(key).is_some() { } }
+    if (t.caret, t.anchor) != before { t.blink = p.now }
+    p.take(.Return).is_some()
+}
+
+/// One line of text to type in. `value` is what is stored: it replaces the text whenever nobody is typing here.
+pub fn Pane.field(mut p: Pane, id: str, area: abdm.paint.Rect, value: str, look: FieldLook) -> FieldNews needs { abdm.letters.Gdi } {
+    let th = p.theme
+    let t = p.fields.remove(id) ?? Typing { text: value.clone(), shown: value.clone(), value: value.clone(), caret: value.len(), anchor: value.len() }
+    if t.value != value {
+        t.value = value.clone()
+        if !t.has_focus || t.text == t.shown { t.put(value); t.shown = value.clone() }
+    }
+    // In the small windows, what is typed is stored at once. So another value is always a new one.
+    if p.compact && t.text != value { t.put(value); t.shown = value.clone() }
+    let focus = !look.disabled && p.focusable(id)
+    let news = FieldNews { text: "" }
+    let before = t.text.clone()
+    if p.wants_selected == id { t.anchor = 0; t.caret = t.text.len(); p.wants_selected = "" }
+    if focus && !t.has_focus { t.blink = p.now; if p.ringed { t.anchor = 0; t.caret = t.text.len() } }
+    let leaves = !focus && t.has_focus
+    t.has_focus = focus
+
+    let left = area.x + if p.compact { 8.0 } else if look.pill { 14.0 } else { 12.0 } + if look.glyph != .None { 24.0 } else { 0.0 }
+    let has_clear = look.clearable && t.text.len() > 0
+    let unit_width = if look.unit.len() > 0 { p.letters.width(look.unit, abdm.letters.small()) + 8.0 } else { 0.0 }
+    let room = abdm.paint.rect(left, area.y + (area.h - 22.0) / 2.0, std.f64.max(area.right() - (if has_clear { 40.0 } else if p.compact { 8.0 + look.buttons } else { 12.0 }) - unit_width - left, 0.0), 22.0)
+    if !look.disabled {
+        p.region_with(id, area, .Text, false)
+        if p.pressed(id) {
+            p.set_focus(id)
+            t.has_focus = true
+            focus = true
+            t.blink = p.now
+            t.caret = p.nearest(t.text, p.press_at.0 - room.x - t.shift, look.secret)
+            if !p.press_held.shift { t.anchor = t.caret }
+            if p.double_clicked(id) {
+                t.anchor = beside(t.text, beside(t.text, t.caret, true, false), false, true)
+                t.caret = beside(t.text, t.anchor, true, true)
+                while t.caret > t.anchor && t.text[0..t.caret].ends_with(" ") { t.caret -= 1 }
+            }
+        } else if p.held(id) && p.double_from != id && std.f64.abs(p.dragged(id).0) > 1.0 { t.caret = p.nearest(t.text, p.mouse.0 - room.x - t.shift, look.secret) }
+        if p.right_pressed(id) {
+            p.set_focus(id)
+            focus = true
+            t.has_focus = true
+            let (a, b) = t.range()
+            p.field_menu = FieldMenu { id: id.clone(), x: p.press_at.0, y: p.press_at.1, can_change: !look.read_only, can_copy: a != b && !look.secret, has_text: t.text.len() > 0 }
+        }
+    }
+    if focus && p.field_menu.id != id {
+        if !p.compact && t.text != t.shown && p.take(.Escape).is_some() { t.put(t.shown.clone()) }
+        if p.type_keys(mut t, look) { leaves = true; news.accepted = true }
+    }
+    if leaves && t.text != t.shown { t.shown = t.text.clone(); news.entered = true }
+
+    // How it looks.
+    if p.compact { p.paint_compact_field(id, area, room, mut t, look, focus); news.edited = t.text != before; news.text = t.text.clone(); p.fields.insert(id.clone(), t); return news }
+    let radius = if look.pill { area.h / 2.0 } else { 10.0 }
+    let rim = if look.wrong { th.bad } else if focus { th.accent_ink } else if p.hover(id) { abdm.paint.with_alpha(th.accent, 0.5) } else { th.line_2 }
+    let halo = p.fade("$id/halo", focus, abdm.theme.QUICK)
+    if halo > 0.0 { p.canvas.border(area.inset(-3.0), radius + 3.0, 3.0, abdm.paint.with_alpha(if look.wrong { th.bad } else { th.accent }, 0.22 * halo)) }
+    if !look.disabled { p.canvas.fill_plain(area, radius, th.surface_2) }
+    p.canvas.border(area, radius, 1.0, rim)
+    if look.glyph != .None { p.icon(look.glyph, 16.0, left - 24.0, area.y + (area.h - 16.0) / 2.0, if focus { th.accent_ink } else { th.faint }) }
+    if look.unit.len() > 0 { p.line(look.unit, abdm.letters.small(), abdm.paint.rect(room.right() + 8.0, area.y, unit_width - 8.0, area.h), .Left, th.faint) }
+    if t.text.len() == 0 { p.line(look.placeholder, abdm.letters.body(), room, .Left, th.faint) }
+
+    let whole = p.reach(t.text, t.text.len(), look.secret)
+    let at = p.reach(t.text, t.caret, look.secret)
+    t.keep_in_view(at, whole, room.w, focus)
+    let old = p.canvas.clip_to(room)
+    let (a, b) = t.range()
+    let high = abdm.letters.body().height()
+    let top = room.y + (room.h - high) / 2.0
+    if a != b && focus {
+        let (from, to) = (p.reach(t.text, a, look.secret), p.reach(t.text, b, look.secret))
+        p.canvas.fill_plain(abdm.paint.rect(room.x + t.shift + from, top, to - from, high), 0.0, abdm.paint.with_alpha(th.accent, 0.45))
+    }
+    p.write(written(t.text, look.secret), abdm.letters.body(), room.x + t.shift, top, if look.disabled { th.faint } else { th.text })
+    if focus && p.active && !look.read_only {
+        let since = p.now - t.blink
+        let half = std.f64.floor(since / 500.0)
+        if half.to_i64() % 2 == 0 { p.canvas.fill_plain(abdm.paint.rect(room.x + t.shift + at, top, 1.0, high), 0.0, th.text) }
+        p.again((half + 1.0) * 500.0 - since)
+    }
+    p.canvas.unclip(old)
+    news.edited = t.text != before
+    p.fields.insert(id.clone(), t)
+    if has_clear && p.icon_button("$id/clear", abdm.paint.rect(area.right() - 32.0, area.y + (area.h - 28.0) / 2.0, 28.0, 28.0), .Close, "Clear", IconLook { glyph_size: 12.0 }) {
+        p.set_text(id, "")
+        p.set_focus(id)
+        news.edited = true
+        news.entered = false
+    }
+    news.text = p.text_of(id)
+    news
+}
+
+/// Move the text so that the cursor can be seen.
+priv fn Typing.keep_in_view(mut t: Typing, at: f64, whole: f64, room: f64, focus: bool) {
+    if focus { if at + t.shift < 0.0 { t.shift = -at } else if at + t.shift > room - 1.0 { t.shift = room - at - 1.0 } }
+    t.shift = std.f64.min(0.0, std.f64.max(room - whole - 1.0, t.shift))
+}
+
+/// A field of the small windows.
+priv fn Pane.paint_compact_field(mut p: Pane, id: str, area: abdm.paint.Rect, room: abdm.paint.Rect, mut t: Typing, look: FieldLook, focus: bool) needs { abdm.letters.Gdi } {
+    let (c, font) = (abdm.compact.of(p), abdm.compact.body())
+    let lit = p.fade("$id/edge", focus && p.active, abdm.theme.QUICK)
+    p.canvas.fill_plain(area, 6.0, c.field)
+    p.canvas.border(area, 6.0, 1.0, abdm.paint.mix(c.line, c.blue, lit))
+    if look.buttons > 0.0 { p.canvas.fill_plain(abdm.paint.rect(area.right() - look.buttons - 1.0, area.y + 1.0, 1.0, area.h - 2.0), 0.0, abdm.paint.with_alpha(c.text, 0.1 * lit)) }
+    if t.text.len() == 0 { p.line(look.placeholder, font, room, .Left, c.faded(0.75)) }
+    let (whole, at) = (p.reach(t.text, t.text.len(), look.secret), p.reach(t.text, t.caret, look.secret))
+    t.keep_in_view(at, whole, room.w, focus)
+    let old = p.canvas.clip_to(room)
+    let (a, b) = t.range()
+    let (high, x) = (font.height(), room.x + t.shift)
+    let (top, words) = (room.y + (room.h - high) / 2.0, written(t.text, look.secret))
+    if a == b { p.write(words, font, x, top, c.text) } else {
+        let (from, to) = (x + p.reach(t.text, a, look.secret), x + p.reach(t.text, b, look.secret))
+        p.canvas.fill_plain(abdm.paint.rect(from, top, to - from, high), 0.0, abdm.paint.with_alpha(c.blue, 0.45))
+        // What is selected has another colour.
+        for (left, right, ink) in [(room.x, from, c.text), (from, to, if c.dark { 0xFFFFFFFFu32 } else { 0xFF000000 }), (to, room.right(), c.text)] {
+            if right <= left { continue }
+            let clip = p.canvas.clip_to(abdm.paint.rect(left, room.y, right - left, room.h))
+            p.write(words, font, x, top, ink)
+            p.canvas.unclip(clip)
+        }
+    }
+    if focus && p.active {
+        let since = p.now - t.blink
+        let half = std.f64.floor(since / 500.0)
+        if half.to_i64() % 2 == 0 { p.canvas.fill_plain(abdm.paint.rect(x + at, top, 1.0, high), 0.0, c.text) }
+        p.again((half + 1.0) * 500.0 - since)
+    }
+    p.canvas.unclip(old)
+}
+
+/// The menu of a field, above everything.
+pub fn Pane.show_field_menu(mut p: Pane) -> Option<u32> needs { abdm.letters.Gdi } {
+    let m = p.field_menu.clone()
+    if m.id.len() == 0 { return .None }
+    let th = p.theme
+    let entries: Vec<(str, u32, bool)> = [("Undo", 90, m.can_change), ("Cut", 88, m.can_copy && m.can_change), ("Copy", 67, m.can_copy), ("Paste", 86, m.can_change), ("Select all", 65, m.has_text)]
+    let (w, h): (f64, f64) = (170.0, 5.0 * 34.0 + 10.0)
+    let area = abdm.paint.rect(std.f64.clamp(m.x, 4.0, std.f64.max(p.w - w - 4.0, 4.0)), std.f64.clamp(m.y, 4.0, std.f64.max(p.h - h - 4.0, 4.0)), w, h)
+    p.region("field menu/out", abdm.paint.rect(0.0, 0.0, p.w, p.h))
+    p.region("field menu/in", area)
+    p.canvas.shadow(abdm.paint.rect(area.x, area.y + 6.0, w, h), 20.0, th.shadow)
+    p.canvas.fill_plain(area, 12.0, th.floating)
+    p.canvas.border(area, 12.0, 1.0, th.line_2)
+    let chosen: Option<u32> = .None
+    for i in 0..entries.len() {
+        let (title, key, on) = (entries[i].0.clone(), entries[i].1, entries[i].2)
+        let row = abdm.paint.rect(area.x + 5.0, area.y + 5.0 + i.to_f64() * 34.0, w - 10.0, 34.0)
+        let id = "field menu/$i"
+        if on { p.region(id, row); if p.hover(id) { p.canvas.fill_plain(row, 8.0, th.hover) } }
+        p.line(title, abdm.letters.body(), abdm.paint.rect(row.x + 10.0, row.y, row.w - 20.0, 34.0), .Left, if on { th.text } else { abdm.paint.with_alpha(th.faint, 0.7) })
+        if on && p.clicked(id) { chosen = .Some(key) }
+    }
+    if chosen.is_some() || p.pressed("field menu/out") || p.right_pressed("field menu/out") || p.take(.Escape).is_some() || !p.active { p.field_menu = FieldMenu {}; p.again(0.0) }
+    chosen
+}

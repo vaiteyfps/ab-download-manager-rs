@@ -1,0 +1,149 @@
+/// From what the user has entered to the download that is asked for.
+namespace abdm.adding
+
+/// A request for a link. What its source has told about it, like the cookies of the browser, is only for the address it came with.
+fn request_for(link: str, source: Link) -> abdm.manager.NewDownload fails { Problem } {
+    if !abdm.extension.is_web_link(link) { fail Problem { why: "Enter an http:// or https:// link." } }
+    if link == source.link { source.download() } else { abdm.manager.NewDownload { link: link.clone() } }
+}
+
+/// Add what was found out about the link, and the quality that was chosen.
+fn with_findings(request: abdm.manager.NewDownload, found: Found, quality: Option<Source>) -> abdm.manager.NewDownload {
+    let r = request.clone()
+    match found {
+        .Video { video } => {
+            r.kind = .Some(.Media)
+            r.media_format = .Some(match quality { .Some(.Site { format }) => format.clone(), _ => "best" })
+            r.media_title = .Some(title_of(video))
+        }
+        .File { info } => if info.stream is .Some(_) {
+            r.kind = .Some(.Hls)
+            r.hls_variant = match quality { .Some(.Stream { address }) => address.clone(), _ => .None }
+        } else {
+            r.kind = .Some(.Http)
+            r.content_length = info.content_length
+        }
+    }
+    r
+}
+
+/// One of many links is not looked at before it is added. So a page of a known video site is taken for a video: as it is, only
+/// the web page would be saved. The engine asks for its title later.
+fn video_if_known(request: abdm.manager.NewDownload, can_read_videos: bool) -> abdm.manager.NewDownload {
+    let r = request.clone()
+    if can_read_videos && r.kind != .Some(.Hls) && !is_file(r.link) && abdm.clipboard.is_video_link(r.link) { r.kind = .Some(.Media); r.media_format = .Some("best") }
+    r
+}
+
+/// The options of a download, as they are typed.
+struct Options {
+    connections: str = ""
+    /// In KB/s; none: no limit.
+    limit: Option<str> = .None
+    user: str = "", password: str = "", checksum: str = ""
+    /// None: there is nothing to extract.
+    extract: Option<bool> = .None
+}
+
+/// Add them to a request. The error tells the user what to correct.
+fn Options.add_to(o: Options, request: abdm.manager.NewDownload) -> abdm.manager.NewDownload fails { Problem } {
+    let r = request.clone()
+    r.connections = connections(o.connections)?
+    r.speed_limit = match o.limit { .Some(text) => speed_limit(text)?, .None => 0 }
+    r.username = if o.user.is_empty() { .None } else { .Some(o.user.clone()) }
+    r.password = if o.password.is_empty() { .None } else { .Some(o.password.clone()) }
+    r.checksum = checksum(o.checksum)?
+    r.extract = o.extract
+    r
+}
+
+priv fn connections(text: str) -> Option<u32> fails { Problem } {
+    let most = abdm.settings.MOST_CONNECTIONS
+    if text.trim().is_empty() { return .None }
+    match abdm.words.parse_number(text) {
+        .Some(n) if n >= 1 && n <= most.to_u64() => .Some(n.to_u32())
+        _ => fail Problem { why: "Connections: enter a number from 1 to $most, or leave it empty." }
+    }
+}
+
+/// In bytes per second.
+priv fn speed_limit(text: str) -> u64 fails { Problem } {
+    match abdm.words.parse_number(text) {
+        .Some(n) if n > 0 => std.num.min(n, 18014398509481983) * 1024
+        _ => fail Problem { why: "Speed limit: enter the speed in KB/s, for example 500." }
+    }
+}
+
+/// A checksum in the form the engine reads. Its kind can be left out, because its length tells it.
+priv fn checksum(text: str) -> Option<str> fails { Problem } {
+    let text = text.trim().clone()
+    if text.is_empty() { return .None }
+    if text.contains(":") { return .Some(text) }
+    match text.len() {
+        64 => .Some("sha256:$text"), 128 => .Some("sha512:$text")
+        _ => fail Problem { why: "Checksum: enter the SHA-256 (64 characters) or the SHA-512 (128 characters) of the file." }
+    }
+}
+
+// -------------------------------------------------------------- tests
+
+const LINK: str = "https://example.com/a.zip"
+
+fn with_cookie() -> Link {
+    let l = just(LINK)
+    l.headers.insert("Cookie", "sid=1")
+    l.download_page = .Some("https://example.com/")
+    l.kind = .Some(.Http)
+    l
+}
+fn found_file(stream: Option<abdm.hls.Stream>) -> Found {
+    Found.File { info: abdm.probe.Info { final_url: LINK.clone(), suggested_name: "a.zip", content_length: .Some(5), resume_support: true, stream: stream.clone() } }
+}
+
+test "cookies stay with the address they came with" {
+    let same = (try request_for(LINK, with_cookie())).ok() ?? abdm.manager.NewDownload { link: "" }
+    assert same.headers.len() == 1 && same.download_page is .Some(_)
+    let other = (try request_for("https://example.org/a.zip", with_cookie())).ok() ?? abdm.manager.NewDownload { link: "" }
+    assert other.link == "https://example.org/a.zip" && other.headers.len() == 0 && other.download_page is .None && other.kind is .None
+    assert (try request_for("example.com/a.zip", with_cookie())) is .Err(_)
+}
+
+test "findings decide how it is fetched" {
+    let request = with_cookie().download()
+    let plain = with_findings(request, found_file(.None), .None)
+    assert plain.kind == .Some(.Http) && plain.content_length == .Some(5)
+    let stream = found_file(.Some(abdm.hls.Stream {}))
+    let chosen = with_findings(request, stream, .Some(.Stream { address: .Some("https://example.com/720.m3u8") }))
+    // The playlist is not the video.
+    assert chosen.kind == .Some(.Hls) && chosen.hls_variant == .Some("https://example.com/720.m3u8") && chosen.content_length is .None
+    assert with_findings(request, stream, .None).hls_variant is .None
+    let video = Found.Video { video: abdm.media.Info { title: "AC/DC" } }
+    let chosen = with_findings(request, video, .Some(.Site { format: "720p" }))
+    assert chosen.kind == .Some(.Media) && chosen.media_format == .Some("720p") && chosen.media_title == .Some("AC_DC")
+    assert with_findings(request, video, .None).media_format == .Some("best")
+}
+
+test "a page of a video site is a video" {
+    let page = just("https://www.youtube.com/watch?v=abc").download()
+    // Without the programs nothing can read it.
+    assert video_if_known(page, true).kind == .Some(.Media) && video_if_known(page, false).kind is .None
+    for other in [LINK, "https://video.twitch.tv/1/index.m3u8", "https://video.x.com/film.mp4"] { assert video_if_known(just(other).download(), true).kind is .None }
+}
+
+priv fn added(o: Options) -> Option<abdm.manager.NewDownload> { (try o.add_to(just(LINK).download())).ok() }
+
+test "options are checked" {
+    let nothing = added(Options {}) ?? abdm.manager.NewDownload { link: "", speed_limit: 7 }
+    assert nothing.connections is .None && nothing.speed_limit == 0 && nothing.username is .None && nothing.checksum is .None
+    let all = added(Options { connections: " 4 ", limit: .Some("500"), user: "me", password: " secret ", extract: .Some(false) }) ?? nothing
+    assert all.connections == .Some(4) && all.speed_limit == 512_000 && all.extract == .Some(false) && all.username == .Some("me") && all.password == .Some(" secret ")
+    for text in ["0", "33", "-1", "many"] { assert added(Options { connections: text.clone() }) is .None }
+    for text in ["", "0", "fast"] { assert added(Options { limit: .Some(text.clone()) }) is .None }
+}
+
+test "the kind of a checksum is known by its length" {
+    let (short, long) = ("a".repeat(64), "b".repeat(128))
+    assert (try checksum(" $short ")) == .Ok(.Some("sha256:$short")) && (try checksum(long)) == .Ok(.Some("sha512:$long"))
+    // The engine checks it.
+    assert (try checksum("sha256:abc")) == .Ok(.Some("sha256:abc")) && (try checksum("")) == .Ok(.None) && (try checksum("abc")) is .Err(_)
+}

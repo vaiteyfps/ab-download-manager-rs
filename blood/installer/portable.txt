@@ -1,0 +1,13 @@
+AB Download Manager Blood, portable version
+
+Start abdm-blood.exe. Nothing has to be installed.
+
+- Your settings and the list of your downloads are in the folder "data" next to the program. To move the app, close it and copy
+  the whole folder.
+- Leave this file where it is. It tells the app that it is the portable version. Without it, the app keeps its data in your
+  Windows profile, like the installed version.
+- The app registers nothing with Windows or your browsers by itself. The browser extension works while the app is open, but it
+  cannot start the app, and abdm:// links do not open in it.
+- Passwords and keys that you save are encrypted by Windows for your account on this PC. On another PC, or for another account,
+  you have to enter them again. Also choose there where downloads go (Settings, Folders), because the folder names differ.
+- It does not update itself. For a new version, close the app and replace the files next to this one. Keep the folder "data".

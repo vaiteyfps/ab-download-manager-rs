@@ -1,0 +1,371 @@
+/// The look of the small windows around a download, which is that of the original AB Download Manager: its colours, sizes and
+/// controls.
+namespace abdm.compact
+
+/// What a line of text says about how things are.
+@derive(Copy, Eq, std.Show)
+pub enum Tone { Plain, Good, Caution, Bad }
+
+@derive(Copy)
+pub struct Colours {
+    pub dark: bool
+    pub background: u32, pub surface: u32, pub text: u32, pub line: u32, pub field: u32, pub hover: u32, pub press: u32
+    pub blue: u32, pub link: u32, pub violet: u32, pub good: u32, pub caution: u32, pub bad: u32, pub busy: u32
+}
+
+pub fn colours(dark: bool) -> Colours {
+    let (surface, text): (u32, u32) = if dark { (0xFF22222A, 0xFFAAAAAA) } else { (0xFFD9D9D9, 0xFF353535) }
+    Colours {
+        dark, background: if dark { 0xFF16161E } else { 0xFFE5E5E5 }, surface, text
+        line: abdm.paint.with_alpha(text, 0.1), field: abdm.paint.with_alpha(surface, 0.5), hover: abdm.paint.with_alpha(text, 0.07), press: abdm.paint.with_alpha(text, 0.14)
+        blue: 0xFF4791BF, link: if dark { 0xFF4F9BCA } else { 0xFF2A6A93 }, violet: 0xFFB85DFF
+        good: if dark { 0xFF14A600 } else { 0xFF0D6B00 }, caution: 0xFFFFBE56, bad: if dark { 0xFFFF5757 } else { 0xFFC22626 }, busy: 0xFF2F77D4
+    }
+}
+pub fn of(p: abdm.pane.Pane) -> Colours { colours(p.theme.dark) }
+
+/// The text again, as strong as this.
+pub fn Colours.faded(c: Colours, alpha: f64) -> u32 { abdm.paint.with_alpha(c.text, alpha) }
+/// The original's yellow is hard to read on the light background.
+pub fn Colours.ink(c: Colours, tone: Tone) -> u32 { match tone { .Good => c.good, .Caution => if c.dark { c.caution } else { 0xFF8A5500 }, .Bad => c.bad, .Plain => c.text } }
+pub fn Colours.gradient(c: Colours, alpha: f64) -> abdm.paint.Brush { .Linear { angle: 90.0, stops: [(0.0, abdm.paint.with_alpha(c.blue, alpha)), (1.0, abdm.paint.with_alpha(c.violet, alpha))] } }
+
+pub fn glyph(kind: abdm.state.FileKind) -> abdm.icons.Glyph {
+    match kind { .Archive => .CompactArchive, .Program => .CompactProgram, .Video => .CompactVideo, .Music => .CompactMusic, .Picture => .CompactPicture, .Document => .CompactDocument, .Other => .CompactFile }
+}
+
+pub fn small() -> abdm.letters.Font { abdm.letters.Font { face: .Number, size: 10.0 } }
+pub fn body() -> abdm.letters.Font { abdm.letters.Font { face: .Number, size: 12.0 } }
+pub fn heading() -> abdm.letters.Font { abdm.letters.Font { face: .Number, size: 14.0 } }
+/// How long a progress takes to go to its new value.
+pub const GLIDE: f64 = 480.0
+pub const TITLE: f64 = 32.0
+
+// -------------------------------------------------------------- what is above a window, and what is held
+
+/// The list of a `select` that is open, and the button that is held down. Each window has one of these.
+pub struct Above {
+    open: str = ""
+    area: abdm.paint.Rect = abdm.paint.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    options: Vec<str> = []
+    current: u64 = 0
+    chosen: Option<u64> = .None
+    held: str = ""
+    since: f64 = 0.0
+    /// This press has done the other thing already.
+    pub is_over: bool = false
+}
+
+pub fn Above.has_list(a: Above) -> bool { !a.open.is_empty() }
+
+/// Before anything else in the window: the keyboard belongs to an open list.
+pub fn Above.begin(mut a: Above, mut p: abdm.pane.Pane) {
+    if a.open.is_empty() { return }
+    if p.take(.Down).is_some() && a.current + 1 < a.options.len() { a.choose(mut p, a.current + 1) }
+    if p.take(.Up).is_some() && a.current > 0 { a.choose(mut p, a.current - 1) }
+    if p.take(.Return).is_some() || p.take(.Escape).is_some() || p.take(.Tab).is_some() { a.close(mut p) }
+}
+
+priv fn Above.choose(mut a: Above, mut p: abdm.pane.Pane, index: u64) { a.current = index; a.chosen = .Some(index); a.keep_in_view(mut p); p.again(0.0) }
+/// The current one is always in view.
+priv fn Above.keep_in_view(a: Above, mut p: abdm.pane.Pane) { p.scroll_to("list", std.f64.max(a.current.to_f64() - 5.0, 0.0) * 22.0, 0.0) }
+fn Above.close(mut a: Above, mut p: abdm.pane.Pane) { a.open = ""; p.again(0.0) }
+
+/// After everything else in the window: the open list lies above it.
+pub fn Above.end(mut a: Above, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi } {
+    if a.open.is_empty() { return }
+    let c = of(p)
+    let area = a.area
+    if outside(mut p, "list/out", area) { a.close(mut p); return }
+    let here = p.go_from("list/here", 0.0, 1.0, abdm.theme.QUICK, .Out)
+    let old = p.canvas.clip_to(abdm.paint.rect(area.x, area.y, area.w, area.h * here))
+    p.canvas.fill_plain(area, 0.0, c.surface)
+    p.canvas.border(area, 0.0, 1.0, c.line)
+    let inner = area.inset(1.0)
+    let s = scroll(mut p, "list", inner, a.options.len().to_f64() * 22.0, 0.0)
+    let picked: Option<u64> = .None
+    for i in 0..a.options.len() {
+        let (row, id) = (abdm.paint.rect(inner.x, s.y + i.to_f64() * 22.0, inner.w, 22.0), "list/$i")
+        if p.press_by_mouse(id, row) { picked = .Some(i) }
+        if p.hover(id) { p.canvas.fill_plain(row, 0.0, c.hover) }
+        let is_current = i == a.current
+        p.line(a.options[i], body(), abdm.paint.rect(row.x + 4.0, row.y, row.w - if is_current { 24.0 } else { 8.0 }, 22.0), .Left, c.faded(if is_current { 1.0 } else { 0.75 }))
+        if is_current { p.icon(.CompactCheck, 12.0, row.right() - 16.0, row.y + 5.0, c.text) }
+    }
+    scrolled(mut p, "list", s, 6.0, 0.0)
+    p.canvas.unclip(old)
+    if picked is .Some(i) { if i != a.current { a.choose(mut p, i) }; a.close(mut p) }
+}
+
+/// Everything around something that is open above the window. Returns whether it was pressed, which closes what is open.
+pub fn outside(mut p: abdm.pane.Pane, id: str, area: abdm.paint.Rect) -> bool {
+    p.region(id, abdm.paint.rect(0.0, 0.0, p.w, p.h))
+    p.region("$id/not here", area)
+    p.pressed(id) || p.right_pressed(id)
+}
+
+/// Whether a button is held down for half a second, or was pressed with the right one. Then `is_over` is true until the next
+/// press, and letting it go means nothing.
+pub fn Above.hold(mut a: Above, mut p: abdm.pane.Pane, id: str) -> bool {
+    if p.right_pressed(id) { a.is_over = false; return true }
+    if p.pressed(id) { a.is_over = false; a.held = id.clone(); a.since = p.now }
+    if a.held != id { return false }
+    if !p.held(id) { a.held = ""; return false }
+    let left = a.since + 500.0 - p.now
+    if left > 0.0 { p.again(left); return false }
+    a.held = ""
+    a.is_over = true
+    true
+}
+
+// -------------------------------------------------------------- buttons
+
+/// Whether the keyboard is on it. The mouse never brings it there.
+pub fn is_focused(p: abdm.pane.Pane, id: str) -> bool { p.active && p.has_focus(id) }
+
+/// What lies over something while the mouse is on it, or presses it.
+priv fn shade(mut p: abdm.pane.Pane, id: str, area: abdm.paint.Rect, radius: f64, lit: bool, down: bool) {
+    let c = of(p)
+    let on = p.fade("$id/lit", lit || down, abdm.theme.QUICK)
+    let deep = p.fade("$id/down", down, abdm.theme.QUICK)
+    p.canvas.fill_plain(area, radius, abdm.paint.mix(abdm.paint.mix(abdm.paint.with_alpha(c.text, 0.0), c.hover, on), c.press, deep))
+}
+
+/// What a button with a frame looks like.
+pub fn face(mut p: abdm.pane.Pane, id: str, area: abdm.paint.Rect, frame: abdm.paint.Brush, inside: u32, wash: abdm.paint.Brush, lit: bool, down: bool) {
+    p.canvas.fill(area, 10.0, frame)
+    p.canvas.fill_plain(area.inset(1.0), 9.0, inside)
+    p.canvas.fill(area.inset(1.0), 9.0, wash)
+    shade(mut p, id, area.inset(1.0), 9.0, lit, down)
+}
+
+pub struct ButtonLook {
+    /// The one thing to do here.
+    pub primary: bool = false
+    /// The colour of its words. 0: the usual one.
+    pub ink: u32 = 0
+    /// The room beside the words.
+    pub side: f64 = 24.0
+    pub disabled: bool = false
+}
+
+pub fn button_width(mut p: abdm.pane.Pane, text: str, side: f64) -> f64 needs { abdm.letters.Gdi } { p.letters.width(text, body()) + 2.0 * side + 2.0 }
+
+/// A button that begins at `x`. It is 28 high and as wide as it has to be.
+pub fn button(mut p: abdm.pane.Pane, id: str, x: f64, y: f64, text: str, look: ButtonLook) -> bool needs { abdm.letters.Gdi } {
+    button_in(mut p, id, abdm.paint.rect(x, y, button_width(mut p, text, look.side), 28.0), text, look)
+}
+
+pub fn button_in(mut p: abdm.pane.Pane, id: str, area: abdm.paint.Rect, text: str, look: ButtonLook) -> bool needs { abdm.letters.Gdi } {
+    let (c, on) = (of(p), !look.disabled)
+    let done = p.press(id, area, on)
+    let focused = on && is_focused(p, id)
+    let frame = if look.primary { c.gradient(if on { 1.0 } else { 0.5 }) } else { abdm.paint.plain(if focused { c.blue } else { c.line }) }
+    let wash = if look.primary { c.gradient(0.3) } else { abdm.paint.plain(abdm.paint.with_alpha(c.surface, if on { 1.0 } else { 0.5 })) }
+    face(mut p, id, area, frame, c.background, wash, on && p.hover(id), on && p.is_down(id))
+    if look.primary && focused { p.canvas.border(area.inset(3.0), 7.0, 1.0, c.text) }
+    let ink = if look.ink == 0 { c.text } else { look.ink }
+    p.line(text, body(), area, .Middle, if on { ink } else { abdm.paint.with_alpha(ink, 0.5) })
+    done
+}
+
+/// A square button with only an icon.
+pub fn icon_button(mut p: abdm.pane.Pane, id: str, x: f64, y: f64, g: abdm.icons.Glyph, hint: str, tint: u32, attention: bool) -> bool {
+    let (c, area) = (of(p), abdm.paint.rect(x, y, 28.0, 28.0))
+    let done = p.press(id, area, true)
+    let frame = if is_focused(p, id) { c.blue } else if attention { abdm.paint.with_alpha(c.blue, 0.6) } else { c.line }
+    face(mut p, id, area, abdm.paint.plain(frame), c.surface, abdm.paint.plain(0), p.hover(id), p.is_down(id))
+    p.icon_in(g, 16.0, area, tint)
+    if !hint.is_empty() { p.hint(id, hint) }
+    done
+}
+
+pub fn flat_width(mut p: abdm.pane.Pane, text: str, g: abdm.icons.Glyph) -> f64 needs { abdm.letters.Gdi } { p.letters.width(text, body()) + if g == .None { 24.0 } else { 40.0 } }
+
+/// A button without a frame: words, with an icon before them if there is one. It is 32 high.
+pub fn flat_button(mut p: abdm.pane.Pane, id: str, x: f64, y: f64, text: str, g: abdm.icons.Glyph, ink: u32, enabled: bool) -> bool needs { abdm.letters.Gdi } {
+    let area = abdm.paint.rect(x, y, flat_width(mut p, text, g), 32.0)
+    let done = p.press(id, area, enabled)
+    let old = p.canvas.opacity
+    if !enabled { p.canvas.opacity = old * 0.5 }
+    shade(mut p, id, area, 4.0, enabled && (p.hover(id) || is_focused(p, id)), enabled && p.is_down(id))
+    let left = x + 16.0
+    if g != .None { p.icon(g, 16.0, x + 8.0, y + 8.0, ink); left = x + 32.0 }
+    p.line(text, body(), abdm.paint.rect(left, y, area.w, 32.0), .Left, ink)
+    p.canvas.opacity = old
+    done
+}
+
+/// Small words that act like a link, at the lower edge of their room. They are cut if they are too long for it.
+pub fn link(mut p: abdm.pane.Pane, id: str, room: abdm.paint.Rect, text: str, ink: u32) -> bool needs { abdm.letters.Gdi } {
+    let font = small()
+    let area = abdm.paint.rect(room.x, room.y, std.f64.min(room.w, p.letters.width(text, font)), room.h)
+    let done = p.press_with(id, area, true, .Hand)
+    p.line(text, font, abdm.paint.rect(area.x, area.bottom() - font.height(), area.w + 0.5, font.height()), .Left, ink)
+    let lit = p.fade("$id/lit", p.hover(id) || is_focused(p, id), abdm.theme.QUICK)
+    p.canvas.fill_plain(abdm.paint.rect(area.x, area.bottom() - 1.0, area.w, 1.0), 0.0, abdm.paint.with_alpha(ink, lit))
+    done
+}
+
+/// A button with an icon at the end of a field, 32 wide.
+pub fn field_button(mut p: abdm.pane.Pane, id: str, x: f64, y: f64, g: abdm.icons.Glyph) -> bool {
+    let area = abdm.paint.rect(x, y, 32.0, 32.0)
+    let done = p.press(id, area, true)
+    shade(mut p, id, area.inset(3.0), 4.0, p.hover(id) || is_focused(p, id), p.is_down(id))
+    p.icon_in(g, 16.0, area, of(p).text)
+    done
+}
+
+// -------------------------------------------------------------- ways to choose
+
+/// The cell of a tick. It fills with the gradient, and the tick is drawn from its left end to its right one.
+pub fn tick_box(mut p: abdm.pane.Pane, id: str, x: f64, y: f64, size: f64, on: bool, lit: bool, focused: bool) {
+    let (c, cell, radius) = (of(p), abdm.paint.rect(x, y, size, size), size * 0.25)
+    let glow = p.fade("$id/edge", lit, abdm.theme.QUICK)
+    p.canvas.border(cell, radius, 1.0, abdm.paint.mix(c.faded(0.25), c.blue, glow))
+    let shown = p.fade("$id/on", on, abdm.theme.NORMAL)
+    if shown > 0.0 {
+        let old = p.canvas.opacity
+        p.canvas.opacity = old * shown
+        p.canvas.fill(cell, radius, c.gradient(1.0))
+        let clip = p.canvas.clip_to(abdm.paint.rect(x, y, size * shown, size))
+        p.icon(.CompactCheck, size, x, y, 0xFFFFFFFF)
+        p.canvas.unclip(clip)
+        p.canvas.opacity = old
+    }
+    if focused { p.canvas.border(cell.inset(-3.0), radius + 3.0, 1.0, c.blue) }
+}
+
+/// Something that is on or off, 18 high, or 12 with small words beside it. Returns whether it was pressed.
+pub fn tick(mut p: abdm.pane.Pane, id: str, x: f64, y: f64, room: f64, text: str, on: bool) -> bool needs { abdm.letters.Gdi } {
+    let size = if text.is_empty() { 18.0 } else { 12.0 }
+    let words = if text.is_empty() { 0.0 } else { std.f64.min(p.letters.width(text, small()) + 0.5, room - 18.0) }
+    let done = p.press(id, abdm.paint.rect(x, y, if text.is_empty() { size } else { size + 6.0 + words }, size), true)
+    tick_box(mut p, id, x, y, size, on, p.hover(id), is_focused(p, id))
+    p.line(text, small(), abdm.paint.rect(x + 18.0, y, words, size), .Left, of(p).text)
+    done
+}
+
+/// One of a few. The others show under it when it is pressed. Returns another one that was chosen. It is 24 high.
+pub fn Above.select(mut a: Above, mut p: abdm.pane.Pane, id: str, x: f64, y: f64, w: f64, options: Vec<str>, current: u64) -> Option<u64> needs { abdm.letters.Gdi } {
+    let (c, area) = (of(p), abdm.paint.rect(x, y, w, 24.0))
+    let chosen: Option<u64> = .None
+    if a.chosen is .Some(i) { if a.open == id || a.open.is_empty() { a.chosen = .None; if i < options.len() && i != current { chosen = .Some(i) } } }
+    if p.press(id, area, !options.is_empty()) {
+        let h = std.num.min(options.len(), 6).to_f64() * 22.0 + 2.0
+        a.open = id.clone()
+        a.options = options.clone()
+        a.current = current
+        a.chosen = .None
+        a.area = abdm.paint.rect(x, std.f64.max(std.f64.min(area.bottom(), p.h - h), 0.0), w, h)
+        a.keep_in_view(mut p)
+    }
+    let lit = p.fade("$id/edge", a.open == id || is_focused(p, id), abdm.theme.QUICK)
+    p.canvas.fill_plain(area, 0.0, c.surface)
+    p.canvas.border(area, 0.0, 1.0, abdm.paint.mix(c.line, c.blue, lit))
+    let shown = chosen ?? current
+    if shown < options.len() { p.line(options[shown], body(), abdm.paint.rect(x + 5.0, y, w - 31.0, 24.0), .Left, c.text) }
+    p.canvas.fill_plain(abdm.paint.rect(area.right() - 22.0, y + 1.0, 1.0, 22.0), 0.0, c.line)
+    p.icon(.CompactChevronDown, 12.0, area.right() - 17.0, y + 6.0, c.text)
+    chosen
+}
+
+// -------------------------------------------------------------- scrolling
+
+/// Begin what scrolls. Its bar reaches up by `above`, beside what is there.
+pub fn scroll(mut p: abdm.pane.Pane, id: str, area: abdm.paint.Rect, content: f64, above: f64) -> abdm.pane.Scrolling { p.scroll_with(id, area, content, 16.0, above) }
+
+/// The end of it, with its broad bar if there is more to see.
+pub fn scrolled(mut p: abdm.pane.Pane, id: str, s: abdm.pane.Scrolling, thickness: f64, above: f64) {
+    p.canvas.unclip(s.old)
+    let beyond = s.content - s.area.h
+    if beyond <= 0.5 { return }
+    let (bar, high) = ("$id/bar", s.area.h + above)
+    let thumb = std.f64.clamp(high * s.area.h / std.f64.max(s.content, 1.0), 16.0, std.f64.max(high, 16.0))
+    let left = s.area.right() - thickness - 4.0
+    p.region(bar, abdm.paint.rect(left, s.area.y - above, thickness + 4.0, high))
+    let lit = p.go("$bar/lit", if p.hover(bar) || p.held(bar) { 0.3 } else { 0.1 }, 300.0, .Out)
+    let y = s.area.y - above + std.f64.max(high - thumb, 1.0) * std.f64.clamp((s.area.y - s.y) / beyond, 0.0, 1.0)
+    p.canvas.fill_plain(abdm.paint.rect(left, y, thickness, thumb), thickness / 3.0, of(p).faded(lit))
+}
+
+// -------------------------------------------------------------- what the windows are put together from
+
+/// The thin line between things.
+pub fn line(mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) { p.canvas.fill_plain(abdm.paint.rect(x, y, w, 1.0), 0.0, of(p).line) }
+
+/// The background and the title bar.
+pub fn frame(mut p: abdm.pane.Pane, title: str, can_maximize: bool, is_maximized: bool) -> abdm.small.Reply needs { abdm.letters.Gdi } {
+    let c = of(p)
+    p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, p.w, p.h), 0.0, c.background)
+    abdm.small.title_bar_in(mut p, title, body(), abdm.home.Caption { text: c.text, away: c.faded(0.65), hover: c.hover, window: c.background }, can_maximize, is_maximized)
+}
+
+/// The bar with the buttons at the bottom of a window. Returns where they are. It is 45 high.
+pub fn footer(mut p: abdm.pane.Pane) -> f64 {
+    let (c, y) = (of(p), p.h - 45.0)
+    p.canvas.fill_plain(abdm.paint.rect(0.0, y, p.w, 1.0), 0.0, c.faded(0.15))
+    p.canvas.fill_plain(abdm.paint.rect(0.0, y + 1.0, p.w, 44.0), 0.0, c.field)
+    y + 9.0
+}
+
+/// Something that comes in with a small movement: how far it is, from 0 to 1. What is painted until `arrived` has that opacity.
+@derive(Copy)
+pub struct Arrival { pub here: f64, old: f64 }
+pub fn arriving(mut p: abdm.pane.Pane, id: str) -> Arrival {
+    let here = p.go_from("$id/here", 0.0, 1.0, abdm.theme.NORMAL, .Out)
+    let old = p.canvas.opacity
+    p.canvas.opacity = old * here
+    Arrival { here, old }
+}
+/// How far away it still is, from there.
+pub fn Arrival.off(a: Arrival, from: f64) -> f64 { (1.0 - a.here) * from }
+pub fn arrived(mut p: abdm.pane.Pane, a: Arrival) { p.canvas.opacity = a.old }
+
+/// A sheet with a title that opens above the window. What is in it begins 35 below its upper edge, at the returned place.
+pub fn sheet(mut p: abdm.pane.Pane, id: str, area: abdm.paint.Rect, title: str, title_font: abdm.letters.Font) -> (Arrival, f64) needs { abdm.letters.Gdi } {
+    let (c, a) = (of(p), arriving(mut p, id))
+    let area = abdm.paint.rect(area.x, area.y + a.off(-6.0), area.w, area.h)
+    p.canvas.fill(area, 6.0, .Linear { angle: 135.0, stops: [(0.0, c.surface), (1.0, c.background)] })
+    p.canvas.border(area, 6.0, 2.0, c.line)
+    p.line(title, title_font, abdm.paint.rect(area.x + 2.0, area.y + 2.0, area.w - 4.0, 32.0), .Middle, c.text)
+    line(mut p, area.x + 2.0, area.y + 34.0, area.w - 4.0)
+    (a, area.y + 35.0)
+}
+
+/// One option: its title, a few words about it, and room for what sets it at the right.
+@derive(Copy)
+pub struct Placed { pub h: f64, pub x: f64, pub y: f64 }
+
+pub fn option_height(mut p: abdm.pane.Pane, w: f64, title: str, hint: str, control: (f64, f64)) -> f64 needs { abdm.letters.Gdi } { 16.0 + std.f64.max(option_words(mut p, w, title, hint, control.0), control.1) }
+priv fn option_words(mut p: abdm.pane.Pane, w: f64, title: str, hint: str, control: f64) -> f64 needs { abdm.letters.Gdi } {
+    let room = w - 40.0 - control
+    p.lines_height(title, body(), room) + if hint.is_empty() { 0.0 } else { 2.0 + p.lines_height(hint, small(), room) }
+}
+/// Returns how high it is, and where its control goes, which has this size.
+pub fn option_row(mut p: abdm.pane.Pane, x: f64, y: f64, w: f64, title: str, hint: str, control: (f64, f64)) -> Placed needs { abdm.letters.Gdi } {
+    let (c, words, room) = (of(p), option_words(mut p, w, title, hint, control.0), w - 40.0 - control.0)
+    let h = 16.0 + std.f64.max(words, control.1)
+    let top = y + (h - words) / 2.0
+    let below = top + p.lines(title, body(), x + 16.0, top, room, c.text)
+    if !hint.is_empty() { let _ = p.lines(hint, small(), x + 16.0, below + 2.0, room, c.faded(0.75)) }
+    Placed { h, x: x + w - 16.0 - control.0, y: y + (h - control.1) / 2.0 }
+}
+
+/// A quarter of a circle that goes round while something is being looked up. It is 16 wide and high.
+pub fn spinner(mut p: abdm.pane.Pane, x: f64, y: f64) {
+    let turn = p.wave(1100.0) * 2.0 * std.f64.PI - std.f64.PI / 2.0
+    let scale = p.canvas.scale
+    let n = std.f64.ceil(20.0 * scale).to_u64()
+    let (sin, cos) = (std.f64.sin(turn), std.f64.cos(turn))
+    let cover: Vec<f64> = []
+    for row in 0..n { for column in 0..n {
+        let (dx, dy) = ((column.to_f64() + 0.5) / scale - 10.0, (row.to_f64() + 0.5) / scale - 10.0)
+        // Turned, so that it goes from the right end of the circle to its lower one.
+        let (u, v) = (dx * cos + dy * sin, dy * cos - dx * sin)
+        let away = if v < 0.0 { std.f64.max(std.f64.abs(u - 6.0), -v) } else if u < 0.0 { std.f64.max(std.f64.abs(v - 6.0), -u) } else { std.f64.abs(std.f64.sqrt(u * u + v * v) - 6.0) }
+        cover.push(std.f64.clamp(0.5 - (away - 2.0) * scale, 0.0, 1.0))
+    } }
+    let place = (std.f64.floor((x - 2.0) * scale + 0.5).to_i64(), std.f64.floor((y - 2.0) * scale + 0.5).to_i64())
+    p.canvas.stamp(abdm.vector.mask(cover, n, n), place.0, place.1, of(p).blue)
+}

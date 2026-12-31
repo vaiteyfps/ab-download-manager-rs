@@ -1,0 +1,306 @@
+/// The parts of a file, and which connection works on which. The same rules as in the Rust version.
+///
+/// What always holds, for every part:
+/// - from <= current <= received <= to + 1;
+/// - the bytes from..current are on the disk, current..received are in the memory of the connection that works
+///   on the part;
+/// - a part is never cut before `received`, so no byte is lost or written twice.
+///
+/// Times are in nanoseconds.
+namespace abdm.parts
+
+const SECOND: u64 = 1_000_000_000
+/// A free connection takes over what is left of a part that would need longer than this many seconds.
+const TOO_LONG: f64 = 5.0
+/// A connection has this long to show how fast it is, and counts as silent after this long.
+const GRACE: u64 = 3_000_000_000
+/// A part that was taken over gets twice the time of the one before, but not more than this.
+const MOST_GRACE: u64 = 60_000_000_000
+/// The speed of a connection is looked at in stretches of this length.
+const STRETCH: u64 = 2_000_000_000
+
+/// One byte range of a file. Without `to`, it goes on until the server stops.
+@derive(std.Json, Eq, std.Show, Copy)
+pub struct Part { pub from: u64, pub to: Option<u64> = .None, pub current: u64 }
+
+pub fn part(from: u64, to: Option<u64>) -> Part { Part { from, to, current: from } }
+pub fn Part.is_complete(p: Part) -> bool { match p.to { .Some(to) => p.current > to, .None => false } }
+/// Whether its numbers can be true. (No file has 2^60 bytes.)
+pub fn Part.makes_sense(p: Part) -> bool {
+    let most: u64 = 1 << 60
+    p.from <= p.current && p.current <= most && (match p.to { .Some(to) => p.from <= to && to < most && p.current <= to + 1, .None => true })
+}
+pub fn Part.downloaded(p: Part) -> u64 { p.current - p.from }
+
+/// How fast the bytes of a part arrive.
+@derive(Copy)
+struct Pace {
+    /// Since when its connection works on it, and what arrived since.
+    begun: u64 = 0
+    total: u64 = 0
+    /// When something arrived the last time.
+    last: u64 = 0
+    /// The stretch of time that is not over yet: since when, and what arrived.
+    since: u64 = 0
+    fresh: u64 = 0
+    /// Bytes per second in the stretch before.
+    earlier: Option<f64> = .None
+}
+
+priv fn pace_from(now: u64) -> Pace { Pace { begun: now, last: now, since: now } }
+
+priv fn per_second(bytes: u64, time: u64) -> f64 {
+    let seconds = time.to_f64() / 1e9
+    bytes.to_f64() / (if seconds < 0.001 { 0.001 } else { seconds })
+}
+
+priv fn passed(now: u64, then: u64) -> u64 { if now > then { now - then } else { 0 } }
+
+priv fn Pace.add(mut p: Pace, bytes: u64, now: u64) {
+    if passed(now, p.since) >= STRETCH {
+        p.earlier = .Some(per_second(p.fresh, passed(now, p.since)))
+        p.since = now
+        p.fresh = 0
+    }
+    p.fresh += bytes
+    p.total += bytes
+    p.last = now
+}
+
+/// Bytes per second in the last few seconds.
+priv fn Pace.newest(p: Pace, now: u64) -> f64 {
+    if passed(now, p.last) >= GRACE { return 0.0 }
+    let time = passed(now, p.since)
+    match p.earlier { .Some(speed) if time < STRETCH => speed, _ => per_second(p.fresh, time) }
+}
+
+@derive(Copy)
+struct Slot {
+    part: Part
+    /// The next byte its connection is waiting for.
+    received: u64
+    /// A connection works on it.
+    busy: bool = false
+    /// The size was unknown and the server sent nothing: an empty file.
+    empty: bool = false
+    /// Another connection has taken over the whole part, of which nothing had arrived.
+    taken: bool = false
+    /// The connection that works on it was cut off.
+    cut: bool = false
+    pace: Pace = Pace {}
+    /// It is not slow: it waits for the speed limit, or before it tries again.
+    waits: bool = false
+    grace: u64 = GRACE
+}
+
+priv fn slot(p: Part, now: u64) -> Slot { Slot { part: p, received: p.current, pace: pace_from(now) } }
+
+priv fn Slot.hand_out(mut s: Slot, now: u64) {
+    s.busy = true
+    s.cut = false
+    s.begin(now)
+}
+
+priv fn Slot.begin(mut s: Slot, now: u64) {
+    s.pace = pace_from(now)
+    s.waits = false
+}
+
+priv fn Slot.is_done(s: Slot) -> bool { s.empty || s.taken || s.part.is_complete() }
+
+/// Bytes that have not arrived yet; none if the size is unknown.
+priv fn Slot.missing(s: Slot) -> Option<u64> {
+    if s.taken { return .Some(0) }
+    match s.part.to { .Some(to) => .Some(if to + 1 > s.received { to + 1 - s.received } else { 0 }), .None => .None }
+}
+
+/// Whether another connection, which gets `other` bytes per second, should do the rest.
+priv fn Slot.is_too_slow(s: Slot, other: f64, now: u64) -> bool {
+    let missing = s.missing() ?? 0
+    if missing == 0 || !s.busy || s.waits || passed(now, s.pace.begun) < s.grace { return false }
+    let pace = s.pace.newest(now)
+    pace < 1.0 || (missing.to_f64() / pace > TOO_LONG && pace * 2.0 < other)
+}
+
+/// The parts of one file while it is being downloaded.
+pub struct Table { priv slots: Vec<Slot> = [] }
+
+/// What there is to do for a connection: this part, nothing right now, or nothing any more.
+@derive(Copy, Eq, std.Show)
+pub enum Work { Part(u64), Later, Nothing }
+
+pub fn table(parts: Vec<Part>, now: u64) -> Table {
+    let slots: Vec<Slot> = []
+    for p in parts { slots.push(slot(p, now)) }
+    Table { slots }
+}
+
+/// The parts in the order of the file, and whether a connection is working on each.
+pub fn Table.list_busy(t: Table) -> Vec<(Part, bool)> {
+    let out: Vec<(Part, bool)> = []
+    for s in t.slots { if !s.taken { out.push((s.part, s.busy && !s.is_done())) } }
+    out.sort_by_key { entry => entry.0.from }
+    out
+}
+
+pub fn Table.list(t: Table) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for entry in t.list_busy() { out.push(entry.0) }
+    out
+}
+
+/// Bytes on the disk.
+pub fn Table.downloaded(t: Table) -> u64 {
+    let sum: u64 = 0
+    for s in t.slots { sum += s.part.downloaded() }
+    sum
+}
+
+pub fn Table.all_done(t: Table) -> bool {
+    for s in t.slots { if !s.is_done() { return false } }
+    true
+}
+
+/// Find work for a connection: a part that nobody works on or, if parts may be split (into pieces of `least` or
+/// more), the second half of the one with the most left to do. When there is nothing left to split, it is the
+/// whole rest of a part whose connection is too slow. `pace`: how fast this one was before.
+pub fn Table.assign(mut t: Table, least: Option<u64>, pace: f64, now: u64) -> Work {
+    for i in 0..t.slots.len() {
+        if !t.slots[i].busy && !t.slots[i].is_done() {
+            t.slots[i].hand_out(now)
+            return .Part(i)
+        }
+    }
+    let .Some(least) = least else { return .Nothing }
+    let found = t.split_longest(least, now)
+    if found is .None { found = t.take_over(pace, now) }
+    let .Some(new) = found else { return if t.all_done() { Work.Nothing } else { Work.Later } }
+    let added = new
+    added.hand_out(now)
+    t.slots.push(added)
+    .Part(t.slots.len() - 1)
+}
+
+/// Cut the part with the most left to do in two, and return the second half.
+priv fn Table.split_longest(mut t: Table, least: u64, now: u64) -> Option<Slot> {
+    let (best, most, cut_at) = (0u64, 0u64, 0u64)
+    for i in 0..t.slots.len() {
+        let s = t.slots[i]
+        let missing = s.missing() ?? 0
+        if s.part.to is .Some(to) {
+            if missing >= most && middle_of(s.received, to, least) is .Some(middle) { best = i; most = missing; cut_at = middle }
+        }
+    }
+    if cut_at == 0 { return .None }
+    let end = t.slots[best].part.to
+    t.slots[best].part.to = .Some(cut_at - 1)
+    .Some(slot(part(cut_at, end), now))
+}
+
+/// Cut off a connection that is too slow. Returns what has not arrived yet of its part; what has, it still
+/// writes to the disk itself.
+priv fn Table.take_over(mut t: Table, pace: f64, now: u64) -> Option<Slot> {
+    let (best, most) = (0u64, 0u64)
+    for i in 0..t.slots.len() {
+        let missing = t.slots[i].missing() ?? 0
+        if missing >= most && t.slots[i].is_too_slow(pace, now) { best = i; most = missing }
+    }
+    if most == 0 { return .None }
+    let old = t.slots[best]
+    t.slots[best].cut = true
+    if old.received == old.part.from { t.slots[best].taken = true } else { t.slots[best].part.to = .Some(old.received - 1) }
+    let rest = slot(part(old.received, old.part.to), now)
+    // More time for the next one: perhaps the server needs that long for every answer.
+    rest.grace = std.num.min(old.grace * 2, MOST_GRACE)
+    .Some(rest)
+}
+
+/// Whether the connection that works on this part was cut off.
+pub fn Table.is_cut(t: Table, i: u64) -> bool { t.slots[i].cut }
+
+/// The connection is finished with a part, whether that is complete or not. Returns how fast it was.
+pub fn Table.release(mut t: Table, i: u64) -> f64 {
+    t.slots[i].busy = false
+    let pace = t.slots[i].pace
+    per_second(pace.total, passed(pace.last, pace.begun))
+}
+
+/// The connection failed, and waits before it tries again.
+pub fn Table.rest(mut t: Table, i: u64) { t.slots[i].waits = true }
+
+/// What is missing of a part (first and last byte), for a new connection. `from_start`: the server cannot
+/// continue a part, so it begins again.
+pub fn Table.begin(mut t: Table, i: u64, from_start: bool, now: u64) -> Option<(u64, Option<u64>)> {
+    t.slots[i].begin(now)
+    if from_start { t.slots[i].part.current = t.slots[i].part.from }
+    t.slots[i].received = t.slots[i].part.current
+    if t.slots[i].is_done() { .None } else { .Some((t.slots[i].part.current, t.slots[i].part.to)) }
+}
+
+/// Bytes arrived. They may have to wait for the speed limit now, until they are kept.
+pub fn Table.heard(mut t: Table, i: u64, bytes: u64, now: u64) {
+    t.slots[i].pace.add(bytes, now)
+    t.slots[i].waits = true
+}
+
+/// Keep those of the bytes that still belong to the part (it may have been split): how many, and whether they
+/// are the last ones.
+pub fn Table.keep(mut t: Table, i: u64, arrived: u64) -> (u64, bool) {
+    t.slots[i].waits = false
+    let bytes = match t.slots[i].missing() { .Some(missing) => std.num.min(missing, arrived), .None => arrived }
+    t.slots[i].received += bytes
+    (bytes, t.slots[i].missing() == .Some(0))
+}
+
+/// Everything before `position` is on the disk.
+pub fn Table.written(mut t: Table, i: u64, position: u64) { t.slots[i].part.current = position }
+
+pub fn Table.position(t: Table, i: u64) -> u64 { t.slots[i].part.current }
+
+/// The server has nothing more to send for a part. False: it ended too early, and the rest can be asked for
+/// again.
+pub fn Table.end(mut t: Table, i: u64) -> bool {
+    let s = t.slots[i]
+    if s.taken { return true }
+    if s.part.to is .Some(to) { return s.part.current > to }
+    // Of a file of unknown size, this is the end.
+    if s.part.downloaded() == 0 { t.slots[i].empty = true } else { t.slots[i].part.to = .Some(s.part.current - 1) }
+    true
+}
+
+/// The parts a new download begins with: one per connection, none smaller than `least` (unless the whole file
+/// is). Without its size, or on a server that cannot continue a download, a file is a single part.
+pub fn initial(size: Option<u64>, resumable: bool, connections: u32, least: u64) -> Vec<Part> {
+    let .Some(size) = size else { return [part(0, .None)] }
+    if size == 0 { return [] }
+    let least = std.num.max(1, least)
+    let most = (size - 1) / least + 1
+    let count = if resumable { std.num.min(std.num.max(1, connections.to_u64()), most) } else { 1 }
+    let (length, longer) = (size / count, size % count)
+    let parts: Vec<Part> = []
+    for i in 0..count {
+        let from = i * length + std.num.min(i, longer)
+        parts.push(part(from, .Some(from + length + (if i < longer { 1u64 } else { 0u64 }) - 1)))
+    }
+    parts
+}
+
+/// Whether saved parts cover a file of `size` bytes without gaps, each with a position that makes sense.
+pub fn cover(parts: Vec<Part>, size: u64) -> bool {
+    let sorted = parts.clone()
+    sorted.sort_by_key { p => p.from }
+    let expected: u64 = 0
+    for p in sorted {
+        let .Some(to) = p.to else { return false }
+        if to == std.u64.MAX || p.from != expected || to < p.from || p.current < p.from || p.current > to + 1 { return false }
+        expected = to + 1
+    }
+    size > 0 && expected == size
+}
+
+/// Where to cut what is left of a part (next..=to) in two, or nothing if the halves would be too small.
+priv fn middle_of(next: u64, to: u64, least: u64) -> Option<u64> {
+    if to == std.u64.MAX || to + 1 < next { return .None }
+    let left = to + 1 - next
+    if left / 2 >= std.num.max(1, least) { .Some(next + left / 2) } else { .None }
+}

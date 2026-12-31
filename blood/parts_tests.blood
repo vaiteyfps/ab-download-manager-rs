@@ -1,0 +1,167 @@
+namespace abdm.parts
+
+priv fn some(from: u64, to: u64, current: u64) -> Part { Part { from, to: .Some(to), current } }
+priv fn ranges(parts: Vec<Part>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for p in parts { out.push((p.from, p.to ?? 0)) }
+    out
+}
+
+test "files are split evenly" {
+    assert ranges(initial(.Some(100), true, 4, 1)) == [(0, 24), (25, 49), (50, 74), (75, 99)]
+    assert ranges(initial(.Some(10), true, 3, 1)) == [(0, 3), (4, 6), (7, 9)]
+    assert initial(.Some(1000), true, 8, 400).len() == 3
+    assert ranges(initial(.Some(1), true, 8, 512)) == [(0, 0)]
+    assert ranges(initial(.Some(1000), false, 8, 1)) == [(0, 999)]
+    assert initial(.None, true, 8, 1) == [part(0, .None)]
+    assert initial(.Some(0), true, 8, 1).is_empty()
+    let sizes: Vec<u64> = [1, 2, 7, 511, 512, 513, 1_048_576, 123_456_789]
+    let counts: Vec<u32> = [1, 2, 3, 8, 32]
+    for size in sizes {
+        for count in counts {
+            let parts = initial(.Some(size), true, count, 1024)
+            assert cover(parts, size) && parts.len() <= count.to_u64()
+        }
+    }
+}
+
+test "saved parts are checked" {
+    let good: Vec<Part> = [some(10, 19, 20), some(0, 9, 5)]
+    assert cover(good, 20) && !cover(good, 21)
+    assert !cover([some(0, 9, 0), some(11, 19, 11)], 20)
+    assert !cover([some(0, 9, 11)], 10)
+    assert !cover([part(0, .None)], 10)
+    assert !cover([some(0, std.u64.MAX, 0)], 10)
+    assert !cover([], 0)
+}
+
+test "the rest is halved" {
+    assert middle_of(0, 99, 10) == .Some(50)
+    assert middle_of(90, 99, 10) is .None && middle_of(100, 99, 1) is .None && middle_of(99, 99, 0) is .None
+}
+
+test "a free connection takes over half of the longest part" {
+    let t = table([part(0, .Some(99)), part(100, .Some(1099))], 0)
+    assert t.assign(.None, 0.0, 0) == .Part(0) && t.assign(.None, 0.0, 0) == .Part(1)
+    assert t.assign(.None, 0.0, 0) == .Nothing
+    // 200 bytes of the second part have arrived, 100 of them are on the disk.
+    assert t.begin(1, false, 0) == .Some((100, .Some(1099)))
+    assert t.keep(1, 200) == (200, false)
+    t.written(1, 200)
+    assert t.assign(.Some(10), 0.0, 0) == .Part(2)
+    assert ranges(t.list()) == [(0, 99), (100, 699), (700, 1099)]
+    // The first connection only keeps what is still its own.
+    assert t.keep(1, 500) == (400, true)
+    t.written(1, 700)
+    assert t.end(1) && !t.all_done() && t.downloaded() == 600
+    let busy = t.list_busy()
+    assert busy[0].1 && !busy[1].1 && busy[2].1
+}
+
+test "a connection that ends too early leaves the rest" {
+    let t = table([part(0, .Some(99))], 0)
+    assert t.assign(.None, 0.0, 0) == .Part(0)
+    let _ = t.keep(0, 30)
+    t.written(0, 30)
+    assert !t.end(0)
+    let _ = t.release(0)
+    assert t.assign(.None, 0.0, 0) == .Part(0)
+    assert t.begin(0, false, 0) == .Some((30, .Some(99)))
+    assert t.begin(0, true, 0) == .Some((0, .Some(99)))
+}
+
+test "a free connection takes over from a slow one" {
+    let t = table([part(0, .Some(999))], 0)
+    assert t.assign(.Some(600), 0.0, 0) == .Part(0)
+    for second in 1..=4u64 {
+        t.heard(0, 20, second * SECOND)
+        assert t.assign(.Some(600), 1000.0, 9 * SECOND) == .Later
+        let _ = t.keep(0, 20)
+    }
+    t.written(0, 60)
+    assert t.assign(.Some(600), 30.0, 4 * SECOND) == .Later
+    assert t.assign(.Some(600), 1000.0, 4 * SECOND) == .Part(1)
+    assert t.is_cut(0) && !t.is_cut(1)
+    assert ranges(t.list()) == [(0, 79), (80, 999)]
+    assert t.keep(0, 20) == (0, true)
+    t.written(0, 80)
+    let _ = t.release(0)
+    // The new one is silent. It gets twice the time, then the whole part goes to the next one.
+    assert t.begin(1, false, 4 * SECOND) == .Some((80, .Some(999)))
+    assert t.assign(.Some(600), 0.0, 9 * SECOND) == .Later
+    assert t.assign(.Some(600), 0.0, 11 * SECOND) == .Part(2)
+    assert t.is_cut(1) && ranges(t.list()) == [(0, 79), (80, 999)]
+    assert t.keep(1, 500) == (0, true) && t.end(1)
+    let _ = t.release(1)
+    // One that failed and waits is left alone.
+    t.rest(2)
+    assert t.assign(.Some(600), 1000.0, 100 * SECOND) == .Later
+}
+
+struct Link { on: bool = false, part: u64 = 0, written: u64 = 0, held: u64 = 0 }
+
+/// Connections begin, receive, write, break off, fall silent and take over parts in any order.
+test "every byte is written exactly once" {
+    let random = std.rand.seeded(20_261_228)
+    let (splits, cuts) = (0u64, 0u64)
+    for _round in 0..2000u64 {
+        let (size, least) = (1 + random.below(5000), 1 + random.below(300))
+        let t = table(initial(.Some(size), true, (1 + random.below(8)).to_u32(), least), 0)
+        let before = t.list().len()
+        let writes = Vec.filled<u8>(size, 0)
+        let links: Vec<Link> = []
+        for _ in 0..6u64 { links.push(Link {}) }
+        let (now, silent) = (0u64, random.below(7))
+        while !t.all_done() {
+            now += random.below(500) * 1_000_000
+            let who = random.below(6)
+            if !links[who].on {
+                if t.assign(.Some(least), 1e9, now) is .Part(i) {
+                    let .Some(range) = t.begin(i, false, now) else { assert false; return }
+                    links[who] = Link { on: true, part: i, written: range.0 }
+                }
+                continue
+            }
+            let i = links[who].part
+            let was_cut = t.is_cut(i)
+            let over = was_cut || random.below(20) == 0
+            if !over && who != silent {
+                let arrived = 1 + random.below(400)
+                t.heard(i, arrived, now)
+                let (bytes, last) = t.keep(i, arrived)
+                links[who].held += bytes
+                over = last
+            }
+            if over || random.below(3) == 0 {
+                for byte in links[who].written..links[who].written + links[who].held { writes[byte] += 1 }
+                links[who].written += links[who].held
+                links[who].held = 0
+                t.written(i, links[who].written)
+            }
+            if over {
+                if was_cut { cuts += 1 }
+                let _ = t.end(i)
+                let _ = t.release(i)
+                links[who].on = false
+            }
+            assert cover(t.list(), size)
+        }
+        splits += t.list().len() - before
+        for count in writes { assert count == 1 }
+    }
+    assert splits > 1000 && cuts > 500
+}
+
+test "a file of unknown size ends with the connection" {
+    let t = table([part(0, .None)], 0)
+    assert t.keep(0, 7) == (7, false)
+    t.written(0, 7)
+    assert t.end(0) && t.list() == [some(0, 6, 7)]
+    let empty = table([part(0, .None)], 0)
+    assert empty.end(0) && empty.all_done()
+}
+
+test "parts are saved like in the Rust version" {
+    assert std.json.encode(some(0, 9, 5)) == "{\"from\":0,\"to\":9,\"current\":5}"
+    assert std.json.decode<Part>("{\"from\":0,\"to\":null,\"current\":5}")? == Part { from: 0, to: .None, current: 5 }
+}

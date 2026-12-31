@@ -1,0 +1,97 @@
+/// Use the pane's monotonic clock so measuring and painting the same frame do not advance it twice.
+namespace abdm.home
+
+struct Transition { ids: Vec<u64>, at: f64, arriving: bool = false }
+
+/// The app supplies changes as they arrive, on the same time base as Pane.begin.
+pub fn Home.downloads_changed(mut h: Home, move changed: Vec<abdm.manager.Snapshot>, removed: Vec<u64>, now: f64, calm: bool) needs { std.sys.Clock } {
+    let ids = h.list.downloads_changed(changed,removed)
+    if !ids.is_empty() {
+        if calm { h.list.settle(ids); h.list.end_settling(ids) }
+        else { h.transitions.push(Transition { ids, at: now+1700.0 }) }
+    }
+    h.list_changed()
+    if h.totals.is_active() && h.sample_at < 0.0 { h.sample_at = now+1000.0 }
+}
+
+fn Home.tick(mut h: Home, mut p: abdm.pane.Pane) needs { std.sys.Clock } {
+    if h.totals.is_active() {
+        if h.sample_at < 0.0 { h.sample_at = p.now+1000.0 }
+        if p.now >= h.sample_at { h.sample(); h.sample_at = p.now+1000.0 }
+        p.again(h.sample_at-p.now)
+    }
+    if h.transitions.is_empty() { return }
+    let pending = std.mem.replace(mut h.transitions,[])
+    let refresh = false
+    for t in move pending {
+        if t.at > p.now && !p.calm { p.again(t.at-p.now); h.transitions.push(t); continue }
+        refresh = true
+        if !t.arriving {
+            h.list.settle(t.ids)
+            if !p.calm {
+                for id in t.ids { let _ = h.coming.remove(id) }
+                h.transitions.push(Transition { ids: t.ids, at: p.now+450.0, arriving: true })
+                p.again(450.0)
+                continue
+            }
+        }
+        h.list.end_settling(t.ids)
+    }
+    if refresh { h.list_changed() }
+}
+
+test "sample immediately then every second only while active and reset the peak" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        let p = abdm.pane.pane(940.0,580.0,1.0,abdm.theme.dark())
+        let h = home(abdm.listing.new(abdm.listing.View {},[],[],[]))
+        let d = abdm.state.sample()
+        d.status = .Downloading
+        d.speed = 8192
+        h.downloads_changed([d.clone()],[],30.0,false)
+        assert h.speeds.now == 1 && h.speeds.peak() == 8192
+        p.begin(1029.0)
+        h.tick(mut p)
+        assert h.speeds.now == 1 && p.next == 1.0
+        p.begin(1030.0)
+        h.tick(mut p)
+        h.tick(mut p)
+        assert h.speeds.now == 2 && p.next == 1000.0
+        d.status = .Paused
+        h.downloads_changed([d.clone()],[],1100.0,false)
+        p.begin(3100.0)
+        h.tick(mut p)
+        assert p.next < 0.0 && h.speeds.now == 2
+        d.speed = 1024
+        d.status = .Downloading
+        h.downloads_changed([d],[],3200.0,false)
+        assert h.speeds.now == 1 && h.speeds.peak() == 1024
+    }
+}
+
+test "finished cards stay 1700 ms then settle for 450 ms or immediately without motion" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        let p = abdm.pane.pane(940.0,580.0,1.0,abdm.theme.light())
+        for calm in [true,false] {
+            let d = abdm.state.sample()
+            d.status = .Downloading
+            let h = home(abdm.listing.new(abdm.listing.View {},[d.clone()],[],[]))
+            d.status = .Completed
+            d.complete_time = .Some(9)
+            h.downloads_changed([d],[],100.0,calm)
+            if !calm {
+                p.begin(1799.0)
+                h.tick(mut p)
+                assert h.rows[0].finishing && !h.rows[0].settling && p.next == 1.0
+                p.begin(1800.0)
+                h.tick(mut p)
+                assert !h.rows[0].finishing && h.rows[0].settling && p.next == 450.0
+                p.begin(2249.0)
+                h.tick(mut p)
+                assert h.rows[0].settling
+                p.begin(2250.0)
+                h.tick(mut p)
+            }
+            assert !h.rows[0].finishing && !h.rows[0].settling && h.transitions.is_empty()
+        }
+    }
+}

@@ -1,0 +1,156 @@
+/// From a link to what there is to download.
+namespace abdm.hls
+
+const MAX_PLAYLIST_BYTES: u64 = 16_777_216
+
+/// What there is to know about a stream before it is downloaded.
+@derive(Eq, std.Show)
+pub struct Stream {
+    /// The qualities on offer, best first; empty if there is only one.
+    pub qualities: Vec<Quality> = []
+    /// Its length in seconds; none if it has no end (a live stream).
+    pub duration: Option<f64> = .None
+    /// The extension its file will get: "ts" or "mp4", or "aac" or "mp3" if it is only sound.
+    pub container: str = "ts"
+    /// Its segments are encrypted (which is no obstacle: the playlist says where the key is).
+    pub encrypted: bool = false
+    /// The sound of the best quality is not in the video. It becomes a second file.
+    pub separate_sound: bool = false
+}
+
+/// One quality of a stream.
+@derive(Eq, std.Show)
+pub struct Quality {
+    /// The address of its playlist, which `NewDownload.hls_variant` takes. Behind a "#" it says which quality it is, because
+    /// many sites change the address every time.
+    pub uri: str
+    /// Its name for the user, like "1080p (5000 kbps)".
+    pub label: str
+}
+
+/// A media playlist that becomes one file.
+@derive(Eq, std.Show)
+pub struct Track {
+    /// Goes at the end of the file's name, like " (audio)"; empty for the video.
+    pub suffix: str
+    /// Where its playlist came from, after all redirects.
+    pub url: str
+    priv playlist: MediaPlaylist
+}
+
+/// The extension of its file: "ts", "mp4", "aac" or "mp3".
+pub fn Track.container(t: Track) -> str { t.playlist.container() }
+
+/// Everything this uses.
+pub bundle Web = { abdm.net.WinHttp, abdm.net.Post, abdm.windows.Windows }
+
+/// Work out what to download for the link of `request`: the video, and its sound if that comes separately (so never
+/// nothing). `variant` is the address of the quality that the user chose; none = the best.
+pub fn plan(client: abdm.net.Client, request: abdm.request.Request, variant: Option<str>, stop: () -> bool) -> Vec<Track> needs { Web } fails { abdm.failure.Error } {
+    match load(client, request, request.url, stop)? {
+        (url, .Media(playlist)) => [Track { suffix: "", url: url.clone(), playlist: playlist.clone() }]
+        (_, .Master { variants, audio }) => {
+            let found = match variant { .Some(address) => chosen(variants, address), .None => best(variants, audio) }
+            let .Some(v) = found else { fail error(if variant is .Some(_) { "the chosen quality is no longer offered" } else { "no playable variant" }) }
+            let tracks: Vec<Track> = [load_track(client, request, v.url, "", stop)?]
+            if separate_sound(v, audio) is .Some(sound) { tracks.push(load_track(client, request, sound, " (audio)", stop)?) }
+            tracks
+        }
+    }
+}
+
+/// What there is to know about the stream at the link of `request`.
+pub fn inspect(client: abdm.net.Client, request: abdm.request.Request, stop: () -> bool) -> Stream needs { Web } fails { abdm.failure.Error } {
+    match load(client, request, request.url, stop)? {
+        (_, .Media(playlist)) => describe(playlist)
+        (_, .Master { variants, audio }) => {
+            // The qualities are worth showing even if the best of them cannot be read right now.
+            let out = Stream {}
+            if best(variants, audio) is .Some(v) {
+                if (try load_track(client, request, v.url, "", stop)) is .Ok(track) { out = describe(track.playlist) }
+                out.separate_sound = separate_sound(v, audio) is .Some(_)
+            }
+            let sorted = variants.clone()
+            sorted.sort_by_key { v => std.u64.MAX - v.bandwidth }
+            for v in sorted { out.qualities.push(Quality { uri: marked_address(v), label: label(v, audio) }) }
+            out
+        }
+    }
+}
+
+/// What to tell about a stream with this playlist.
+priv fn describe(m: MediaPlaylist) -> Stream { Stream { duration: if m.ended { .Some(m.duration()) } else { .None }, container: m.container(), encrypted: m.is_encrypted() } }
+
+/// Which quality a variant is, in words that stay the same.
+priv fn mark(v: Variant) -> str { "${v.bandwidth}-${v.resolution ?? ""}" }
+
+/// The address of a quality for the user's choice. When the download starts, the playlist is read again, and many sites then
+/// give other addresses, with a new token in them. So behind a "#" this one says which quality it is.
+priv fn marked_address(v: Variant) -> str {
+    let marked = "${before_mark(v.url)}#${mark(v)}"
+    match try std.url.parse(marked) { .Ok(url) => url.href(), .Err(_) => marked }
+}
+
+priv fn before_mark(url: str) -> str { url[0..index_of(url, '#', 0)].clone() }
+priv fn mark_in(url: str) -> Option<str> { let at = index_of(url, '#', 0); if at == url.len() { .None } else { .Some(url[at + 1..url.len()].clone()) } }
+
+/// The quality the user chose by its address: the one that still has it, or else the one that is the same quality.
+priv fn chosen(variants: Vec<Variant>, address: str) -> Option<Variant> {
+    for v in variants { if v.url == address || marked_address(v) == address { return .Some(v.clone()) } }
+    let quality = mark_in(address)?
+    for v in variants { if mark_in(marked_address(v)) == .Some(quality.clone()) { return .Some(v.clone()) } }
+    .None
+}
+
+/// The best quality that has its sound in the video, or just the best. One without a picture is only taken if there is
+/// nothing else.
+priv fn best(variants: Vec<Variant>, audio: Vec<Rendition>) -> Option<Variant> {
+    let (out, most): (Option<Variant>, (u64, u64)) = (.None, (0, 0))
+    for v in variants {
+        let rank: u64 = (if v.has_picture { 2 } else { 0 }) + (if separate_sound(v, audio) is .None { 1 } else { 0 })
+        if out is .None || rank > most.0 || (rank == most.0 && v.bandwidth >= most.1) { out = .Some(v.clone()); most = (rank, v.bandwidth) }
+    }
+    out
+}
+
+/// Where the sound of a variant is, if it is not in the video itself.
+priv fn separate_sound(v: Variant, audio: Vec<Rendition>) -> Option<str> {
+    let group = v.audio_group?
+    let offered = audio.filter { r => r.group == group }
+    let at = offered.find_index { r => r.default }
+    if at is .None { at = offered.find_index { r => r.url is .None } }
+    if at is .None && !offered.is_empty() { at = .Some(0) }
+    offered[at?].url.clone()
+}
+
+/// The name of a quality, like "1080p (5000 kbps)". What matters most comes first, because the list it is shown in is narrow.
+priv fn label(v: Variant, audio: Vec<Rendition>) -> str {
+    let kbps = v.bandwidth / 1000
+    if !v.has_picture { return "Sound only ($kbps kbps)" }
+    let sound = if separate_sound(v, audio) is .Some(_) { " + sound file" } else { "" }
+    match v.resolution {
+        .Some(resolution) => {
+            let size = match abdm.names.cut(resolution, "x") { .Some(pair) => "${pair.1}p", .None => resolution.clone() }
+            "$size$sound ($kbps kbps)"
+        }
+        .None => if kbps > 0 { "$kbps kbps$sound" } else { "Default" }
+    }
+}
+
+/// A playlist, and where it came from after all redirects.
+priv fn load(client: abdm.net.Client, request: abdm.request.Request, url: std.url.Url, stop: () -> bool) -> (str, Playlist) needs { Web } fails { abdm.failure.Error } {
+    let answer = abdm.net.send(client, request.for_url(url), abdm.net.Ask {}, stop)?
+    let (status, from) = (answer.status, answer.url.clone())
+    let body: std.Result<Option<std.bytes.Bytes>, abdm.failure.Error> = if status >= 200 && status < 300 { try answer.read_all(MAX_PLAYLIST_BYTES, stop) } else { .Err(.HttpStatus { status }) }
+    answer.close()
+    let .Some(bytes) = body? else { fail error("playlist too large") }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch { _ => fail error("playlist is not valid UTF-8") }
+    (from.href(), parse(text.clone(), from)?)
+}
+
+priv fn load_track(client: abdm.net.Client, request: abdm.request.Request, url: str, suffix: str, stop: () -> bool) -> Track needs { Web } fails { abdm.failure.Error } {
+    match load(client, request, abdm.request.valid_link(url)?, stop)? {
+        (from, .Media(playlist)) => Track { suffix: suffix.clone(), url: from.clone(), playlist: playlist.clone() }
+        (_, .Master { .. }) => fail error("nested master playlists are not supported")
+    }
+}

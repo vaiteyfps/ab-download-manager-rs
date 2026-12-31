@@ -1,0 +1,129 @@
+/// Passes on what the engine reports to the windows. Many things can change at once, and running downloads report all the time.
+/// So news are collected for a moment, and the windows get them together.
+namespace abdm.app
+
+/// News wait this long for others that belong to them.
+const COLLECT_MS: u64 = 40
+/// The windows are not bothered more often than this.
+const AT_MOST_EVERY: u64 = 200_000_000
+/// So often it looks whether the app ends.
+const LOOK_EVERY: u64 = 500_000_000
+
+/// How a download was when the windows were last told.
+@derive(Copy, Eq)
+struct Last {
+    status: abdm.item.Status
+    /// When it was last started. A small file can end again between two looks, but then this is another time.
+    started: i64
+    speed: u64
+}
+
+priv fn last_of(d: abdm.manager.Snapshot) -> Last { Last { status: d.status, started: d.last_try, speed: d.speed } }
+
+pub struct Known { all: Map<u64, Last> = Map.new<u64, Last>() }
+
+pub fn known(downloads: Vec<abdm.manager.Snapshot>) -> Known {
+    let out = Known {}
+    for d in downloads { out.all.insert(d.id, last_of(d)) }
+    out
+}
+
+/// Take in what changed. Returns the downloads that finished or failed since the last time.
+pub fn Known.update(mut k: Known, changed: Vec<abdm.manager.Snapshot>, removed: Vec<u64>) -> Vec<abdm.manager.Snapshot> {
+    let ended: Vec<abdm.manager.Snapshot> = []
+    for d in changed {
+        let now = last_of(d)
+        let is_same = match k.all.lookup(d.id) { .Some(before) => before.status == now.status && before.started == now.started, .None => false }
+        k.all.insert(d.id, now)
+        if (now.status == .Completed || now.status == .Error) && !is_same { ended.push(d.clone()) }
+    }
+    for id in removed { let _ = k.all.remove(id) }
+    ended
+}
+
+fn Known.missing_in(k: Known, downloads: Vec<abdm.manager.Snapshot>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in k.all.keys() { if downloads.find_index({ d => d.id == id }) is .None { out.push(id) } }
+    out
+}
+
+/// How many downloads run, and their speed together.
+pub fn Known.running(k: Known) -> (u64, u64) {
+    let (count, speed) = (0u64, 0u64)
+    for last in k.all.values() { if last.status == .Downloading { count += 1; speed += last.speed } }
+    (count, speed)
+}
+
+/// Runs until the app ends.
+pub fn forward() needs { Office, abdm.manager.Core, abdm.desktop.Port } {
+    let (seen, known, last) = (abdm.manager.event_count(), known(abdm.manager.list()), 0u64)
+    Office.state { mut s => s.listening = true }
+    while !is_leaving() {
+        if abdm.manager.event_count() == seen { abdm.manager.Store.wait_event(LOOK_EVERY); continue }
+        let _ = try std.tasks.sleep(std.time.millis(COLLECT_MS.to_i64()))
+        let passed = std.sys.Clock.now() - last
+        if last > 0 && passed < AT_MOST_EVERY { let _ = try std.tasks.sleep(std.time.nanos(AT_MOST_EVERY - passed)) }
+        let before = seen
+        let events = abdm.manager.events_since(mut seen)
+        // If some events were missed, look at everything again.
+        report(events, seen - before > events.len(), mut known)
+        last = std.sys.Clock.now()
+    }
+}
+
+priv fn report(events: Vec<abdm.manager.Event>, everything: bool, mut known: Known) needs { Office, abdm.manager.Store, abdm.live.Jobs, abdm.desktop.Port } {
+    let (ids, removed, changed): (Vec<u64>, Vec<u64>, Vec<abdm.manager.Snapshot>) = ([], [], [])
+    let (queues, settings, limit, done) = (everything, everything, everything, false)
+    for e in events {
+        match e {
+            .Changed { id } => if !ids.contains(id) { ids.push(id) }
+            .Removed { id } => if !removed.contains(id) { removed.push(id) }
+            .QueuesChanged => queues = true
+            .SettingsChanged => settings = true
+            .SpeedLimitChanged => limit = true
+            .AllDone => done = true
+        }
+    }
+    if everything {
+        changed = abdm.manager.list()
+        for id in known.missing_in(changed) { if !removed.contains(id) { removed.push(id) } }
+    } else { for id in ids { if abdm.manager.get(id) is .Some(d) { changed.push(d) } } }
+    if !changed.is_empty() || !removed.is_empty() {
+        let ended = known.update(changed, removed)
+        tell(.Downloads { changed, removed, ended, running: known.running() })
+    }
+    if queues { tell(.Queues) }
+    if settings { tell(.Settings) }
+    if limit { tell(.SpeedLimit) }
+    if done { tell(.AllDone) }
+}
+
+priv fn seen_as(status: abdm.item.Status, started: i64) -> abdm.manager.Snapshot {
+    let d = abdm.state.sample()
+    d.id = 1
+    d.status = status
+    d.last_try = started
+    d.speed = 100
+    d
+}
+
+test "each end is told once" {
+    let k = known([seen_as(.Downloading, 1)])
+    assert k.running() == (1, 100)
+    assert k.update([seen_as(.Downloading, 1)], []).is_empty()
+    assert k.update([seen_as(.Completed, 1)], []).len() == 1
+    assert k.running() == (0, 0)
+    assert k.update([seen_as(.Completed, 1)], []).is_empty()
+    // It was started again, and ended again before anybody looked.
+    assert k.update([seen_as(.Completed, 2)], []).len() == 1
+    assert k.update([seen_as(.Error, 2)], []).len() == 1
+    assert k.update([seen_as(.Paused, 3)], []).is_empty()
+}
+
+test "what was finished at the start is not news" {
+    let k = known([seen_as(.Completed, 1)])
+    assert k.update([seen_as(.Completed, 1)], []).is_empty()
+    assert k.missing_in([]) == [1] && k.missing_in([seen_as(.Completed, 1)]).is_empty()
+    let _ = k.update([], [1])
+    assert k.missing_in([]).is_empty()
+}

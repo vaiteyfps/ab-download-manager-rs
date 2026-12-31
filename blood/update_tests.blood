@@ -1,0 +1,220 @@
+namespace abdm.update
+
+priv fn seed(n: u8) -> [u8; 32] { let out: [u8; 32] = [0u8; 32]; for i in 0..32u64 { out[i] = n }; out }
+priv fn key_hex(n: u8) -> str { abdm.checksum.hex(std.crypto.ed25519_public(seed(n))) }
+
+priv fn payload() -> Payload {
+    Payload { app: APP_ID.clone(), version: "1.2.3", target: TARGET.clone(), file: "AB Download Manager Blood_1.2.3_x64-setup.exe", size: 10, sha256: std.text.repeat("a", 64), notes: "n", pub_date: 1 }
+}
+
+priv fn encoded(text: str) -> str { abdm.request.base64(std.bytes.of_str(text).view_of()) }
+
+/// Write a `latest.json`, as the publisher does.
+fn signed(text: str, n: u8) -> str {
+    std.json.encode(Manifest { payload: encoded(text), signature: abdm.request.base64(std.crypto.ed25519_sign_bytes(seed(n), std.bytes.of_str(text).view_of())) })
+}
+priv fn sign(p: Payload, n: u8) -> str { signed(std.json.encode(p), n) }
+
+priv fn read_with(json: str, key: str) -> Payload fails { abdm.failure.Error } { verify_manifest(std.bytes.of_str(json).view_of(), public_key(key)?)? }
+priv fn why(json: str) -> str { match try read_with(json, key_hex(7)) { .Ok(_) => "", .Err(.Update { why }) => why.clone(), .Err(_) => "?" } }
+
+test "only the publisher's signature counts" {
+    let good = sign(payload(), 7)
+    assert read_with(good, key_hex(7))? == payload()
+    assert why(sign(payload(), 8)).contains("not signed")
+    // Another payload under the real signature, like a new version number on an old installer.
+    let newer = payload()
+    newer.version = "9.9.9"
+    let forged = std.json.decode<Manifest>(good)?
+    forged.payload = encoded(std.json.encode(newer))
+    assert why(std.json.encode(forged)).contains("not signed")
+    // One changed letter of the signature.
+    let bent = std.json.decode<Manifest>(good)?
+    bent.signature = "${if bent.signature.starts_with("A") { "B" } else { "A" }}${bent.signature[1..bent.signature.len()]}"
+    assert why(std.json.encode(bent)).contains("not signed")
+}
+
+test "signatures of others are understood" {
+    // RFC 8032, 7.1, TEST 3. So this is the same signature that the publisher's tool makes, not only one of our own.
+    let key = public_key("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")?
+    let text = "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
+    let signature: Vec<u8> = []
+    for i in 0..64u64 { signature.push(abdm.names.hex(text.byte(2 * i)) * 16 + abdm.names.hex(text.byte(2 * i + 1))) }
+    let message: Vec<u8> = [0xaf, 0x82]
+    assert std.crypto.ed25519_verify_bytes(key, message.view_of(), signature.view_of()) == .Valid
+    message[1] = 0x83
+    assert std.crypto.ed25519_verify_bytes(key, message.view_of(), signature.view_of()) == .Invalid
+}
+
+test "broken manifests are refused" {
+    let good = std.json.decode<Manifest>(sign(payload(), 7))?
+    assert why(std.json.encode(Manifest { payload: "%", signature: good.signature.clone() })).contains("malformed update manifest")
+    for bad in ["%", "AAAA", ""] { assert why(std.json.encode(Manifest { payload: good.payload.clone(), signature: bad.clone() })).contains("malformed update signature") }
+    assert !why("").is_empty() && !why("{}").is_empty() && !why(signed("{}", 7)).is_empty()
+}
+
+priv fn changed(change: (mut Payload) -> ()) -> str { let p = payload(); change(mut p); why(sign(p, 7)) }
+
+test "payloads are checked" {
+    assert changed({ mut p => p.size = MOST_INSTALLER }).is_empty()
+    assert changed({ mut p => p.app = "other" }).contains("different app")
+    // The Rust version, which is signed with the same key.
+    assert changed({ mut p => p.app = "ab-download-manager-rs" }).contains("different app")
+    for bad in ["..\\..\\evil.exe", "a..exe", ".exe", "C:setup.exe", "setup.msi.bat", "a/b.exe", "${std.text.repeat("a", 200)}.exe"] { assert changed({ mut p => p.file = bad.clone() }).contains("invalid installer name") }
+    assert changed({ mut p => p.size = 0 }).contains("invalid installer size") && changed({ mut p => p.size = MOST_INSTALLER + 1 }).contains("invalid installer size")
+    for bad in ["zz", std.text.repeat("A", 64), std.text.repeat("g", 64)] { assert changed({ mut p => p.sha256 = bad.clone() }).contains("invalid installer hash") }
+    assert changed({ mut p => p.version = "latest" }).contains("invalid version")
+}
+
+test "versions only go up" {
+    assert is_newer("0.3.0", "0.2.0") && is_newer("0.10.0", "0.9.9") && is_newer("1.0.0", "1.0.0-beta") && is_newer("1.0.0-beta.10", "1.0.0-beta.9")
+    assert is_newer("1.0.0-beta", "1.0.0-7") && is_newer("1.0.0-a.1", "1.0.0-a") && is_newer("0.12.1", "0.12.0")
+    assert !is_newer("0.2.0", "0.2.0") && !is_newer("0.1.9", "0.2.0") && !is_newer("1.0.0-beta", "1.0.0") && !is_newer("garbage", "0.2.0") && !is_newer("1.0.0+2", "1.0.0+1")
+    for bad in ["", "1", "1.2", "1.2.3.4", "01.2.3", "1.2.x", "v1.2.3", "1.2.3-", "1.2.3-01", " 1.2.3", "1.2.99999999999999999999"] { assert version(bad).is_none() }
+}
+
+test "public keys" {
+    let text = key_hex(7)
+    assert public_key(" ${text.upper()} \n")? == std.crypto.ed25519_public(seed(7))
+    for bad in ["", "abc", "zz", text[2..64].clone(), "${text}00", std.text.repeat("zz", 32)] { assert (try public_key(bad)) is .Err(_) }
+}
+
+test "repositories and tokens" {
+    assert is_repo("owner/ab-download-manager_rs.x")
+    for bad in ["", "a", "a/", "/b", "a/b/c", "../x", "a/..", "a/b?x=1", "a /b", "a/b#", "a/ü", "a/${std.text.repeat("b", 101)}"] { assert !is_repo(bad) && (try github(bad, "")) is .Err(_) }
+    assert github("a/b", " ")?.token == "" && github("a/b", " github_pat_secret\n")?.token == "github_pat_secret"
+    // Nothing can be smuggled into the request behind it.
+    assert (try github("a/b", "tok\r\nX: y")) is .Err(_)
+}
+
+priv fn tagged(tag: str) -> Release { Release { tag_name: tag.clone() } }
+
+test "only the releases of this version count" {
+    assert newest([tagged("v0.13.0"), tagged("blood-v0.12.9"), tagged("blood-v0.12.10"), tagged("blood-vx"), tagged("blood-v0.12.1")]).map({ move r => r.tag_name.clone() }) == .Some("blood-v0.12.10")
+    assert newest([tagged("v0.13.0"), Release { tag_name: "blood-v9.0.0", draft: true }]).is_none()
+    assert shortened("äö") == "äö" && shortened(std.text.repeat("ä", 4001)).len() == 8000
+}
+
+// ------------------------------------------------------------------ with a server
+
+const INSTALLER: str = "this is the installer"
+
+/// `r/<how>/repos/a/b/releases...`: what the server for these tests answers. `how` says what is wrong with it.
+pub fn answer(raw: abdm.raw.Raw, asked: abdm.raw.Asked, rest: str) needs { std.sys.Net, std.tasks.Tasks, abdm.crypt.Cng } {
+    let (how, path) = abdm.names.cut(rest, "/") ?? ("", "")
+    if how == "private" && asked.request.header("authorization") != .Some("Bearer secret") { asked.head("404 Not Found", "Content-Length: 0\n"); return }
+    if how == "refused" { asked.head("403 Forbidden", "Content-Length: 0\n"); return }
+    let port = (abdm.names.cut(asked.request.header("host") ?? "", ":") ?? ("", "")).1
+    let p = payload()
+    p.size = INSTALLER.len()
+    p.sha256 = abdm.checksum.hex(std.crypto.sha256(std.bytes.of_str(INSTALLER).view_of()))
+    if how == "old" { p.version = "1.0.0" }
+    if how == "arm" { p.target = "windows-aarch64" }
+    if how == "wrong-hash" { p.sha256 = std.text.repeat("a", 64) }
+    let manifest = sign(p, if how == "stranger" { 8 } else { 7 })
+    match path {
+        "repos/a/b/releases?per_page=100" => {
+            let file = if how == "missing" { "other.exe" } else { p.file.clone() }
+            let assets = if how == "bare" { "" } else { "{\"id\":1,\"name\":\"latest.json\",\"size\":${manifest.len()},\"url\":\"x\"},{\"id\":2,\"name\":${std.json.encode(file)},\"size\":${p.size}}" }
+            let text = if how == "nonsense" { "<html>" } else if how == "none" { "[]" } else { "[{\"tag_name\":\"v7.0.0\",\"assets\":[]},{\"tag_name\":\"blood-v1.2.3\",\"draft\":false,\"prerelease\":true,\"assets\":[$assets]}]" }
+            asked.good(raw, std.bytes.of_str(text), "")
+        }
+        "repos/a/b/releases/assets/1" => asked.good(raw, std.bytes.of_str(manifest), "")
+        // GitHub sends the file from another server, which must not see the token.
+        "repos/a/b/releases/assets/2" => asked.head("302 Found", "Location: http://localhost:$port/update/$how/file\nContent-Length: 0\n")
+        "file" => {
+            if asked.request.header("authorization").is_some() { raw.flag.store(true, .SeqCst) }
+            asked.good(raw, std.bytes.of_str(if how == "swapped" { "this is not the setup" } else if how == "longer" { "$INSTALLER and more" } else { INSTALLER }), "")
+        }
+        _ => asked.head("404 Not Found", "Content-Length: 0\n")
+    }
+}
+
+priv fn look(client: abdm.net.Client, port: u16, how: str, token: str) -> Option<Info> needs { Tools } fails { abdm.failure.Error } {
+    check(client, github("a/b", token)?.at("http://127.0.0.1:$port/update/$how"), "1.0.0", key_hex(7), { => false })?
+}
+
+priv fn trouble(client: abdm.net.Client, port: u16, how: str, token: str) -> str needs { Tools } { match try look(client, port, how, token) { .Ok(.Some(_)) => "found", .Ok(.None) => "none", .Err(.Update { why }) => why.clone(), .Err(e) => e.text() } }
+
+priv fn fetch(client: abdm.net.Client, port: u16, how: str, folder: str) -> str needs { Tools } fails { abdm.failure.Error } {
+    let source = github("a/b", "secret")?.at("http://127.0.0.1:$port/update/$how")
+    let .Some(info) = look(client, port, how, "secret")? else { fail failed("nothing found") }
+    let seen = 0u64
+    let path = download(client, source, info, folder, { received, size => if size == INSTALLER.len() { seen = received } }, { => false })?
+    if seen != INSTALLER.len() { fail failed("progress $seen") }
+    path
+}
+
+priv fn fetches(client: abdm.net.Client, port: u16, folder: str) -> str needs { Tools } {
+    let path = match try fetch(client, port, "good", folder) { .Ok(path) => path, .Err(e) => return e.text() }
+    if (std.sys.Fs.read_text(path) ?? "") != INSTALLER { return "content" }
+    // A file that is there already is not touched.
+    if (try fetch(client, port, "good", folder)) is .Ok(_) { return "written over" }
+    let _ = try std.sys.Fs.remove(path)
+    for how in ["wrong-hash", "swapped", "longer"] {
+        if (try fetch(client, port, how, folder)) is .Ok(_) { return how.clone() }
+        if std.sys.Fs.exists(path) ?? true { return "$how: still there" }
+    }
+    ""
+}
+
+priv fn expectations(client: abdm.net.Client, port: u16) -> str needs { Tools } {
+    let known: Vec<(str, str, str)> = [
+        ("good", "", "found"), ("private", "secret", "found"), ("private", "", "if the repository is private"), ("private", "other", "no release found in the update repository"), ("refused", "", "GitHub refused")
+        ("old", "", "none"), ("arm", "", "none"), ("none", "", "none"), ("stranger", "", "not signed"), ("bare", "", "no signed update manifest"), ("missing", "", "does not contain the signed installer"), ("nonsense", "", "unexpected reply")
+    ]
+    for (how, token, expected) in known {
+        let got = trouble(client, port, how, token)
+        if !got.contains(expected) { return "$how: $got" }
+    }
+    ""
+}
+
+test "updates are found, checked and fetched" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, std.tasks.PoolTasks } {
+        let (dir, raw, why) = (std.r#test.TempDir.keep(std.r#test.TempDir.new()?), abdm.raw.new(), "")
+        abdm.raw.with_server(raw) { port =>
+            scope {
+                let post = fork { abdm.net.run() }
+                match try abdm.net.client(abdm.settings.Proxy { mode: .None }) {
+                    .Ok(client) => { why = expectations(client, port); if why.is_empty() { why = fetches(client, port, dir) }; client.close() }
+                    .Err(e) => why = e.text()
+                }
+                abdm.net.Post.finish()
+                std.tasks.Task.join_ok(move post)
+            }
+        }?
+        assert why == ""
+        assert !raw.flag.load(.SeqCst)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a checked installer can start but not change" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live } {
+        let dir = std.r#test.TempDir.new()?
+        let (installer, other) = (abdm.names.join(dir.path(), "setup.exe"), abdm.names.join(dir.path(), "other.exe"))
+        let _ = try std.sys.Fs.write(installer, std.sys.Fs.read(abdm.names.join(abdm.process.system_folder() ?? "", "where.exe")) ?? [])
+        let _ = try std.sys.Fs.write(other, std.bytes.of_str("not signed"))
+        let info = Info { version: "1.2.3", notes: "", published: 0, file: "setup.exe", size: (std.sys.Fs.read(installer) ?? []).len(), sha256: abdm.checksum.sha256(installer) ?? "", asset: 1 }
+        let held = abdm.windows.hold(installer, 1)
+        assert held != std.u64.MAX
+        assert (try std.sys.Fs.write(installer, [1])) is .Err(_) && (try std.sys.Fs.rename(other, installer)) is .Err(_) && (try std.sys.Fs.remove(installer)) is .Err(_)
+        assert (try start(installer, info)) is .Ok(_)
+        let _ = abdm.windows.Windows.close_handle(held)
+        // One other byte, and it is not started.
+        let bytes = std.sys.Fs.read(other) ?? []
+        for _ in bytes.len()..info.size { bytes.push(0) }
+        let _ = try std.sys.Fs.write(other, bytes)
+        assert (try start(other, info)) is .Err(.Update { .. })
+        std.r#test.TempDir.close(move dir)?
+    }
+}
+
+test "what the publisher's tool signs is accepted" {
+    // Made by `abdm-release sign --app blood` with a key that was thrown away.
+    let json = std.json.encode(Manifest { payload: "eyJhcHAiOiJhYi1kb3dubG9hZC1tYW5hZ2VyLWJsb29kIiwiZmlsZSI6IkFCLURvd25sb2FkLU1hbmFnZXItQmxvb2QtVGVzdF8wLjEyLjFfeDY0LXNldHVwLmV4ZSIsIm5vdGVzIjoiTmV3OiDDpMO2w7wgYW5kIG1vcmUiLCJwdWJfZGF0ZSI6MTc5ODY4NzQyNCwic2hhMjU2IjoiYzUwM2JhODA1NzI5MjYzOTg2YjY2ZTBhNTJkYjQzNmYzYjRiZWU3YWUzZDc0OTdmYzNiMmI4M2ZlMTc4OWI1OSIsInNpemUiOjE2NjY0NjgsInRhcmdldCI6IndpbmRvd3MteDg2XzY0IiwidmVyc2lvbiI6IjAuMTIuMSJ9", signature: "nuvRugRdkaIwJS0lR8XIwe02oxJwFxZeTANJoyTfmoMuHWO80s4FgEC6lTVHDkofNTN23957yjfyezWK3YYUAw==" })
+    let p = read_with(json, "63ef3160a909b8233647d53a918a79a8272eff832411c42187ffedd0507fb1b1")?
+    assert p.version == "0.12.1" && p.target == TARGET && p.file == "AB-Download-Manager-Blood-Test_0.12.1_x64-setup.exe" && p.notes == "New: äöü and more"
+    assert why(json).contains("not signed")
+}

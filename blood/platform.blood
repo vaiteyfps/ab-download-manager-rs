@@ -1,0 +1,74 @@
+/// Read-only queries used when dressing and placing native windows.
+namespace abdm.desktop
+
+@repr(C) @derive(Copy)
+struct Point { x: i32 = 0, y: i32 = 0 }
+
+@repr(C)
+struct Monitor {
+    size: u32 = 40
+    x: i32 = 0, y: i32 = 0, right: i32 = 0, bottom: i32 = 0
+    left: i32 = 0, top: i32 = 0, end: i32 = 0, base: i32 = 0
+    flags: u32 = 0
+}
+
+pub shareable extern service Platform {
+    fn cursor(mut point: Point) -> i32 = "GetCursorPos"
+    fn nearest(move point: Point, flags: u32) -> u64 = "MonitorFromPoint"
+    fn of_window(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow"
+    fn info(monitor: u64, mut info: Monitor) -> i32 = "GetMonitorInfoW"
+    fn dpi(monitor: u64, kind: u32, mut x: u32, mut y: u32) -> i32 = "GetDpiForMonitor"
+    fn state(mut state: i32) -> i32 = "SHQueryUserNotificationState"
+    fn parameter(which: u32, count: u32, mut value: i32, flags: u32) -> i32 = "SystemParametersInfoW"
+    fn value(root: u64, @ptr path: [u16], @ptr name: [u16], flags: u32, kind: u64, mut into: u32, mut size: u32) -> i32 = "RegGetValueW"
+}
+
+@derive(Copy)
+pub struct Screen { pub left: i32, pub top: i32, pub width: i32, pub height: i32, pub scale: f64 }
+
+pub fn screen_with_mouse() -> Option<Screen> needs { Platform } {
+    let mouse = Point {}
+    if Platform.cursor(mut mouse) == 0 { mouse = Point {} }
+    let handle = Platform.nearest(mouse,2)
+    let m = Monitor {}
+    if Platform.info(handle,mut m) == 0 { return .None }
+    let (dpi,same) = (96u32,96u32)
+    if Platform.dpi(handle,0,mut dpi,mut same) != 0 { dpi = 96 }
+    .Some(Screen { left: m.left, top: m.top, width: m.end-m.left, height: m.base-m.top, scale: dpi.to_f64()/96.0 })
+}
+
+priv fn suppress(known: bool, state: i32) -> bool { known && (state == 3 || state == 4) }
+
+pub fn is_full_screen() -> bool needs { Platform } {
+    let state = 0i32
+    let known = Platform.state(mut state) >= 0
+    suppress(known,state)
+}
+
+pub fn animations_are_on() -> bool needs { Platform } {
+    let on = 1i32
+    let _ = Platform.parameter(0x1042,0,mut on,0)
+    on != 0
+}
+
+pub fn prefers_dark() -> bool needs { Platform } {
+    let path = std.sys.utf8_to_utf16_nul("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+    let name = std.sys.utf8_to_utf16_nul("AppsUseLightTheme")
+    let (light,size) = (1u32,4u32)
+    let status = Platform.value(0xFFFFFFFF80000001,path.view_of(),name.view_of(),16,0,mut light,mut size)
+    status == 0 && size == 4 && light == 0
+}
+
+test "only games and presentations suppress windows" {
+    assert suppress(true,3) && suppress(true,4)
+    assert !suppress(true,2) && !suppress(true,5) && !suppress(false,3)
+}
+
+test "query Windows work area animation theme and notifications" {
+    provide { Platform } {
+        if screen_with_mouse() is .Some(s) { assert s.width > 0 && s.height > 0 && s.scale > 0.0 }
+        let _ = animations_are_on()
+        let _ = prefers_dark()
+        let _ = is_full_screen()
+    }
+}

@@ -1,0 +1,302 @@
+/// Text on the CPU. Windows draws each text once, four times as large as it is shown; made small again, it is smooth and stands
+/// exactly where it should. What was drawn is kept, so a text that stays costs nothing.
+namespace abdm.letters
+
+pub shareable extern service Gdi {
+    fn new_dc(from: u64) -> u64 = "CreateCompatibleDC"
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC"
+    fn section(dc: u64, @ptr info: [u32], usage: u32, @ptr mut bits: [u64], file: u64, offset: u32) -> u64 = "CreateDIBSection"
+    fn select(dc: u64, object: u64) -> u64 = "SelectObject"
+    fn delete(object: u64) -> i32 = "DeleteObject"
+    fn font(h: i32, w: i32, slope: i32, turn: i32, weight: i32, italic: u32, under: u32, strike: u32, set: u32, out: u32, clip: u32, quality: u32, pitch: u32, @ptr face: [u16]) -> u64 = "CreateFontW"
+    fn text(dc: u64, x: i32, y: i32, options: u32, rect: u64, @ptr text: [u16], count: u32, dx: u64) -> i32 = "ExtTextOutW"
+    fn colour(dc: u64, c: u32) -> u32 = "SetTextColor"
+    fn background(dc: u64, mode: i32) -> i32 = "SetBkMode"
+    fn align(dc: u64, mode: u32) -> u32 = "SetTextAlign"
+    fn spacing(dc: u64, by: i32) -> i32 = "SetTextCharacterExtra"
+    fn extent(dc: u64, @ptr text: [u16], count: i32, @ptr mut size: [i32]) -> i32 = "GetTextExtentPoint32W"
+    fn flush() -> i32 = "GdiFlush"
+    fn read(@ptr mut into: [u8], from: u64, size: u64) = "RtlMoveMemory"
+    fn clear(at: u64, value: i32, size: u64) -> u64 = "memset"
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Face { Text, Display, Number }
+
+@derive(Copy)
+pub struct Font {
+    pub face: Face = .Text
+    pub size: f64 = 13.0
+    pub weight: u32 = 400
+    pub spacing: f64 = 0.0
+}
+
+/// How the letters of the fonts stand: they reach this far up from their line, and take this much room in all.
+const ASCENT: f64 = 1.0791
+const HEIGHT: f64 = 1.33
+/// How much larger Windows draws them.
+const LARGER: u32 = 4
+/// What is kept may take this many bytes.
+const KEPT: u64 = 3_000_000
+
+pub fn Font.height(f: Font) -> f64 { f.size * HEIGHT }
+pub fn small() -> Font { Font { size: 12.0 } }
+pub fn body() -> Font { Font { size: 13.0 } }
+pub fn strong() -> Font { Font { size: 14.0 } }
+pub fn display(size: f64, weight: u32) -> Font { Font { face: .Display, size, weight } }
+/// The same font in another weight, or size.
+pub fn Font.weighing(f: Font, weight: u32) -> Font { let f = f; f.weight = weight; f }
+pub fn Font.sized(f: Font, size: f64) -> Font { let f = f; f.size = size; f }
+pub fn Font.key(f: Font) -> str {
+    let face = match f.face { .Text => "t", .Display => "d", .Number => "n" }
+    "$face${f.size}/${f.weight}/${f.spacing}"
+}
+
+/// A text that was drawn. Its line is `base` pixels below the top.
+struct Drawn { mask: abdm.paint.Mask, base: i64 }
+
+/// The picture Windows draws on, and the address of its pixels.
+struct Sheet { bitmap: u64 = 0, at: u64 = 0, w: u64 = 0, h: u64 = 0 }
+
+/// Belongs to the thread that made it.
+pub struct Letters {
+    dc: u64
+    /// Where Windows draws.
+    sheet: Sheet = Sheet {}
+    pub scale: f64
+    fonts: Map<str, u64> = Map.new<str, u64>()
+    drawn: Map<str, Drawn> = Map.new<str, Drawn>()
+    widths: Map<str, f64> = Map.new<str, f64>()
+    bytes: u64 = 0
+}
+
+pub fn letters(scale: f64) -> Letters needs { Gdi } {
+    let dc = Gdi.new_dc(0)
+    let _ = Gdi.colour(dc, 0xFF_FFFF)
+    let _ = Gdi.background(dc, 1)
+    // Texts are placed by their line.
+    let _ = Gdi.align(dc, 24)
+    Letters { dc, scale }
+}
+
+/// Give back what Windows has made for it.
+pub fn Letters.end(mut l: Letters) needs { Gdi } {
+    let _ = Gdi.delete_dc(l.dc)
+    if l.sheet.bitmap != 0 { let _ = Gdi.delete(l.sheet.bitmap) }
+    for font in l.fonts.values() { let _ = Gdi.delete(font) }
+    l.sheet = Sheet {}
+    l.fonts.clear()
+    l.dc = 0
+}
+
+/// The window went to a screen with another scale.
+pub fn Letters.set_scale(mut l: Letters, scale: f64) needs { Gdi } {
+    if l.scale == scale { return }
+    l.scale = scale
+    l.forget()
+    // The fonts are as large as the old scale needed them.
+    let _ = Gdi.delete_dc(l.dc)
+    for font in l.fonts.values() { let _ = Gdi.delete(font) }
+    l.fonts.clear()
+    let fresh = letters(scale)
+    l.dc = fresh.dc
+    l.widths.clear()
+}
+
+/// Drop what was drawn. It is drawn again when it is needed.
+pub fn Letters.forget(mut l: Letters) needs { Gdi } {
+    l.drawn.clear()
+    l.bytes = 0
+    if l.sheet.bitmap != 0 {
+        let _ = Gdi.select(l.dc, 0)
+        let old = l.sheet.bitmap
+        l.sheet = Sheet {}
+        // Windows only drops a picture that nobody draws on.
+        let _ = Gdi.delete_dc(l.dc)
+        let _ = Gdi.delete(old)
+        let fresh = letters(l.scale)
+        l.dc = fresh.dc
+    }
+}
+
+/// How many pixels high Windows draws a font.
+priv fn Letters.pixels(l: Letters, f: Font) -> i32 { (f.size * l.scale * LARGER.to_f64() + 0.5).to_i32() }
+
+priv fn Letters.use_font(mut l: Letters, f: Font) needs { Gdi } {
+    let name = f.key()
+    let font = match l.fonts.lookup_str(name) {
+        .Some(font) => font
+        .None => {
+            let half_bold = f.weight == 600
+            let face = match f.face {
+                .Text => if half_bold { "Segoe UI Variable Text Semibold" } else { "Segoe UI Variable Text" }
+                .Display => if half_bold { "Segoe UI Variable Display Semib" } else { "Segoe UI Variable Display" }
+                .Number => if half_bold { "Segoe UI Semibold" } else { "Segoe UI" }
+            }
+            let weight = if f.weight >= 700 { 700i32 } else if half_bold { 600 } else { 400 }
+            let font = Gdi.font(-l.pixels(f), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, std.sys.utf8_to_utf16_nul(face).view_of())
+            l.fonts.insert(name, font)
+            font
+        }
+    }
+    let _ = Gdi.select(l.dc, font)
+    let _ = Gdi.spacing(l.dc, (f.spacing * l.scale * LARGER.to_f64() + 0.5).to_i32())
+}
+
+/// A text for Windows.
+priv fn units(text: str) -> Vec<u16> {
+    let all: Vec<u16> = []
+    // What would begin a new line or move the text is shown as a space.
+    for u in std.utf16.utf8_to_utf16(text) { all.push(if u < 32 || u == 127 { 32 } else { u }) }
+    all
+}
+
+/// The larger pixels a text is wide.
+priv fn Letters.extent(mut l: Letters, text: [u16], f: Font) -> i32 needs { Gdi } {
+    if text.len() == 0 { return 0 }
+    l.use_font(f)
+    let size: [i32; 2] = [0, 0]
+    let _ = Gdi.extent(l.dc, text, text.len().to_i32(), mut size)
+    size[0]
+}
+
+/// How wide a text is, in logical pixels.
+pub fn Letters.width(mut l: Letters, text: str, f: Font) -> f64 needs { Gdi } {
+    if text.len() == 0 { return 0.0 }
+    let key = "${f.key()}|$text"
+    if l.widths.lookup_str(key) is .Some(width) { return width }
+    let width = l.extent(units(text).view_of(), f).to_f64() / (l.scale * LARGER.to_f64())
+    if l.widths.len() > 4000 { l.widths.clear() }
+    l.widths.insert(key, width)
+    width
+}
+
+priv fn Letters.sheet_for(mut l: Letters, w: u64, h: u64) needs { Gdi } {
+    if l.sheet.bitmap != 0 && l.sheet.w >= w && l.sheet.h >= h { return }
+    let (w, h) = ((std.num.max(w, l.sheet.w) + 511) / 512 * 512, (std.num.max(h, l.sheet.h) + 31) / 32 * 32)
+    // One byte for each pixel: 256 shades of grey.
+    let info: Vec<u32> = [40, w.to_u32(), std.u32.MAX - h.to_u32() + 1, 1 | 8 << 16, 0, 0, 0, 0, 256, 0]
+    for i in 0..256u32 { info.push(i << 16 | i << 8 | i) }
+    let bits: [u64; 1] = [0]
+    let made = Gdi.section(0, info.view_of(), 0, mut bits, 0, 0)
+    if made == 0 { return }
+    let _ = Gdi.select(l.dc, made)
+    if l.sheet.bitmap != 0 { let _ = Gdi.delete(l.sheet.bitmap) }
+    l.sheet = Sheet { bitmap: made, at: bits[0], w, h }
+}
+
+/// How many pixels letters reach above and below their line, at most.
+priv fn Font.reach(f: Font, scale: f64) -> (u64, u64) { (std.f64.ceil(f.size * scale * 1.15).to_u64(), std.f64.ceil(f.size * scale * 0.42).to_u64()) }
+
+/// Windows draws, and the result is made small.
+priv fn Letters.make(mut l: Letters, text: str, f: Font) -> Drawn needs { Gdi } {
+    let n = LARGER.to_u64()
+    let letters = units(text)
+    let across = l.extent(letters.view_of(), f)
+    // Letters can reach a little out of their room, to all sides.
+    let w = (across.to_u64() + n - 1) / n + 4
+    let (base, below) = f.reach(l.scale)
+    let h = base + below
+    let nothing = Drawn { mask: abdm.paint.Mask { w: 0, h: 0, cover: [] }, base: 0 }
+    if w > 16000 { return nothing }
+    l.sheet_for(w * n, h * n)
+    if l.sheet.bitmap == 0 { return nothing }
+    let stride = l.sheet.w
+    let _ = Gdi.clear(l.sheet.at, 0, stride * h * n)
+    let _ = Gdi.text(l.dc, (2 * n).to_i32(), (base * n).to_i32(), 0, 0, letters.view_of(), letters.len().to_u32(), 0)
+    let _ = Gdi.flush()
+    let large = Vec.filled<u8>(stride * h * n, 0)
+    let count = stride * h * n
+    Gdi.read(mut large[0..count], l.sheet.at, count)
+    let cover = Vec.with_capacity<u8>(w * h)
+    // Windows has no weight between normal and half bold: the lines get a little thicker.
+    let is_medium = f.weight == 500
+    for y in 0..h {
+        for x in 0..w {
+            let sum = 0u32
+            for row in y * n..(y + 1) * n {
+                let from = row * stride + x * n
+                for i in from..from + n {
+                    let v = large[i].to_u32()
+                    if is_medium && i > from { let left = large[i - 1].to_u32(); if left > v { v = (v + left) / 2 } }
+                    sum += v
+                }
+            }
+            cover.push((sum / (LARGER * LARGER)).to_u8())
+        }
+    }
+    Drawn { mask: abdm.paint.Mask { w, h, cover }, base: base.to_i64() }
+}
+
+/// Write a text. `x` and `y` are where its room begins, at the top left.
+pub fn Letters.write(mut l: Letters, mut c: abdm.paint.Canvas, text: str, f: Font, x: f64, y: f64, colour: u32) needs { Gdi } {
+    if text.len() == 0 || colour >> 24 == 0 { return }
+    let room = abdm.paint.rect(x, y - f.size * 0.2, l.width(text, f) + 4.0, f.size * 1.8)
+    if c.is_hidden(room) { return }
+    let key = "${f.key()}|$text"
+    let (left, line) = (std.f64.floor(x * c.scale + 0.5).to_i64(), std.f64.floor((y + f.size * ASCENT) * c.scale + 0.5).to_i64())
+    let (base, below) = f.reach(l.scale)
+    // Nothing is drawn that is not needed.
+    if !c.notes(left - 2, line - base.to_i64(), std.f64.ceil(l.width(text, f) * l.scale).to_i64() + 5, (base + below).to_i64(), abdm.paint.tagged(abdm.paint.tag_of_text(3, key), colour.to_u64())) { return }
+    if !l.drawn.contains_str(key) {
+        let made = l.make(text, f)
+        if l.bytes > KEPT { l.drawn.clear(); l.bytes = 0 }
+        l.bytes += made.mask.cover.len()
+        l.drawn.insert(key.clone(), made)
+    }
+    if l.drawn.get_view_str(key) is .Some(d) {
+        c.stamp(d.mask, left - 2, line - d.base, colour)
+    }
+}
+
+/// The text, or as much of its beginning as fits, and "…".
+pub fn Letters.elided(mut l: Letters, text: str, f: Font, room: f64) -> str needs { Gdi } {
+    if l.width(text, f) <= room + 0.5 { return text.clone() }
+    let ends: Vec<u64> = [0]
+    let bytes = std.bytes.of_str(text)
+    for i in 1..bytes.len() { if bytes[i] & 0xC0 != 0x80 { ends.push(i) } }
+    // The longest beginning that fits.
+    let (fits, too_long) = (0u64, ends.len())
+    while too_long - fits > 1 {
+        let middle = (fits + too_long) / 2
+        let part = "${text[0..ends[middle]]}…"
+        if l.extent(units(part).view_of(), f).to_f64() / (l.scale * LARGER.to_f64()) <= room { fits = middle } else { too_long = middle }
+    }
+    let part = text[0..ends[fits]].clone()
+    "${part.trim_end()}…"
+}
+
+/// The text in lines that fit. Words that are too long are broken.
+pub fn Letters.wrapped(mut l: Letters, text: str, f: Font, room: f64) -> Vec<str> needs { Gdi } {
+    let lines: Vec<str> = []
+    for paragraph in text.split("\n") {
+        let line = ""
+        for word in paragraph.split(" ") {
+            let longer = if line.len() == 0 { word.clone() } else { "$line $word" }
+            if l.width(longer, f) <= room + 0.5 { line = longer; continue }
+            if line.len() > 0 { lines.push(line) }
+            line = word.clone()
+            while l.width(line, f) > room + 0.5 {
+                let (head, rest) = l.broken(line, f, room)
+                if rest.len() == 0 { break }
+                lines.push(head)
+                line = rest
+            }
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+/// As much of a word as fits, at least one letter, and the rest.
+priv fn Letters.broken(mut l: Letters, word: str, f: Font, room: f64) -> (str, str) needs { Gdi } {
+    let bytes = std.bytes.of_str(word)
+    let end = 0u64
+    for i in 1..bytes.len() {
+        if bytes[i] & 0xC0 == 0x80 { continue }
+        if end > 0 && l.extent(units(word[0..i]).view_of(), f).to_f64() / (l.scale * LARGER.to_f64()) > room { break }
+        end = i
+    }
+    if end == 0 { return (word.clone(), "") }
+    (word[0..end].clone(), word[end..word.len()].clone())
+}

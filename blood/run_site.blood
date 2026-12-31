@@ -1,0 +1,68 @@
+/// Downloading video or audio from a web page, through yt-dlp.
+namespace abdm.manager
+
+pub fn Run.download_from_site(mut r: Run) needs { Core } fails { abdm.failure.Error } {
+    r.learn_title()?
+    let media = r.media()
+    let work_dir = r.item.site_folder()
+    // Room for what is still missing.
+    std.sys.Fs.make_dir_all(work_dir) catch { e => fail abdm.failure.of_file(e) }
+    abdm.windows.hide(work_dir)
+    abdm.windows.ensure_space(r.item.folder, (media.total ?? 0).saturating_sub(media.downloaded), r.settings.min_free_space)?
+    abdm.live.change(r.id) { mut j => j.site_total = media.total }
+
+    let file = r.fetch(media, work_dir)?
+    let name = r.name_of(file, media)
+    sync(file) catch { e => fail abdm.failure.of_file(e) }
+    let size = (std.sys.Fs.stat(file) catch { e => fail abdm.failure.of_file(e) }).len
+    r.change { mut d =>
+        d.name = name.clone()
+        if d.media is .Some(m) { d.media = .Some(abdm.item.Media { format: m.format.clone(), title: m.title.clone(), downloaded: size, total: .Some(size) }) }
+    }?
+    r.arrived(file, .None, size)?
+    r.finish(r.item.link.clone())?
+}
+
+pub fn Run.media(r: Run) -> abdm.item.Media { match r.item.media { .Some(m) => m.clone(), .None => abdm.item.Media {} } }
+
+/// One of many links is added without looking at its page. Its file gets its name now.
+pub fn Run.learn_title(mut r: Run) needs { Core } fails { abdm.failure.Error } {
+    let media = r.media()
+    if r.item.media is .None || !media.title.is_empty() { return }
+    let page = probe_media(r.link_with_sign_in(), { => r.is_stopped() })?
+    // A slash in it does not lead into a folder.
+    let title = page.title.replace("/", "_").replace("\\", "_")
+    let name = abdm.names.safe("$title.${abdm.media.likely_extension(media.format)}")
+    r.change { mut d =>
+        d.media = .Some(abdm.item.Media { format: media.format.clone(), title: title.clone(), downloaded: media.downloaded, total: media.total })
+        if !d.name_is_fixed { d.name = name.clone() }
+    }?
+}
+
+/// yt-dlp only takes a sign-in in the link, where it is not saved.
+pub fn Run.link_with_sign_in(r: Run) -> str { abdm.request.with_sign_in(r.item.link, r.item.username, r.item.password) }
+
+/// Let yt-dlp do the work. Returns the finished file.
+pub fn Run.fetch(mut r: Run, media: abdm.item.Media, work_dir: str) -> str needs { Core } fails { abdm.failure.Error } {
+    // yt-dlp has only one limit: the stricter one of this download's and that for all.
+    let (own, all) = (r.item.speed_limit, speed_limit_now().0)
+    let rate_limit = if own == 0 { all } else if all == 0 { own } else { std.num.min(own, all) }
+    let job = abdm.media.Job { id: r.id, url: r.link_with_sign_in(), format: media.format.clone(), work_dir: work_dir.clone(), rate_limit, proxy: media_proxy() }
+    let result = try job.download({ => r.is_stopped() })
+    // Kept for display while it is not running.
+    let (received, total): (u64, Option<u64>) = (0, .None)
+    abdm.live.change(r.id) { mut j => { received = j.site_received; total = j.site_total } }
+    r.change { mut d =>
+        if d.media is .Some(m) { d.media = .Some(abdm.item.Media { format: m.format.clone(), title: m.title.clone(), downloaded: std.num.max(m.downloaded, received), total: if total is .Some(_) { total } else { m.total } }) }
+    }?
+    result?
+}
+
+/// The name the user chose, or the title, with the extension the file really has.
+pub fn Run.name_of(r: Run, file: str, media: abdm.item.Media) -> str {
+    let name = abdm.names.file_name(file)
+    let at = abdm.names.extension_at(name)
+    let ending = if at + 1 < name.len() { name[at + 1..name.len()].lower() } else { abdm.media.likely_extension(media.format) }
+    let base = if r.item.name_is_fixed { abdm.item.stem(r.item.name) } else { media.title.clone() }
+    abdm.names.safe("$base.$ending")
+}

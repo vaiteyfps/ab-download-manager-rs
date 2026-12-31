@@ -1,0 +1,190 @@
+/// Offers to download a link that the user copies in another program: one to a file of a known kind, or to a page of a video
+/// site.
+///
+/// The copied text is neither kept nor sent anywhere, and nothing is downloaded before the user says so. What another program
+/// marks as private (as password managers do) is not even read.
+namespace abdm.clipboard
+
+/// A longer text is not a link.
+const MAX_LINK: u64 = 4096
+/// Of a list of links, this much is read: thousands of them.
+const MAX_LIST: u64 = 524_288
+/// Some programs put their text on the clipboard in several steps.
+const SETTLE_MS: u32 = 120
+/// Another program may have the clipboard open for a moment.
+const TRIES: u32 = 5
+const WAIT_MS: u32 = 30
+const TEXT: u32 = 13
+
+pub shareable extern service Board {
+    fn open(window: u64) -> i32 = "OpenClipboard"
+    fn close() -> i32 = "CloseClipboard"
+    fn empty() -> i32 = "EmptyClipboard"
+    fn get(format: u32) -> u64 = "GetClipboardData"
+    fn set(format: u32, memory: u64) -> u64 = "SetClipboardData"
+    fn has(format: u32) -> i32 = "IsClipboardFormatAvailable"
+    fn register(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW"
+    fn allocate(flags: u32, size: u64) -> u64 = "GlobalAlloc"
+    fn free(memory: u64) -> u64 = "GlobalFree"
+    fn lock(memory: u64) -> u64 = "GlobalLock"
+    fn unlock(memory: u64) -> i32 = "GlobalUnlock"
+    fn size(memory: u64) -> u64 = "GlobalSize"
+    fn read(@ptr mut into: [u16], from: u64, size: u64) = "RtlMoveMemory"
+    fn write(into: u64, @ptr from: [u16], size: u64) = "RtlMoveMemory"
+    fn front() -> u64 = "GetForegroundWindow"
+    fn owner(window: u64, mut process: u32) -> u32 = "GetWindowThreadProcessId"
+}
+
+pub bundle Tools = { Board, abdm.windows.Windows }
+
+/// Sites whose pages are offered as videos. There are many more that work, by pasting the link into the app.
+priv fn video_sites() -> Vec<str> {
+    ["youtube.com", "youtu.be", "vimeo.com", "dailymotion.com", "twitch.tv", "x.com", "twitter.com", "tiktok.com", "instagram.com", "facebook.com", "reddit.com", "soundcloud.com", "bilibili.com", "streamable.com"]
+}
+/// Pages of these sites that are not videos.
+priv fn lists() -> Vec<str> { ["", "/", "/feed", "/results", "/explore", "/home"] }
+
+@derive(Eq, std.Show)
+pub enum Offered { File { name: str }, Video }
+
+/// A copied link that can be downloaded.
+@derive(Eq, std.Show)
+pub struct Offer {
+    pub link: str
+    /// The site it is from.
+    pub host: str
+    pub what: Offered
+}
+
+// -------------------------------------------------------------- what is offered
+
+/// What can be offered for a copied text.
+pub fn offer(text: str, settings: abdm.settings.Settings) -> Option<Offer> {
+    let link = text.trim().clone()
+    if has_space(link) { return .None }
+    let .Ok(url) = try std.url.parse(link) else { return .None }
+    if (url.scheme != "http" && url.scheme != "https") || url.host.is_empty() { return .None }
+    let host = url.host.lower()
+    while host.starts_with("www.") { host = host[4..host.len()].clone() }
+    while host.starts_with("m.") { host = host[2..host.len()].clone() }
+    // As it would be saved: a link can have characters that make a program look like a document.
+    if abdm.names.from_url(link) is .Some(name) {
+        let name = abdm.names.safe(name)
+        if is_known_file(name, settings) { return .Some(Offer { link, host, what: .File { name } }) }
+    }
+    if is_video_page(host, url.path) { .Some(Offer { link, host, what: .Video }) } else { .None }
+}
+
+priv fn has_space(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) <= 32 { return true } }
+    text.contains("\u{A0}") || text.contains("\u{3000}") || text.contains("\u{2028}") || text.contains("\u{2029}")
+}
+
+priv fn is_known_file(name: str, settings: abdm.settings.Settings) -> bool { name.lower().ends_with(".m3u8") || settings.category_of(name) is .Some(_) }
+
+/// Whether a link leads to a video on a page of a known site.
+pub fn is_video_link(link: str) -> bool { match try std.url.parse(link) { .Ok(url) => is_video_page(url.host.lower(), url.path), .Err(_) => false } }
+
+priv fn is_video_page(host: str, path: str) -> bool {
+    if lists().contains(path) { return false }
+    for site in video_sites() { if host == site || host.ends_with(".$site") { return true } }
+    false
+}
+
+// -------------------------------------------------------------- the clipboard of Windows
+
+/// Whether the user works in a window of this app.
+pub fn is_app_in_front() -> bool needs { Tools } {
+    let process = 0u32
+    let _ = Board.owner(Board.front(), mut process)
+    process == abdm.windows.Windows.process_id()
+}
+
+/// What another program has just put on the clipboard can be offered: this text. Nothing if it is too long for a link, or marked
+/// as private.
+pub fn copied_text() -> Option<str> needs { Tools } {
+    abdm.windows.Windows.sleep(SETTLE_MS)
+    if is_private() { return .None }
+    let text = read(MAX_LINK + 1)?
+    if text.len() <= MAX_LINK { .Some(std.utf16.utf16_to_utf8_lossy(text.view_of())) } else { .None }
+}
+
+/// The text on the clipboard, for the user who asked to look for links in it. The end of a very long one is missing.
+pub fn text() -> Option<str> needs { Tools } {
+    let units = read(MAX_LIST)?
+    // The last link may be incomplete.
+    if units.len() >= MAX_LIST { while units.len() > 0 && units[units.len() - 1] > 32 { units.truncate(units.len() - 1) } }
+    .Some(std.utf16.utf16_to_utf8_lossy(units.view_of()))
+}
+
+/// Whether the program that copied asks others not to look.
+priv fn is_private() -> bool needs { Board } {
+    for name in ["ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore"] {
+        let format = Board.register(std.sys.utf8_to_utf16_nul(name).view_of())
+        if format != 0 && Board.has(format) != 0 { return true }
+    }
+    false
+}
+
+priv fn open() -> bool needs { Tools } {
+    for left in 0..TRIES {
+        if Board.open(0) != 0 { return true }
+        if left + 1 < TRIES { abdm.windows.Windows.sleep(WAIT_MS) }
+    }
+    false
+}
+
+/// Up to `most` UTF-16 units of the text on the clipboard.
+priv fn read(most: u64) -> Option<Vec<u16>> needs { Tools } {
+    if Board.has(TEXT) == 0 || !open() { return .None }
+    defer { let _ = Board.close() }
+    // The memory belongs to the clipboard, which stays open until the end of this function.
+    let memory = Board.get(TEXT)
+    if memory == 0 { return .None }
+    let at = Board.lock(memory)
+    if at == 0 { return .None }
+    defer { let _ = Board.unlock(memory) }
+    let count = std.num.min(Board.size(memory) / 2, most)
+    let text = Vec.filled<u16>(count, 0)
+    if count > 0 { Board.read(mut text[0..count], at, count * 2) }
+    if text.find_index({ unit => unit == 0 }) is .Some(end) { text.truncate(end) }
+    .Some(text)
+}
+
+/// Put text on the clipboard. `false` if Windows does not let it.
+pub fn set_text(text: str) -> bool needs { Tools } {
+    let units = std.sys.utf8_to_utf16_nul(text)
+    if !open() { return false }
+    defer { let _ = Board.close() }
+    if Board.empty() == 0 { return false }
+    let memory = Board.allocate(2, units.len() * 2)
+    if memory == 0 { return false }
+    let at = Board.lock(memory)
+    if at == 0 { let _ = Board.free(memory); return false }
+    Board.write(at, units.view_of(), units.len() * 2)
+    let _ = Board.unlock(memory)
+    // Now it belongs to the clipboard, unless that does not take it.
+    if Board.set(TEXT, memory) == 0 { let _ = Board.free(memory); return false }
+    true
+}
+
+// -------------------------------------------------------------- tests
+
+priv fn seen(text: str) -> str {
+    match offer(text, abdm.settings.Settings {}) { .Some(o) => match o.what { .File { name } => "$name from ${o.host}", .Video => "video from ${o.host}" }, .None => "" }
+}
+
+test "links to files and videos are offered" {
+    assert seen("https://www.example.com/files/setup.exe") == "setup.exe from example.com"
+    assert seen("  https://example.com/a.ZIP?x=1  ") == "a.ZIP from example.com"
+    assert seen("https://example.com/live.m3u8") == "live.m3u8 from example.com"
+    // It does not look like "Invoice exe.pdf".
+    assert seen("https://example.com/Invoice%20%E2%80%AEfdp.exe") == "Invoice _fdp.exe from example.com"
+    for page in ["https://www.youtube.com/watch?v=abc", "https://youtu.be/abc", "https://clips.twitch.tv/abc"] { assert seen(page).starts_with("video") }
+}
+
+test "nothing else is offered" {
+    for text in ["https://example.com/page.html", "hello world", "", "ftp://example.com/a.zip", "see https://example.com/a.zip", "https://www.youtube.com/", "https://notyoutube.com/watch?v=1", "file:///C:/a.zip", "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=My%20Show", "https://example.com/x.torrent"] {
+        assert seen(text) == ""
+    }
+}

@@ -1,0 +1,211 @@
+/// Looking at links, and putting downloads on the list.
+namespace abdm.manager
+
+/// How long a server may take to say something about a link.
+const PROBE_TIMEOUT: u64 = 30_000_000_000
+
+/// A request for a new download. Only the link is needed.
+pub struct NewDownload {
+    pub link: str
+    pub headers: Map<str, str> = Map.new<str, str>()
+    pub username: Option<str> = .None
+    pub password: Option<str> = .None
+    /// The page the link was on.
+    pub download_page: Option<str> = .None
+    /// The browser's name to send instead of the app's.
+    pub user_agent: Option<str> = .None
+    /// Where the file goes; none = the category's folder.
+    pub folder: Option<str> = .None
+    /// The name of the file; none = what the server says.
+    pub name: Option<str> = .None
+    /// Connections to use; none = the setting.
+    pub connections: Option<u32> = .None
+    /// Bytes per second; 0 = no limit.
+    pub speed_limit: u64 = 0
+    /// `sha256:<hex>` or `sha512:<hex>`: the finished file must have it.
+    pub checksum: Option<str> = .None
+    pub queue_id: Option<u64> = .None
+    /// The size, if it is known already.
+    pub content_length: Option<u64> = .None
+    /// How to fetch it; none = find out (`.m3u8` links are video streams).
+    pub kind: Option<abdm.item.Kind> = .None
+    /// Video streams: the chosen quality.
+    pub hls_variant: Option<str> = .None
+    /// Video sites: the chosen format, and the title of the page, which becomes the file's name.
+    pub media_format: Option<str> = .None
+    pub media_title: Option<str> = .None
+    /// Extract the archive when it is done; none = the setting.
+    pub extract: Option<bool> = .None
+    /// Start right away.
+    pub start: bool = false
+}
+
+/// An earlier download of the same link.
+pub struct Duplicate {
+    pub id: u64
+    pub name: str
+    pub status: abdm.item.Status
+    pub date_added: i64
+    pub complete_time: Option<i64>
+    pub file_exists: bool
+}
+
+/// Ask the server about a link: its name, size and so on.
+pub fn probe(request: NewDownload) -> abdm.probe.Info needs { Core } fails { abdm.failure.Error } {
+    let spec = abdm.request.new(request.link, header_list(request.headers))?
+    spec.set_sign_in(request.username, request.password)
+    spec.set_agent(if request.user_agent is .Some(_) { request.user_agent } else { settings().default_user_agent })?
+    spec.set_page(request.download_page)
+    let end = std.sys.Clock.now() + PROBE_TIMEOUT
+    match try ask(client()?, spec, request.kind, { => std.sys.Clock.now() > end }) {
+        .Ok(info) => info.clone()
+        .Err(.Cancelled) => fail .Network { code: 12002 }
+        .Err(e) => fail e
+    }
+}
+
+priv fn ask(client: abdm.net.Client, request: abdm.request.Request, kind: Option<abdm.item.Kind>, stop: () -> bool) -> abdm.probe.Info needs { Core } fails { abdm.failure.Error } {
+    if kind == .Some(.Hls) || (kind is .None && looks_like_stream(request.url.href())) { return ask_about_stream(client, request, stop)? }
+    let info = abdm.probe.probe(client, request, true, stop)?
+    // Some servers tell only by the content type that a link is a playlist.
+    if kind is .None && (info.content_type ?? "").lower().contains("mpegurl") { ask_about_stream(client, request, stop)? } else { info }
+}
+
+priv fn ask_about_stream(client: abdm.net.Client, request: abdm.request.Request, stop: () -> bool) -> abdm.probe.Info needs { Core } fails { abdm.failure.Error } {
+    let stream = abdm.hls.inspect(client, request, stop)?
+    let name = abdm.names.from_url(request.url.href()) ?? "video"
+    let stem = match (try name.rfind(".")).ok() { .Some(at) => name[0..at].clone(), .None => name.clone() }
+    abdm.probe.Info {
+        final_url: request.url.href(), suggested_name: abdm.names.safe("$stem.${stream.container}"), resume_support: true
+        content_type: .Some("application/vnd.apple.mpegurl"), stream: .Some(stream)
+    }
+}
+
+/// Earlier downloads of the same link, the newest first.
+pub fn find_duplicates(link: str) -> Vec<Duplicate> needs { Store, std.sys.Fs } {
+    let .Some(link) = comparable(link) else { return [] }
+    let items: Vec<abdm.item.Item> = []
+    Store.change { mut w => for d in w.items { if comparable(d.link) == .Some(link.clone()) { items.push(d.clone()) } } }
+    items.sort_by_key { d => -d.date_added }
+    let out: Vec<Duplicate> = []
+    for d in items {
+        out.push(Duplicate { id: d.id, name: d.name.clone(), status: d.status, date_added: d.date_added, complete_time: d.complete_time, file_exists: d.status == .Completed && exists(d.final_path()) })
+    }
+    out
+}
+
+/// A link that can be compared: without its `#fragment`, and without a sign-in, as it is saved.
+priv fn comparable(link: str) -> Option<str> {
+    let .Some(url) = (try abdm.request.valid_link(link)).ok() else { return .None }
+    let shown = abdm.request.without_sign_in(url).href()
+    match abdm.names.cut(shown, "#") { .Some(pair) => .Some(pair.0.clone()), .None => .Some(shown) }
+}
+
+/// Put a download on the list, and start it if the request says so.
+pub fn add(request: NewDownload) -> u64 needs { Core } fails { abdm.failure.Error } {
+    if request.start { Store.change { mut w => w.starting += 1 } }
+    let result = try add_now(request)
+    if request.start { Store.change { mut w => { w.starting -= 1; w.announce_idle(true) } } }
+    result?
+}
+
+priv fn add_now(request: NewDownload) -> u64 needs { Core } fails { abdm.failure.Error } {
+    let id = insert(request)?
+    save_lists()?
+    emit(.Changed { id })
+    if request.start { start(id)? }
+    id
+}
+
+/// Put many downloads on the list and save it once. Those that are to start take turns in their queue: hundreds at the
+/// same time would help nobody.
+pub fn add_all(requests: Vec<NewDownload>) -> Vec<std.Result<u64, abdm.failure.Error>> needs { Core } {
+    Store.change { mut w => w.starting += 1 }
+    let (added, to_start, ids): (Vec<std.Result<u64, abdm.failure.Error>>, Vec<u64>, Vec<u64>) = ([], [], [])
+    for request in requests {
+        let result = try insert(request)
+        if result is .Ok(id) { ids.push(id); if request.start { to_start.push(id) } }
+        added.push(result)
+    }
+    save_lists_or_log()
+    Store.change { mut w => for id in ids { w.emit(.Changed { id }) } }
+    start_in_turn(to_start)
+    Store.change { mut w => { w.starting -= 1; w.announce_idle(true) } }
+    added
+}
+
+/// Check a request and put it on the list; it is not saved or started yet.
+priv fn insert(request: NewDownload) -> u64 needs { Core } fails { abdm.failure.Error } {
+    if request.folder is .Some(folder) { if !abdm.names.is_good_folder(folder) { fail .InvalidArgument { why: "the folder must be a complete path" } } }
+    let d = new_item(request)?
+    d.auto_folder = request.folder is .None
+    d.folder = match request.folder { .Some(folder) => folder.clone(), .None => settings().folder_for(d.name) }
+    Store.lock(NAMING)
+    defer Store.unlock(NAMING)
+    d.name = free_name(d.folder, d.name, .None)
+    let result: std.Result<u64, abdm.failure.Error> = .Ok(0)
+    Store.change { mut w => result = try w.insert(d) }
+    result?
+}
+
+/// Whether a link is one of a video stream.
+pub fn looks_like_stream(link: str) -> bool {
+    match try std.url.parse(link) { .Ok(url) => url.path.lower().ends_with(".m3u8") || url.path.lower().ends_with(".m3u"), .Err(_) => false }
+}
+
+priv fn filled(text: Option<str>) -> Option<str> { match text { .Some(t) if !t.trim().is_empty() => .Some(t.clone()), _ => .None } }
+
+/// The download that a request asks for. It has no id and no folder yet.
+priv fn new_item(request: NewDownload) -> abdm.item.Item needs { std.sys.Clock } fails { abdm.failure.Error } {
+    let (chosen, now) = (filled(request.name), abdm.clock.now_millis())
+    if request.kind == .Some(.Media) || request.media_format is .Some(_) { return new_site_item(request, chosen, now)? }
+    // This checks everything that will be sent, before any of it is saved. It also takes a user name and password out of
+    // the link. Apart from it, they are encrypted, and forgotten in the end.
+    let spec = abdm.request.new(request.link, header_list(request.headers))?
+    spec.set_sign_in(request.username, request.password)
+    spec.set_agent(request.user_agent)?
+    let link = spec.url.href()
+    let kind = request.kind ?? (if looks_like_stream(link) { abdm.item.Kind.Hls } else { .Http })
+    if request.checksum is .Some(text) {
+        let _ = abdm.checksum.parse(text)?
+        if kind == .Hls { fail .InvalidArgument { why: "checksums are not supported for video streams" } }
+    }
+    let d = abdm.item.new(0, kind, link, "", abdm.names.safe(chosen ?? abdm.names.from_url(link) ?? ""), now)
+    d.headers = request.headers.clone()
+    if spec.sign_in is .Some(pair) { d.username = filled(.Some(pair.0.clone())); d.password = filled(.Some(pair.1.clone())) }
+    if request.download_page is .Some(page) { if (try abdm.request.valid_link(page)) is .Ok(_) { d.download_page = .Some(page.clone()) } }
+    d.user_agent = request.user_agent.clone()
+    d.name_is_fixed = chosen is .Some(_)
+    if kind == .Hls { if filled(request.hls_variant) is .Some(variant) { d.hls_variant = .Some(abdm.request.valid_link(variant)?.href()) } }
+    d.content_length = request.content_length
+    if request.connections is .Some(count) { d.connections = .Some(std.num.clamp(count, 1, abdm.settings.MOST_CONNECTIONS)) }
+    d.speed_limit = request.speed_limit
+    d.checksum = request.checksum.clone()
+    d.queue_id = request.queue_id ?? abdm.queue.MAIN
+    d.extract = request.extract
+    d
+}
+
+/// A video or its sound from a web page. yt-dlp makes its own requests, so there are no headers, and FFmpeg needs a name
+/// with the right extension.
+priv fn new_site_item(request: NewDownload, chosen: Option<str>, now: i64) -> abdm.item.Item fails { abdm.failure.Error } {
+    let url = abdm.request.valid_link(request.link)?
+    let format = (request.media_format ?? "best").clone()
+    // If nobody has looked at the page yet, its title is asked for when the download starts.
+    let title = filled(request.media_title) ?? ""
+    let ending = if format == "mp3" { "mp3" } else if format == "audio" { "m4a" } else { "mp4" }
+    let name = abdm.names.safe(chosen ?? "${if title.is_empty() { "video" } else { title }}.$ending")
+    let d = abdm.item.new(0, .Media, abdm.request.without_sign_in(url).href(), "", name, now)
+    if !url.userinfo.is_empty() {
+        let pair = abdm.request.sign_in_of(url)
+        d.username = filled(.Some(pair.0.clone()))
+        d.password = filled(.Some(pair.1.clone()))
+    }
+    d.name_is_fixed = chosen is .Some(_)
+    d.resume_support = .Some(true)
+    d.speed_limit = request.speed_limit
+    d.queue_id = request.queue_id ?? abdm.queue.MAIN
+    d.media = .Some(abdm.item.Media { format, title })
+    d.extract = .Some(false)
+    d
+}

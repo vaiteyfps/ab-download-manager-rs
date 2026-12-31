@@ -1,0 +1,302 @@
+/// Downloading files, folders for each kind of file, and names that are taken.
+namespace abdm.manager
+
+test "many connections make an exact copy" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let d = app.get_all(app.file(3_145_851, "big.bin"))
+            check("name", d.name == "big.bin" && app.names() == ["big.bin"])
+            check("content", app.read("big.bin") == abdm.site.bytes(3_145_851))
+            check("several connections were used", raw.site.requests.load(.SeqCst) > 2)
+        }?
+    }
+}
+
+test "servers without ranges, and files of unknown size" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let d = app.get_all(app.file(700_000, "n.bin?no_ranges=true"))
+            check("no ranges", d.resume_support == .Some(false) && app.read("n.bin") == abdm.site.bytes(700_000))
+            let _ = app.get_all(app.file(300_000, "u.bin?no_ranges=true&no_length=true"))
+            check("no size", app.read("u.bin") == abdm.site.bytes(300_000))
+        }?
+    }
+}
+
+test "broken connections are made again" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let _ = app.get_all(app.file(2_097_152, "f.bin?flaky=3"))
+            check("content", app.read("f.bin") == abdm.site.bytes(2_097_152))
+        }?
+    }
+}
+
+test "a server may refuse some connections" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            set { mut s => s.max_retries = 0 }
+            for how in [403u32, 429, 503] {
+                raw.site.refused.store(0, .SeqCst)
+                let _ = app.get_all(app.file(3_145_735, "$how.bin?max=2&slow=true&refuse_with=$how"))
+                check("some were refused with $how", raw.site.refused.load(.SeqCst) > 0)
+                check("content", app.read("$how.bin") == abdm.site.bytes(3_145_735))
+            }
+        }?
+    }
+}
+
+test "a server that refuses every connection" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let id = app.go(app.file(1_048_576, "f.bin?max=0&refuse_with=403"))
+            let _ = failed(id)
+            check(message(id), message(id).contains("403"))
+        }?
+    }
+}
+
+test "speed limits are kept" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let start = std.sys.Clock.now()
+            let request = app.want(app.file(600_000, "s.bin"))
+            request.speed_limit = 300_000
+            let _ = finished(added(request))
+            check("600 KB at 300 KB/s take about 2 seconds, not ${seconds_since(start)}", seconds_since(start) > 1.3f64)
+        }?
+    }
+}
+
+test "many links at once" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let seen = event_count()
+            let requests: Vec<NewDownload> = []
+            for i in 0..41u32 { requests.push(app.want(if i == 3 { "ftp://example.com/x" } else { app.file(20_000, "n$i.bin") })) }
+            let bad: u64 = 0
+            for result in add_all(requests) { match result { .Ok(id) => { let _ = finished(id) }, .Err(_) => bad += 1 } }
+            check("a bad link does not stop the others", bad == 1 && list().len() == 40)
+            check("announced once", all_done(mut seen) == 1)
+        }?
+    }
+}
+
+test "the end of everything is announced once" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let seen = event_count()
+            let (fast, slow) = (app.go(app.file(3_000_000, "a.bin")), app.go(app.file(3_000_000, "b.bin?slow=true")))
+            let _ = finished(fast)
+            let _ = finished(slow)
+            check("once", all_done(mut seen) == 1 && is_idle())
+            // Pausing the last one is not the end.
+            let id = app.slowly(app.file(3_000_000, "c.bin"))
+            receiving(id)
+            let _ = paused(id)
+            check("not the end", all_done(mut seen) == 0)
+        }?
+    }
+}
+
+test "removing deletes what is unfinished" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let id = app.slowly(app.file(3_145_728, "del.bin"))
+            receiving(id)
+            check("begun", app.names() == ["del.bin.abdm-part"])
+            ok(try remove(id, true))
+            check("nothing is left", get(id) is .None && app.names().is_empty())
+        }?
+    }
+}
+
+// It is started, paused, started over and removed at the same time. Whatever comes first, nothing is left of it.
+test "removing wins" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            for round in 0..40i64 {
+                let id = app.slowly(app.file(1_048_576, "$round.bin"))
+                sleep(round % 8 * 5)
+                ok(try pause(id))
+                scope {
+                    let again = fork { let _ = try restart(id) }
+                    let starts = fork { for _ in 0..20u32 { let _ = try start(id); sleep(1) } }
+                    ok(try remove(id, true))
+                    std.tasks.Task.join_ok(move again)
+                    std.tasks.Task.join_ok(move starts)
+                }
+            }
+            check("nothing runs", list().is_empty() && is_idle())
+            check("nothing is left ${app.names()}", app.names().is_empty())
+            check("no progress either", (std.sys.Fs.list(app.data("parts")) ?? []).is_empty())
+        }?
+    }
+}
+
+test "finished files are deleted only on request" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let (keep, delete) = (app.get_all(app.file(1000, "keep.bin")), app.get_all(app.file(1000, "delete.bin")))
+            ok(try remove(keep.id, false))
+            ok(try remove(delete.id, true))
+            check("names", app.names() == ["keep.bin"] && list().is_empty())
+        }?
+    }
+}
+
+test "earlier downloads of a link are found" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let link = app.file(1000, "file.bin")
+            check("none", find_duplicates(link).is_empty())
+            let d = app.get_all(link)
+            let same = find_duplicates("$link#section")
+            check("found", same.len() == 1 && same[0].id == d.id && same[0].file_exists)
+            check("another", find_duplicates(app.file(1000, "other.bin")).is_empty())
+            std.sys.Fs.remove(app.path("file.bin")) ?? ()
+            check("the file is gone", !find_duplicates(link)[0].file_exists)
+        }?
+    }
+}
+
+test "proxies" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let s = settings()
+            s.proxy = abdm.settings.Proxy { mode: .Manual, url: "ftp://nope" }
+            check("refused", (try update_settings(s)) is .Err(_))
+            set { mut s => s.proxy = abdm.settings.Proxy { mode: .None } }
+            let _ = app.get_all(app.file(20_000, "p.bin"))
+            // Everything really goes through the proxy: with one that does not exist, nothing arrives.
+            set { mut s => { s.proxy = abdm.settings.Proxy { mode: .Manual, url: "http://127.0.0.1:9" }; s.max_retries = 0 } }
+            // (Without the proxy, the name of this server would not be found.)
+            let why = failed(app.go("http://example.invalid/q.bin"))
+            check("$why", why == .Unreachable)
+        }?
+    }
+}
+
+test "a download stays paused until it is started" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let id = app.slowly(app.file(1_048_576, "p.bin"))
+            receiving(id)
+            let d = paused(id)
+            check("stopped", d.speed == 0 && d.active_connections == 0 && !d.queued)
+            let requests = raw.site.requests.load(.SeqCst)
+            sleep(300)
+            check("no more requests", raw.site.requests.load(.SeqCst) == requests)
+            ok(try start(id))
+            wait_until("it is there", { => status(id) == .Completed })
+        }?
+    }
+}
+
+// Browsers get the file from such a server, because they do not ask for a part of it.
+test "a server that refuses to send parts" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            for how in [400u32, 403, 416, 501] {
+                let d = app.get_all(app.file(100_000, "$how.bin?no_parts=$how"))
+                check("$how", d.resume_support == .Some(false) && app.read("$how.bin") == abdm.site.bytes(100_000))
+            }
+        }?
+    }
+}
+
+const FOLDERS: [str; 6] = ["Compressed", "Documents", "Images", "Music", "Programs", "Video"]
+
+priv fn App.automatic(a: App, link: str) -> Snapshot needs { Core } { let r = a.want(link); r.folder = .None; finished(added(r)) }
+priv fn has_all_folders(root: str) -> bool needs { std.sys.Fs } { for name in FOLDERS { if !exists(abdm.names.join(root, name)) { return false } }; true }
+
+test "files are sorted by their kind" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            set { mut s => s.extract.enabled = false }
+            let top = app.want("").folder ?? ""
+            check("a video", app.automatic(app.file(10_000, "movie.mkv")).folder == app.path("Video") && app.is_there("Video\\movie.mkv"))
+            // The name the server gives it decides, not the one in the link.
+            let archive = app.automatic(app.file(10_000, "get?disposition=attachment%3B%20filename%3Darchive.zip"))
+            check("an archive", archive.folder == app.path("Compressed") && archive.name == "archive.zip")
+            check("no category knows it", app.automatic(app.file(10_000, "data.xyz")).folder == top)
+            check("a folder the user chose stays", app.get_all(app.file(10_000, "song.mp3")).folder == top)
+        }?
+    }
+}
+
+test "the folders are created once" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        // As saved by 0.9, which had the folders as an option that was off.
+        with_settings(",\"category_subfolders\":false") { app, raw =>
+            app.write("Music\\old song.mp3", "mine")
+            check("opening changes nothing", !settings().category_subfolders)
+            upgrade()
+            check("on now", settings().category_subfolders && app.names() == ["Compressed", "Documents", "Images", "Music", "Programs", "Video"])
+            check("folders that exist are used as they are", app.read("Music\\old song.mp3") == std.bytes.of_str("mine"))
+            // Later it is up to the user: folders that were deleted do not come back at every start.
+            std.sys.Fs.remove_tree(app.path("Images")) ?? ()
+            set { mut s => s.category_subfolders = false }
+            app.reopen(raw) { => () }
+            upgrade()
+            check("still off", !settings().category_subfolders && !app.is_there("Images"))
+        }?
+    }
+}
+
+test "another default folder gets the same folders" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            upgrade()
+            std.sys.Fs.remove_tree(app.path("Images")) ?? ()
+            set { mut s => s.default_folder = app.path("New") }
+            wait_until("the folders are there", { => has_all_folders(app.path("New")) })
+            set { mut s => s.default_connections = 3 }
+            check("another setting does not touch the folders", !app.is_there("Images"))
+        }?
+    }
+}
+
+test "a category can have its own folder" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            ok(try set_category_folder("Video", app.path("My films")))
+            check("used", app.automatic(app.file(100, "a.mp4")).folder == app.path("My films"))
+            check("refused", (try set_category_folder("Video", "not a full path")) is .Err(_))
+            // Back in the usual place, it follows the default folder again.
+            ok(try set_category_folder("Video", app.path("Video")))
+            set { mut s => s.default_folder = app.path("New") }
+            check("follows", settings().folder_for("b.mp4") == app.path("New\\Video"))
+        }?
+    }
+}
+
+test "files that appear meanwhile are not replaced" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let id = app.slowly(app.file(1_048_576, "keep.bin"))
+            receiving(id)
+            app.write("keep.bin", "the user's own file")
+            check("another name", finished(id).name == "keep (1).bin")
+            check("both", app.read("keep.bin") == std.bytes.of_str("the user's own file") && app.read("keep (1).bin") == abdm.site.bytes(1_048_576))
+        }?
+    }
+}
+
+test "downloads with the same name do not meet" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            // The names are only known once the server has answered, to all of them at the same time.
+            let requests: Vec<NewDownload> = []
+            for i in 0..8u32 { requests.push(app.want(app.file(200_000, "$i?disposition=attachment%3B%20filename%3Dsame.bin"))) }
+            for result in add_all(requests) { let _ = finished(id_of(result)) }
+            check("names", app.names() == ["same (1).bin", "same (2).bin", "same (3).bin", "same (4).bin", "same (5).bin", "same (6).bin", "same (7).bin", "same.bin"])
+            let file = abdm.site.bytes(200_000)
+            for name in app.names() { check(name, app.read(name) == file) }
+        }?
+    }
+}
+
+test "Windows says where downloads belong" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.files.Explorer } { assert abdm.names.is_good_folder(abdm.files.downloads_folder()) }
+}

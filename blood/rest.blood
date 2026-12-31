@@ -1,0 +1,53 @@
+/// When the app gives its memory back to Windows: while it only waits in the notification area.
+namespace abdm.rest
+
+/// Something else may still happen this long after the last thing that did.
+const SETTLING: f64 = 5000.0
+/// The language itself tidies up in the background now and then, which brings back about a megabyte. Giving it back takes a
+/// thousandth of a second.
+const AGAIN_EVERY: f64 = 20_000.0
+
+pub struct Rest {
+    is_quiet: bool = false
+    /// When memory is given back next.
+    at: Option<f64> = .None
+    /// It is the first time since something has happened.
+    pub is_first: bool = false
+    has_rested: bool = false
+}
+
+/// `is_quiet`: no window is open, and nothing is downloaded. `has_happened`: there was something to do just now.
+/// Says whether to give memory back at this moment.
+pub fn Rest.is_time(mut r: Rest, now: f64, is_quiet: bool, has_happened: bool) -> bool {
+    let is_new = is_quiet && (has_happened || !r.is_quiet)
+    r.is_quiet = is_quiet
+    if !is_quiet { r.at = .None; return false }
+    r.is_first = false
+    if is_new { r.at = .Some(now + SETTLING); r.has_rested = false; return false }
+    let .Some(at) = r.at else { return false }
+    if now < at { return false }
+    r.is_first = !r.has_rested
+    r.has_rested = true
+    r.at = .Some(now + AGAIN_EVERY)
+    true
+}
+
+/// How long nothing has to be done for it.
+pub fn Rest.timeout(r: Rest, now: f64) -> u32 { match r.at { .Some(at) => std.f64.clamp(std.f64.ceil(at - now), 0.0, 120_000.0).to_u32(), .None => 0xFFFFFFFF } }
+
+test "memory is given back when nothing happens any more" {
+    let r = Rest {}
+    // A window is open.
+    assert !r.is_time(0.0, false, true) && r.timeout(0.0) == 0xFFFFFFFF
+    // It was closed.
+    assert !r.is_time(1000.0, true, false) && r.timeout(1000.0) == 5000
+    // Something happens before the time is up.
+    assert !r.is_time(4000.0, true, true) && r.timeout(4000.0) == 5000
+    assert !r.is_time(8999.0, true, false) && r.is_time(9000.0, true, false) && r.is_first
+    assert r.timeout(9000.0) == 20_000 && !r.is_time(9001.0, true, false)
+    assert r.is_time(29_000.0, true, false) && !r.is_first && r.timeout(29_000.0) == 20_000
+    // The next time that something happens, it begins again.
+    assert !r.is_time(2e9, true, true) && r.is_time(2e9 + 5000.0, true, false) && r.is_first
+    // A window opens in between.
+    assert !r.is_time(2e9 + 6000.0, false, true) && r.timeout(2e9 + 6000.0) == 0xFFFFFFFF
+}

@@ -1,0 +1,202 @@
+namespace abdm.pane
+
+priv fn small_pane() -> Pane needs { abdm.letters.Gdi } { pane(400.0, 300.0, 1.0, abdm.theme.dark()) }
+priv fn at(x: f64, y: f64) -> Event { .MouseDown { button: .Left, x, y, double: false, held: Held {} } }
+priv fn up(x: f64, y: f64) -> Event { .MouseUp { button: .Left, x, y } }
+priv fn down(key: Key) -> Event { .KeyDown { key, held: Held {} } }
+priv fn control(letter: u32) -> Event { .KeyDown { key: .Letter { code: letter }, held: Held { control: true } } }
+
+/// A window with two buttons, one above the other in part, and a field.
+struct Seen { first: bool, second: bool, edited: bool, entered: bool, text: str }
+
+priv fn Pane.example(mut p: Pane, now: f64) -> Seen needs { abdm.letters.Gdi } {
+    p.begin(now)
+    let first = p.button("first", abdm.paint.rect(10.0, 10.0, 100.0, 34.0), "First", .None, .Plain, true)
+    let second = p.button("second", abdm.paint.rect(60.0, 10.0, 100.0, 34.0), "Second", .Plus, .Primary, true)
+    let news = p.field("field", abdm.paint.rect(10.0, 60.0, 200.0, 36.0), "stored", FieldLook {})
+    p.end()
+    Seen { first, second, edited: news.edited, entered: news.entered, text: news.text }
+}
+
+/// After each of these, a picture.
+priv fn Pane.play(mut p: Pane, move events: Vec<Event>) -> Seen needs { abdm.letters.Gdi } {
+    let all = p.example(p.now + 10.0)
+    for e in move events {
+        p.happen(e)
+        let s = p.example(p.now + 10.0)
+        all = Seen { first: all.first || s.first, second: all.second || s.second, edited: all.edited || s.edited, entered: all.entered || s.entered, text: s.text }
+    }
+    all
+}
+
+test "what lies above gets the click" {
+    provide { abdm.letters.Gdi } {
+    let p = small_pane()
+    let s = p.play([at(80.0, 20.0), up(80.0, 20.0)])
+    assert s.second && !s.first
+    let s = p.play([at(20.0, 20.0), up(20.0, 20.0)])
+    assert s.first && !s.second
+    // The button comes up elsewhere.
+    let s = p.play([at(20.0, 20.0), up(300.0, 200.0), at(300.0, 200.0), up(20.0, 20.0)])
+    assert !s.first && !s.second
+    p.letters.end()
+    }
+}
+
+test "the keyboard goes from one to the next" {
+    provide { abdm.letters.Gdi } {
+    let p = small_pane()
+    let s = p.play([down(.Tab), down(.Space), .KeyUp { key: .Space }])
+    assert s.first && !s.second && p.focus == "first"
+    let s = p.play([down(.Tab), down(.Return), .KeyUp { key: .Return }])
+    assert s.second && !s.first
+    let _ = p.play([down(.Tab)])
+    assert p.focus == "field" && p.is_typing()
+    let _ = p.play([.KeyDown { key: .Tab, held: Held { shift: true } }])
+    assert p.focus == "second"
+    p.letters.end()
+    }
+}
+
+test "typing counts when the keyboard leaves" {
+    provide { abdm.letters.Gdi } {
+    let p = small_pane()
+    let s = p.play([at(20.0, 70.0), up(20.0, 70.0), down(.End), .Typed { text: " é" }])
+    assert s.edited && !s.entered && s.text == "stored é"
+    // Pressing something else is enough.
+    let s = p.play([at(20.0, 20.0)])
+    assert s.entered && s.text == "stored é"
+    let s = p.play([up(20.0, 20.0)])
+    assert s.first && !s.entered
+    // Escape brings back what was there.
+    let s = p.play([at(150.0, 70.0), up(150.0, 70.0), down(.Backspace), down(.Escape)])
+    assert s.text == "stored é" && !s.entered
+    let s = p.play([down(.Backspace), down(.Return)])
+    assert s.text == "stored " && s.entered
+    p.letters.end()
+    }
+}
+
+test "copying, pasting and coming back" {
+    provide { abdm.letters.Gdi } {
+    let p = small_pane()
+    let s = p.play([at(20.0, 70.0), up(20.0, 70.0), control(65), control(67), control(88)])
+    assert s.text == "" && p.copied == .Some("stored") && !p.wants_paste
+    let s = p.play([control(86)])
+    assert p.wants_paste && !s.edited
+    let s = p.play([.Typed { text: "one two" }, control(90)])
+    assert s.text == ""
+    let s = p.play([control(90), control(89), control(89)])
+    assert s.text == "one two"
+    let s = p.play([.KeyDown { key: .Backspace, held: Held { control: true } }, .KeyDown { key: .Left, held: Held { shift: true } }, .Typed { text: "!" }])
+    assert s.text == "one!"
+    p.letters.end()
+    }
+}
+
+test "the menu of a field" {
+    provide { abdm.letters.Gdi } {
+    let p = small_pane()
+    let _ = p.play([at(20.0, 70.0), up(20.0, 70.0), .MouseDown { button: .Right, x: 20.0, y: 70.0, double: false, held: Held {} }])
+    assert p.field_menu.id == "field"
+    // "Select all" is the last one; the press after it closes nothing else.
+    let _ = p.play([at(60.0, 70.0 + 5.0 + 4.0 * 34.0 + 10.0), up(60.0, 70.0 + 5.0 + 4.0 * 34.0 + 10.0), control(67)])
+    assert p.field_menu.id == "" && p.copied == .Some("stored")
+    p.letters.end()
+    }
+}
+
+test "words and letters" {
+    assert beside("aé b", 0, true, false) == 1 && beside("aé b", 1, true, false) == 3 && beside("aé b", 3, false, false) == 1 && beside("a", 1, true, false) == 1
+    assert beside("one two", 0, true, true) == 4 && beside("one two", 7, false, true) == 4 && beside("one two", 4, false, true) == 0
+}
+
+test "what moves asks for pictures and comes to rest" {
+    provide { abdm.letters.Gdi } {
+    let p = small_pane()
+    let _ = p.example(0.0)
+    assert p.next < 0.0
+    p.happen(.MouseMoved { x: 20.0, y: 20.0 })
+    let _ = p.example(10.0)
+    assert p.next == 0.0
+    let _ = p.example(400.0)
+    // Nothing moves any more, and a button has no hint.
+    assert p.next < 0.0
+    p.begin(500.0)
+    assert p.go("a", 0.0, 100.0, .Linear) == 0.0
+    p.end()
+    p.begin(600.0)
+    assert p.go("a", 10.0, 100.0, .Linear) == 0.0
+    p.end()
+    p.begin(650.0)
+    let half = p.go("a", 10.0, 100.0, .Linear)
+    p.end()
+    assert half > 4.99 && half < 5.01
+    p.letters.end()
+    }
+}
+
+test "scrolling stays inside" {
+    provide { abdm.letters.Gdi } {
+    let p = small_pane()
+    let list = abdm.paint.rect(0.0, 0.0, 200.0, 100.0)
+    for (wheel, to) in [(-1.0f64, 60.0f64), (-1.0, 120.0), (-1.0, 150.0), (1.0, 90.0), (9.0, 0.0)] {
+        p.begin(p.now + 1000.0)
+        let s = p.scroll("list", list, 250.0)
+        p.scrolled("list", s)
+        p.end()
+        p.happen(.Wheel { x: 50.0, y: 50.0, by: wheel, sideways: 0.0 })
+        p.begin(p.now + 10.0)
+        let s = p.scroll("list", list, 250.0)
+        p.scrolled("list", s)
+        p.end()
+        assert p.scroll_place("list") == to
+    }
+    p.letters.end()
+    }
+}
+
+/// All controls at once, to look at: written to the folder in the variable ABDM_PICTURES.
+test "a picture of all controls" {
+    provide { std.sys.Host, abdm.letters.Gdi, abdm.process.Processes } {
+        let folder = abdm.process.variable("ABDM_PICTURES") ?? ""
+        for is_dark in [true, false] {
+            let p = pane(760.0, 420.0, 1.0, if is_dark { abdm.theme.dark() } else { abdm.theme.light() })
+            for now in [0.0f64, 900.0] {
+                p.begin(now)
+                let th = p.theme
+                p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, p.w, p.h), 0.0, th.window)
+                p.panel(abdm.paint.rect(12.0, 12.0, 360.0, 396.0))
+                p.region("rest", abdm.paint.rect(0.0, 0.0, 1.0, 1.0))
+                for (i, kind) in [(0.0f64, Kind.Plain), (1.0, Kind.Primary), (2.0, Kind.Quiet), (3.0, Kind.Danger)] { let _ = p.button("b$i", abdm.paint.rect(24.0 + i * 86.0, 24.0, 80.0, 34.0), "Button", .None, kind, true) }
+                let _ = p.button("g", abdm.paint.rect(24.0, 70.0, 130.0, 34.0), "Add links", .Plus, .Primary, true)
+                let _ = p.button("off", abdm.paint.rect(164.0, 70.0, 90.0, 34.0), "Off", .None, .Primary, false)
+                let _ = p.icon_button("i", abdm.paint.rect(264.0, 69.0, 36.0, 36.0), .Trash, "Delete", IconLook { framed: true })
+                let _ = p.switch("s1", 24.0, 120.0, true, true)
+                let _ = p.switch("s2", 76.0, 120.0, false, true)
+                let _ = p.tick("t1", 136.0, 120.0, 100.0, "Ticked", true, true)
+                let _ = p.tick("t2", 236.0, 120.0, 100.0, "Empty", false, true)
+                let _ = p.segments("seg", 24.0, 158.0, ["Dark", "Light", "System"], 0, 104.0, true)
+                let _ = p.stepper("step", 24.0, 206.0, 8, 1, 32, true)
+                let _ = p.field("f1", abdm.paint.rect(150.0, 206.0, 200.0, 36.0), "", FieldLook { placeholder: "Search", glyph: .Search, pill: true })
+                let _ = p.field("f2", abdm.paint.rect(24.0, 254.0, 150.0, 36.0), "512", FieldLook { unit: "KB/s" })
+                let _ = p.field("f3", abdm.paint.rect(190.0, 254.0, 160.0, 36.0), "wrong", FieldLook { wrong: true, clearable: true })
+                let _ = p.days("days", 20.0, 304.0, 0b0011111, true)
+                let _ = p.link("link", 24.0, 350.0, "Show in folder")
+                let _ = p.notice("This is checked", .Good, 130.0, 350.0, 200.0)
+                let _ = p.notice("Looking…", .Busy, 250.0, 350.0, 110.0)
+                let states: Vec<abdm.state.State> = [.Running, .Busy, .Done, .Failed, .Queued, .Paused]
+                for i in 0..states.len() { p.bar("bar$i", abdm.paint.rect(400.0, 30.0 + i.to_f64() * 24.0, 330.0, 6.0), 0.6, states[i]) }
+                p.bar("bar", abdm.paint.rect(400.0, 178.0, 330.0, 6.0), -1.0, .Running)
+                let kinds: Vec<abdm.state.FileKind> = [.Archive, .Program, .Video, .Music, .Picture, .Document, .Other]
+                for i in 0..kinds.len() { p.tile(kinds[i], 400.0 + i.to_f64() * 48.0, 200.0, 40.0, 0.0) }
+                p.icon(.Logo, 48.0, 400.0, 250.0, 0)
+                p.write("Pulse 128.4", abdm.letters.display(40.0, 700), 460.0, 245.0, th.text)
+                let _ = p.lines("A longer text that has to be broken into several lines, because it does not fit into the room it has here.", abdm.letters.body(), 400.0, 310.0, 250.0, th.muted)
+                p.end()
+            }
+            if folder.len() > 0 { let _ = try abdm.bitmap.write("$folder\\controls-${if is_dark { "dark" } else { "light" }}.bmp", p.canvas) }
+            p.letters.end()
+        }
+    }
+}

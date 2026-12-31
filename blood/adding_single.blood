@@ -1,0 +1,571 @@
+/// "Add download": one link, what it leads to, and where the file goes.
+namespace abdm.adding
+
+/// So many of these windows can be open.
+pub const MAX_OPEN: u64 = 6
+pub const WIDTH: f64 = 500.0
+/// A link is looked at when nothing was typed for this long.
+const TYPING_PAUSE: f64 = 500.0
+/// The same for a password, which should not be sent before it is complete.
+const PASSWORD_PAUSE: f64 = 1500.0
+/// A window that comes up by itself does not start a download for this long: Enter may have been meant for the program the user
+/// was typing in.
+const GRACE: f64 = 500.0
+/// So many characters of a folder fit into the list of folders.
+const FOLDER_LENGTH: u64 = 56
+
+/// What becomes of a download when it is on the list.
+@derive(Copy, Eq, std.Show)
+pub enum Finish { Start, Queue { id: u64 }, OnlyList }
+
+/// Something that others do for the window. `look` says for which look at the link it is: what an older one brings does not
+/// count any more.
+pub enum Wish {
+    /// What does the link lead to, and was it added before?
+    Look { look: u32, request: abdm.manager.NewDownload }
+    /// Fetch the programs that can read video pages.
+    SetUp { look: u32 }
+    /// Give it the copied link.
+    Paste
+    /// Let the user choose a folder.
+    Browse { start: str }
+    /// Put a download on the list, if this folder can be used, and let the files of a category go to a folder from now on.
+    Add { request: abdm.manager.NewDownload, folder: str, remembered: Option<(str, str)> }
+}
+
+@derive(Copy, Eq, std.Show)
+enum Lookup { Nothing, Running, Found }
+
+/// What is open above the window.
+@derive(Copy, Eq, std.Show)
+enum Open { Nothing, Folders, Queues, Options }
+
+pub struct Adding {
+    pub wishes: Vec<Wish> = []
+    source: Link
+    pub settings: abdm.settings.Settings
+    queues: Vec<(u64, str)>
+    folders: Vec<str>
+    name: Name = Name {}
+    folder: Folder = Folder {}
+    found: Option<Found> = .None
+    /// The qualities in the window's list, and the chosen one.
+    qualities: Vec<Quality> = []
+    quality: u64 = 0
+    note: str = ""
+    tone: abdm.compact.Tone = .Plain
+    already_there: str = ""
+    /// Why the download was not added.
+    problem: str = ""
+    /// What the user has chosen while nobody knew yet what the link leads to.
+    waiting: Option<Finish> = .None
+    /// The link that was looked at last.
+    looked_at: str
+    /// Goes up with each look.
+    look: u32 = 0
+    /// When the link is looked at, because nothing was typed since. Below 0: never.
+    typing: f64 = -1.0
+    is_adding: bool = false
+    /// It came up by itself, and when.
+    by_itself: bool
+    since: f64 = -1.0
+
+    // What is in the window.
+    link_text: str
+    folder_text: str = ""
+    name_text: str = ""
+    lookup: Lookup = .Nothing
+    kind: abdm.state.FileKind = .Other
+    size: str = ""
+    resume: Resume = .Unknown
+    /// Videos on web pages need programs that are not there yet.
+    offers_setup: bool = false
+    /// The category whose files can go to the chosen folder from now on; empty when there is nothing to remember.
+    category: str = ""
+    remember: bool = false
+    can_extract: bool = false, extract: bool = false
+    limited: bool = false, limit: str = "500", connections: str = ""
+    can_sign_in: bool = true, user: str = "", password: str = ""
+    can_check: bool = true, checksum: str = ""
+    can_add: bool = true
+    open: Open = .Nothing
+    /// Where the keyboard was before that.
+    was_in: str = ""
+    above: abdm.compact.Above = abdm.compact.Above {}
+}
+
+/// `by_itself`: the browser, an `abdm://` link, or a link that was copied in another program has opened it. The user may be
+/// typing there.
+pub fn adding(link: Link, settings: abdm.settings.Settings, queues: Vec<(u64, str)>, folders: Vec<str>, by_itself: bool) -> Adding {
+    let source = link.clone()
+    source.link = link.link.trim().clone()
+    let at = source.link.clone()
+    let w = Adding { source, settings: settings.clone(), queues: queues.clone(), folders: folders.clone(), by_itself, looked_at: at.clone(), link_text: at.clone() }
+    match w.source.suggested_name { .Some(name) => w.name.learn(abdm.names.safe(name)), .None => w.name.guess(name_in(at)) }
+    w.show_name()
+    w.look_now()
+    w
+}
+
+/// The name at the end of a link.
+priv fn name_in(link: str) -> str { match abdm.names.from_url(link) { .Some(name) => abdm.names.safe(name), .None => "" } }
+
+/// Whether a window came up by itself so short a time ago that a key may be meant for another program.
+fn is_too_early(by_itself: bool, age: f64) -> bool { by_itself && age < GRACE }
+
+/// There is room for one line under the name. A second one needs a little more.
+pub fn Adding.least_height(w: Adding) -> f64 { abdm.compact.TITLE + if !w.shown_note().1.is_empty() && !w.category.is_empty() { 200.0 } else { 186.0 } }
+
+// -------------------------------------------------------------- the name and what follows it
+
+priv fn Adding.show_name(mut w: Adding) {
+    if w.name.suggestion() is .Some(name) { w.name_text = name }
+    w.follow_name()
+}
+
+/// The folder, the icon and the offer to extract go with the name.
+priv fn Adding.follow_name(mut w: Adding) {
+    let name = w.name.current()
+    w.folder.follow(name, w.settings)
+    if w.folder.suggestion() is .Some(folder) { w.folder_text = folder }
+    w.offer_to_remember()
+    let (is_video, is_plain) = match w.found { .Some(f) => (f.is_video(), f.is_plain_file()), .None => (false, true) }
+    w.kind = abdm.state.of_name(name)
+    if w.kind == .Other && is_video { w.kind = .Video }
+    let can = abdm.extract.is_archive(name) && is_plain
+    if can && !w.can_extract { w.extract = w.settings.extract.enabled }
+    w.can_extract = can
+}
+
+fn Adding.choose_folder(mut w: Adding) {
+    w.folder.choose(w.folder_text)
+    w.offer_to_remember()
+    w.problem = ""
+}
+
+/// Offer to remember a folder that is not the one for this category.
+priv fn Adding.offer_to_remember(mut w: Adding) {
+    let category = match w.folder.to_remember() { .Some(pair) => pair.0.clone(), .None => "" }
+    if w.category != category { w.category = category; w.remember = false }
+}
+
+// -------------------------------------------------------------- looking at the link
+
+priv fn Adding.link(w: Adding) -> str { w.link_text.trim().clone() }
+
+/// Find out what the link leads to.
+fn Adding.look_now(mut w: Adding) {
+    w.forget()
+    let link = w.link()
+    if w.looked_at != link { w.looked_at = link.clone(); w.name.guess(name_in(link)); w.show_name() }
+    w.can_add = abdm.extension.is_web_link(link)
+    if !w.can_add {
+        if !link.is_empty() { w.say(.Bad, "Link is not valid: use an http:// or https:// link.") }
+        return
+    }
+    w.lookup = .Running
+    match try w.question(link) { .Ok(request) => w.wishes.push(.Look { look: w.look, request: request.clone() }), .Err(e) => w.show_unknown(Unknown { why: e.why.clone() }) }
+}
+
+/// Forget what is known about the link.
+priv fn Adding.forget(mut w: Adding) {
+    w.typing = -1.0
+    w.found = .None
+    w.qualities = []
+    w.already_there = ""
+    w.problem = ""
+    w.waiting = .None
+    w.lookup = .Nothing
+    w.size = ""
+    w.resume = .Unknown
+    w.offers_setup = false
+    w.can_sign_in = true
+    w.can_check = true
+    w.say(.Plain, "")
+    w.look = if w.look == std.u32.MAX { 0 } else { w.look + 1 }
+}
+
+/// What to ask the server for.
+priv fn Adding.question(w: Adding, link: str) -> abdm.manager.NewDownload fails { Problem } {
+    let request = request_for(link, w.source)?
+    // Whether it is a stream is best found out, unless the browser has seen one.
+    if request.kind != .Some(.Hls) { request.kind = .None }
+    Options { user: w.user.clone(), password: w.password.clone() }.add_to(request)?
+}
+
+/// Whether the link was added before.
+pub fn Adding.earlier(mut w: Adding, look: u32, warning: Option<str>) { if look == w.look { w.already_there = match warning { .Some(text) => text.clone(), .None => "" } } }
+
+/// Show what the link leads to, and do what the user has chosen meanwhile. If nothing was found, the user has to choose again.
+pub fn Adding.answer(mut w: Adding, look: u32, answer: std.Result<Found, Unknown>) {
+    if look != w.look { return }
+    let waiting = w.stop_waiting()
+    match answer {
+        .Ok(found) => { w.show_found(found); if waiting is .Some(finish) { w.add(finish) } }
+        .Err(unknown) => w.show_unknown(unknown)
+    }
+}
+
+priv fn Adding.show_unknown(mut w: Adding, u: Unknown) {
+    w.lookup = .Nothing
+    w.offers_setup = u.needs_tools
+    w.say(if u.needs_tools { .Caution } else { .Bad }, u.why)
+}
+
+/// Let the user choose again. Returns what was chosen while nobody knew what the link leads to.
+priv fn Adding.stop_waiting(mut w: Adding) -> Option<Finish> {
+    let waiting = w.waiting
+    if waiting is .Some(_) { w.waiting = .None; w.can_add = true }
+    waiting
+}
+
+priv fn Adding.show_found(mut w: Adding, found: Found) {
+    let s = found.summary()
+    let (name, is_video) = (w.name_from_page(found) ?? s.name, found.is_video())
+    w.lookup = .Found
+    w.size = s.size.clone()
+    w.resume = s.resume
+    w.can_sign_in = !is_video
+    w.can_check = found.is_plain_file()
+    w.quality = 0
+    w.qualities = s.qualities.clone()
+    w.found = .Some(found.clone())
+    w.say(.Plain, s.note)
+    // What a video becomes in the end is only known when it is there.
+    if is_video { w.name.guess(name) } else { w.name.learn(name) }
+    w.show_name()
+}
+
+/// The browser names a stream after the page it is on. That says more than the name of its playlist, which often is just
+/// "master" or "index".
+priv fn Adding.name_from_page(w: Adding, found: Found) -> Option<str> {
+    let .Some(title) = w.source.suggested_name else { return .None }
+    if w.link() == w.source.link { name_of_stream(found, title) } else { .None }
+}
+
+priv fn Adding.chosen_quality(w: Adding) -> Option<Source> { if w.quality < w.qualities.len() { .Some(w.qualities[w.quality].source.clone()) } else { .None } }
+
+/// A video as MP3 has another name.
+fn Adding.follow_quality(mut w: Adding) {
+    let name: Option<str> = match w.found {
+        .Some(.Video { video }) => match w.chosen_quality() { .Some(.Site { format }) => .Some(name_of_video(video, format)), _ => .None }
+        _ => .None
+    }
+    if name is .Some(name) { w.name.guess(name); w.show_name() }
+}
+
+fn Adding.say(mut w: Adding, tone: abdm.compact.Tone, note: str) { w.tone = tone; w.note = note.clone() }
+
+/// There is room for one note. Why the download was not added goes first, then a problem with the link, then that it was added
+/// before.
+fn Adding.shown_note(w: Adding) -> (abdm.compact.Tone, str) {
+    if !w.problem.is_empty() { (.Bad, w.problem.clone()) }
+    else if !w.already_there.is_empty() && w.tone == .Plain { (.Caution, w.already_there.clone()) }
+    else { (w.tone, w.note.clone()) }
+}
+
+/// Fetch the programs that can read video pages, and look at the link again.
+fn Adding.set_up(mut w: Adding) {
+    w.forget()
+    w.lookup = .Running
+    w.say(.Plain, "Setting up video downloads…")
+    w.wishes.push(.SetUp { look: w.look })
+}
+/// How that comes along.
+pub fn Adding.setting_up(mut w: Adding, look: u32, note: str) { if look == w.look { w.say(.Plain, note) } }
+/// It is done, or did not work for this reason.
+pub fn Adding.was_set_up(mut w: Adding, look: u32, why: str) {
+    if look != w.look { return }
+    if why.is_empty() { w.look_now(); return }
+    let _ = w.stop_waiting()
+    w.lookup = .Nothing
+    w.offers_setup = true
+    w.say(.Bad, "Could not set up video downloads: $why")
+}
+
+/// The copied link, if there is one.
+pub fn Adding.pasted(mut w: Adding, link: Option<str>) {
+    match link { .Some(link) => { w.link_text = link.clone(); w.look_now() }, .None => w.say(.Caution, "The clipboard has no http:// or https:// link.") }
+}
+/// A folder was picked in the window for that.
+pub fn Adding.picked(mut w: Adding, folder: str) { w.folder_text = folder.clone(); w.choose_folder() }
+
+// -------------------------------------------------------------- adding
+
+/// The download as the window describes it.
+priv fn Adding.request(w: Adding) -> abdm.manager.NewDownload fails { Problem } {
+    let request = request_for(w.link(), w.source)?
+    request.folder = w.folder.requested()?
+    request.name = w.name.requested()?
+    let options = Options {
+        connections: w.connections.clone(), limit: if w.limited { .Some(w.limit.clone()) } else { .None }
+        user: if w.can_sign_in { w.user.clone() } else { "" }, password: if w.can_sign_in { w.password.clone() } else { "" }
+        checksum: if w.can_check { w.checksum.clone() } else { "" }, extract: if w.can_extract { .Some(w.extract) } else { .None }
+    }
+    let request = options.add_to(request)?
+    match w.found { .Some(found) => with_findings(request, found, w.chosen_quality()), .None => request }
+}
+
+/// Put the download on the list. `finish` says what becomes of it there.
+fn Adding.add(mut w: Adding, finish: Finish) {
+    w.problem = ""
+    // It has just been changed. What is known is about another link.
+    if w.looked_at != w.link() { w.look_now() }
+    match try w.request() {
+        .Err(e) => w.problem = e.why.clone()
+        .Ok(request) => {
+            if w.may_be_a_page() {
+                w.can_add = false
+                w.say(.Plain, "Checking the link first…")
+                w.waiting = .Some(finish)
+                return
+            }
+            if w.is_adding { return }
+            w.is_adding = true
+            w.can_add = false
+            let request = request.clone()
+            match finish { .Start => request.start = true, .Queue { id } => request.queue_id = .Some(id), .OnlyList => () }
+            // The request does not name an automatic folder, but it has to be usable as well.
+            w.wishes.push(.Add { request, folder: w.folder_text.trim().clone(), remembered: if w.remember { w.folder.to_remember() } else { .None } })
+        }
+    }
+}
+
+/// Whether nobody knows yet if the link leads to a file or to the page of a video. Added now, the web page would be saved instead
+/// of the video.
+priv fn Adding.may_be_a_page(w: Adding) -> bool { w.lookup == .Running && !is_file(w.link()) }
+
+/// It could not be added. (If it could, the window is closed.)
+pub fn Adding.not_added(mut w: Adding, why: str) { w.is_adding = false; w.can_add = true; w.problem = why.clone() }
+
+/// The user wants it now.
+priv fn Adding.download(mut w: Adding, now: f64) { if !is_too_early(w.by_itself, now - w.since) { w.add(.Start) } }
+
+// -------------------------------------------------------------- the window
+
+priv fn Adding.open_sheet(mut w: Adding, mut p: abdm.pane.Pane, which: Open) { w.open = which; w.was_in = p.focus.clone(); p.set_focus(""); p.again(0.0) }
+priv fn Adding.close_sheet(mut w: Adding, mut p: abdm.pane.Pane) { w.open = .Nothing; p.set_focus(w.was_in); p.again(0.0) }
+
+pub fn Adding.show(mut w: Adding, mut p: abdm.pane.Pane, is_maximized: bool) -> abdm.small.Reply needs { abdm.letters.Gdi } {
+    if w.since < 0.0 { w.since = p.now; p.set_focus("link") }
+    w.above.begin(mut p)
+    if w.open != .Nothing && !w.above.has_list() && p.take(.Escape).is_some() { w.close_sheet(mut p) }
+    if w.typing >= 0.0 { if p.now >= w.typing { w.look_now() } else { p.again(w.typing - p.now) } }
+
+    let reply = abdm.compact.frame(mut p, "Add download", true, is_maximized)
+    let c = abdm.compact.of(p)
+    let room = p.w - 64.0
+    let news = p.field("link", abdm.paint.rect(32.0, 40.0, room, 32.0), w.link_text, abdm.pane.FieldLook { buttons: 32.0 })
+    if news.edited { w.link_text = news.text.clone(); w.typing = p.now + TYPING_PAUSE; p.again(TYPING_PAUSE) }
+    if news.accepted { w.download(p.now) }
+    if abdm.compact.field_button(mut p, "paste", 32.0 + room - 32.0, 40.0, .CompactClipboard) { w.wishes.push(.Paste) }
+    p.hint("paste", "Paste the link")
+
+    // The facts are level with the folder, the buttons with the name.
+    let facts = std.f64.max(62.0, w.facts_width(mut p))
+    let wide = room - 24.0 - facts
+    let news = p.field("folder", abdm.paint.rect(32.0, 81.0, wide, 32.0), w.folder_text, abdm.pane.FieldLook { buttons: 64.0 })
+    if news.edited { w.folder_text = news.text.clone(); w.choose_folder() }
+    if news.accepted { w.download(p.now) }
+    if abdm.compact.field_button(mut p, "browse", 32.0 + wide - 64.0, 81.0, .CompactFolder) { w.wishes.push(.Browse { start: w.folder_text.trim().clone() }) }
+    p.hint("browse", "Choose a folder")
+    if abdm.compact.field_button(mut p, "recent", 32.0 + wide - 32.0, 81.0, .CompactChevronDown) { w.open_sheet(mut p, .Folders) }
+    p.hint("recent", "Recent folders")
+    let news = p.field("name", abdm.paint.rect(32.0, 122.0, wide, 32.0), w.name_text, abdm.pane.FieldLook {})
+    if news.edited { w.name_text = news.text.clone(); w.name.edit(news.text); w.follow_name(); w.problem = "" }
+    if news.accepted { w.download(p.now) }
+    let y = 154.0 + w.show_note(mut p, 32.0, 154.0, wide)
+    if !w.category.is_empty() {
+        let a = abdm.compact.arriving(mut p, "category")
+        if abdm.compact.tick(mut p, "remember", 36.0, y + 3.0 + a.off(-4.0), wide - 4.0, "Remember this folder for ${w.category}", w.remember) { w.remember = !w.remember; p.again(0.0) }
+        abdm.compact.arrived(mut p, a)
+    }
+
+    let x = 32.0 + wide + 24.0
+    w.show_facts(mut p, abdm.paint.rect(x, 72.0, facts, 42.0))
+    let left = x + (facts - 62.0) / 2.0
+    if abdm.compact.icon_button(mut p, "refresh", left, 122.0, .CompactRefresh, "Refresh", c.text, false) { w.look_now(); p.again(0.0) }
+    if abdm.compact.icon_button(mut p, "options", left + 34.0, 122.0, .CompactSettings, "Settings", c.text, !w.qualities.is_empty() || w.offers_setup) { w.open_sheet(mut p, .Options) }
+
+    let below = p.h - 44.0
+    let next = 32.0 + abdm.compact.button_width(mut p, "Add", 24.0) + 8.0
+    if abdm.compact.button(mut p, "add", 32.0, below, "Add", abdm.compact.ButtonLook { disabled: !w.can_add }) { w.open_sheet(mut p, .Queues) }
+    if abdm.compact.button(mut p, "download", next, below, "Download", abdm.compact.ButtonLook { primary: true, disabled: !w.can_add }) { w.download(p.now); p.again(0.0) }
+    if abdm.compact.button(mut p, "cancel", p.w - 32.0 - abdm.compact.button_width(mut p, "Cancel", 24.0), below, "Cancel", abdm.compact.ButtonLook {}) { reply = .No }
+
+    match w.open { .Nothing => (), .Folders => w.show_folders(mut p, wide), .Queues => w.show_queues(mut p), .Options => w.show_options(mut p) }
+    w.above.end(mut p)
+    if p.take(.Escape).is_some() { reply = .No }
+    reply
+}
+
+priv fn Adding.facts_width(w: Adding, mut p: abdm.pane.Pane) -> f64 needs { abdm.letters.Gdi } { 16.0 + if w.lookup == .Found { 8.0 + p.letters.width(w.size, abdm.compact.small()) } else { 0.0 } }
+
+/// The type and the size of the file, and under them whether the server can go on with it.
+priv fn Adding.show_facts(w: Adding, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi } {
+    let c = abdm.compact.of(p)
+    let (x, y) = (area.x + (area.w - w.facts_width(mut p)) / 2.0, area.y + 17.0)
+    match w.lookup {
+        .Running => abdm.compact.spinner(mut p, x, y)
+        .Nothing => p.icon(.CompactQuestion, 16.0, x, y, c.text)
+        .Found => {
+            p.icon(abdm.compact.glyph(w.kind), 16.0, x, y, c.text)
+            p.line(w.size, abdm.compact.small(), abdm.paint.rect(x + 24.0, y, area.w, 16.0), .Left, c.text)
+        }
+    }
+    abdm.compact.line(mut p, area.x, area.y + 41.0, area.w)
+    if w.resume == .Unknown { return }
+    let cell = abdm.paint.rect(area.x + (area.w - 18.0) / 2.0, area.y + 36.0, 18.0, 11.0)
+    p.canvas.fill_plain(cell, 0.0, c.background)
+    let a = abdm.compact.arriving(mut p, "resume")
+    if w.resume == .Yes { p.icon_in(.CompactCheck, 10.0, cell, c.good) } else { p.icon_in(.CompactCross, 10.0, cell, c.bad) }
+    abdm.compact.arrived(mut p, a)
+}
+
+/// The line under the name. What does not fit shows when the mouse rests on it. Returns how high it is.
+priv fn Adding.show_note(mut w: Adding, mut p: abdm.pane.Pane, x: f64, y: f64, wide: f64) -> f64 needs { abdm.letters.Gdi } {
+    let (tone, text) = w.shown_note()
+    if text.is_empty() { return 0.0 }
+    let (c, font, setup) = (abdm.compact.of(p), abdm.compact.small(), "Set up video downloads")
+    let a = abdm.compact.arriving(mut p, "note")
+    let top = y + 2.0 + a.off(-4.0)
+    let words = wide - 4.0 - if w.offers_setup { p.letters.width(setup, font) + 6.0 } else { 0.0 }
+    let line = abdm.paint.rect(x + 4.0, top, words, font.height())
+    p.line(text, font, line, .Left, if tone == .Plain { c.faded(0.7) } else { c.ink(tone) })
+    if p.letters.width(text, font) > words { p.region("note", line); p.hint("note", text) }
+    if w.offers_setup { if abdm.compact.link(mut p, "set up", abdm.paint.rect(line.right() + 6.0, top, wide - words, font.height()), setup, c.link) { w.set_up(); p.again(0.0) } }
+    abdm.compact.arrived(mut p, a)
+    15.0
+}
+
+priv fn Adding.show_folders(mut w: Adding, mut p: abdm.pane.Pane, wide: f64) needs { abdm.letters.Gdi } {
+    let c = abdm.compact.of(p)
+    let area = abdm.paint.rect(32.0, 115.0, wide, std.f64.min(p.h - 119.0, w.folders.len().to_f64() * 21.0 + 2.0))
+    if abdm.compact.outside(mut p, "folders/out", area) { w.close_sheet(mut p) }
+    p.modal()
+    let here = p.go_from("folders/here", 0.0, 1.0, abdm.theme.QUICK, .Out)
+    let old = p.canvas.clip_to(abdm.paint.rect(area.x, area.y, area.w, area.h * here))
+    p.canvas.fill_plain(area, 6.0, c.background)
+    p.canvas.fill_plain(area, 6.0, c.surface)
+    let s = abdm.compact.scroll(mut p, "folders", area, w.folders.len().to_f64() * 21.0, 0.0)
+    let picked: Option<str> = .None
+    for i in 0..w.folders.len() {
+        let (id, row) = ("folder/$i", abdm.paint.rect(area.x, s.y + i.to_f64() * 21.0, area.w, 21.0))
+        if p.press(id, row, true) { picked = .Some(w.folders[i].clone()) }
+        if p.canvas.is_hidden(row) { continue }
+        if p.hover(id) || abdm.compact.is_focused(p, id) { p.canvas.fill_plain(row, 0.0, c.hover) }
+        p.line(abdm.words.middle(w.folders[i], FOLDER_LENGTH), abdm.compact.small(), abdm.paint.rect(row.x + 4.0, row.y, row.w - 18.0, 21.0), .Left, c.text)
+    }
+    abdm.compact.scrolled(mut p, "folders", s, 6.0, 0.0)
+    p.canvas.unclip(old)
+    if picked is .Some(folder) { w.folder_text = folder; w.choose_folder(); w.close_sheet(mut p) }
+}
+
+priv fn Adding.show_queues(mut w: Adding, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi } {
+    let c = abdm.compact.of(p)
+    let h = std.f64.min(p.h - 40.0, 210.0)
+    let area = abdm.paint.rect(32.0, std.f64.max(36.0, p.h - h - 52.0), 250.0, h)
+    if abdm.compact.outside(mut p, "queues/out", area) { w.close_sheet(mut p) }
+    p.modal()
+    let (a, y) = abdm.compact.sheet(mut p, "queues", area, "Choose Queue to add", abdm.compact.heading())
+    let low = y + h - 37.0 - 8.0 - 28.0
+    let list = abdm.paint.rect(area.x + 10.0, y + 8.0, 230.0, low - y - 16.0)
+    let s = abdm.compact.scroll(mut p, "queues", list, w.queues.len().to_f64() * 28.0, 0.0)
+    let picked: Option<Finish> = .None
+    for i in 0..w.queues.len() {
+        let (id, row) = ("queue/$i", abdm.paint.rect(list.x, s.y + i.to_f64() * 28.0, list.w, 28.0))
+        if p.press(id, row, true) { picked = .Some(.Queue { id: w.queues[i].0 }) }
+        if p.canvas.is_hidden(row) { continue }
+        if p.hover(id) || abdm.compact.is_focused(p, id) { p.canvas.fill_plain(row, 0.0, c.hover) }
+        p.icon(.CompactQueue, 16.0, row.x + 8.0, row.y + 6.0, c.text)
+        p.line(w.queues[i].1, abdm.compact.body(), abdm.paint.rect(row.x + 32.0, row.y, row.w - 40.0, 28.0), .Left, c.text)
+    }
+    abdm.compact.scrolled(mut p, "queues", s, 6.0, 0.0)
+    p.canvas.border(list, 6.0, 1.0, c.faded(0.05))
+    let wide = abdm.compact.button_width(mut p, "Without Queue", 24.0)
+    if abdm.compact.button(mut p, "without", area.right() - 10.0 - wide, low, "Without Queue", abdm.compact.ButtonLook {}) { picked = .Some(.OnlyList) }
+    abdm.compact.arrived(mut p, a)
+    if picked is .Some(finish) { w.close_sheet(mut p); w.add(finish) }
+}
+
+// -------------------------------------------------------------- the options of this download
+
+@derive(Copy, Eq)
+enum Item { Quality, Extract, Tools, Limit, Connections, User, Password, Check }
+
+priv fn Adding.items(w: Adding) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if !w.qualities.is_empty() { out.push(.Quality) }
+    if w.can_extract { out.push(.Extract) }
+    if w.offers_setup { out.push(.Tools) }
+    out.push(.Limit)
+    out.push(.Connections)
+    if w.can_sign_in { out.push(.User); out.push(.Password) }
+    if w.can_check { out.push(.Check) }
+    out
+}
+
+/// Its title, a few words about it, and how large its control is.
+priv fn about(mut p: abdm.pane.Pane, item: Item) -> (str, str, (f64, f64)) needs { abdm.letters.Gdi } {
+    let (cell, field): ((f64, f64), (f64, f64)) = ((18.0, 18.0), (120.0, 26.0))
+    match item {
+        .Quality => ("Quality", "", (150.0, 24.0))
+        .Extract => ("Extract", "Extract the archive when it finishes", cell)
+        .Tools => ("Video downloads", "Needed to save videos from web pages", (abdm.compact.button_width(mut p, "Set up", 12.0), 28.0))
+        .Limit => ("Speed limit", "Speed limit for this download", cell)
+        .Connections => ("Connections", "How many connections download this file; empty for the default", (70.0, 26.0))
+        .User => ("User name", "If the server asks for one", field)
+        .Password => ("Password", "", field)
+        .Check => ("Checksum", "SHA-256 or SHA-512, to check the finished file", field)
+    }
+}
+
+priv fn Adding.show_options(mut w: Adding, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi } {
+    let c = abdm.compact.of(p)
+    let area = abdm.paint.rect(p.w - 308.0, 36.0, 300.0, p.h - 40.0)
+    if abdm.compact.outside(mut p, "sheet/out", area) { w.close_sheet(mut p) }
+    p.modal()
+    let (a, top) = abdm.compact.sheet(mut p, "sheet", area, "Extra Config", abdm.compact.body())
+    let (items, room, here) = (w.items(), 296.0f64, p.fade("limit/open", w.limited, abdm.theme.NORMAL))
+    let content = (items.len() - 1).to_f64() + 34.0 * here
+    for item in items { let (title, hint, size) = about(mut p, item); content += abdm.compact.option_height(mut p, room, title, hint, size) }
+    let s = abdm.compact.scroll(mut p, "sheet", abdm.paint.rect(area.x + 2.0, top, room, area.bottom() - 2.0 - top), content, 0.0)
+    let (x, y) = (s.area.x, s.y)
+    for i in 0..items.len() {
+        let item = items[i]
+        let (title, hint, size) = about(mut p, item)
+        if i > 0 { abdm.compact.line(mut p, x, y, room); y += 1.0 }
+        let row = abdm.compact.option_row(mut p, x, y, room, title, hint, size)
+        let place = abdm.paint.rect(row.x, row.y, size.0, size.1)
+        y += row.h
+        match item {
+            .Quality => if w.above.select(mut p, "quality", row.x, row.y, 150.0, names_of(w.qualities), w.quality) is .Some(q) { w.quality = q; w.follow_quality() }
+            .Extract => if abdm.compact.tick(mut p, "extract", row.x, row.y, 18.0, "", w.extract) { w.extract = !w.extract; p.again(0.0) }
+            .Tools => if abdm.compact.button_in(mut p, "tools", place, "Set up", abdm.compact.ButtonLook { side: 12.0 }) { w.set_up(); w.close_sheet(mut p) }
+            .Limit => {
+                if abdm.compact.tick(mut p, "limited", row.x, row.y, 18.0, "", w.limited) { w.limited = !w.limited; p.again(0.0) }
+                if here > 0.0 {
+                    let (clip, before, unit) = (p.canvas.clip_to(abdm.paint.rect(x, y, room, 34.0 * here)), p.canvas.opacity, p.letters.width("KB/s", abdm.compact.body()))
+                    p.canvas.opacity = before * here
+                    p.line("KB/s", abdm.compact.body(), abdm.paint.rect(x + room - 16.0 - unit, y, unit + 0.5, 26.0), .Left, c.text)
+                    let news = p.field("limit", abdm.paint.rect(x + room - 142.0 - unit, y, 120.0, 26.0), w.limit, abdm.pane.FieldLook { placeholder: "500", number: true })
+                    if news.edited { w.limit = news.text.clone() }
+                    p.canvas.opacity = before
+                    p.canvas.unclip(clip)
+                    y += 34.0 * here
+                }
+            }
+            .Connections => { let news = p.field("connections", place, w.connections, abdm.pane.FieldLook { placeholder: "Default", number: true }); if news.edited { w.connections = news.text.clone() } }
+            .User => { let news = p.field("user", place, w.user, abdm.pane.FieldLook {}); if news.edited { w.user = news.text.clone(); w.sign_in_edited(mut p) } }
+            .Password => { let news = p.field("password", place, w.password, abdm.pane.FieldLook { secret: true }); if news.edited { w.password = news.text.clone(); w.sign_in_edited(mut p) } }
+            .Check => { let news = p.field("checksum", place, w.checksum, abdm.pane.FieldLook {}); if news.edited { w.checksum = news.text.clone() } }
+        }
+    }
+    abdm.compact.scrolled(mut p, "sheet", s, 6.0, 0.0)
+    abdm.compact.arrived(mut p, a)
+}
+
+priv fn names_of(all: Vec<Quality>) -> Vec<str> { let out: Vec<str> = []; for q in all { out.push(q.label.clone()) }; out }
+
+/// What was found without a password does not need one.
+priv fn Adding.sign_in_edited(mut w: Adding, mut p: abdm.pane.Pane) { if w.found is .None { w.typing = p.now + PASSWORD_PAUSE; p.again(PASSWORD_PAUSE) } }

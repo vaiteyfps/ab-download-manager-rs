@@ -1,0 +1,223 @@
+/// Adding downloads: one link in a window of its own, or many to choose from. This finds the web links in a text: in a list, in
+/// a sentence, or in what was copied from a page.
+namespace abdm.adding
+
+/// Most links taken from the clipboard, or from the browser at once.
+pub const MAX_LINKS: u64 = 500
+
+/// A link that waits for the user to say what should become of it: from the browser, from an `abdm://` link or from the
+/// clipboard, or one that is to be downloaded again.
+@derive(Eq)
+pub struct Link {
+    pub link: str = ""
+    /// The headers the browser would send, with its cookies.
+    pub headers: Map<str, str> = Map.new<str, str>()
+    pub download_page: Option<str> = .None
+    pub suggested_name: Option<str> = .None
+    /// None: find out.
+    pub kind: Option<abdm.item.Kind> = .None
+}
+
+/// A link without anything else.
+pub fn just(link: str) -> Link { Link { link: link.clone() } }
+
+/// The same download once more.
+pub fn again(d: abdm.item.Item) -> Link {
+    Link { link: d.link.clone(), headers: d.headers.clone(), download_page: d.download_page.clone(), suggested_name: .Some(d.name.clone()), kind: if d.kind == .Media { .None } else { .Some(d.kind) } }
+}
+
+/// A link that came through the extension's API. None if it is one that this app cannot download.
+pub fn from_browser(s: abdm.extension.Source) -> Option<Link> {
+    match s.download() {
+        .Some(d) => .Some(Link { link: d.link.clone(), headers: d.headers.clone(), download_page: d.download_page.clone(), suggested_name: d.name.clone(), kind: d.kind })
+        .None => .None
+    }
+}
+
+/// The download this becomes when nobody chooses anything.
+pub fn Link.download(l: Link) -> abdm.manager.NewDownload {
+    abdm.manager.NewDownload { link: l.link.clone(), headers: l.headers.clone(), download_page: l.download_page.clone(), name: l.suggested_name.clone(), kind: l.kind }
+}
+
+/// The copied link, if there is nothing else in the text.
+pub fn only_link(text: str) -> Option<str> {
+    let link = trimmed(text)
+    if !abdm.extension.is_web_link(link) || first_space(link) is .Some(_) { .None } else { .Some(link) }
+}
+
+/// Every web link in a text, each of them once, and how many were left out.
+pub fn links_in(text: str) -> (Vec<str>, abdm.extension.LeftOut) {
+    let (links, left_out, seen) = (Vec.new<str>(), abdm.extension.LeftOut {}, Map.new<str, bool>())
+    for link in in_text(text) {
+        if seen.contains(link) { left_out.unusable += 1; continue }
+        seen.insert(link.clone(), true)
+        if links.len() >= MAX_LINKS { left_out.too_many += 1 } else { links.push(link.clone()) }
+    }
+    (links, left_out)
+}
+
+// -------------------------------------------------------------- spaces of any kind
+
+/// How long the space is that begins at this byte. 0: there is none.
+priv fn space_at(text: str, i: u64) -> u64 {
+    let (n, a) = (text.len(), text.byte(i))
+    if a == ' ' || (a >= 9 && a <= 13) { return 1 }
+    if a < 0xC2 || i + 1 >= n { return 0 }
+    let b = text.byte(i + 1)
+    if a == 0xC2 { return if b == 0x85 || b == 0xA0 { 2 } else { 0 } }
+    if i + 2 >= n { return 0 }
+    let c = text.byte(i + 2)
+    let is_space = (a == 0xE1 && b == 0x9A && c == 0x80) || (a == 0xE3 && b == 0x80 && c == 0x80) || (a == 0xE2 && b == 0x81 && c == 0x9F)
+        || (a == 0xE2 && b == 0x80 && (c <= 0x8A || c == 0xA8 || c == 0xA9 || c == 0xAF))
+    if is_space { 3 } else { 0 }
+}
+
+priv fn first_space(text: str) -> Option<u64> { for i in 0..text.len() { if space_at(text, i) > 0 { return .Some(i) } }; .None }
+
+priv fn trimmed(text: str) -> str {
+    let (from, to, i) = (text.len(), 0u64, 0u64)
+    while i < text.len() {
+        let n = space_at(text, i)
+        if n > 0 { i += n; continue }
+        if from > i { from = i }
+        i += 1
+        // The rest of this letter.
+        while i < text.len() && text.byte(i) & 0xC0 == 0x80 { i += 1 }
+        to = i
+    }
+    if from >= to { "" } else { text[from..to].clone() }
+}
+
+// -------------------------------------------------------------- finding links
+
+/// Every web link in a text, in their order.
+fn in_text(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let found: Vec<str> = match with_spaces(line) { .Some(link) => [link], .None => in_line(line) }
+        for link in found { if abdm.extension.is_web_link(link) { out.push(link.clone()) } }
+    }
+    out
+}
+
+/// A line that is nothing but the link to a file with spaces in its name. They do not belong into a link, but some lists
+/// have them.
+priv fn with_spaces(line: str) -> Option<str> {
+    let line = trimmed(line)
+    let .Some(end) = first_space(line) else { return .None }
+    let first_word = line[0..end].clone()
+    if !abdm.extension.is_web_link(first_word) || count(line, "://") != 1 { return .None }
+    if !ends_like_a_file(first_word) && ends_like_a_file(line) { .Some(line) } else { .None }
+}
+
+priv fn count(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+priv fn is_letter_or_digit(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv fn ends_like_a_file(text: str) -> bool {
+    let at = text.len()
+    while at > 0 && text.byte(at - 1) != '.' && text.byte(at - 1) != '/' { at -= 1 }
+    let n = text.len() - at
+    if at == 0 || text.byte(at - 1) != '.' || n < 1 || n > 5 { return false }
+    for i in at..text.len() { if !is_letter_or_digit(text.byte(i)) { return false } }
+    true
+}
+
+priv fn in_line(line: str) -> Vec<str> {
+    let (out, from, i): (Vec<str>, u64, u64) = ([], 0, 0)
+    while i <= line.len() {
+        let gap = if i == line.len() { 1 } else if line.byte(i) == '"' || line.byte(i) == '<' || line.byte(i) == '>' { 1 } else { space_at(line, i) }
+        if gap == 0 { i += 1; continue }
+        if i > from { for link in in_word(line[from..i].clone()) { out.push(link.clone()) } }
+        i += gap
+        from = i
+    }
+    out
+}
+
+/// Whether "http://" or "https://" begins at this byte, in upper or lower case.
+priv fn is_start(word: str, at: u64) -> bool {
+    for start in ["http://", "https://"] {
+        if at + start.len() > word.len() { continue }
+        let same = true
+        for i in 0..start.len() {
+            let b = word.byte(at + i)
+            if (if b >= 'A' && b <= 'Z' { b + 32 } else { b }) != start.byte(i) { same = false }
+        }
+        if same { return true }
+    }
+    false
+}
+
+/// What can stand between two links instead of a space.
+priv fn is_between(b: u8) -> bool { b == ',' || b == ';' || b == '|' || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' }
+
+/// The links in a text without spaces. One inside of another (`https://a.example/?to=https://b.example`) belongs to it.
+priv fn in_word(word: str) -> Vec<str> {
+    let (starts, out): (Vec<u64>, Vec<str>) = ([], [])
+    for i in 0..word.len() { if is_start(word, i) && (starts.is_empty() || is_between(word.byte(i - 1))) { starts.push(i) } }
+    for i in 0..starts.len() { out.push(without_loose_end(word[starts[i]..(if i + 1 < starts.len() { starts[i + 1] } else { word.len() })].clone())) }
+    out
+}
+
+/// A link without what follows it in a sentence.
+priv fn without_loose_end(link: str) -> str {
+    let link = link.clone()
+    while !link.is_empty() && is_loose(link) { link = link[0..link.len() - 1].clone() }
+    link
+}
+
+/// Whether the last character does not belong to the link. A closing bracket does if the opening one is there, too.
+priv fn is_loose(link: str) -> bool {
+    match link.byte(link.len() - 1) {
+        ')' => count(link, ")") > count(link, "(")
+        ']' => count(link, "]") > count(link, "[")
+        '}' => count(link, "}") > count(link, "{")
+        b => b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == '\'' || b == '*' || b == '|' || b == '(' || b == '[' || b == '{'
+    }
+}
+
+// -------------------------------------------------------------- tests
+
+priv fn finds(text: str, links: Vec<str>) -> bool { in_text(text) == links }
+
+test "what is around a link does not belong to it" {
+    assert finds("Get https://a.example/a.zip. Or (http://a.example/b.zip)!", ["https://a.example/a.zip", "http://a.example/b.zip"])
+    assert finds("[here](https://a.example/a.zip), *HTTPS://a.example/b.zip*", ["https://a.example/a.zip", "HTTPS://a.example/b.zip"])
+    assert finds("https://a.example/a.zip,https://b.example/b.zip;", ["https://a.example/a.zip", "https://b.example/b.zip"])
+}
+
+test "what belongs to a link stays" {
+    for link in ["https://a.example/wiki/Rust_(film)", "https://a.example/?to=https://b.example/b.zip", "https://a.example/a,b.zip"] { assert finds(link, [link.clone()]) }
+}
+
+test "a line can be a link with spaces" {
+    assert finds("https://a.example/My file.zip\nhttps://a.example/b.zip", ["https://a.example/My file.zip", "https://a.example/b.zip"])
+    assert finds("https://a.example/My file.zip\r\n", ["https://a.example/My file.zip"])
+    // Words behind a link are not part of it.
+    assert finds("https://a.example/a.zip is the new version", ["https://a.example/a.zip"])
+    assert finds("https://a.example/page has more", ["https://a.example/page"])
+}
+
+test "links are found in any text" {
+    let text = "See https://example.com/a.zip, (http://example.com/b.zip) and\n<a href=\"https://example.com/c.zip\">https://example.com/a.zip;\tftp://example.com/d.zip example.com/e.zip magnet:?xt=urn:btih:0 'https://example.com/f?x=1'"
+    let (links, left_out) = links_in(text)
+    assert links == ["https://example.com/a.zip", "http://example.com/b.zip", "https://example.com/c.zip", "https://example.com/f?x=1"]
+    // The first one is there twice.
+    assert left_out == abdm.extension.LeftOut { unusable: 1, too_many: 0 }
+    assert links_in("no links").0.is_empty()
+    // Other spaces than the usual one, and letters of other languages.
+    assert links_in("é\u{A0}https://example.com/ü.zip\u{3000}https://example.com/b.zip\u{2003}").0 == ["https://example.com/ü.zip", "https://example.com/b.zip"]
+}
+
+test "a long list is cut off" {
+    let many: Vec<str> = []
+    for i in 0..MAX_LINKS + 5 { many.push("https://example.com/$i") }
+    let (links, left_out) = links_in(std.text.join(many, "\n"))
+    assert links.len() == MAX_LINKS && left_out.too_many == 5 && links[0] == "https://example.com/0"
+}
+
+test "a copied link stands alone" {
+    assert only_link(" https://example.com/a.zip\r\n") == .Some("https://example.com/a.zip")
+    for text in ["", "a.zip", "https://example.com/a b.zip", "https://example.com/a\nhttps://example.com/b", "magnet:?xt=1"] { assert only_link(text) is .None }
+}

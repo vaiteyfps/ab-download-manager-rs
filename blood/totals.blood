@@ -1,0 +1,195 @@
+/// The panel about what is going on: the speed, its graph, and the words around them.
+namespace abdm.totals
+
+/// The graph shows this many seconds.
+const SECONDS: u64 = 60
+/// Slower downloads do not fill the graph (in KB/s).
+const LOWEST_TOP: f64 = 64.0
+
+/// The speed of each of the last seconds, in KB/s, the newest last.
+pub struct Speeds {
+    samples: Vec<f64> = []
+    /// Which second the newest sample is.
+    pub now: u32 = 0
+}
+
+/// Add the speed of this second (in bytes).
+pub fn Speeds.add(mut s: Speeds, speed: u64) {
+    s.now += 1
+    s.samples.push(speed.to_f64() / 1024.0)
+    // The curve glides out at the left, so there is a little more than is shown.
+    if s.samples.len() > SECONDS + 3 { s.samples = s.samples.slice(1, s.samples.len()) }
+}
+
+priv fn Speeds.highest(s: Speeds) -> f64 { let top: f64 = 0.0; for x in s.samples { top = std.f64.max(top, x) }; top }
+/// The highest speed of the last minute, in bytes.
+pub fn Speeds.peak(s: Speeds) -> u64 { (s.highest() * 1024.0).to_u64() }
+pub fn Speeds.newest(s: Speeds) -> f64 { if s.samples.is_empty() { 0.0 } else { s.samples[s.samples.len() - 1] } }
+/// The highest speed the graph has to show.
+pub fn Speeds.top(s: Speeds) -> f64 { std.f64.max(s.highest(), LOWEST_TOP) * 1.12 }
+
+/// The curve of the last minute, as points. One step to the right is a second, one step up 1 KB/s.
+pub fn Speeds.curve(s: Speeds) -> Vec<(f64, f64)> {
+    let first = s.now.to_f64() + 1.0 - s.samples.len().to_f64()
+    let points: Vec<(f64, f64)> = []
+    for i in 0..s.samples.len() { points.push((first + i.to_f64(), s.samples[i])) }
+    smooth(points)
+}
+
+/// A smooth curve through all points.
+pub fn smooth(points: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    if points.is_empty() { return [] }
+    let line: Vec<(f64, f64)> = [points[0]]
+    let n = points.len()
+    for i in 1..n {
+        let (from, to) = (points[i - 1], points[i])
+        let before = if i >= 2 { points[i - 2].1 } else { from.1 }
+        let after = if i + 1 < n { points[i + 1].1 } else { to.1 }
+        // It leaves and reaches each point in the direction of its neighbours, but never goes higher or lower than the two
+        // points it connects.
+        let (low, high) = (std.f64.min(from.1, to.1), std.f64.max(from.1, to.1))
+        let leave = std.f64.clamp(from.1 + (to.1 - before) / 6.0, low, high)
+        let reach = std.f64.clamp(to.1 - (after - from.1) / 6.0, low, high)
+        for step in 1..=8u32 {
+            let t = step.to_f64() / 8.0
+            let u = 1.0 - t
+            line.push((from.0 + (to.0 - from.0) * t, u * u * u * from.1 + 3.0 * u * u * t * leave + 3.0 * u * t * t * reach + t * t * t * to.1))
+        }
+    }
+    line
+}
+
+/// The numbers about all downloads together.
+@derive(Copy, Eq, std.Show)
+pub struct Totals {
+    pub all: u64 = 0
+    pub running: u64 = 0
+    /// So many of the running ones have arrived: they are checked, converted or extracted.
+    finishing: u64 = 0
+    pub queued: u64 = 0
+    pub done: u64 = 0
+    pub failed: u64 = 0
+    /// Of the running ones, in bytes per second.
+    pub speed: u64 = 0
+    /// Of the running ones with a known size. Only their speed says how long they still take.
+    received: u64 = 0
+    size: u64 = 0
+    sized_speed: u64 = 0
+}
+
+pub fn Totals.add(mut t: Totals, d: abdm.manager.Snapshot) {
+    t.all += 1
+    if d.queued { t.queued += 1 }
+    match d.status {
+        .Downloading => {
+            t.running += 1
+            if d.activity != .Receiving { t.finishing += 1 }
+            // A server can claim any size.
+            t.speed = t.speed.saturating_add(d.speed)
+            if d.content_length is .Some(size) {
+                t.sized_speed = t.sized_speed.saturating_add(d.speed)
+                t.size = t.size.saturating_add(size)
+                t.received = t.received.saturating_add(std.num.min(d.downloaded, size))
+            }
+        }
+        .Completed => t.done += 1
+        .Error => t.failed += 1
+        .Added | .Paused => ()
+    }
+}
+
+/// Whether something is going on.
+pub fn Totals.is_active(t: Totals) -> bool { t.running > 0 || t.queued > 0 }
+/// How much of the running downloads is there, from 0 to 1. Nothing while nobody knows how much there will be.
+pub fn Totals.progress(t: Totals) -> Option<f64> { if t.size > 0 { .Some(t.received.to_f64() / t.size.to_f64()) } else { .None } }
+/// Whether there is nothing left to do.
+pub fn Totals.all_done(t: Totals) -> bool { t.all > 0 && t.done == t.all }
+
+pub fn Totals.headline(t: Totals) -> str {
+    if t.running > 0 { return "${if t.finishing == t.running { "FINISHING" } else { "DOWNLOADING" }} ${t.running} ${if t.running == 1 { "FILE" } else { "FILES" }}" }
+    if t.queued > 0 { return "${t.queued} WAITING IN QUEUE" }
+    if t.all == 0 { "Ready when you are" } else if t.all_done() { "All done" } else { "Nothing downloading" }
+}
+
+pub fn Totals.summary(t: Totals) -> str {
+    if t.all == 0 { return "Click a download in your browser, copy a link, or add one here" }
+    let text = abdm.words.count(t.all, "download")
+    for part in [(t.running, "running"), (t.queued, "queued"), (t.done, "finished"), (t.failed, "failed")] { if part.0 > 0 { text = "$text  ·  ${part.0} ${part.1}" } }
+    text
+}
+
+/// How much of the running downloads is there, and how long the rest takes.
+pub fn Totals.left(t: Totals) -> str {
+    if t.size == 0 { return t.summary() }
+    let amount = "${abdm.words.size(t.received)} of ${abdm.words.size(t.size)}"
+    if t.sized_speed == 0 { amount } else { "$amount  ·  ${abdm.words.left((t.size - t.received) / t.sized_speed)}" }
+}
+
+// ------------------------------------------------------------------ tests
+
+test "the graph shows the last minute" {
+    let s = Speeds {}
+    assert s.curve().is_empty()
+    s.add(0)
+    s.add(1024 * 100)
+    let line = s.curve()
+    assert line[0] == (1.0, 0.0) && line[line.len() - 1] == (2.0, 100.0)
+    assert s.newest() == 100.0 && s.peak() == 102_400 && s.now == 2
+    for _ in 0..200u32 { s.add(10) }
+    assert s.samples.len() == SECONDS + 3 && s.peak() == 10 && s.now == 202
+    // A slow download stays at the bottom.
+    assert s.top() > LOWEST_TOP
+}
+
+test "the curve stays between its points" {
+    let line = smooth([(0.0, 0.0), (1.0, 0.0), (2.0, 100.0), (3.0, 100.0), (4.0, 0.0), (5.0, 50.0)])
+    assert line.len() == 41
+    for p in line { assert p.1 >= 0.0 && p.1 <= 100.0 }
+}
+
+priv fn total(downloads: Vec<abdm.manager.Snapshot>) -> Totals { let t = Totals {}; for d in downloads { t.add(d) }; t }
+
+test "totals in words" {
+    assert Totals {}.headline() == "Ready when you are"
+    let done = abdm.state.sample()
+    done.status = .Completed
+    assert total([done.clone()]).headline() == "All done" && total([done.clone()]).progress().is_none()
+    let running = abdm.state.sample()
+    running.status = .Downloading
+    running.content_length = .Some(3 * 1024 * 1024)
+    running.downloaded = 1024 * 1024
+    running.speed = 1024 * 1024
+    let t = total([running.clone(), done.clone(), abdm.state.sample()])
+    assert t.headline() == "DOWNLOADING 1 FILE" && t.is_active()
+    assert t.summary() == "3 downloads  ·  1 running  ·  1 finished"
+    assert t.left() == "1 MB of 3 MB  ·  2 s left"
+    let p = t.progress() ?? 0.0
+    assert p > 0.33 && p < 0.34
+    let stuck = running.clone()
+    stuck.speed = 0
+    assert total([stuck]).left() == "1 MB of 3 MB"
+    let endless = running.clone()
+    endless.content_length = .None
+    endless.speed = 99 * 1024 * 1024
+    // Its speed does not help the other one.
+    assert total([running, endless]).left() == "1 MB of 3 MB  ·  2 s left"
+}
+
+test "an impossible size does no harm" {
+    let running = abdm.state.sample()
+    running.status = .Downloading
+    running.content_length = .Some(std.u64.MAX)
+    running.downloaded = std.u64.MAX
+    running.speed = std.u64.MAX
+    let t = total([running.clone(), running.clone(), running.clone()])
+    assert t.size == std.u64.MAX && t.progress() == .Some(1.0) && t.left().contains(" of ") && t.speed == std.u64.MAX
+}
+
+test "a file that has arrived is not downloaded any more" {
+    let running = abdm.state.sample()
+    running.status = .Downloading
+    let scanned = running.clone()
+    scanned.activity = .Scanning
+    assert total([scanned.clone()]).headline() == "FINISHING 1 FILE" && total([scanned.clone(), scanned.clone()]).headline() == "FINISHING 2 FILES"
+    assert total([scanned, running]).headline() == "DOWNLOADING 2 FILES"
+}

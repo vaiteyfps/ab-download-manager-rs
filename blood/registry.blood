@@ -1,0 +1,270 @@
+/// What the app registers with Windows: the program that lets browsers start it, `abdm://` links, and its start when the user
+/// signs in.
+///
+/// All of it is only for this user, so it needs no administrator. An entry that belongs to another program is never changed, as
+/// long as that program is still there.
+namespace abdm.registry
+
+pub shareable extern service Registry {
+    fn create(root: u64, @ptr path: [u16], reserved: u32, class: u64, options: u32, access: u32, security: u64, mut key: u64, is_new: u64) -> i32 = "RegCreateKeyExW"
+    fn open(root: u64, @ptr path: [u16], options: u32, access: u32, mut key: u64) -> i32 = "RegOpenKeyExW"
+    fn query(key: u64, @ptr name: [u16], reserved: u64, mut kind: u32, @ptr mut into: [u16], mut size: u32) -> i32 = "RegQueryValueExW"
+    fn set(key: u64, @ptr name: [u16], reserved: u32, kind: u32, @ptr text: [u16], size: u32) -> i32 = "RegSetValueExW"
+    fn delete_value(key: u64, @ptr name: [u16]) -> i32 = "RegDeleteValueW"
+    fn delete_tree(root: u64, @ptr path: [u16]) -> i32 = "RegDeleteTreeW"
+    fn close(key: u64) -> i32 = "RegCloseKey"
+}
+
+/// Windows says no.
+@derive(Eq, std.Show)
+pub struct Failed { pub code: i32 }
+
+pub fn Failed.text(f: Failed) -> str { "Windows error ${f.code}" }
+
+const CURRENT_USER: u64 = 0xFFFF_FFFF_8000_0001
+const READ: u32 = 0x20019
+const ALL: u32 = 0xF003F
+const NOT_FOUND: i32 = 2
+
+/// The name the browser extension calls for.
+const HOST_NAME: str = "com.abdownloadmanager"
+pub const SCHEME: str = "abdm"
+const CLASSES: str = "Software\\Classes"
+const RUN: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+
+/// Browsers of one kind, which read the same description of the host program.
+struct Family {
+    /// The file with the description.
+    file: str
+    /// Which extension may use the host, in the words of these browsers.
+    allowed: str
+    extension: str
+    /// Where they look for host programs.
+    keys: Vec<str>
+}
+
+priv fn browsers() -> Vec<Family> {
+    [
+        Family {
+            file: "chrome.json", allowed: "allowed_origins", extension: abdm.extension.CHROME.clone()
+            keys: ["Software\\Google\\Chrome\\NativeMessagingHosts", "Software\\Chromium\\NativeMessagingHosts", "Software\\Microsoft\\Edge\\NativeMessagingHosts", "Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts"]
+        }
+        Family { file: "firefox.json", allowed: "allowed_extensions", extension: abdm.extension.FIREFOX.clone(), keys: ["Software\\Mozilla\\NativeMessagingHosts"] }
+    ]
+}
+
+/// The part of the registry that belongs to the user, or a key in it that stands for that in a test.
+pub struct Place { prefix: str = "" }
+
+pub fn of_user() -> Place { Place {} }
+
+pub bundle Tools = { Registry, abdm.windows.Windows, std.sys.Fs }
+
+priv fn units(text: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(text) }
+
+/// The text of a value; the one with no name is the key's own.
+priv fn Place.text(p: Place, path: str, name: str) -> Option<str> needs { Registry } {
+    let key: u64 = 0
+    if Registry.open(CURRENT_USER, units("${p.prefix}$path").view_of(), 0, READ, mut key) != 0 { return .None }
+    let (into, kind, size) = (Vec.filled<u16>(32768, 0), 0u32, 65534u32)
+    let code = Registry.query(key, units(name).view_of(), 0, mut kind, mut into[0..32768], mut size)
+    let _ = Registry.close(key)
+    // Text, or text with variables.
+    if code != 0 || (kind != 1 && kind != 2) { return .None }
+    let count = size.to_u64() / 2
+    while count > 0 && into[count - 1] == 0 { count -= 1 }
+    .Some(std.utf16.utf16_to_utf8_lossy(into[0..count]))
+}
+
+/// Set the text of a value. The key is made if it is not there.
+priv fn Place.set(p: Place, path: str, name: str, text: str) needs { Registry } fails { Failed } {
+    let key: u64 = 0
+    let code = Registry.create(CURRENT_USER, units("${p.prefix}$path").view_of(), 0, 0, 0, ALL, 0, mut key, 0)
+    if code != 0 { fail Failed { code } }
+    let value = units(text)
+    let code = Registry.set(key, units(name).view_of(), 0, 1, value.view_of(), (value.len() * 2).to_u32())
+    let _ = Registry.close(key)
+    if code != 0 { fail Failed { code } }
+}
+
+/// Delete a key with everything in it.
+priv fn Place.delete(p: Place, path: str) needs { Registry } fails { Failed } {
+    let code = Registry.delete_tree(CURRENT_USER, units("${p.prefix}$path").view_of())
+    if code != 0 { fail Failed { code } }
+}
+
+/// Whether two paths of files are the same (Windows does not look at upper and lower case).
+priv fn is_same(a: str, b: str) -> bool { a.lower() == b.lower() }
+priv fn is_file(path: str) -> bool needs { abdm.windows.Windows } { match abdm.windows.attributes(path) { .Some(a) => a & 0x10 == 0, .None => false } }
+
+/// Let the browser extension start the app when it is closed, or take that back. Returns what did not work.
+pub fn Place.sync_browser_host(p: Place, data_folder: str, wanted: bool) -> Vec<str> needs { Tools } {
+    let (problems, host): (Vec<str>, Option<str>) = ([], .None)
+    if wanted {
+        host = abdm.identity.neighbour(abdm.identity.HOST_PROGRAM)
+        if !(match host { .Some(host) => is_file(host), .None => false }) {
+            host = .None
+            problems.push("${abdm.identity.HOST_PROGRAM} is not next to the app: browsers cannot start it")
+        }
+    }
+    for family in browsers() {
+        let file = abdm.names.join(abdm.names.join(data_folder, "native-messaging"), family.file)
+        if sync_or_why(p, family, file, host) is .Some(why) { problems.push("browsers cannot start the app (${family.file}): $why") }
+    }
+    problems
+}
+
+/// Returns what went wrong, if something did.
+priv fn sync_or_why(p: Place, family: Family, file: str, host: Option<str>) -> Option<str> needs { Tools } {
+    try { p.sync_family(family, file, host)?; .None } catch { Failed { code } => .Some("Windows error $code"), std.sys.IoError { kind, .. } => .Some(kind.message()) }
+}
+
+priv fn Place.sync_family(p: Place, family: Family, file: str, host: Option<str>) needs { Tools } fails { Failed, std.sys.IoError } {
+    if host is .Some(host) { write_if_new(file, description(family, host))? }
+    for parent in family.keys {
+        let key = "$parent\\$HOST_NAME"
+        let entry = p.text(key, "")
+        let is_ours = match entry { .Some(entry) => is_same(entry, file), .None => false }
+        if host is .None { if is_ours { p.delete(key)? }; continue }
+        // What belongs to another program that is still there stays as it is.
+        if is_ours || (match entry { .Some(entry) => is_file(entry), .None => false }) { continue }
+        p.set(key, "", file)?
+    }
+}
+
+/// Open `abdm://` links with this copy of the app, or no longer.
+pub fn Place.sync_links(p: Place, wanted: bool) needs { Tools } fails { Failed } { if abdm.windows.own_path() is .Some(app) { p.sync_links_of(app, wanted)? } }
+
+priv fn Place.sync_links_of(p: Place, app: str, wanted: bool) needs { Tools } fails { Failed } {
+    let (key, command) = ("$CLASSES\\$SCHEME", "\"$app\" \"%1\"")
+    let entry = p.command_of(key)
+    let is_ours = entry == .Some(command.clone())
+    if !wanted { if is_ours { p.delete(key)? }; return }
+    if is_ours { return }
+    // They belong to another program and stay as they are.
+    if entry is .Some(entry) { if !is_this_app(entry) && is_file(program_of(entry)) { return } }
+    p.set(key, "", "URL:${abdm.identity.NAME}")?
+    p.set(key, "URL Protocol", "")?
+    p.set("$key\\DefaultIcon", "", "\"$app\",0")?
+    p.set("$key\\shell\\open\\command", "", command)?
+}
+
+/// Start the app, without its window, when the user signs in, or no longer.
+pub fn Place.set_autostart(p: Place, wanted: bool) needs { Tools } fails { Failed } {
+    if wanted {
+        let .Some(app) = abdm.windows.own_path() else { fail Failed { code: abdm.windows.Windows.last_error().to_i32() } }
+        p.set(RUN, abdm.identity.NAME, "\"$app\" --background")?
+        return
+    }
+    let key: u64 = 0
+    let code = Registry.create(CURRENT_USER, units("${p.prefix}$RUN").view_of(), 0, 0, 0, ALL, 0, mut key, 0)
+    if code != 0 { fail Failed { code } }
+    let code = Registry.delete_value(key, units(abdm.identity.NAME).view_of())
+    let _ = Registry.close(key)
+    if code != 0 && code != NOT_FOUND { fail Failed { code } }
+}
+
+/// The command that opens something of a class.
+priv fn Place.command_of(p: Place, class: str) -> Option<str> needs { Registry } { p.text("$class\\shell\\open\\command", "") }
+
+/// What the browsers read about the host program.
+priv fn description(family: Family, host: str) -> str {
+    let text = "{\"${family.allowed}\":[${std.json.encode(family.extension)}],\"description\":${std.json.encode(abdm.identity.NAME)},\"name\":\"$HOST_NAME\",\"path\":${std.json.encode(host)},\"type\":\"stdio\"}"
+    std.json.format_pretty(text) ?? text.clone()
+}
+
+priv fn write_if_new(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.read_text(file)).ok() == .Some(text.clone()) { return }
+    std.sys.Fs.make_dir_all(file[0..file.rfind("\\") ?? 0].clone())?
+    std.sys.write_text(file, text)?
+}
+
+/// The program that a command starts: `C:\x\app.exe` in `"C:\x\app.exe" "%1"`.
+priv fn program_of(command: str) -> str {
+    let command = command.trim().clone()
+    if command.starts_with("\"") { return command.split("\"")[1].clone() }
+    command[0..command.find(" ") ?? command.len()].clone()
+}
+
+/// Whether a command starts this app, or a copy of it in another folder.
+priv fn is_this_app(command: str) -> bool {
+    let program = program_of(command)
+    let from: Option<u64> = try program.rfind("\\")
+    is_same(program[(match from { .Some(at) => at + 1, .None => 0 })..program.len()], abdm.identity.PROGRAM)
+}
+
+// -------------------------------------------------------------- tests
+
+/// Run `body` with a key that stands for the user's part of the registry, and a folder. Both are deleted at the end.
+priv fn with_scratch(name: str, body: (Place, str) -> ()) needs { Tools, std.sys.Env } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+    let path = "Software\\abdm-blood-tests\\$name-${abdm.windows.Windows.process_id()}"
+    body(Place { prefix: "$path\\" }, dir)
+    let result = try of_user().delete(path)
+    std.sys.Fs.remove_tree(dir)?
+    check("deleted", result is .Ok(_))
+}
+priv fn check(what: str, is_so: bool) { if !is_so { let _ = dbg(what.clone()); assert what == "" } }
+priv fn done(result: Result<(), Failed>) { check("done", result is .Ok(_)) }
+
+test "browsers find the host and lose it again" {
+    provide { std.sys.Host, abdm.windows.Windows, Registry } {
+        with_scratch("host") { p, dir =>
+            let chrome = browsers()[0].clone()
+            let (file, host, other) = ("$dir\\native-messaging\\chrome.json", "$dir\\host.exe", "$dir\\other.json")
+            // One browser is used by another program, and one by a program that is gone.
+            let _ = try std.sys.write_text(other, "{}")
+            done(try p.set("${chrome.keys[0]}\\$HOST_NAME", "", other))
+            done(try p.set("${chrome.keys[1]}\\$HOST_NAME", "", "C:\\gone\\host.json"))
+            check("on", sync_or_why(p, chrome, file, .Some(host.clone())) is .None)
+            for i in 0..4u64 { check("entry $i", p.text("${chrome.keys[i]}\\$HOST_NAME", "") == .Some(if i == 0 { other.clone() } else { file.clone() })) }
+            let text = std.sys.Fs.read_text(file) ?? ""
+            let json = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+            check(text, (json.str_or("name", "") ?? "") == HOST_NAME && (json.str_or("path", "") ?? "") == host && text.contains("\"allowed_origins\": [\n    \"${chrome.extension}\"\n  ]"))
+            check("off", sync_or_why(p, chrome, file, .None) is .None)
+            for i in 0..4u64 { let entry = p.text("${chrome.keys[i]}\\$HOST_NAME", ""); check("entry $i", if i == 0 { entry == .Some(other.clone()) } else { entry is .None }) }
+        }?
+    }
+}
+
+test "links of other programs are left alone" {
+    provide { std.sys.Host, abdm.windows.Windows, Registry } {
+        with_scratch("links") { p, dir =>
+            let key = "$CLASSES\\$SCHEME"
+            let (app, ours) = ("C:\\Program Files\\x\\abdm-blood.exe", "\"C:\\Program Files\\x\\abdm-blood.exe\" \"%1\"")
+            done(try p.sync_links_of(app, true))
+            check("ours", p.command_of(key) == .Some(ours.clone()) && p.text(key, "URL Protocol") == .Some(""))
+            done(try p.sync_links_of(app, false))
+            check("gone", p.command_of(key) is .None)
+
+            let other = "$dir\\other.exe"
+            let command = "\"$other\" \"%1\""
+            let _ = try std.sys.write_text(other, "")
+            done(try p.set("$key\\shell\\open\\command", "", command))
+            done(try p.sync_links_of(app, true))
+            done(try p.sync_links_of(app, false))
+            check("another program's", p.command_of(key) == .Some(command))
+            // Once that program is gone, nobody else opens the links.
+            let _ = try std.sys.Fs.remove(other)
+            done(try p.sync_links_of(app, true))
+            check("ours again", p.command_of(key) == .Some(ours))
+        }?
+    }
+}
+
+test "the app starts with Windows, or no longer" {
+    provide { std.sys.Host, abdm.windows.Windows, Registry } {
+        with_scratch("run") { p, dir =>
+            done(try p.set_autostart(false))
+            done(try p.set_autostart(true))
+            check("on", (p.text(RUN, abdm.identity.NAME) ?? "").ends_with("\" --background"))
+            done(try p.set_autostart(false))
+            check("off", p.text(RUN, abdm.identity.NAME) is .None)
+        }?
+    }
+}
+
+test "programs in commands" {
+    for (command, program) in [(" \"C:\\a b\\x.exe\" \"%1\"", "C:\\a b\\x.exe"), ("C:\\x.exe %1", "C:\\x.exe"), ("", "")] { assert program_of(command) == program }
+    assert is_this_app("\"C:\\old\\ABDM-Blood.exe\" \"%1\"") && !is_this_app("\"C:\\old\\abdm-app.exe\" \"%1\"")
+}

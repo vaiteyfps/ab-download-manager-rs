@@ -1,0 +1,97 @@
+namespace abdm.storage
+
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(folder) ?? [] { names.push(entry.name.clone()) }
+    names.sort()
+    names
+}
+
+priv fn queue(name: str) -> Vec<abdm.queue.Queue> { [abdm.queue.new(0, name, 1)] }
+
+test "progress is saved and forgotten" {
+    provide { std.sys.Host, abdm.windows.Windows } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        let s = open(dir)?
+        assert s.load_parts(1)? is .None
+        s.save_parts(1, [abdm.parts.part(0, .Some(9))])?
+        s.save_parts(1, [abdm.parts.part(0, .Some(19))])?
+        assert s.load_parts(1)? == .Some([abdm.parts.part(0, .Some(19))])
+        assert names_in(abdm.names.join(s.root, "parts")) == ["1.json", "1.json.bak"]
+        s.delete_parts(1)
+        s.delete_parts(1)
+        assert s.load_parts(1)? is .None && names_in(abdm.names.join(s.root, "parts")).is_empty()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a damaged file never stops the app" {
+    provide { std.sys.Host, abdm.windows.Windows } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        let s = open(dir)?
+        let file = abdm.names.join(s.root, "queues.json")
+        s.save_queues(queue("first"))?
+        s.save_queues(queue("second"))?
+        assert s.load_queues()?[0].name == "second"
+        std.sys.Fs.write(file, std.bytes.of_str("{not json"))?
+        assert s.load_queues()?[0].name == "first"
+        let aside = false
+        for name in names_in(s.root) { aside = aside || name.starts_with("queues.json.corrupt-") }
+        assert aside && !std.sys.Fs.exists(file)?
+        assert s.load_queues()?[0].name == "first"
+        std.sys.Fs.write(abdm.names.join(s.root, "downloads.json"), std.bytes.of_str("{not json"))?
+        assert s.load_downloads()?.is_empty()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "what a crash left is cleaned up" {
+    provide { std.sys.Host, abdm.windows.Windows } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        std.sys.Fs.write(abdm.names.join(dir, ".queues.json.1.2.tmp"), [1])?
+        std.sys.Fs.make_dir_all(abdm.names.join(dir, "torrents"))?
+        let _ = open(dir)?
+        assert names_in(dir) == ["parts"]
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "secrets are encrypted on the disk" {
+    provide { std.sys.Host, abdm.windows.Windows } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        let s = open(dir)?
+        let d = abdm.item.new(1, .Http, "https://x.com/a", "C:\\d", "a", 1)
+        d.password = .Some("hunter2")
+        d.headers.insert("Cookie", "session=1")
+        d.headers.insert("Accept", "text/plain")
+        s.save_downloads([d.clone()])?
+        let settings = abdm.settings.Settings {}
+        settings.updates.token = "hunter2"
+        s.save_settings(settings)?
+        let before = std.sys.Fs.read_text(abdm.names.join(s.root, "downloads.json"))?
+        let saved = "$before${std.sys.Fs.read_text(abdm.names.join(s.root, "settings.json"))?}"
+        assert !saved.contains("hunter2") && !saved.contains("session=1") && saved.contains("text/plain")
+        assert s.load_downloads()? == [d.clone()] && s.load_settings()? == settings
+        // What has not changed is not encrypted again, also after a restart of the app.
+        s.save_downloads([d.clone()])?
+        assert std.sys.Fs.read_text(abdm.names.join(s.root, "downloads.json"))? == before
+        let again = open(dir)?
+        again.save_downloads(again.load_downloads()?)?
+        assert std.sys.Fs.read_text(abdm.names.join(s.root, "downloads.json"))? == before
+        d.password = .Some("another one")
+        again.save_downloads([d.clone()])?
+        assert again.load_downloads()?[0].password == .Some("another one")
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "torrents from older versions are dropped" {
+    provide { std.sys.Host, abdm.windows.Windows } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        let s = open(dir)?
+        let one = std.json.encode(abdm.item.new(1, .Http, "https://x.com/a", "C:\\d", "a", 1))
+        std.sys.Fs.write(abdm.names.join(s.root, "downloads.json"), std.bytes.of_str("[${one.replace("\"Http\"", "\"Torrent\"")},$one]"))?
+        assert s.load_downloads()?.len() == 1
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

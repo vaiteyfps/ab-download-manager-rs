@@ -1,0 +1,402 @@
+/// The compact windows around a download: adding it, its progress, and what the user hears when it ends.
+namespace abdm.app
+
+/// So many windows about the end of a download can be open. After that there are only notifications.
+const MOST_ENDINGS: u64 = 5
+/// So many progress windows can be open.
+const MOST_PROGRESS: u64 = 8
+/// Only so many of them open when many downloads are started at once.
+const PROGRESS_AT_ONCE: u64 = 4
+
+/// What a compact window has asked for.
+enum Request {
+    Add { wish: abdm.adding.Wish }
+    Batch { wish: abdm.adding.BatchWish }
+    Progress { id: u64, wish: abdm.progress.Wish }
+    Ending { id: u64, wish: abdm.ended.Wish }
+}
+
+/// Something for one window. It may be gone by now.
+pub enum Answer {
+    /// The link was added before, or not.
+    Earlier { look: u32, warning: Option<str> }
+    Found { look: u32, answer: std.Result<abdm.adding.Found, abdm.adding.Unknown> }
+    SettingUp { look: u32, note: str }
+    WasSetUp { look: u32, why: str }
+    Picked { folder: str }
+    /// The download is on the list, and runs if it should.
+    Added { id: u64, starts: bool }
+    NotAdded { why: str }
+    /// Of many links, for each one why it was not added, or nothing.
+    ManyAdded { results: Vec<str> }
+    /// The window has done its job with the file, or not.
+    FileDone { ok: bool, closes: bool }
+}
+
+// -------------------------------------------------------------- what the windows have in common
+
+fn Body.takes_out(mut b: Body) -> Body { std.mem.replace(mut b, Body.Gone) }
+
+priv fn Body.with_add(mut b: Body, f: (mut abdm.adding.Adding) -> ()) {
+    match move b.takes_out() { .Add { w } => { let w = w; f(mut w); b = .Add { w } }, other => { b = other } }
+}
+priv fn Body.with_batch(mut b: Body, f: (mut abdm.adding.Batch) -> ()) {
+    match move b.takes_out() { .Batch { w } => { let w = w; f(mut w); b = .Batch { w } }, other => { b = other } }
+}
+priv fn Body.with_progress(mut b: Body, f: (mut abdm.progress.Progress) -> ()) {
+    match move b.takes_out() { .Progress { w } => { let w = w; f(mut w); b = .Progress { w } }, other => { b = other } }
+}
+
+/// The download whose progress it shows.
+fn Body.progress_of(b: Body) -> Option<u64> { match b { .Progress { w } => .Some(w.id), _ => .None } }
+/// The download whose end it is about.
+fn Body.ending_of(b: Body) -> Option<u64> { match b { .Completed { w } => .Some(w.id), .Failed { w } => .Some(w.id), _ => .None } }
+
+/// What the window has asked for since the last time.
+fn Body.requests(mut b: Body) -> Vec<Request> {
+    let out: Vec<Request> = []
+    match move b.takes_out() {
+        .Add { w } => { let w = w; for wish in move std.mem.replace(mut w.wishes, []) { out.push(.Add { wish }) }; b = .Add { w } }
+        .Batch { w } => { let w = w; for wish in move std.mem.replace(mut w.wishes, []) { out.push(.Batch { wish }) }; b = .Batch { w } }
+        .Progress { w } => { let w = w; for wish in move std.mem.replace(mut w.wishes, []) { out.push(.Progress { id: w.id, wish }) }; b = .Progress { w } }
+        .Completed { w } => { let w = w; if w.wish is .Some(wish) { out.push(.Ending { id: w.id, wish }); w.wish = .None }; b = .Completed { w } }
+        .Failed { w } => { let w = w; if w.wish is .Some(wish) { out.push(.Ending { id: w.id, wish }); w.wish = .None }; b = .Failed { w } }
+        other => { b = other }
+    }
+    out
+}
+
+/// How high the window has to be: exactly, or at least.
+fn Body.wanted_height(b: Body) -> Option<(f64, bool)> {
+    match b { .Progress { w } => .Some((w.height(), true)), .Add { w } => .Some((w.least_height(), false)), _ => .None }
+}
+
+/// Let the title and the size of the window go with what it shows.
+fn SmallWindow.keep_up(mut s: SmallWindow) needs { Screen } {
+    if s.win.closed { return }
+    if s.body is .Progress { w } { let title = w.title(); if title != s.title { s.win.call(title); s.title = title } }
+    let .Some((high, exactly)) = s.body.wanted_height() else { return }
+    if high == s.high { return }
+    s.high = high
+    if !exactly { s.win.set_least_height(high.to_u32()) }
+    // The user may have made it higher.
+    if exactly || (!s.win.maximized && s.pane.h < high) { s.win.set_height(s.pane.w, high) }
+}
+
+fn Windows.find(ui: Windows, number: u64) -> Option<u64> { ui.small.find_index({ s => s.number == number }) }
+priv fn Windows.close_where(mut ui: Windows, which: (Body) -> bool) needs { Screen } { if ui.small.find_index({ s => which(s.body) }) is .Some(i) { ui.close_small(i, true) } }
+fn Windows.count(ui: Windows, which: (Body) -> bool) -> u64 { let n = 0u64; for s in ui.small { if which(s.body) { n += 1 } }; n }
+
+/// Do what the compact windows have asked for.
+fn Windows.follow_requests(mut ui: Windows) needs { Screen } {
+    let all: Vec<(u64, u64, Request)> = []
+    for i in 0..ui.small.len() {
+        let (number, hwnd) = (ui.small[i].number, ui.small[i].win.hwnd)
+        for r in move ui.small[i].body.requests() { all.push((number, hwnd, r)) }
+    }
+    for (number, hwnd, request) in move all {
+        match move request {
+            .Add { wish } => ui.for_adding(number, hwnd, wish)
+            .Batch { wish } => match wish {
+                .Browse { start } => Office.give(.ChooseFor { window: number, parent: hwnd, start: start.clone() })
+                .Add { requests, folder } => Office.give(.AddMany { window: number, requests: requests.clone(), folder: folder.clone() })
+            }
+            .Progress { id, wish } => ui.for_progress(number, id, wish)
+            .Ending { id, wish } => ui.for_ending(number, id, wish)
+        }
+    }
+}
+
+/// Something came for one of the windows.
+fn Windows.take_answer(mut ui: Windows, window: u64, answer: Answer) needs { Screen } {
+    // The download was added, even if the window is closed by now.
+    if answer is .Added { id, starts } {
+        if ui.find(window) is .Some(i) { ui.close_small(i, true) }
+        if starts && abdm.manager.settings().app.progress_window { ui.open_progress(id) }
+        return
+    }
+    let .Some(i) = ui.find(window) else { return }
+    ui.small[i].win.dirty = true
+    match answer {
+        .Earlier { look, warning } => ui.small[i].body.with_add({ mut w => w.earlier(look, warning) })
+        .Found { look, answer } => ui.small[i].body.with_add({ mut w => w.answer(look, answer) })
+        .SettingUp { look, note } => ui.small[i].body.with_add({ mut w => w.setting_up(look, note) })
+        .WasSetUp { look, why } => { ui.small[i].body.with_add({ mut w => w.was_set_up(look, why) }); ui.videos_changed() }
+        .Picked { folder } => { ui.small[i].body.with_add({ mut w => w.picked(folder) }); ui.small[i].body.with_batch({ mut w => w.picked(folder) }) }
+        .NotAdded { why } => { ui.small[i].body.with_add({ mut w => w.not_added(why) }); ui.small[i].body.with_batch({ mut w => w.go_on(why) }) }
+        .ManyAdded { results } => {
+            let done = false
+            ui.small[i].body.with_batch({ mut w => done = w.added(results) })
+            if done { ui.close_small(i, true) }
+        }
+        .FileDone { ok, closes } => if ok && closes { ui.close_small(i, true) } else if closes { ui.small[i].body.is_free() }
+        .Added { .. } => ()
+    }
+}
+
+/// The user may try something else with the file.
+fn Body.is_free(mut b: Body) { match move b.takes_out() { .Completed { w } => { let w = w; w.is_busy = false; b = .Completed { w } }, other => { b = other } } }
+
+// -------------------------------------------------------------- adding downloads
+
+/// Ask what should become of links. `on_top`: the browser the user has just clicked in would cover the window else. `by_itself`:
+/// nobody asked for the window in the app.
+fn Windows.ask_about(mut ui: Windows, links: Vec<abdm.adding.Link>, left_out: abdm.extension.LeftOut, on_top: bool, by_itself: bool) needs { Screen } {
+    if links.len() == 1 { ui.open_add(links[0], on_top, by_itself) }
+    // For each link this goes through all downloads, and looks for the file on the disk.
+    else if !links.is_empty() { Office.give(.Known { links: links.clone(), left_out, on_top }) }
+}
+
+fn queue_names() -> Vec<(u64, str)> needs { abdm.manager.Store } { let out: Vec<(u64, str)> = []; for q in abdm.manager.queues() { out.push((q.id, q.name.clone())) }; out }
+
+/// Ask what should become of a link. Without one, ask for it.
+fn Windows.open_add(mut ui: Windows, link: abdm.adding.Link, on_top: bool, by_itself: bool) needs { Screen } {
+    let others = ui.count({ b => b is .Add { .. } })
+    if others >= abdm.adding.MAX_OPEN {
+        // No link gets lost: the next ones are collected in one window.
+        if !link.link.trim().is_empty() { Office.give(.Known { links: [link.clone()], left_out: abdm.extension.LeftOut {}, on_top }) }
+        return
+    }
+    let s = abdm.manager.settings()
+    let w = abdm.adding.adding(link, s, queue_names(), abdm.adding.suggestions(abdm.manager.list(), s), by_itself)
+    let high = w.least_height()
+    let _ = ui.open_compact(abdm.desktop.Options {
+        kind: .Add, place: .Centre { after: others }, width: abdm.adding.WIDTH, height: high, min_width: abdm.adding.WIDTH.to_u32(), min_height: high.to_u32()
+        title: "Add download", dark: false, resizable: true, on_top
+    }, .Add { w })
+}
+
+/// Show links to pick from, below those that are shown already.
+fn Windows.show_many(mut ui: Windows, links: Vec<(abdm.adding.Link, bool)>, left_out: abdm.extension.LeftOut, on_top: bool) needs { Screen } {
+    if ui.small.find_index({ s => s.body is .Batch { .. } }) is .Some(i) {
+        ui.small[i].body.with_batch({ mut w => w.take_in(links, left_out) })
+        ui.small[i].win.dirty = true
+        if on_top { ui.small[i].win.put_on_top() }
+        let _ = ui.small[i].win.bring_to_front()
+        return
+    }
+    let w = abdm.adding.batch(abdm.manager.settings(), queue_names(), abdm.manager.media_tools_status().ready())
+    w.take_in(links, left_out)
+    let _ = ui.open_compact(abdm.desktop.Options { kind: .Batch, width: abdm.adding.BATCH_WIDTH, height: abdm.adding.BATCH_HEIGHT, title: "Add downloads", dark: false, on_top }, .Batch { w })
+}
+
+/// The programs that can read video pages are there now, or gone.
+fn Windows.videos_changed(mut ui: Windows) needs { Screen } {
+    let ready = abdm.manager.media_tools_status().ready()
+    for i in 0..ui.small.len() { ui.small[i].body.with_batch({ mut w => w.can_read_videos = ready }) }
+}
+
+priv fn Windows.for_adding(mut ui: Windows, number: u64, hwnd: u64, wish: abdm.adding.Wish) needs { Screen } {
+    match wish {
+        .Look { look, request } => {
+            look_only_at(number, .Some(look))
+            Office.give(.Earlier { window: number, look, link: request.link.clone() })
+            Office.give(.Look { window: number, look, request: request.clone() })
+        }
+        .SetUp { look } => Office.give(.SetUp { window: number, look })
+        .Paste => {
+            let link = copied_link()
+            if ui.find(number) is .Some(i) { ui.small[i].body.with_add({ mut w => w.pasted(link) }); ui.small[i].win.dirty = true }
+        }
+        .Browse { start } => Office.give(.ChooseFor { window: number, parent: hwnd, start: start.clone() })
+        .Add { request, folder, remembered } => Office.give(.AddOne { window: number, request: request.clone(), folder: folder.clone(), remembered: remembered.clone() })
+    }
+}
+
+/// The only look at a link that this window still waits for. The others are given up.
+fn look_only_at(window: u64, look: Option<u32>) needs { Office } {
+    Office.state { mut s =>
+        s.looks.retain({ l => l.0 != window })
+        if look is .Some(look) { s.looks.push((window, look)) }
+    }
+}
+pub fn is_looking(window: u64, look: u32) -> bool needs { Office } { let out = false; Office.state { mut s => out = s.looks.contains((window, look)) }; out }
+
+// -------------------------------------------------------------- progress
+
+/// Show the progress of a download that is not finished.
+fn Windows.open_progress(mut ui: Windows, id: u64) needs { Screen } {
+    if ui.small.find_index({ s => s.body.progress_of() == .Some(id) }) is .Some(i) { let _ = ui.small[i].win.bring_to_front(); return }
+    let others = ui.count({ b => b.progress_of().is_some() })
+    if others >= MOST_PROGRESS { return }
+    let .Some(d) = abdm.manager.get(id) else { return }
+    // A small file may be there already.
+    if d.status == .Completed { return }
+    let action: abdm.power.Action = .Nothing
+    Office.state { mut s => action = s.when_done }
+    let w = abdm.progress.progress(d, abdm.manager.settings().app.complete_window, action.index())
+    let _ = ui.open_compact(abdm.desktop.Options { kind: .Progress, place: .Centre { after: others }, width: abdm.progress.WIDTH, height: abdm.progress.HEIGHT, title: w.title(), dark: false }, .Progress { w })
+}
+
+/// These were just started. Each gets its progress window, if the user wants that.
+fn Windows.show_started(mut ui: Windows, ids: Vec<u64>) needs { Screen } {
+    if !abdm.manager.settings().app.progress_window { return }
+    for id in ids.slice(0, std.num.min(ids.len(), PROGRESS_AT_ONCE)) { ui.open_progress(id) }
+}
+
+fn Windows.close_progress(mut ui: Windows, id: u64) needs { Screen } { ui.close_where({ b => b.progress_of() == .Some(id) }) }
+
+priv fn Windows.for_progress(mut ui: Windows, number: u64, id: u64, wish: abdm.progress.Wish) needs { Screen } {
+    match wish {
+        .Toggle => {
+            let runs = match abdm.manager.get(id) { .Some(d) => d.status == .Downloading, .None => false }
+            if runs { let _ = try abdm.manager.pause(id) } else { ui.start([id]) }
+        }
+        .Explain => if abdm.manager.get(id) is .Some(d) { if d.status == .Error { let _ = ui.show_ending(d, .InFront) } }
+        .Limit { text } => {
+            let (limit, problem) = (0u64, "Enter the speed in KB/s, for example 500.")
+            if abdm.progress.limit_of(text) is .Some(new) {
+                limit = new
+                problem = match try abdm.manager.set_speed_limit(id, new) { .Ok(_) => "", .Err(e) => e.text() }
+            }
+            if ui.find(number) is .Some(i) { ui.small[i].body.with_progress({ mut w => w.limit_set(limit, problem) }); ui.small[i].win.dirty = true }
+        }
+        .ShowCompleted { on } => change(.Edit { edit: .Value { key: .CompleteWindow, value: if on { 1 } else { 0 }, text: "" } })
+        .WhenDone { index } => ui.set_when_done(abdm.power.action_at(index) ?? .Nothing)
+    }
+}
+
+/// What several progress windows show was changed somewhere.
+fn Windows.tell_progress(mut ui: Windows, show_completed: Option<bool>, when_done: Option<u64>) {
+    for i in 0..ui.small.len() {
+        if ui.small[i].body.progress_of().is_none() { continue }
+        ui.small[i].body.with_progress({ mut w =>
+            if show_completed is .Some(on) { w.show_completed = on }
+            if when_done is .Some(index) { w.when_done = index }
+        })
+        ui.small[i].win.dirty = true
+    }
+}
+
+/// Bring the windows about these downloads up to date. The one of a finished download stays until `tell_of` has taken over.
+fn Windows.follow_downloads(mut ui: Windows, changed: Vec<abdm.manager.Snapshot>, removed: Vec<u64>) needs { Screen } {
+    for id in removed { ui.close_progress(id); ui.close_ending(id) }
+    for d in changed {
+        if ui.small.find_index({ s => s.body.progress_of() == .Some(d.id) }) is .Some(i) {
+            // The news are a moment old. They must not bring back an older limit while the user types.
+            let limit: Option<u64> = match abdm.manager.item(d.id) { .Some(item) => .Some(item.speed_limit), .None => .None }
+            ui.small[i].body.with_progress({ mut w => { w.take_in(d); if limit is .Some(limit) { w.follow_limit(limit) } } })
+            ui.small[i].win.dirty = true
+        }
+        // It runs again.
+        if d.status == .Downloading { ui.close_ending(d.id) }
+    }
+}
+
+// -------------------------------------------------------------- the end of a download
+
+fn Windows.close_ending(mut ui: Windows, id: u64) needs { Screen } { ui.close_where({ b => b.ending_of() == .Some(id) }) }
+
+/// Show the window about the end of a download, instead of an older one. Whether there is one now.
+fn Windows.show_ending(mut ui: Windows, d: abdm.manager.Snapshot, entrance: abdm.desktop.Entrance) -> bool needs { Screen } {
+    ui.close_ending(d.id)
+    let place: abdm.desktop.Place = .Centre { after: ui.count({ b => b.ending_of().is_some() }) }
+    if d.status == .Completed {
+        let w = abdm.ended.completed(d)
+        ui.open_compact(abdm.desktop.Options { kind: .Completed, entrance: .Quiet, place, width: abdm.ended.DONE_WIDTH, height: abdm.ended.DONE_HEIGHT, title: w.title(), dark: false, on_top: true }, .Completed { w })
+    } else {
+        ui.open_compact(abdm.desktop.Options { kind: .Failed, entrance, place, width: abdm.ended.FAILED_WIDTH, height: abdm.ended.FAILED_HEIGHT, title: "Download Error", dark: false, on_top: true }, .Failed { w: abdm.ended.failed(d) })
+    }
+}
+
+/// A download has just finished or failed.
+fn Windows.tell_of(mut ui: Windows, d: abdm.manager.Snapshot) needs { Screen } {
+    let is_watched = ui.count({ b => b.progress_of() == .Some(d.id) }) > 0
+    let has_room = ui.count({ b => b.ending_of().is_some() }) < MOST_ENDINGS && !abdm.desktop.is_full_screen()
+    let way = way_of(d, abdm.manager.settings().app, is_watched, has_room)
+    if way == .Window { if !ui.show_ending(d, .Quiet) { way = .Notification } }
+    if way == .Notification {
+        let (title, text) = notice_of(d)
+        ui.notify(title, text)
+    }
+    if d.status == .Completed { ui.close_progress(d.id) }
+}
+
+fn notice_of(d: abdm.manager.Snapshot) -> (str, str) {
+    if d.status == .Completed { return ("Download complete", d.name.clone()) }
+    let why = match d.failure { .Some(f) => f.message.clone(), .None => "" }
+    (if abdm.state.is_threat(d) { "Threat found in download" } else { "Download failed" }, "${d.name}: $why")
+}
+
+priv fn Windows.for_ending(mut ui: Windows, number: u64, id: u64, wish: abdm.ended.Wish) needs { Screen } {
+    let (cannot_open, cannot_show) = ("Cannot open the file", "Cannot open the folder")
+    match wish {
+        .Open => Office.give(.FileFor { window: number, id, how: .OpenOrShow, title: cannot_open, closes: true })
+        .OpenWith => Office.give(.FileFor { window: number, id, how: .OpenWith, title: cannot_open, closes: false })
+        .ShowFolder => Office.give(.FileFor { window: number, id, how: .ShowInFolder, title: cannot_show, closes: true })
+        .ShowExtracted => Office.give(.FileFor { window: number, id, how: .ShowExtracted, title: cannot_show, closes: true })
+        .DragOut => match try abdm.files.finished(id) {
+            .Ok(file) => if ui.find(number) is .Some(i) { if ui.small[i].win.drag_out(file) { ui.small[i].dragged = file.clone() } }
+            .Err(e) => ui.say("Cannot drag the file", e.text())
+        }
+        .Copy => if ui.find(number) is .Some(i) { if ui.small[i].body is .Failed { w } { copy(w.report()) } }
+        .Act => {
+            let .Some(i) = ui.find(number) else { return }
+            let way: abdm.explain.WayOut = match ui.small[i].body { .Failed { w } => w.way_out, _ => .None }
+            ui.close_small(i, true)
+            match way { .None => (), .Retry => ui.start([id]), .Restart => ui.restart([id]), .Renew => ui.renew(id) }
+        }
+    }
+}
+
+/// The user has let go of a file that was pulled out of a window. If it was moved, there is nothing left to do here.
+fn Windows.dropped(mut ui: Windows, i: u64) needs { Screen } {
+    let file = std.mem.replace(mut ui.small[i].dragged, "")
+    if !file.is_empty() && !(std.sys.Fs.exists(file) ?? true) { ui.close_small(i, true) }
+}
+
+// -------------------------------------------------------------- away from the windows
+
+fn look_for(window: u64, look: u32, request: abdm.manager.NewDownload) needs { Tools } {
+    if !is_looking(window, look) { return }
+    let answer = try abdm.adding.look_up(request, { => !is_looking(window, look) })
+    tell(.ForWindow { window, answer: .Found { look, answer } })
+}
+
+fn find_earlier(window: u64, look: u32, link: str) needs { Tools } {
+    tell(.ForWindow { window, answer: .Earlier { look, warning: abdm.adding.already_there(abdm.manager.find_duplicates(link)) } })
+}
+
+fn set_up_videos(window: u64, look: u32) needs { Tools } {
+    let last = 0u64
+    let result = try abdm.manager.install_media_tools({ what, received, size =>
+        let now = std.sys.Clock.now()
+        if now - last >= REPORT_EVERY { last = now; tell(.ForWindow { window, answer: .SettingUp { look, note: abdm.adding.fetching(what, received, size) } }) }
+    })
+    tell(.ForWindow { window, answer: .WasSetUp { look, why: match result { .Ok(_) => "", .Err(e) => e.text() } } })
+}
+
+/// Add a download, if its folder can be used, and let the files of a category go to a folder from now on.
+fn add_one(window: u64, request: abdm.manager.NewDownload, folder: str, remembered: Option<(str, str)>) needs { Tools } {
+    if (try abdm.adding.make_ready(folder)) is .Err(e) { tell(.ForWindow { window, answer: .NotAdded { why: e.why } }); return }
+    match try abdm.manager.add(request) {
+        .Err(e) => tell(.ForWindow { window, answer: .NotAdded { why: e.text() } })
+        .Ok(id) => {
+            if remembered is .Some(pair) { let _ = try abdm.manager.set_category_folder(pair.0, pair.1) }
+            tell(.ForWindow { window, answer: .Added { id, starts: request.start } })
+        }
+    }
+}
+
+/// Add downloads, if the folder that was chosen for all of them can be used.
+fn add_many(window: u64, requests: Vec<abdm.manager.NewDownload>, folder: Option<str>) needs { Tools } {
+    if folder is .Some(folder) { if (try abdm.adding.make_ready(folder)) is .Err(e) { tell(.ForWindow { window, answer: .NotAdded { why: e.why } }); return } }
+    let results: Vec<str> = []
+    for r in move abdm.manager.add_all(requests) { results.push(match r { .Ok(_) => "", .Err(e) => e.text() }) }
+    tell(.ForWindow { window, answer: .ManyAdded { results } })
+}
+
+fn find_known(links: Vec<abdm.adding.Link>, left_out: abdm.extension.LeftOut, on_top: bool) needs { Tools } {
+    let all: Vec<(abdm.adding.Link, bool)> = []
+    for l in links { all.push((l.clone(), !abdm.manager.find_duplicates(l.link).is_empty())) }
+    tell(.Many { links: all, left_out, on_top })
+}
+
+fn do_with_file(window: u64, id: u64, how: abdm.files.How, title: str, closes: bool) needs { Tools } {
+    let result = try abdm.files.carry_out(id, how)
+    tell(.ForWindow { window, answer: .FileDone { ok: result.is_ok(), closes } })
+    if result is .Err(e) { tell(.Message { title: title.clone(), text: e.text() }) }
+}
+
+/// The folder of a category may be another one now.
+fn Body.settings_changed(mut b: Body, s: abdm.settings.Settings) { if b is .Add { .. } { b.with_add({ mut w => w.settings = s.clone() }) } }

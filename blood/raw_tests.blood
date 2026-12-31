@@ -1,0 +1,150 @@
+/// A web server that does what a test tells it, byte by byte. (One request per connection.)
+namespace abdm.raw
+
+/// What happens on all connections of a server.
+pub struct Raw {
+    /// Requests so far.
+    pub count: std.sync.Atomic<u64>
+    /// The cable is pulled out.
+    pub offline: std.sync.Atomic<bool>
+    /// Whatever the test means by them.
+    pub flag: std.sync.Atomic<bool>
+    pub value: std.sync.Atomic<u64>
+    /// Requests for a path that is gone.
+    pub gone: std.sync.Atomic<u64>
+    /// The server with one file (see `abdm.site`).
+    pub site: abdm.site.Site
+    /// The app is closed; it is open again; and the test is over.
+    pub closed: std.sync.Atomic<bool>
+    pub again: std.sync.Atomic<bool>
+    pub done: std.sync.Atomic<bool>
+    /// Milliseconds before a segment of a stream is sent.
+    pub delay: std.sync.Atomic<u64>
+    over: std.sync.Atomic<bool>
+}
+
+pub fn new() -> Raw { Raw { count: std.sync.Atomic.new(0), offline: std.sync.Atomic.new(false), flag: std.sync.Atomic.new(false), value: std.sync.Atomic.new(0), gone: std.sync.Atomic.new(0), site: abdm.site.new([]), closed: std.sync.Atomic.new(false), again: std.sync.Atomic.new(false), done: std.sync.Atomic.new(false), over: std.sync.Atomic.new(false), delay: std.sync.Atomic.new(0) } }
+
+/// A request, and the way back to the client.
+pub linear struct Asked {
+    /// 0, 1, 2... in the order of arrival.
+    pub number: u64
+    /// Without the first "/".
+    pub path: str
+    pub request: abdm.web.Incoming
+    fd: std.os.Fd
+}
+
+/// Run `body` with the port of a server that answers every request with `abdm.manager.answer` (its path says how); each connection is closed after it.
+pub fn with_server(raw: Raw, body: (u16) -> ()) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock, abdm.crypt.Cng } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer { let _ = try std.sys.Net.close(move listener) }
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let queue = std.sync.Channel.unbounded<std.os.Fd>()
+    scope {
+        let workers = fork { std.tasks.for_n_unordered(40, 40) { _ => work(raw, queue) } }
+        let door = fork { let_in(raw, listener, queue) }
+        body(port)
+        raw.over.store(true, .SeqCst)
+        match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) { .Ok(fd) => { let _ = try std.sys.Net.close(move fd) }, .Err(_) => () }
+        std.tasks.Task.join_ok(move door)
+        std.sync.Channel.close(queue)
+        std.tasks.Task.join_ok(move workers)
+    }
+    std.sync.Channel.close_drain(move queue) { move fd => { let _ = try std.sys.Net.close(move fd) } }
+}
+
+priv fn let_in(raw: Raw, listener: std.os.Fd, queue: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    while !raw.over.load(.SeqCst) {
+        match try std.sys.Net.accept(listener) {
+            .Ok(fd) => match queue.try_send(move fd) { .Ok(_) => (), .Err(.Full { item }) | .Err(.Closed { item }) => { let _ = try std.sys.Net.close(move item) } }
+            .Err(_) => return
+        }
+    }
+}
+
+priv fn work(raw: Raw, queue: std.sync.Channel<std.os.Fd>) needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks, abdm.crypt.Cng } {
+    while true {
+        match try queue.recv() {
+            .Ok(fd) => {
+                if !raw.offline.load(.SeqCst) {
+                    if abdm.web.read_head(fd, 10_000_000_000, { => raw.over.load(.SeqCst) }) is .Some(request) {
+                        let asked = Asked { number: raw.count.fetch_add(1, .SeqCst), path: request.path[1..request.path.len()].clone(), request, fd: move fd }
+                        abdm.manager.answer(raw, asked)
+                        let Asked { fd, .. } = move asked
+                        let _ = try std.sys.Net.close(move fd)
+                        continue
+                    }
+                }
+                let _ = try std.sys.Net.close(move fd)
+            }
+            .Err(_) => return
+        }
+    }
+}
+
+/// First and last byte of the range that was asked for.
+pub fn Asked.range(a: Asked) -> Option<(u64, Option<u64>)> {
+    let pair = abdm.names.cut((a.request.header("range")?)[6..], "-")?
+    .Some((std.num.parse_u64(pair.0) ?? 0, (try std.num.parse_u64(pair.1)).ok()))
+}
+
+/// The engine's look at a link: everything from the first byte on.
+pub fn Asked.is_check(a: Asked) -> bool { match a.range() { .Some(r) => r.0 == 0 && r.1 is .None, .None => false } }
+
+/// The status line and the headers, one per line.
+pub fn Asked.head(a: Asked, status: str, headers: str) needs { std.sys.Net } {
+    let text = "HTTP/1.1 $status\r\nConnection: close\r\n"
+    for line in headers.split("\n") { if !line.is_empty() { text.push("$line\r\n") } }
+    let _ = try std.sys.Net.send(a.fd, "$text\r\n")
+}
+
+/// Send a part of the body in pieces of `piece` bytes with a pause after each, unless the network goes away.
+pub fn Asked.slowly(a: Asked, raw: Raw, bytes: [u8], piece: u64, ms: u64) needs { std.sys.Net, std.tasks.Tasks } {
+    let from: u64 = 0
+    while from < bytes.len && !raw.offline.load(.SeqCst) {
+        let to = std.num.min(from + piece, bytes.len)
+        if (try std.sys.Net.send(a.fd, bytes[from..to])) is .Err(_) { return }
+        from = to
+        if ms > 0 { let _ = try std.tasks.sleep(std.time.millis(ms.to_i64())) }
+    }
+}
+
+pub fn Asked.body(a: Asked, raw: Raw, bytes: [u8]) needs { std.sys.Net, std.tasks.Tasks } { a.slowly(raw, bytes, 65536, 0) }
+
+/// The head for what was asked for of `file`, as a good server does it. Returns that part.
+pub fn Asked.good_head(a: Asked, size: u64, headers: str) -> (u64, u64) needs { std.sys.Net } {
+    if a.range() is .Some(r) {
+        let to = std.num.min(r.1 ?? size, size - 1)
+        a.head("206 Partial Content", "Content-Range: bytes ${r.0}-$to/$size\nContent-Length: ${to + 1 - r.0}\n$headers")
+        return (r.0, to + 1)
+    }
+    a.head("200 OK", "Content-Length: $size\n$headers")
+    (0, size)
+}
+
+pub fn Asked.good(a: Asked, raw: Raw, file: Vec<u8>, headers: str) needs { std.sys.Net, std.tasks.Tasks } {
+    let part = a.good_head(file.len(), headers)
+    a.body(raw, file.view_of()[part.0..part.1])
+}
+
+/// The whole file, whatever was asked for: a server without ranges.
+pub fn Asked.whole(a: Asked, raw: Raw, file: Vec<u8>, headers: str) needs { std.sys.Net, std.tasks.Tasks } {
+    a.head("200 OK", "Content-Length: ${file.len()}\n$headers")
+    a.body(raw, file.view_of())
+}
+
+/// Say nothing any more, until the test is over.
+pub fn Asked.hang(a: Asked, raw: Raw) needs { std.tasks.Tasks } {
+    while !raw.offline.load(.SeqCst) && !raw.over.load(.SeqCst) { let _ = try std.tasks.sleep(std.time.millis(20)) }
+}
+
+/// A head that is not text.
+pub fn Asked.head_bytes(a: Asked, status: str, headers: Vec<u8>) needs { std.sys.Net } {
+    let _ = try std.sys.Net.send(a.fd, "HTTP/1.1 $status\r\nConnection: close\r\n")
+    let _ = try std.sys.Net.send(a.fd, headers.view_of())
+    let _ = try std.sys.Net.send(a.fd, "\r\n\r\n")
+}
+
+/// Answer like the server with one file, as the link says after its "?".
+pub fn Asked.like_site(a: Asked, raw: Raw, file: Vec<u8>) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } { let _ = try raw.site.serve(a.fd, a.request, file) }

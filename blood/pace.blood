@@ -1,0 +1,71 @@
+/// One pending wake per native window. All times are monotonic milliseconds.
+namespace abdm.desktop
+
+const IN_USE: f64 = 1200.0
+const CALM: f64 = 28.0
+
+@derive(Copy, Eq)
+pub enum Event { Redraw, Occluded, AxisMotion, Input }
+
+pub struct Pace {
+    drawn: Option<f64> = .None
+    used: Option<f64> = .None
+    pub later: Option<f64> = .None
+}
+
+priv fn is_use(event: Event) -> bool { event == .Input }
+
+fn Pace.wait(p: Pace, now: f64) -> Option<f64> {
+    if p.used is .Some(at) { if now-at < IN_USE { return .None } }
+    let .Some(at) = p.drawn else { return .None }
+    let wait = CALM-(now-at)
+    if wait > 0.0 { .Some(wait) } else { .None }
+}
+
+pub fn Pace.lets(mut p: Pace, event: Event, now: f64) -> bool {
+    if event != .Redraw {
+        if is_use(event) { p.used = .Some(now) }
+        return true
+    }
+    if p.wait(now) is .Some(wait) {
+        if p.later.is_none() { p.later = .Some(now+wait) }
+        return false
+    }
+    p.drawn = .Some(now)
+    true
+}
+
+pub fn Pace.due(mut p: Pace, now: f64) -> bool {
+    if p.later is .Some(at) { if now >= at { p.later = .None; return true } }
+    false
+}
+
+test "a window that nobody uses is drawn less often" {
+    let pace = Pace {}
+    assert pace.wait(0.0).is_none()
+    pace.drawn = .Some(0.0)
+    assert pace.wait(8.0) == .Some(20.0)
+    assert pace.wait(28.0).is_none()
+    pace.used = .Some(0.0)
+    assert pace.wait(4.0).is_none()
+    pace.drawn = .Some(1300.0)
+    assert pace.wait(1301.0) == .Some(27.0)
+}
+
+test "everything but pictures goes on" {
+    let pace = Pace {}
+    assert pace.lets(.Redraw,0.0)
+    assert !pace.lets(.Redraw,1.0)
+    assert pace.lets(.Input,2.0)
+    assert pace.lets(.Redraw,3.0)
+}
+
+test "occlusion and axis motion preserve the single redraw deadline" {
+    let pace = Pace {}
+    assert pace.lets(.Redraw,0.0)
+    assert pace.lets(.AxisMotion,1.0) && pace.lets(.Occluded,2.0)
+    assert !pace.lets(.Redraw,4.0) && !pace.lets(.Redraw,10.0)
+    assert !pace.due(27.0) && pace.due(28.0) && !pace.due(28.0)
+    assert pace.lets(.Input,30.0) && pace.lets(.Redraw,1229.0)
+    assert !pace.lets(.Redraw,1230.0)
+}

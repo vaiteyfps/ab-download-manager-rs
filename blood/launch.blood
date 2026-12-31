@@ -1,0 +1,91 @@
+/// What a start of the app is for: the first one, and every later one while it runs.
+namespace abdm.launch
+
+/// Starts the app without a window.
+pub const BACKGROUND: str = "--background"
+
+/// What the user, Windows or a browser wants from the app.
+@derive(Eq, std.Show)
+pub enum Launch {
+    /// Show the main window.
+    Show
+    /// Only run. Windows starts the app like this when the user signs in, and the browser host when the extension needs its API.
+    InBackground
+    /// Open an `abdm://` link.
+    Link { link: str }
+}
+
+/// Read the command line, which begins with the program itself.
+///
+/// A link only counts as the first argument, where Windows puts it (`abdm-blood.exe "<link>"`). So a crafted link cannot
+/// smuggle in further options.
+pub fn read(arguments: Vec<str>) -> Launch {
+    if arguments.len() > 1 { if abdm.extension.is_deep_link(arguments[1]) { return .Link { link: arguments[1].clone() } } }
+    if arguments.contains(BACKGROUND) { .InBackground } else { .Show }
+}
+
+/// The command line as one text, for the copy of the app that runs already.
+pub fn packed(arguments: Vec<str>) -> str { std.text.join(arguments, "\n") }
+pub fn unpacked(text: str) -> Vec<str> { text.split("\n") }
+
+// -------------------------------------------------------------- the data belongs to one copy
+
+/// Usually a second start only shows the window of the first copy, and ends. But a copy that runs as administrator cannot be
+/// found by one that does not. Both would then write the same files, and each would undo what the other has saved.
+///
+/// The app holds this file in the data folder open. It is empty, and it stays when the app ends. What counts is only whether
+/// somebody has it open, so a crash never locks the app out.
+const FILE: str = "app.lock"
+/// A copy that is just ending has it a moment longer, and a virus scanner may look into it.
+const PATIENCE_MS: u32 = 5000
+const PAUSE_MS: u32 = 50
+const SHARING_VIOLATION: u32 = 32
+
+pub const ALREADY_RUNNING: str = "It is already running, perhaps as administrator. Look for its icon in the notification area."
+
+pub struct AlreadyRunning {}
+
+/// Take the data in `folder` for this copy of the app, until it ends. If the file cannot be used at all, the app starts anyway:
+/// the engine says so if it cannot use the folder.
+pub fn take(folder: str) needs { abdm.windows.Windows, std.sys.Fs } fails { AlreadyRunning } { let _ = take_within(PATIENCE_MS, folder)? }
+
+priv fn take_within(patience: u32, folder: str) -> Option<u64> needs { abdm.windows.Windows, std.sys.Fs } fails { AlreadyRunning } {
+    let _ = try std.sys.Fs.make_dir_all(folder)
+    let waited = 0u32
+    loop {
+        // GENERIC_WRITE, shared with nobody, opened or made.
+        let file = abdm.windows.Windows.create_file(std.sys.utf8_to_utf16_nul(abdm.names.join(folder, FILE)).view_of(), 0x4000_0000, 0, 0, 4, 0x80, 0)
+        if file != std.u64.MAX { return .Some(file) }
+        if abdm.windows.Windows.last_error() != SHARING_VIOLATION { return .None }
+        if waited >= patience { fail AlreadyRunning {} }
+        abdm.windows.Windows.sleep(PAUSE_MS)
+        waited += PAUSE_MS
+    }
+}
+
+// -------------------------------------------------------------- tests
+
+test "arguments" {
+    let app = "abdm-blood.exe"
+    assert read([app.clone()]) == .Show && read([]) == .Show && read([app.clone(), "--background"]) == .InBackground
+    assert read([app.clone(), "ABDM://add?data=x", "--background"]) == .Link { link: "ABDM://add?data=x" }
+    // Nothing behind a link or an option counts.
+    assert read([app.clone(), "--other", "abdm://add?data=x"]) == .Show
+    assert unpacked(packed([app.clone(), "a b"])) == [app.clone(), "a b"]
+}
+
+test "only one copy has the data" {
+    provide { std.sys.Host, abdm.windows.Windows } {
+        let dir = std.r#test.TempDir.new()?
+        let folder = abdm.names.join(dir.path(), "new")
+        let first = match try take_within(0, folder) { .Ok(.Some(file)) => file, _ => 0 }
+        assert first != 0
+        assert (try take_within(0, folder)).is_err()
+        assert (try take_within(100, folder)).is_err()
+        let _ = abdm.windows.Windows.close_handle(first)
+        let again = match try take_within(0, folder) { .Ok(.Some(file)) => file, _ => 0 }
+        assert again != 0
+        let _ = abdm.windows.Windows.close_handle(again)
+        std.r#test.TempDir.close(move dir)?
+    }
+}

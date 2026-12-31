@@ -1,0 +1,155 @@
+namespace abdm.home
+
+priv fn frame(mut h: Home, mut p: abdm.pane.Pane, ms: f64) needs { abdm.letters.Gdi, std.sys.Clock } {
+    p.begin(ms)
+    h.show(mut p)
+    p.end()
+}
+
+test "menus and dialogs hold the keyboard and block the page" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        let p = abdm.pane.pane(1080.0,720.0,1.0,abdm.theme.dark())
+        let h = home(abdm.listing.new(abdm.listing.View {},[],[],[]))
+        h.open_menu(mut p,.Theme,800.0,540.0)
+        frame(mut h,mut p,0.0)
+        p.happen(.KeyDown { key: .Up, held: abdm.pane.Held {} })
+        frame(mut h,mut p,180.0)
+        assert h.menu.current == 2
+        p.happen(.KeyDown { key: .Return, held: abdm.pane.Held {} })
+        frame(mut h,mut p,190.0)
+        assert h.menu.kind == .None && h.asks.len() == 1
+        assert h.asks[0] is .Run { command: .Theme, argument: 2, ids: _ }
+        h.put_question(Question { title: "Delete?", text: "Choose.", no: "Cancel", option: "Also remove the file", danger: true })
+        frame(mut h,mut p,200.0)
+        p.happen(.MouseDown { button: .Left, x: 40.0, y: 180.0, double: false, held: abdm.pane.Held {} })
+        p.happen(.MouseUp { button: .Left, x: 40.0, y: 180.0 })
+        frame(mut h,mut p,500.0)
+        assert h.list.view.shelf == .All
+        for id in ["question/tick","question/no","question/yes","question/tick"] {
+            p.happen(.KeyDown { key: .Tab, held: abdm.pane.Held {} })
+            frame(mut h,mut p,510.0)
+            assert p.has_focus(id)
+        }
+        p.happen(.KeyDown { key: .Escape, held: abdm.pane.Held {} })
+        frame(mut h,mut p,520.0)
+        assert !h.is_asking && h.asks.len() == 2
+        assert h.asks[1] is .Answer { yes: false, option: false }
+        h.say(.Check,"Done")
+        frame(mut h,mut p,800.0)
+        assert h.toast.until == 3600.0
+        h.complain("Problem")
+        frame(mut h,mut p,900.0)
+        assert h.toast.until == 6900.0
+    }
+}
+
+test "details follow a single selection and schedule falls back when a queue disappears" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        let p = abdm.pane.pane(1100.0,760.0,1.0,abdm.theme.light())
+        let d = abdm.state.sample()
+        d.id = 2
+        d.status = .Downloading
+        let h = home(abdm.listing.new(abdm.listing.View {},[abdm.state.sample(),d],[abdm.queue.new(0,"Main",1),abdm.queue.new(1,"Other",2)],[]))
+        h.open_details(.Some(1))
+        frame(mut h,mut p,0.0)
+        frame(mut h,mut p,350.0)
+        h.list.select_only(2)
+        h.list_changed()
+        assert h.detailed == .Some(2)
+        h.list.select_all()
+        h.list_changed()
+        assert h.detailed == .Some(2)
+        frame(mut h,mut p,400.0)
+        h.list.select_none()
+        let _ = h.list.downloads_changed([],[2])
+        h.list_changed()
+        assert h.detailed.is_none()
+        h.page = .Schedule
+        h.schedule.choose(1)
+        frame(mut h,mut p,500.0)
+        assert h.schedule.current == 1
+        h.list.queues_changed([abdm.queue.new(0,"Main",1)])
+        frame(mut h,mut p,800.0)
+        assert h.schedule.current == 0
+    }
+}
+
+test "all eight settings sections render at the minimum and preferred window sizes" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        let h = home(abdm.listing.new(abdm.listing.View {},[],[],[]))
+        h.page = .Settings
+        h.prefs.settings.proxy.mode = .Manual
+        h.prefs.settings.speed_schedule = [abdm.settings.Rule {}]
+        h.prefs.update = Update { available: "1.0", step: .Downloading { received: 1, size: 4 }, notes: "Test" }
+        h.prefs.tools = abdm.media.ToolsStatus { ytdlp: .Some("1"), ffmpeg: .Some("2") }
+        let sections: Vec<Section> = [.General,.Folders,.Downloads,.Speed,.Connection,.Video,.Browser,.Updates]
+        for dark in [true,false] {
+            let p = abdm.pane.pane(if dark { 940.0 } else { 1180.0 },if dark { 580.0 } else { 740.0 },if dark { 1.0 } else { 1.5 },if dark { abdm.theme.dark() } else { abdm.theme.light() })
+            let now = 0.0f64
+            for section in sections {
+                h.prefs.choose(section)
+                p.canvas.look()
+                frame(mut h,mut p,now)
+                now += 350.0
+                frame(mut h,mut p,now)
+                assert p.canvas.looked()
+                frame(mut h,mut p,now)
+                assert h.prefs.height > 100.0 && h.asks.is_empty()
+                assert p.scroll_place("settings") == 0.0
+            }
+        }
+    }
+}
+
+test "settings validate before sending edits and keep a pending manual proxy local" {
+    provide { std.sys.Host } {
+        let h = home(abdm.listing.new(abdm.listing.View {},[],[],[]))
+        h.set_setting(.Proxy,2,"")
+        assert h.prefs.wants_proxy && h.asks.is_empty()
+        let port: Setting = .Port
+        h.set_setting(port,0,"80")
+        assert h.prefs.problems.lookup_str("$port") == .Some("A number from 1024 to 65535.") && h.asks.is_empty()
+        h.set_setting(.Port,0,"15152")
+        assert !h.prefs.problems.contains_str("$port") && h.asks.len() == 1
+        assert h.prefs.settings.integration.port == 15152
+        h.set_setting(.Address,0,"http://proxy:8080")
+        assert !h.prefs.wants_proxy && h.asks.len() == 2
+        assert h.prefs.settings.proxy.mode == .Manual
+        h.edit(.AddRule)
+        assert h.prefs.settings.speed_schedule[0].days == [0,1,2,3,4]
+        h.edit(.RemoveRule { index: 0 })
+        assert h.prefs.settings.speed_schedule.is_empty()
+        assert scaled("18446744073709551615",1024) == 18446744073709551615u64
+    }
+}
+
+test "sort menu changes the list and toggles its direction" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        let h = home(abdm.listing.new(abdm.listing.View {},[],[],[]))
+        let p = abdm.pane.pane(940.0,580.0,1.0,abdm.theme.dark())
+        for ascending in [true,false] {
+            h.open_menu(mut p,.Sort,880.0,180.0)
+            h.menu.current = 1
+            p.happen(.KeyDown { key: .Return, held: abdm.pane.Held {} })
+            frame(mut h,mut p,0.0)
+            assert h.list.view.sort == .Name && h.list.view.ascending == ascending
+            assert h.menu.kind == .None && h.asks.is_empty()
+        }
+    }
+}
+
+test "later dismisses only this update and install opens the updates section" {
+    provide { std.sys.Host } {
+        let h = home(abdm.listing.new(abdm.listing.View {},[],[],[]))
+        h.show_update(Update { available: "1.0" })
+        assert h.new_version == "1.0"
+        h.ask_for(.DismissUpdate,0)
+        h.show_update(Update { available: "1.0", step: .Checked })
+        assert h.new_version == "" && h.dismissed == "1.0"
+        h.show_update(Update { available: "1.1" })
+        assert h.new_version == "1.1"
+        h.ask_for(.InstallUpdate,0)
+        assert h.page == .Settings && h.prefs.section == .Updates
+        assert h.asks.len() == 1 && (h.asks[0] is .Run { command: .InstallUpdate, .. })
+    }
+}

@@ -1,0 +1,250 @@
+/// Downloading a file over HTTP.
+namespace abdm.manager
+
+pub fn Run.download_file(mut r: Run) needs { Core } fails { abdm.failure.Error } {
+    let request = r.request()?
+    // A server that has sent parts of this file before refuses them now for another reason.
+    let or_whole = r.item.resume_support != .Some(true)
+    let info = abdm.live.persistently(r.settings.max_retries, { => r.is_stopped() }, { => try abdm.probe.probe(r.client, request, or_whole, { => r.is_stopped() }) })?
+    r.refuse_a_page(request, info)?
+    let saved = r.saved_parts(request, info)?
+    let is_new = saved is .None
+    r.record(info)?
+    let result = try r.transfer(request, info, saved)
+    if is_new && info.resume_support && r.has_no_ranges(result) {
+        // The server only claims to have them. Get the file in one piece, as browsers do.
+        info.resume_support = false
+        r.record(info)?
+        result = try r.transfer(request, info, .None)
+    }
+    result?
+    let size = r.verify(if info.resume_support { info.content_length } else { .None })?
+    r.arrived(r.item.temp_path(), .None, size)?
+    r.finish(info.final_url)?
+}
+
+/// A link that has expired often leads to a web page, to sign in or with an advertisement. That is not saved under the
+/// name of a film or an archive.
+pub fn Run.refuse_a_page(r: Run, request: abdm.request.Request, info: abdm.probe.Info) needs { Core } fails { abdm.failure.Error } {
+    if !(info.content_type ?? "").lower().contains("html") || !is_never_a_page(r.settings, r.item.name) { return }
+    // Some servers call every file a page, so look at it.
+    let answer = abdm.net.send(r.client, request, abdm.net.Ask {}, { => r.is_stopped() })?
+    let (beginning, result): (std.bytes.Bytes, std.Result<u64, abdm.failure.Error>) = (std.bytes.Bytes.new(), .Ok(1))
+    while beginning.len() < 512 && (match result { .Ok(got) => got > 0, .Err(_) => false }) { result = try answer.read(mut beginning, { => r.is_stopped() }) }
+    answer.close()
+    let _ = result?
+    if begins_like_a_page(beginning.view_of()) { fail .WebPage }
+}
+
+/// The saved progress, if there is any and the server could go on with it. Fails if that is not possible this time: what
+/// is there is only thrown away when the user says so.
+pub fn Run.saved_parts(mut r: Run, request: abdm.request.Request, info: abdm.probe.Info) -> Option<Vec<abdm.parts.Part>> needs { Core } fails { abdm.failure.Error } {
+    if !exists(r.item.temp_path()) || r.item.resume_support == .Some(false) { return .None }
+    let storage = no_storage()
+    Store.change { mut w => storage = w.storage.clone() }
+    let .Some(parts) = storage.load_parts(r.id)? else { return .None }
+    if parts.find_index({ p => p.downloaded() > 0 }) is .None { return .None }
+    if r.item.renewed == .Some(true) {
+        // Another server marks and dates the same file in its own way. So its content decides.
+        if !info.resume_support { fail .ResumeNotSupported }
+        if r.item.content_length != info.content_length || !r.is_same_file(request, info, parts)? { fail .FileChanged }
+        r.change { mut d => d.renewed = .None }?
+        return .Some(parts)
+    }
+    if is_another_version(r.item, info) { fail .FileChanged }
+    if !info.resume_support { fail .ResumeNotSupported }
+    .Some(parts)
+}
+
+/// Whether what has arrived already is also at the new address: samples of it are compared.
+pub fn Run.is_same_file(r: Run, request: abdm.request.Request, info: abdm.probe.Info, parts: Vec<abdm.parts.Part>) -> bool needs { Core } fails { abdm.failure.Error } {
+    let address = match try std.url.parse(info.final_url) { .Ok(url) => request.for_url(url), .Err(_) => request.clone() }
+    for sample in samples(parts) {
+        let ours = read_at(r.item.temp_path(), sample.0, sample.1)?
+        let theirs = abdm.live.persistently(r.settings.max_retries, { => r.is_stopped() }, { => try r.sample(address, sample.0, sample.1) })?
+        match theirs { .Some(bytes) if bytes.view_of() == ours.view_of() => (), _ => return false }
+    }
+    true
+}
+
+pub fn Run.sample(r: Run, address: abdm.request.Request, from: u64, length: u64) -> Option<std.bytes.Bytes> needs { Core } fails { abdm.failure.Error } {
+    let answer = abdm.net.send(r.client, address, abdm.net.Ask { range: .Some((from, .Some(from + length - 1))) }, { => r.is_stopped() })?
+    let status = answer.status
+    let body: std.Result<Option<std.bytes.Bytes>, abdm.failure.Error> = if status == 206 { try answer.read_all(length, { => r.is_stopped() }) } else { .Ok(.None) }
+    answer.close()
+    if status == 200 { fail .ResumeNotSupported }
+    if status != 206 { fail .HttpStatus { status } }
+    body?
+}
+
+/// Keep what the server said about the file. A new download also takes the name the server gives it (unless the user
+/// chose one), and moves to the folder for that kind of file.
+pub fn Run.record(mut r: Run, info: abdm.probe.Info) needs { Core } fails { abdm.failure.Error } {
+    let old = r.item.clone()
+    let new = !exists(old.temp_path())
+    let wanted = if old.name_is_fixed { old.name.clone() } else { info.suggested_name.clone() }
+    let folder = if new && old.auto_folder { r.settings.folder_for(wanted) } else { old.folder.clone() }
+    Store.lock(NAMING)
+    defer Store.unlock(NAMING)
+    // Also a name the user chose may be taken by now, or in the folder it goes to.
+    let name = if new { free_name(folder, wanted, .Some(r.id)) } else { old.name.clone() }
+    r.change { mut d =>
+        d.content_length = info.content_length
+        d.resume_support = .Some(info.resume_support)
+        d.server_etag = info.etag.clone()
+        d.server_last_modified = info.last_modified.clone()
+        d.folder = folder.clone()
+        d.name = name.clone()
+    }?
+    // Saved before there is a file with this name: after a crash, nobody would know whose it is.
+    if name != old.name || folder != old.folder { save_lists_or_log() }
+}
+
+/// Get everything that is missing into the temp file.
+pub fn Run.transfer(r: Run, request: abdm.request.Request, info: abdm.probe.Info, saved: Option<Vec<abdm.parts.Part>>) needs { Core } fails { abdm.failure.Error } {
+    // Without ranges, a file can be made anew for each request: the size is only an estimate.
+    let size: Option<u64> = if info.resume_support { info.content_length } else { .None }
+    let new = abdm.parts.initial(size, info.resume_support, r.connections(), r.settings.min_part_size)
+    let parts = match prepare(r.item, r.settings, size, saved)? {
+        .Some(parts) => parts
+        .None => { start_over(r.item, r.settings, size, info.content_length ?? 0, new)?; new }
+    }
+    let taken = abdm.windows.allocated_size(r.item.temp_path())
+    let (table, address) = (abdm.parts.table(parts, std.sys.Clock.now()), request.clone())
+    if info.resume_support { if (try std.url.parse(info.final_url)) is .Ok(url) { address = request.for_url(url) } }
+    abdm.live.change(r.id) { mut j => { j.parts = table.clone(); j.address = .Some(address.clone()) } }
+    abdm.transfer.Transfer {
+        id: r.id, client: r.client.clone(), link: request.clone(), file: r.item.temp_path(), size, resumable: info.resume_support
+        reserved: size is .Some(_) && (taken ?? 0) >= (size ?? 0), validator: info.validator(), connections: r.connections()
+        split: if r.settings.dynamic_part_creation { .Some(r.settings.min_part_size) } else { .None }
+        max_retries: r.settings.max_retries, min_free_space: r.settings.min_free_space
+    }.run()?
+}
+
+/// Whether the server refused every range but the one from the very beginning.
+pub fn Run.has_no_ranges(r: Run, result: std.Result<(), abdm.failure.Error>) -> bool needs { abdm.live.Jobs } {
+    let is_refused = result == .Err(.RangeMismatch) || result == .Err(.ResumeNotSupported) || result == .Err(.FileChanged)
+    is_refused && running_parts(r.id).find_index({ p => p.from != 0 && p.downloaded() > 0 }) is .None
+}
+
+/// Make sure that the whole file is there, flushed to the disk, and the one the user expects. Returns its size.
+pub fn Run.verify(r: Run, expected: Option<u64>) -> u64 needs { Core } fails { abdm.failure.Error } {
+    let got: u64 = 0
+    abdm.live.change(r.id) { mut j => got = j.parts.downloaded() }
+    if expected is .Some(size) { if size != got { fail .SizeMismatch { expected: size, got } } }
+    let length = complete(r.item.temp_path(), got)?
+    // Somebody else has cut it off.
+    if length < got { fail .SizeMismatch { expected: got, got: length } }
+    if r.item.checksum is .Some(text) { abdm.checksum.parse(text)?.verify(r.item.temp_path(), { => r.is_stopped() })? }
+    got
+}
+
+/// Bring a file of which `size` bytes have arrived into its last state, on the disk. Returns the length it had.
+priv fn complete(temp: str, size: u64) -> u64 needs { std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let length = (std.sys.Fs.stat(temp) catch { e => fail abdm.failure.of_file(e) }).len
+    // Nothing is missing any more, so it can be a file like any other.
+    let _ = abdm.windows.set_sparse(temp, false)
+    match try finish_file(temp, if length > size { .Some(size) } else { .None }) { .Ok(_) => length, .Err(e) => fail abdm.failure.of_file(e) }
+}
+
+priv fn finish_file(temp: str, size: Option<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(temp, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    // An earlier attempt has left more than this one received.
+    if size is .Some(length) { std.sys.Fs.truncate(fd, length)? }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Pieces of what has arrived, to compare them: the beginning and the end of up to eight parts, spread over the whole
+/// file. Where each begins, and how long it is.
+priv fn samples(parts: Vec<abdm.parts.Part>) -> Vec<(u64, u64)> {
+    let begun = parts.filter { p => p.downloaded() > 0 }
+    let (step, out, i): (u64, Vec<(u64, u64)>, u64) = (std.num.max((begun.len() + 7) / 8, 1), [], 0)
+    while i < begun.len() {
+        let p = begun[i]
+        let length = std.num.min(p.downloaded(), 32768)
+        out.push((p.from, length))
+        if p.current - length != p.from { out.push((p.current - length, length)) }
+        i += step
+    }
+    out
+}
+
+priv fn read_at(file: str, from: u64, length: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { abdm.failure.Error } {
+    let fd: std.os.Fd = std.sys.Fs.open(file, .Read) catch { e => fail abdm.failure.of_file(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    while out.len() < length {
+        let got = std.sys.Fs.read_at(fd, from + out.len(), length - out.len(), mut out) catch { e => fail abdm.failure.of_file(e) }
+        if got == 0 { fail .CutOff }
+    }
+    out
+}
+
+priv fn differ(old: Option<str>, new: Option<str>) -> bool { old is .Some(_) && new is .Some(_) && old != new }
+
+/// Whether the server has another version of the file than the one that was begun. The same mark says "no", whatever the
+/// dates are.
+priv fn is_another_version(begun: abdm.item.Item, now: abdm.probe.Info) -> bool {
+    let same_mark = begun.server_etag is .Some(_) && begun.server_etag == now.etag
+    (begun.content_length is .Some(_) && begun.content_length != now.content_length) || differ(begun.server_etag, now.etag)
+        || (!same_mark && differ(begun.server_last_modified, now.last_modified))
+}
+
+/// Whether a file with this name is clearly something else than a web page.
+priv fn is_never_a_page(s: abdm.settings.Settings, name: str) -> bool {
+    let name = name.lower()
+    s.category_of(name) is .Some(_) && !name.ends_with(".txt") && !name.ends_with(".csv") && !name.ends_with(".md") && !name.ends_with(".svg")
+}
+
+priv fn begins_like_a_page(bytes: [u8]) -> bool {
+    let text = std.text.from_utf8_lossy(bytes).lower()
+    if text.starts_with("\u{feff}") { text = text[3..text.len()].clone() }
+    text = text.trim().clone()
+    for tag in ["<!doctype html", "<html", "<head", "<body", "<script", "<title", "<meta", "<!--"] { if text.starts_with(tag) { return true } }
+    false
+}
+
+/// The saved parts, if the temp file is there and holds everything that was recorded, and if there is space for the rest.
+priv fn prepare(d: abdm.item.Item, s: abdm.settings.Settings, size: Option<u64>, saved: Option<Vec<abdm.parts.Part>>) -> Option<Vec<abdm.parts.Part>> needs { std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    std.sys.Fs.make_dir_all(d.folder) catch { e => fail abdm.failure.of_file(e) }
+    let .Some(parts) = saved else { return .None }
+    let .Some(size) = size else { return .None }
+    let temp = d.temp_path()
+    if !is_usable(temp, parts, size) { return .None }
+    abdm.windows.ensure_space(d.folder, size.saturating_sub(abdm.windows.allocated_size(temp) ?? 0), s.min_free_space)?
+    .Some(parts.clone())
+}
+
+/// Make a new, empty temp file. `size` is that of the file if it is certain, `estimate` what the server says. The new
+/// progress is saved first, and nothing is touched if that fails: after a crash, the old progress must never describe the
+/// new file.
+priv fn start_over(d: abdm.item.Item, s: abdm.settings.Settings, size: Option<u64>, estimate: u64, new: Vec<abdm.parts.Part>) needs { Store, std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    Store.lock(SAVING_PARTS)
+    let storage = no_storage()
+    Store.change { mut w => storage = w.storage.clone() }
+    let saved = try storage.save_parts(d.id, new)
+    Store.unlock(SAVING_PARTS)
+    saved?
+    make_file(d.temp_path(), d.folder, s, size, estimate)?
+}
+
+priv fn make_file(temp: str, folder: str, s: abdm.settings.Settings, size: Option<u64>, estimate: u64) needs { std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    // `CreateNew` never follows a link that someone may have put there.
+    let _ = try std.sys.Fs.remove(temp)
+    abdm.windows.ensure_space(folder, estimate, s.min_free_space)?
+    let fd: std.os.Fd = std.sys.Fs.open(temp, .ReadWriteCreateNew) catch { e => fail abdm.failure.of_file(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    // The connections write at several places of the file. If the space is reserved, Windows first fills everything before
+    // these places with zeros, which takes long and writes it twice. In a sparse file, what is not written yet takes no
+    // space.
+    if size is .Some(length) { if s.preallocate || abdm.windows.set_sparse(temp, true) { std.sys.Fs.truncate(fd, length) catch { e => fail abdm.failure.of_file(e) } } }
+}
+
+/// Whether the temp file holds everything that was recorded.
+priv fn is_usable(temp: str, parts: Vec<abdm.parts.Part>, size: u64) -> bool needs { std.sys.Fs } {
+    let recorded: u64 = 0
+    for p in parts { if p.downloaded() > 0 { recorded = std.num.max(recorded, p.current) } }
+    if !abdm.parts.cover(parts, size) { return false }
+    match try std.sys.Fs.stat(temp) { .Ok(file) => file.len >= recorded && file.len <= size, .Err(_) => false }
+}

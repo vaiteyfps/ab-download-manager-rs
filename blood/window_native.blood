@@ -1,0 +1,334 @@
+/// Each native window owns a Win32 message loop. Drawing and application work stay on the receiving thread.
+namespace abdm.desktop
+
+@repr(C)
+struct Class {
+    size: u32 = 80, style: u32 = 8, proc: u64
+    class_bytes: i32 = 0, extra: i32 = 40, instance: u64
+    icon: u64 = 0, cursor: u64, background: u64 = 0, menu: u64 = 0, name: u64, small: u64 = 0
+}
+
+@repr(C)
+struct Msg {
+    hwnd: u64 = 0, msg: u32 = 0, w: u64 = 0, l: u64 = 0
+    time: u32 = 0, point: Point = Point {}, private_word: u32 = 0
+}
+
+@repr(C)
+struct Box { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+
+@repr(C)
+struct Launch {
+    port: u64, style: u32, ex: u32, x: i32, y: i32, width: i32, height: i32
+    minimum_w: u32, minimum_h: u32, main: u32, resizable: u32 = 0
+}
+
+pub shareable extern service Native {
+    @c_symbol("abdm_window_proc")
+    fn proc() -> std.ffi.CFn<fn(u64,u32,u64,u64) -> i64>
+    @c_symbol("abdm_message_loop")
+    fn loop_fn() -> std.ffi.CFn<fn(u64) -> u32>
+    fn thread(sa: u64, stack: u64, entry: u64, arg: u64, flags: u32, mut id: u32) -> u64 = "CreateThread"
+    fn wait(thread: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn get_launch(mut launch: Launch, src: u64, bytes: u64) = "RtlMoveMemory"
+    fn put_launch(dest: u64, launch: Launch, bytes: u64) = "RtlMoveMemory"
+    fn put_text(dest: u64, @ptr text: [u16], bytes: u64) = "RtlMoveMemory"
+    fn get_text(@ptr mut into: [u16], src: u64, bytes: u64) = "RtlMoveMemory"
+    fn get_box(mut area: Box, src: u64, bytes: u64) = "RtlMoveMemory"
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+    fn icon_mask(w: i32, h: i32, planes: u32, depth: u32, @ptr bits: [u8]) -> u64 = "CreateBitmap"
+    fn icon_bits(w: i32, h: i32, planes: u32, depth: u32, @ptr bits: [u32]) -> u64 = "CreateBitmap"
+    fn delete_bitmap(bitmap: u64) -> i32 = "DeleteObject"
+    fn icon(info: IconInfo) -> u64 = "CreateIconIndirect"
+    fn drop_icon(icon: u64) -> i32 = "DestroyIcon"
+    fn debug(@ptr text: [u16]) = "OutputDebugStringW"
+    fn tid() -> u32 = "GetCurrentThreadId"
+    fn register(wc: Class) -> u16 = "RegisterClassExW"
+    fn unregister(name: u64, instance: u64) -> i32 = "UnregisterClassW"
+    fn create(ex: u32, class: u64, @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, owner: u64, menu: u64, instance: u64, data: u64) -> u64 = "CreateWindowExW"
+    fn title(hwnd: u64, @ptr text: [u16]) -> i32 = "SetWindowTextW"
+    fn destroy(hwnd: u64) -> i32 = "DestroyWindow"
+    fn get(mut msg: Msg, hwnd: u64, min: u32, max: u32) -> i32 = "GetMessageW"
+    fn translate(msg: Msg) -> i32 = "TranslateMessage"
+    fn dispatch(msg: Msg) -> i64 = "DispatchMessageW"
+    fn default_proc(hwnd: u64, msg: u32, w: u64, l: u64) -> i64 = "DefWindowProcW"
+    fn extra(hwnd: u64, index: i32) -> u64 = "GetWindowLongPtrW"
+    fn store(hwnd: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW"
+    fn quit(status: i32) = "PostQuitMessage"
+    fn async(hwnd: u64, msg: u32, w: u64, l: u64) -> i32 = "PostMessageW"
+    fn validate(hwnd: u64, rect: u64) -> i32 = "ValidateRect"
+    fn capture(hwnd: u64) -> u64 = "SetCapture"
+    fn release() -> i32 = "ReleaseCapture"
+    fn key(vk: i32) -> i16 = "GetKeyState"
+    fn cursor(instance: u64, resource: u64) -> u64 = "LoadCursorW"
+    fn set_cursor(cursor: u64) -> u64 = "SetCursor"
+    fn front(hwnd: u64) -> i32 = "SetForegroundWindow"
+    fn focus(hwnd: u64) -> u64 = "SetFocus"
+    fn iconic(hwnd: u64) -> i32 = "IsIconic"
+    fn visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn rect(hwnd: u64, mut r: Box) -> i32 = "GetWindowRect"
+    fn dpi_mode(context: u64) -> u64 = "SetThreadDpiAwarenessContext"
+    fn attribute(hwnd: u64, id: u32, @ptr value: [u32], size: u32) -> i32 = "DwmSetWindowAttribute"
+    fn dc(hwnd: u64) -> u64 = "GetDC"
+    fn end_dc(hwnd: u64, dc: u64) -> i32 = "ReleaseDC"
+    fn draw(dc: u64, x: i32, y: i32, width: u32, height: u32, sx: i32, sy: i32, start: u32, count: u32, @ptr pixels: [u32], @ptr info: [u32], usage: u32) -> i32 = "SetDIBitsToDevice"
+}
+
+const READY: u32 = 0x8030
+const END: u32 = 0x8031
+const FRONT: u32 = 0x8032
+const MOVE: u32 = 0x8033
+const CURSOR: u32 = 0x8034
+const FAILED: u32 = 0x8035
+const NO_FRAME: u32 = 0x8036
+const ZOOM: u32 = 0x8037
+const SHOW: u32 = 0x8038
+const HIDE: u32 = 0x8039
+const TASK_PROGRESS: u32 = 0x803A
+/// Let the user drag a file out of the window. Its path is in memory, after its length.
+const DRAG: u32 = 0x803B
+/// The file was dropped, or not.
+pub const DRAGGED: u32 = 0x803C
+
+/// Where the edges of a window without a frame are, for the mouse.
+fn edge_at(x: i32, y: i32, width: i32, height: i32, e: i32) -> i64 {
+    let (left, right, top, low) = (x < e, x >= width-e, y < e, y >= height-e)
+    if top { if left { 13 } else if right { 14 } else { 12 } }
+    else if low { if left { 16 } else if right { 17 } else { 15 } }
+    else if left { 10 } else if right { 11 } else { 1 }
+}
+
+/// What is different for a window without a frame whose size can be changed. Returns nothing for all other messages.
+priv fn resizing(hwnd: u64, msg: u32, w: u64, l: u64) -> Option<i64> needs { Native, Border, Platform } {
+    match msg {
+        // Everything belongs to the picture.
+        0x83 if w != 0 => .Some(0)
+        // Windows would draw a frame here.
+        0x86 => .Some(Native.default_proc(hwnd,msg,w,0xFFFFFFFFFFFFFFFF))
+        0x84 => {
+            if Border.zoomed(hwnd) != 0 { return .Some(1) }
+            let (point,rect) = (Point { x: signed_half(l),y: signed_half(l >> 16) },Vec.filled<i32>(4,0))
+            let _ = Border.client(hwnd,mut point)
+            let _ = Border.bounds(hwnd,mut rect[0..4])
+            .Some(edge_at(point.x,point.y,rect[2],rect[3],(5*Border.dpi(hwnd)/96).to_i32()))
+        }
+        0x24 => {
+            let result = Native.default_proc(hwnd,msg,w,l)
+            // As large as the screen, without the taskbar.
+            let m = Monitor {}
+            if Platform.info(Platform.of_window(hwnd,2),mut m) != 0 {
+                let most: Vec<i32> = [m.end-m.left,m.base-m.top,m.left-m.x,m.top-m.y]
+                Border.write(l+8,most.view_of(),16)
+            }
+            let dpi = Border.dpi(hwnd).to_u64()
+            let least: Vec<i32> = [(Native.extra(hwnd,8)*dpi/96).to_i32(),(Native.extra(hwnd,16)*dpi/96).to_i32()]
+            Border.write(l+24,least.view_of(),8)
+            .Some(result)
+        }
+        _ => .None
+    }
+}
+
+fn progress_word(p: Progress) -> u64 {
+    match p { .None => 0, .Unknown => 1, .Steps { count } => count+2 }
+}
+
+fn progress_from_word(value: u64) -> Option<Progress> {
+    if value == 0 { return .Some(.None) }
+    if value == 1 { return .Some(.Unknown) }
+    if value > STEPS+2 { return .None }
+    .Some(.Steps { count: value-2 })
+}
+
+priv fn mods() -> u32 needs { Native } {
+    let flags = 0u32
+    if Native.key(17) < 0 { flags += 1 }
+    if Native.key(16) < 0 { flags += 2 }
+    if Native.key(18) < 0 { flags += 4 }
+    flags
+}
+
+priv fn packed(x: i32, y: i32) -> u64 {
+    (x & 65535).to_u64() | ((y & 65535).to_u64() << 16)
+}
+
+priv fn set_cursor(which: u64) needs { Native } {
+    let _ = Native.set_cursor(Native.cursor(0,match which { 1 => 32513, 2 => 32649, 3 => 32646, _ => 32512 }))
+}
+
+@c_fn("abdm_window_proc")
+fn procedure(hwnd: u64, msg: u32, w: u64, l: u64) -> i64 needs { Native, Border, Port, Platform } {
+    let port = Native.extra(hwnd,0)
+    if port == 0 { return Native.default_proc(hwnd,msg,w,l) }
+    let e = Packet { hwnd,msg }
+    if Native.extra(hwnd,32) != 0 { if resizing(hwnd,msg,w,l) is .Some(result) { return result } }
+    match msg {
+        0x24 => {
+            let result = Native.default_proc(hwnd,msg,w,l)
+            let dpi = Border.dpi(hwnd)
+            let side = edge(dpi)
+            let min_w = Native.extra(hwnd,8)
+            let min_h = Native.extra(hwnd,16)
+            let dims: Vec<i32> = [(min_w*dpi.to_u64()/96).to_i32()+2*side,(min_h*dpi.to_u64()/96).to_i32()+side]
+            if min_w > 0 && min_h > 0 { Border.write(l+24,dims.view_of(),8) }
+            return result
+        }
+        0x2E0 => {
+            let r = Box {}
+            Native.get_box(mut r,l,16)
+            let _ = Border.position(hwnd,0,r.left,r.top,r.right-r.left,r.bottom-r.top,20)
+            e.data = w & 65535
+        }
+        0xF => { let _ = Native.validate(hwnd,0) }
+        0x14 => return 1
+        0x10 | 7 | 8 | 0x2A3 | 0x31A | 0x1A | 0x7E => ()
+        5 => e.data = w
+        0x100 | 0x101 | 0x104 | 0x105 | 0x102 => { e.data = w; e.mods = mods() }
+        0x200 | 0x201 | 0x202 | 0x203 | 0x204 | 0x205 | 0x206 => {
+            if msg == 0x200 { let t = Track { window: hwnd, flags: 2 }; let _ = Border.track(mut t) }
+            if msg == 0x201 || msg == 0x203 { let _ = Native.capture(hwnd) }
+            if msg == 0x202 { let _ = Native.release() }
+            e.data = l & 0xFFFFFFFF
+            e.mods = mods()
+        }
+        0x20A | 0x20E => {
+            let point = Point { x: signed_half(l),y: signed_half(l >> 16) }
+            let _ = Border.client(hwnd,mut point)
+            e.data = packed(point.x,point.y) | (((w >> 16) & 65535) << 32)
+            e.mods = mods()
+        }
+        0x20 if l & 65535 == 1 => { set_cursor(Native.extra(hwnd,24)); return 1 }
+        0x8020 => e.data = w
+        0x8031 => { let _ = Native.destroy(hwnd); return 0 }
+        0x8032 => {
+            let _ = Border.show(hwnd,if Native.iconic(hwnd) != 0 { 9 } else { 5 })
+            let _ = Native.front(hwnd)
+            let _ = Native.focus(hwnd)
+            return 0
+        }
+        0x8033 => {
+            let _ = Native.release()
+            let _ = Native.default_proc(hwnd,0xA1,2,0)
+            return 0
+        }
+        0x8034 => { let _ = Native.store(hwnd,24,w); set_cursor(w); return 0 }
+        0x8037 => { let _ = Border.show(hwnd,if Border.zoomed(hwnd) != 0 { 9 } else { 3 }); return 0 }
+        0x8038 => { let _ = Border.show(hwnd,if w == 1 { 4 } else if w == 2 { 6 } else { 5 }); return 0 }
+        0x8039 => { let _ = Border.show(hwnd,0); return 0 }
+        2 => Native.quit(0)
+        _ => return Native.default_proc(hwnd,msg,w,l)
+    }
+    let _ = post(port,e)
+    if msg == 0x104 || msg == 0x105 || msg == 0x1A || msg == 0x31A || msg == 5 || msg == 7 || msg == 8 {
+        return Native.default_proc(hwnd,msg,w,l)
+    }
+    0
+}
+
+/// The path of the file that is to be dragged. The memory is free after that.
+priv fn path_at(at: u64) -> str needs { Native, Border } {
+    if at == 0 { return "" }
+    defer { let _ = Border.free(at) }
+    let length = Vec.filled<u16>(1,0)
+    Native.get_text(mut length[0..1],at,2)
+    let n = length[0].to_u64()
+    let units = Vec.filled<u16>(n,0)
+    if n > 0 { Native.get_text(mut units[0..n],at+2,2*n) }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+priv fn serve(init: Launch) -> u32 needs { Native, Border, Port, Com, Shell } {
+    let _ = Native.dpi_mode(0xFFFFFFFFFFFFFFFC)
+    let instance = Native.module(0)
+    let name = std.sys.utf8_to_utf16_nul("ABDM.Blood.${Native.tid()}")
+    let ptr = Border.alloc(0,2*name.len())
+    if ptr == 0 { return 8 }
+    defer { let _ = Border.free(ptr) }
+    Native.put_text(ptr,name.view_of(),2*name.len())
+    let wc = Class { proc: Native.proc().raw(),instance,cursor: Native.cursor(0,32512),name: ptr }
+    let atom = Native.register(wc)
+    if atom == 0 { return Port.error() }
+    defer { let _ = Native.unregister(ptr,instance) }
+    let title = std.sys.utf8_to_utf16_nul("AB Download Manager")
+    let hwnd = Native.create(init.ex,atom.to_u64(),title.view_of(),init.style,init.x,init.y,init.width,init.height,0,0,instance,0)
+    if hwnd == 0 { return Port.error() }
+    let _ = Native.store(hwnd,0,init.port)
+    let _ = Native.store(hwnd,8,init.minimum_w.to_u64())
+    let _ = Native.store(hwnd,16,init.minimum_h.to_u64())
+    // From now on the window has no frame, and Windows has to ask again how large the picture is.
+    if init.resizable != 0 { let _ = Native.store(hwnd,32,1); let _ = Border.position(hwnd,0,0,0,0,0,0x37) }
+    if init.main != 0 && !remove_title_bar(hwnd) { let _ = post(init.port,Packet { hwnd, msg: NO_FRAME }) }
+    if !post(init.port,Packet { hwnd,msg: READY }) { let _ = Native.destroy(hwnd); return 6 }
+    let ole = init.main != 0 && Com.start(0) >= 0
+    let taskbar = Taskbar {}
+    defer { if ole { taskbar.close(); Com.stop() } }
+    let msg = Msg {}
+    loop {
+        let got = Native.get(mut msg,0,0,0)
+        if got < 0 { let code = Port.error(); let _ = Native.destroy(hwnd); return code }
+        if got == 0 { break }
+        if msg.hwnd == hwnd && msg.msg == TASK_PROGRESS {
+            if ole {
+                if progress_from_word(msg.w) is .Some(p) {
+                    let hr = taskbar.show(hwnd,p)
+                    if hr < 0 { Native.debug(std.sys.utf8_to_utf16_nul("the taskbar shows no progress: $hr").view_of()) }
+                }
+            }
+            continue
+        }
+        if msg.hwnd == hwnd && msg.msg == DRAG {
+            // This lasts until the file is dropped. The messages of the window go on meanwhile.
+            let result = drag(hwnd,path_at(msg.w))
+            let _ = post(Native.extra(hwnd,0),Packet { hwnd,msg: DRAGGED,data: if result < 0 { 1 } else { 0 } })
+            continue
+        }
+        let _ = Native.translate(msg)
+        let _ = Native.dispatch(msg)
+    }
+    0
+}
+
+@c_fn("abdm_message_loop")
+fn message_loop(arg: u64) -> u32 {
+    provide { std.Unsafe } { provide { Native, Border, Port, Com, Shell } { run_loop(arg) } }
+}
+
+priv fn run_loop(arg: u64) -> u32 needs { Native, Border, Port, Com, Shell } {
+    let init = Launch { port: 0, style: 0, ex: 0, x: 0, y: 0, width: 0, height: 0, minimum_w: 0, minimum_h: 0, main: 0 }
+    Native.get_launch(mut init,arg,48)
+    let _ = Border.free(arg)
+    let result = serve(init)
+    if result != 0 { let _ = post(init.port,Packet { hwnd: 0,msg: FAILED,data: result.to_u64() }) }
+    result
+}
+
+pub fn present(hwnd: u64, canvas: abdm.paint.Canvas) -> bool needs { Native } {
+    if hwnd == 0 || canvas.w == 0 || canvas.h == 0 { return false }
+    let dc = Native.dc(hwnd)
+    if dc == 0 { return false }
+    defer { let _ = Native.end_dc(hwnd,dc) }
+    let (w,h) = (canvas.w.to_u32(),canvas.h.to_u32())
+    let info: Vec<u32> = [40,w,0xFFFFFFFF-h+1,0x00200001,0,0,0,0,0,0]
+    Native.draw(dc,0,0,w,h,0,0,0,h,canvas.px.view_of(),info.view_of(),0) != 0
+}
+
+test "a window without a frame has edges" {
+    let places: Vec<(i32,i32,i64)> = [(0,0,13),(499,0,14),(250,3,12),(0,217,16),(499,217,17),(250,214,15),(2,100,10),(496,100,11),(250,100,1),(5,5,1)]
+    for (x,y,expected) in places { assert edge_at(x,y,500,218,5) == expected }
+}
+
+test "taskbar messages preserve clear, unknown and all 201 progress values" {
+    for n in 0..203u64 {
+        let .Some(p) = progress_from_word(n) else { assert false; return }
+        assert progress_word(p) == n
+    }
+    assert progress_from_word(203).is_none()
+}
+
+test "the native bridge has callbacks and preserves negative coordinates" {
+    provide { Native, Border, Port } {
+        assert !Native.proc().is_null() && !Native.loop_fn().is_null()
+        assert packed(-3,-2) == 0xFFFEFFFD
+        assert !present(0,abdm.paint.canvas(2,2,1.0))
+    }
+}

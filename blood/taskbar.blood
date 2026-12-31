@@ -1,0 +1,93 @@
+/// Windows x64 COM calls. Only use slots on the interface returned for the corresponding IID.
+namespace abdm.desktop
+
+@repr(C)
+struct Guid { first: u32, second: u16, third: u16, tail: u64 }
+
+pub shareable extern service Com {
+    fn start(reserved: u64) -> i32 = "OleInitialize"
+    fn stop() = "OleUninitialize"
+    fn create(class: Guid, outer: u64, context: u32, iid: Guid, mut out: u64) -> i32 = "CoCreateInstance"
+    fn read(mut into: u64, address: u64, size: u64) = "RtlMoveMemory"
+    @indirect fn release(fnptr: u64, obj: u64) -> u32
+    @indirect fn state(fnptr: u64, obj: u64, hwnd: u64, state: u32) -> i32
+    @indirect fn value(fnptr: u64, obj: u64, hwnd: u64, done: u64, total: u64) -> i32
+}
+
+fn method(obj: u64, slot: u64) -> u64 needs { Com } {
+    let (table,fnptr) = (0u64,0u64)
+    Com.read(mut table,obj,8)
+    Com.read(mut fnptr,table+8*slot,8)
+    fnptr
+}
+
+fn release(obj: u64) needs { Com } {
+    if obj != 0 { let _ = Com.release(method(obj,2),obj) }
+}
+
+const STEPS: u64 = 200
+@derive(Copy, Eq, std.Show)
+pub enum Progress { None, Unknown, Steps { count: u64 } }
+
+pub fn at(fraction: f64) -> Progress { .Steps { count: (std.f64.clamp(fraction,0.0,1.0)*STEPS.to_f64()).to_u64() } }
+
+pub fn progress(t: abdm.totals.Totals) -> Progress {
+    if !t.is_active() { return .None }
+    match t.progress() { .Some(value) => at(value), .None => .Unknown }
+}
+
+/// One instance per HWND. The thread that owns it also initializes and tears down OLE.
+pub struct Taskbar { list: Option<u64> = .None, shown: Progress = .None }
+
+priv fn taskbar_list() -> u64 needs { Com } {
+    let class = Guid { first: 0x56FDF344, second: 0xFD6D, third: 0x11D0, tail: 0x90A0C99760008A95 }
+    let iid = Guid { first: 0xea1afb91, second: 0x9e28, third: 0x4b86, tail: 0xafef5e8a9f9ee990 }
+    let obj = 0u64
+    if Com.create(class,0,1,iid,mut obj) < 0 { 0 } else { obj }
+}
+
+/// Report a failed HRESULT to the host, leaving the last successful value intact for retry.
+pub fn Taskbar.show(mut bar: Taskbar, hwnd: u64, next: Progress) -> i32 needs { Com } {
+    if bar.shown == next || hwnd == 0 { return 0 }
+    if bar.list.is_none() { bar.list = .Some(taskbar_list()) }
+    let obj = bar.list ?? 0
+    if obj == 0 { return 0 }
+    let state: u32 = match next { .None => 0, .Unknown => 1, .Steps { .. } => 2 }
+    let hr = Com.state(method(obj,10),obj,hwnd,state)
+    if hr >= 0 {
+        if next is .Steps { count } { hr = Com.value(method(obj,9),obj,hwnd,count,STEPS) }
+    }
+    if hr >= 0 { bar.shown = next }
+    hr
+}
+
+pub fn Taskbar.close(mut bar: Taskbar) needs { Com } {
+    release(bar.list ?? 0)
+    bar = Taskbar {}
+}
+
+test "progress goes in steps" {
+    let fractions: Vec<f64> = [-1.0,0.0,0.5,0.5001,1.0,2.0]
+    let expected: Vec<u64> = [0,0,100,100,200,200]
+    for i in 0..fractions.len() { assert at(fractions[i]) == .Steps { count: expected[i] } }
+}
+
+test "a missing window does not create a taskbar or cache progress" {
+    provide { std.Unsafe } { provide { Com } {
+        let bar = Taskbar {}
+        assert bar.show(0,.Unknown) == 0 && bar.shown == .None && bar.list.is_none()
+        bar.close()
+    } }
+}
+
+test "taskbar interface releases on the creating apartment even without Explorer" {
+    provide { std.Unsafe } { provide { Com } {
+        assert Com.start(0) >= 0
+        defer { Com.stop() }
+        let obj = taskbar_list()
+        if obj != 0 {
+            assert method(obj,9) != 0 && method(obj,10) != 0
+            release(obj)
+        }
+    } }
+}

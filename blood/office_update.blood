@@ -1,0 +1,155 @@
+/// Finds, fetches and installs new versions of the app (see `abdm.update`). Nothing is installed that the publisher did not sign.
+namespace abdm.app
+
+/// The key a new version must be signed with (Ed25519). Its secret half never left the publisher's PC.
+const PUBLIC_KEY: str = "9e328aae96be4f32bfe80c72fc23ce98c4e2f693e3b05f350c1f847307db3c79"
+const FIRST_CHECK_AFTER: u64 = 60_000_000_000
+const CHECK_EVERY: u64 = 43_200_000_000_000
+/// How often it is looked whether it is time, and whether it is still wanted.
+const LOOK_AGAIN_AFTER: u64 = 900_000_000_000
+const CHECK_TIMEOUT: u64 = 60_000_000_000
+/// Installers are fetched into folders with this name, in the folder for temporary files.
+const FOLDER_PREFIX: str = "abdm-blood-update-"
+
+const TEST_COPY: str = "this is a test copy, which is never updated"
+const PORTABLE: str = "this is the portable version, which does not install anything. Get the new one from the releases on GitHub, and put its files in place of these. Your downloads and settings are in the folder \"data\" and stay"
+
+/// When to look for a new version by itself.
+struct Plan { next_look: u64, last: Option<u64> = .None }
+
+fn plan_from(now: u64) -> Plan { Plan { next_look: now + FIRST_CHECK_AFTER } }
+
+/// Whether it is time to ask GitHub now.
+fn Plan.is_time(mut p: Plan, now: u64, wanted: () -> bool) -> bool {
+    if now < p.next_look { return false }
+    p.next_look = now + LOOK_AGAIN_AFTER
+    if !wanted() || (match p.last { .Some(last) => now - last < CHECK_EVERY, .None => false }) { return false }
+    p.last = .Some(now)
+    true
+}
+
+/// What is known about new versions.
+pub fn update_state() -> abdm.home.Update needs { Office } { let out = abdm.home.Update {}; Office.state { mut s => out = s.update.clone() }; out }
+
+priv fn change_update(how: (mut abdm.home.Update) -> ()) needs { Office, abdm.desktop.Port } {
+    let update = abdm.home.Update {}
+    Office.state { mut s => { how(mut s.update); update = s.update.clone() } }
+    tell(.Update { update })
+}
+
+priv fn go_to(step: abdm.home.UpdateStep) needs { Office, abdm.desktop.Port } { change_update({ mut u => u.step = step.clone() }) }
+
+/// One thing at a time.
+priv fn begin_update() -> bool needs { Office } {
+    let is_free = false
+    Office.state { mut s => { is_free = !s.updating; s.updating = true } }
+    is_free
+}
+priv fn end_update() needs { Office } { Office.state { mut s => s.updating = false } }
+
+/// Look for a new version now. The windows hear about the result.
+fn check_for_updates() needs { Tools } {
+    // If something is going on already, its result is what the user wants to know.
+    if !begin_update() { return }
+    defer end_update()
+    if (try look_for_update()) is .Err(e) { go_to(.Failed { why: "Could not look for updates: ${e.why}" }) }
+}
+
+/// Fetch the new version and start its installer, which replaces the app and starts it again.
+fn install_update() needs { Tools } {
+    if !begin_update() { return }
+    defer end_update()
+    if (try fetch_and_install()) is .Err(e) { go_to(.Failed { why: "The update was not installed: ${e.why}" }) }
+}
+
+/// Where new versions come from, and the key they are signed with. A test copy has a server and a key of its own, or none.
+priv fn source() -> (abdm.update.Source, str) needs { Tools } fails { Trouble } {
+    let (is_test, from): (bool, Option<(str, str)>) = (false, .None)
+    Office.state { mut s => { is_test = s.test_copy; from = s.update_from.clone() } }
+    if is_test && from.is_none() { fail Trouble { why: TEST_COPY.clone() } }
+    let s = abdm.manager.settings().updates
+    let source = abdm.update.github(s.repo, s.token) catch { e => fail Trouble { why: e.text() } }
+    match from { .Some(f) if is_test => (source.at(f.0), f.1.clone()), _ => (source, PUBLIC_KEY.clone()) }
+}
+
+/// For one request after the other. Close it afterwards.
+priv fn new_client() -> abdm.net.Client needs { Tools } fails { Trouble } { abdm.net.client(abdm.manager.settings().proxy) catch { e => fail Trouble { why: e.text() } } }
+
+/// Returns the newer version, if there is one.
+priv fn look_for_update() -> Option<abdm.update.Info> needs { Tools } fails { Trouble } {
+    let (from, key) = source()?
+    go_to(.Checking)
+    let known = update_state().available
+    let (end, is_late) = (std.sys.Clock.now() + CHECK_TIMEOUT, false)
+    let client = new_client()?
+    let result = try abdm.update.check(client, from, abdm.identity.VERSION, key, { => is_late = std.sys.Clock.now() > end; is_late || is_leaving() })
+    client.close()
+    if is_late { fail Trouble { why: "the server took too long to answer" } }
+    let found = match result { .Ok(found) => found, .Err(e) => fail Trouble { why: e.text() } }
+    if found is .Some(info) {
+        if info.version != known { tell(.Notice { title: "AB Download Manager can be updated", text: "Version ${info.version} is ready to be installed. Open the app to see what is new." }) }
+    }
+    change_update({ mut u => u = match found {
+        .Some(info) => abdm.home.Update { step: .Checked, available: info.version.clone(), notes: info.notes.clone(), size: info.size }
+        .None => abdm.home.Update { step: .Checked }
+    } })
+    found
+}
+
+priv fn fetch_and_install() needs { Tools } fails { Trouble } {
+    if abdm.identity.is_portable() { fail Trouble { why: PORTABLE.clone() } }
+    // Look again: right before it is installed, everything about it is verified once more.
+    let .Some(info) = look_for_update()? else { return }
+    let (from, _) = source()?
+    let .Some(temp) = temporary_folder() else { fail Trouble { why: "Windows does not say where temporary files belong" } }
+    let token = abdm.extension.random_token() catch { _ => fail Trouble { why: "Windows gave no random numbers" } }
+    let folder = abdm.names.join(temp, "$FOLDER_PREFIX${token[0..16]}")
+    if (try abdm.windows.create_folder(folder)) is .Err(e) { fail Trouble { why: e.text() } }
+    go_to(.Downloading { received: 0, size: info.size })
+    let (last, client) = (std.sys.Clock.now(), new_client()?)
+    let result = try abdm.update.download(client, from, info, folder, { received, size =>
+        let now = std.sys.Clock.now()
+        if now - last >= REPORT_EVERY { last = now; go_to(.Downloading { received, size }) }
+    }, { => is_leaving() })
+    client.close()
+    let installer = match result { .Ok(path) => path, .Err(e) => fail Trouble { why: e.text() } }
+    go_to(.Installing)
+    if (try abdm.update.start(installer, info)) is .Err(e) { fail Trouble { why: e.text() } }
+    // On the way out, the progress of the downloads is saved. The new version goes on with them.
+    tell(.Quit)
+}
+
+priv fn temporary_folder() -> Option<str> needs { abdm.process.Processes } { match abdm.process.variable("TEMP") { .Some(f) => .Some(f), .None => abdm.process.variable("TMP") } }
+
+/// Delete the installers of earlier updates.
+fn clean_up() needs { Tools } { if temporary_folder() is .Some(temp) { clean_up_in(temp) } }
+
+priv fn clean_up_in(temp: str) needs { abdm.windows.Windows, std.sys.Fs } {
+    for entry in std.sys.Fs.list(temp) ?? [] { if entry.name.starts_with(FOLDER_PREFIX) && entry.kind == .Dir { let _ = try abdm.windows.delete_folder(abdm.names.join(temp, entry.name)) } }
+}
+
+// ------------------------------------------------------------------ tests
+
+test "updates are looked for from time to time" {
+    let (p, second) = (plan_from(1000), 1_000_000_000u64)
+    assert !p.is_time(59 * second, { => true }) && p.is_time(61 * second, { => true })
+    // Every quarter of an hour it is looked whether twelve hours are over.
+    let count = 0u64
+    for minute in 2..1442u64 { if p.is_time(minute * 60 * second, { => true }) { count += 1 } }
+    assert count == 1
+    // Turned on later, it does not wait for twelve hours.
+    let q = plan_from(0)
+    assert !q.is_time(61 * second, { => false }) && !q.is_time(100 * second, { => true }) && q.is_time(1000 * second, { => true })
+}
+
+test "only installers of earlier updates are deleted" {
+    provide { std.sys.Host, abdm.windows.Windows } {
+        let dir = std.r#test.TempDir.new()?
+        let (old, other) = (abdm.names.join(dir.path(), "${FOLDER_PREFIX}0123"), abdm.names.join(dir.path(), "abdm-rs-update-0123"))
+        for folder in [old.clone(), other.clone()] { let _ = try std.sys.Fs.make_dir_all(folder); let _ = try std.sys.Fs.write(abdm.names.join(folder, "setup.exe"), [1]) }
+        let _ = try std.sys.Fs.write(abdm.names.join(dir.path(), "${FOLDER_PREFIX}file"), [1])
+        clean_up_in(dir.path())
+        assert !(std.sys.Fs.exists(old) ?? true) && (std.sys.Fs.exists(abdm.names.join(other, "setup.exe")) ?? false) && (std.sys.Fs.exists(abdm.names.join(dir.path(), "${FOLDER_PREFIX}file")) ?? false)
+        std.r#test.TempDir.close(move dir)?
+    }
+}

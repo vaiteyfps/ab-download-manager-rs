@@ -1,0 +1,62 @@
+namespace abdm.letters
+
+test "texts are measured and drawn" {
+    provide { std.sys.Host, Gdi } {
+        let l = letters(1.5)
+        let f = Font {}
+        let (short, long) = (l.width("Downloads", f), l.width("Downloads and more", f))
+        assert short > 40.0 && short < 80.0 && long > short
+        assert l.width("", f) == 0.0
+        let c = abdm.paint.canvas(300, 60, 1.5)
+        l.write(mut c, "Downloads", f, 10.0, 10.0, 0xFFFFFFFF)
+        let (left, right, top, bottom) = (300u64, 0u64, 60u64, 0u64)
+        for i in 0..c.px.len() {
+            if c.px[i] & 255 > 60 {
+                left = std.num.min(left, i % 300)
+                right = std.num.max(right, i % 300)
+                top = std.num.min(top, i / 300)
+                bottom = std.num.max(bottom, i / 300)
+            }
+        }
+        // It begins at 10 logical pixels, and is as wide as was said.
+        assert left >= 15 && left <= 18 && std.f64.abs(right.to_f64() - (10.0 + short) * 1.5) < 4.0
+        // Its line is where the font says: 10 + 13 * 1.0791 logical pixels.
+        assert bottom >= 34 && bottom <= 36 && top >= 19 && top <= 22
+        // It is only drawn once.
+        let bytes = l.bytes
+        l.write(mut c, "Downloads", f, 10.0, 30.0, 0xFF00FF00)
+        assert l.bytes == bytes
+        l.end()
+    }
+}
+
+test "every weight is another font" {
+    provide { std.sys.Host, Gdi } {
+        let l = letters(1.0)
+        let t = "Hamburgefons 0123"
+        let (normal, half, bold) = (l.width(t, Font { size: 40.0 }), l.width(t, Font { size: 40.0, weight: 600 }), l.width(t, Font { size: 40.0, weight: 700 }))
+        assert normal < half && half < bold
+        let (display, display_half) = (l.width(t, Font { size: 40.0, face: .Display }), l.width(t, Font { size: 40.0, face: .Display, weight: 600 }))
+        assert display < normal && display_half > display
+        l.end()
+    }
+}
+
+test "long texts are cut or wrapped" {
+    provide { std.sys.Host, Gdi } {
+        let l = letters(1.25)
+        let f = Font { size: 12.0 }
+        assert l.elided("short", f, 100.0) == "short"
+        let cut = l.elided("A very long name of a file with an é in it.zip", f, 100.0)
+        assert cut.ends_with("…") && l.width(cut, f) <= 100.5 && cut.starts_with("A very")
+        assert l.elided("abc", f, 1.0) == "…"
+        let lines = l.wrapped("The file is no longer there.\nTry again", f, 90.0)
+        assert lines.len() >= 3 && lines[lines.len() - 1] == "Try again"
+        for line in lines { assert l.width(line, f) <= 90.5 }
+        let broken = l.wrapped("https://example.com/averyveryverylongaddresswithoutanyspace", f, 80.0)
+        let whole = ""
+        for part in broken { whole = "$whole$part"; assert l.width(part, f) <= 80.5 }
+        assert whole == "https://example.com/averyveryverylongaddresswithoutanyspace"
+        l.end()
+    }
+}

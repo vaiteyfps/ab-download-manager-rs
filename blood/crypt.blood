@@ -1,0 +1,98 @@
+/// Encryption by Windows itself: AES-128 in CBC mode, as video streams use it, and checking RSA signatures.
+namespace abdm.crypt
+
+pub shareable extern service Cng {
+    fn make_key(algorithm: u64, mut key: u64, object: u64, object_size: u32, @ptr secret: [u8], size: u32, flags: u32) -> i32 = "BCryptGenerateSymmetricKey"
+    fn decrypt(key: u64, @ptr input: [u8], size: u32, padding: u64, @ptr mut iv: [u8], iv_size: u32, @ptr mut out: [u8], out_size: u32, mut got: u32, flags: u32) -> i32 = "BCryptDecrypt"
+    fn encrypt(key: u64, @ptr input: [u8], size: u32, padding: u64, @ptr mut iv: [u8], iv_size: u32, @ptr mut out: [u8], out_size: u32, mut got: u32, flags: u32) -> i32 = "BCryptEncrypt"
+    fn destroy_key(key: u64) -> i32 = "BCryptDestroyKey"
+    fn import_pair(algorithm: u64, other: u64, @ptr kind: [u16], mut key: u64, @ptr blob: [u8], size: u32, flags: u32) -> i32 = "BCryptImportKeyPair"
+    fn verify(key: u64, padding: u64, @ptr digest: [u8], digest_size: u32, @ptr signature: [u8], size: u32, flags: u32) -> i32 = "BCryptVerifySignature"
+}
+
+/// BCRYPT_AES_CBC_ALG_HANDLE
+const AES_CBC: u64 = 0x1A1
+/// BCRYPT_RSA_ALG_HANDLE
+const RSA: u64 = 0xE1
+
+/// The bytes of a start value that comes in two halves.
+priv fn start_value(iv: (u64, u64)) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for half in [iv.0, iv.1] { for i in 0..8u64 { out.push((half >> (56 - i * 8) & 255).to_u8()) } }
+    out
+}
+
+/// Decrypt a whole segment. Nothing if it was not encrypted with this key.
+pub fn decrypt(key: [u8], iv: (u64, u64), data: [u8]) -> Option<Vec<u8>> needs { Cng } {
+    if key.len != 16 || data.len == 0 || data.len % 16 != 0 || data.len > 0x4000_0000 { return .None }
+    let (handle, got): (u64, u32) = (0, 0)
+    if Cng.make_key(AES_CBC, mut handle, 0, 0, key, 16, 0) != 0 { return .None }
+    let (start, out) = (start_value(iv), Vec.filled<u8>(data.len, 0))
+    let result = Cng.decrypt(handle, data, data.len.to_u32(), 0, mut start[0..16], 16, mut out[0..data.len], data.len.to_u32(), mut got, 0)
+    let _ = Cng.destroy_key(handle)
+    if result != 0 || got.to_u64() != data.len { return .None }
+    // PKCS #7: each of the bytes that fill up the last block says how many they are.
+    let filling = out[data.len - 1].to_u64()
+    if filling == 0 || filling > 16 { return .None }
+    for i in data.len - filling..data.len { if out[i].to_u64() != filling { return .None } }
+    out.truncate(data.len - filling)
+    .Some(out)
+}
+
+/// The other way round, for the tests.
+pub fn encrypt(key: [u8], iv: (u64, u64), data: [u8]) -> Vec<u8> needs { Cng } {
+    let (handle, got, size): (u64, u32, u64) = (0, 0, data.len / 16 * 16 + 16)
+    let _ = Cng.make_key(AES_CBC, mut handle, 0, 0, key, 16, 0)
+    let (start, out) = (start_value(iv), Vec.filled<u8>(size, 0))
+    let _ = Cng.encrypt(handle, data, data.len.to_u32(), 0, mut start[0..16], 16, mut out[0..size], size.to_u32(), mut got, 1)
+    let _ = Cng.destroy_key(handle)
+    out
+}
+
+/// Whether `signature` (PKCS #1 v1.5) of a digest was made with the private half of this RSA key. All numbers begin with their
+/// highest byte. `hash` is what the digest was made with: "SHA256", "SHA384" or "SHA512".
+pub fn is_signed(modulus: Vec<u8>, exponent: Vec<u8>, hash: str, digest: Vec<u8>, signature: Vec<u8>) -> bool needs { Cng, abdm.windows.Windows } {
+    if modulus.is_empty() || exponent.is_empty() || modulus.len() > 2048 || exponent.len() > modulus.len() || signature.len() > modulus.len() { return false }
+    let blob = std.bytes.Bytes.new()
+    // BCRYPT_RSAKEY_BLOB: "RSA1", bits, the lengths of both numbers, and no secret ones.
+    for number in [0x3141_5352u64, modulus.len() * 8, exponent.len(), modulus.len(), 0, 0] { for i in 0..4u64 { blob.push_byte((number >> (i * 8) & 255).to_u8()) } }
+    blob.push_bytes(exponent.view_of())
+    blob.push_bytes(modulus.view_of())
+    let key: u64 = 0
+    if Cng.import_pair(RSA, 0, std.sys.utf8_to_utf16_nul("RSAPUBLICBLOB").view_of(), mut key, blob.view_of(), blob.len().to_u32(), 0) != 0 { return false }
+    // It has to be as long as the modulus.
+    let padded = Vec.filled<u8>(modulus.len() - signature.len(), 0)
+    for b in signature { padded.push(b) }
+    let result: i32 = -1
+    // BCRYPT_PKCS1_PADDING_INFO: where the name of the hash is, which comes right after it here.
+    let info = abdm.windows.Windows.allocate(0x40, 64)
+    if info != 0 {
+        let bytes = std.bytes.Bytes.new()
+        for i in 0..8u64 { bytes.push_byte(((info + 8) >> (i * 8) & 255).to_u8()) }
+        for unit in std.sys.utf8_to_utf16_nul(hash) { bytes.push_byte((unit & 255).to_u8()); bytes.push_byte((unit >> 8).to_u8()) }
+        if bytes.len() <= 64 {
+            abdm.windows.Windows.put(info, bytes.view_of(), bytes.len())
+            result = Cng.verify(key, info, digest.view_of(), digest.len().to_u32(), padded.view_of(), padded.len().to_u32(), 2)
+        }
+        let _ = abdm.windows.Windows.free(info)
+    }
+    let _ = Cng.destroy_key(key)
+    result == 0
+}
+
+test "segments are decrypted" {
+    provide { Cng } {
+        let (key, iv, plain) = (Vec.filled<u8>(16, 7), (0u64, 42u64), std.bytes.of_str("some MPEG-TS bytes that are not block aligned"))
+        let secret = encrypt(key.view_of(), iv, plain.view_of())
+        assert secret != plain && decrypt(key.view_of(), iv, secret.view_of()) == .Some(plain)
+        assert decrypt(Vec.filled<u8>(16, 8).view_of(), iv, secret.view_of()) is .None
+        assert decrypt(key.view_of(), iv, secret.view_of()[0..20]) is .None && decrypt(key.view_of(), iv, secret.view_of()[0..0]) is .None
+        // The first example of NIST SP 800-38A, F.2.2, with one block of filling after it.
+        let text: Vec<u8> = [0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a]
+        let key: Vec<u8> = [0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c]
+        let first: Vec<u8> = [0x76, 0x49, 0xab, 0xac, 0x81, 0x19, 0xb2, 0x46, 0xce, 0xe9, 0x8e, 0x9b, 0x12, 0xe9, 0x19, 0x7d]
+        let iv = (0x0001_0203_0405_0607u64, 0x0809_0a0b_0c0d_0e0fu64)
+        let secret = encrypt(key.view_of(), iv, text.view_of())
+        assert secret.view_of()[0..16] == first.view_of() && decrypt(key.view_of(), iv, secret.view_of()) == .Some(text)
+    }
+}

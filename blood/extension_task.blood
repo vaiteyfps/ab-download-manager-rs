@@ -1,0 +1,111 @@
+/// Keeps the API for the extension open, as long as the app runs.
+namespace abdm.extension
+
+/// How often the app tries to get its port while another program has it.
+const RETRY_EVERY: u64 = 60_000_000_000
+
+/// Why the extension may not reach the app, although that listens. The other program gets the links then, and the cookies
+/// that come with them.
+const TAKEN: str = "another program has it on [::1], where browsers look first"
+
+/// Whether the extension can reach the app.
+@derive(Eq, std.Show)
+pub enum Status {
+    /// It is turned off in the settings.
+    Off
+    Ready { port: u16 }
+    Failed { port: u16, why: str }
+}
+
+/// What the user is told if the extension cannot reach the app: a title and a text.
+pub fn Status.warning(s: Status) -> Option<(str, str)> {
+    match s { .Failed { port, why } => .Some(("The browser extension cannot reach the app", "Port $port cannot be used: $why. The app keeps trying.")), _ => .None }
+}
+
+@derive(Eq, Copy)
+pub enum Wake { Restart, Time, Over }
+
+/// The task and those who talk to it.
+pub shareable service Door {
+    /// The settings have changed.
+    fn restart()
+    fn finish()
+    fn wait(ns: u64) -> Wake
+    fn status() -> Status
+    /// Returns whether this is news.
+    fn set_status(s: Status) -> bool
+}
+
+pub layer Door.Live: Door {
+    let bell: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let state: std.sync.Shared<std.sync.Mutex<Status>> = std.sync.Shared.new_mutex<Status>(Status.Off)
+    fn restart() { bell.release(1) }
+    fn finish() { over.store(true, .SeqCst); bell.release(1) }
+    fn wait(ns: u64) -> Wake {
+        let is_rung = bell.acquire_timeout(1, std.time.nanos(ns))
+        if over.load(.SeqCst) { return .Over }
+        if is_rung { while bell.try_acquire_one() {}; .Restart } else { .Time }
+    }
+    fn status() -> Status { std.sync.Shared.with_mutex<Status, Status>(state) { mut s => s.clone() } }
+    fn set_status(new: Status) -> bool { std.sync.Shared.with_mutex<Status, bool>(state) { mut s => let is_news = s != new; s = new.clone(); is_news } }
+}
+
+/// Start the API as the settings say.
+pub fn listen(settings: abdm.settings.Integration) -> (Option<Server>, Status) needs { std.sys.Net } {
+    if !settings.enabled { return (.None, .Off) }
+    let port = settings.port
+    match try open(port, settings.api_key, settings.api_key_enforced) {
+        .Ok(server) => { let status: Status = if server.ipv6_is_taken { .Failed { port, why: TAKEN.clone() } } else { .Ready { port } }; (.Some(move server), status) }
+        .Err(e) => (.None, .Failed { port, why: if is_taken(e) { "another program uses it" } else { e.kind.message() } })
+    }
+}
+
+/// Whether it makes sense to try again. A server that listens, but not on `[::1]`, still serves some browsers. So it is only
+/// started again once it can have both addresses.
+pub fn may_work_now(is_open: bool, status: Status) -> bool needs { std.sys.Net } {
+    let .Failed { port, .. } = status else { return false }
+    if !is_open { return true }
+    match try listen_on(std.sys.SocketAddr.localhost_v6(port)) { .Ok(fd) => { std.sys.Net.close_quiet(move fd); true }, .Err(_) => false }
+}
+
+/// Runs as long as the app. While another program has its port, tell the user once and try again and again.
+/// `settings` is asked each time, so the last change counts; `news` gets each new state, and whether to tell the user.
+pub fn keep_open(settings: () -> abdm.settings.Integration, news: (Status, bool) -> ()) needs { Serving, Door } {
+    let told: Option<Status> = .None
+    while one_round(settings(), mut told, news) {}
+}
+
+/// Until the server is to be started again. `false` if that is not to happen any more.
+priv fn one_round(settings: abdm.settings.Integration, mut told: Option<Status>, news: (Status, bool) -> ()) -> bool needs { Serving, Door } {
+    let (server, status) = listen(settings)
+    if Door.set_status(status) { news(status, false) }
+    if told is .None { told = .Some(status.clone()); news(status, true) }
+    let wake: Wake = .Time
+    match move server {
+        .Some(server) => {
+            let Server { guard, ipv4, ipv6, .. } = move server
+            let end = ending()
+            scope {
+                let running = fork { run(guard, ipv4, ipv6, end) }
+                wake = wait_for_a_reason(true, status, mut told, news)
+                end.stop(guard.port)
+                std.tasks.Task.join_ok(move running)
+            }
+            close(move ipv4, move ipv6)
+        }
+        .None => wake = wait_for_a_reason(false, status, mut told, news)
+    }
+    wake != .Over
+}
+
+/// Wait until the server is to be started again, or to end.
+priv fn wait_for_a_reason(is_open: bool, status: Status, mut told: Option<Status>, news: (Status, bool) -> ()) -> Wake needs { std.sys.Net, Door } {
+    loop {
+        let wake = Door.wait(RETRY_EVERY)
+        if wake != .Time { return wake }
+        // If it worked at the start, the user has changed something in the settings since, and sees there what came of it.
+        if told is .Some(.Failed { .. }) && told != .Some(status.clone()) { told = .Some(status.clone()); news(status, true) }
+        if may_work_now(is_open, status) { return .Time }
+    }
+}

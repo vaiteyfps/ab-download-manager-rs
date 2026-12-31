@@ -1,0 +1,173 @@
+/// The last steps once a file is complete: its final name, the virus scan and extracting.
+///
+/// A crash at any point of this costs nothing. First it is saved that everything has arrived. A file gets its final name
+/// in a single step, and a name that is not the planned one is saved before that. So the list always knows where the file
+/// is, and nothing is downloaded or saved twice.
+namespace abdm.manager
+
+/// If everything had arrived when the app was closed, only the last steps are left. Returns whether that was so.
+pub fn Run.finish_received(mut r: Run) -> bool needs { Core } fails { abdm.failure.Error } {
+    if !r.item.received { return false }
+    let size = size_of_received(r.item)
+    // An archive that was deleted, as the settings say, after it had been extracted.
+    if size is .None && r.is_extracted() { return true }
+    if size is .None || size != r.item.content_length {
+        // It was moved or changed since: download it again.
+        r.change { mut d => { d.received = false; d.arrived_as = .None; d.sound = .None } }?
+        return false
+    }
+    let link = r.item.link.clone()
+    r.finish(link)?
+    true
+}
+
+pub fn Run.is_extracted(r: Run) -> bool { match r.item.extracted { .Some(o) => o.result == "extracted", .None => false } }
+
+/// Save that every byte has arrived and is flushed to the disk, before anything else happens. `file` is where it is until
+/// it gets its final name, `sound` the name for the sound of a stream that comes separately, and `size` that of both.
+pub fn Run.arrived(mut r: Run, file: str, sound: Option<str>, size: u64) needs { Core } fails { abdm.failure.Error } {
+    let folder = abdm.names.join(r.item.folder, "")
+    let place = if file.starts_with(folder) { file[folder.len()..file.len()].clone() } else { abdm.names.file_name(file) }
+    r.change { mut d =>
+        d.received = true
+        d.arrived_as = .Some(place.clone())
+        d.sound = sound.clone()
+        d.content_length = .Some(size)
+        d.forget_secrets()
+    }?
+    save_lists_or_log()
+}
+
+/// The last steps for everything that has arrived. `origin` is the address the file itself came from.
+pub fn Run.finish(mut r: Run, origin: str) needs { Core } fails { abdm.failure.Error } {
+    // The sound first: until the file itself has its name, the work folder with it is kept.
+    if r.item.sound is .Some(_) { r.place(r.item.sound_temp_path(), true, origin)? }
+    if r.item.arrived_as is .Some(_) {
+        r.place(r.item.temp_path(), false, origin)?
+        r.change { mut d => d.arrived_as = .None }?
+    }
+    for folder in [r.item.stream_folder(), r.item.site_folder()] { let _ = try std.sys.Fs.remove_tree(folder) }
+    let files: Vec<str> = [r.item.final_path()]
+    if r.item.sound_path() is .Some(sound) { files.push(sound) }
+    r.check(files)?
+    if r.settings.extracts(r.item.extract, r.item.name) { r.extract(origin)? }
+}
+
+/// Mark a file that has arrived, and give it its final name or the next free one.
+pub fn Run.place(mut r: Run, file: str, is_sound: bool, origin: str) needs { Core } fails { abdm.failure.Error } {
+    if r.settings.mark_of_the_web { mark(file, origin, r.item.download_page) }
+    // Another program (a virus scanner, a backup) may hold a finished file for a moment.
+    for attempt in 1..=40u32 {
+        if !place(r.id, file, is_sound)? { break }
+        if attempt == 40 { fail .Io { why: "another program keeps the finished file open", full: false } }
+        abdm.live.pause(250_000_000) { => r.is_stopped() }?
+    }
+    let .Some(d) = item(r.id) else { fail .NotFound { id: r.id } }
+    r.item = d
+}
+
+/// Tag a file as downloaded from the internet (the `Zone.Identifier` stream that browsers write), so that Windows
+/// SmartScreen and Office's Protected View check it before it is opened. Credentials and query strings are left out of the
+/// recorded addresses.
+pub fn mark(file: str, url: str, page: Option<str>) needs { std.sys.Fs, abdm.windows.Windows } {
+    // Writing the mark to a file that is not there would create it. FAT32 and exFAT do not know such marks.
+    if exists(file) { let _ = abdm.windows.write_stream(file, "Zone.Identifier", zone_identifier(url, page)) }
+}
+
+priv fn zone_identifier(url: str, page: Option<str>) -> str {
+    let out = "[ZoneTransfer]\r\nZoneId=3\r\n"
+    if page is .Some(p) { if abdm.request.redacted(p) is .Some(shown) { out.push("ReferrerUrl=$shown\r\n") } }
+    if abdm.request.redacted(url) is .Some(shown) { out.push("HostUrl=$shown\r\n") }
+    out
+}
+
+/// Check finished files for viruses. A threat fails the download. A file that could not be checked does not: the reason is
+/// shown with it.
+pub fn Run.check(mut r: Run, files: Vec<str>) needs { Core } fails { abdm.failure.Error } {
+    let .Some(result) = r.scan(files)? else { return }
+    r.change { mut d => d.scan = .Some(result.clone()) }?
+    if result.result != "threat" { return }
+    let advice = if were_removed(files) { "Defender removed the file." } else { "The file is still in the folder: delete it unless you are sure it is safe." }
+    fail .Threat { why: "Microsoft Defender found a threat in this file (${result.detail}). $advice" }
+}
+
+/// Scan files or folders; nothing if scanning is turned off. It can be stopped at any time: the download goes on from here
+/// when it is started again.
+pub fn Run.scan(r: Run, files: Vec<str>) -> Option<abdm.item.Outcome> needs { Core } fails { abdm.failure.Error } {
+    if !r.settings.scan_downloads { return .None }
+    let scanner: Option<abdm.scan.Scanner> = .None
+    Store.change { mut w => scanner = w.scanner.clone() }
+    let .Some(scanner) = scanner else { return .Some(abdm.item.Outcome { result: "not_scanned", detail: "Microsoft Defender is not available on this PC" }) }
+    let before = abdm.live.Activity.Receiving
+    abdm.live.change(r.id) { mut j => before = j.activity }
+    r.set_activity(.Scanning)
+    while !Store.enter_scan() { if r.is_stopped() { fail .Cancelled } }
+    defer Store.leave_scan()
+    let result = abdm.item.Outcome { result: "clean" }
+    for file in files {
+        let one = scanner.scan(file, { => r.is_stopped() })?
+        if one.result != "clean" { result = one }
+        if result.result == "threat" { break }
+    }
+    r.set_activity(before)
+    .Some(result)
+}
+
+/// Extract a finished archive next to it. This never fails the download; what came of it is shown with it.
+pub fn Run.extract(mut r: Run, origin: str) needs { Core } fails { abdm.failure.Error } {
+    r.set_activity(.Extracting)
+    let archive = r.item.final_path()
+    let result = match r.item.extracted { .Some(o) => o.clone(), .None => abdm.extract.placed_before(r.item.folder, r.id) ?? r.unpack(archive, origin) }
+    // It goes on with this step when the download is started again.
+    if r.is_stopped() && result.result != "extracted" { fail .Cancelled }
+    r.change { mut d => d.extracted = .Some(result.clone()) }?
+    // Saved first: without the archive and the work folder, nothing else says that this is done.
+    save_lists_or_log()
+    if result.result == "extracted" && r.settings.extract.delete_archive { let _ = try std.sys.Fs.remove(archive) }
+    abdm.extract.clean_up(r.item.folder, r.id)
+}
+
+/// Unpack an archive, and check what was in it before it gets its place.
+pub fn Run.unpack(r: Run, archive: str, origin: str) -> abdm.item.Outcome needs { Core } {
+    match try r.unpacked(archive, origin) {
+        .Ok(place) => abdm.item.Outcome { result: "extracted", detail: place }
+        .Err(why) => abdm.item.Outcome { result: "failed", detail: why.text }
+    }
+}
+
+/// Returns where the files are.
+priv fn Run.unpacked(r: Run, archive: str, origin: str) -> str needs { Core } fails { abdm.extract.Why } {
+    let mark: Option<str> = if r.settings.mark_of_the_web { .Some(zone_identifier(origin, r.item.download_page)) } else { .None }
+    let extraction = abdm.extract.unpack(archive, r.id, r.settings.min_free_space, mark, { => r.is_stopped() })?
+    let why = match try r.scan([extraction.contents.clone()]) {
+        .Ok(.Some(o)) if o.result == "threat" => "Microsoft Defender found a threat in the extracted files (${o.detail}); they were deleted"
+        .Ok(_) => return extraction.place()?
+        .Err(e) => e.text()
+    }
+    extraction.discard()
+    fail abdm.extract.Why { text: why }
+}
+
+/// The size of everything that has arrived, wherever it is by now. Nothing if something is missing.
+priv fn size_of_received(d: abdm.item.Item) -> Option<u64> needs { std.sys.Fs } {
+    let sound: u64 = 0
+    if d.sound_path() is .Some(file) { sound = size_of(d.sound_temp_path()) ?? size_of(file)? }
+    let file = if d.arrived_as is .Some(_) { size_of(d.temp_path()) ?? size_of(d.final_path())? } else { size_of(d.final_path())? }
+    .Some(file + sound)
+}
+
+priv fn size_of(file: str) -> Option<u64> needs { std.sys.Fs } { match try std.sys.Fs.stat(file) { .Ok(s) => .Some(s.len), .Err(_) => .None } }
+
+/// Defender usually puts a dangerous file into quarantine within moments. Whether it did.
+priv fn were_removed(files: Vec<str>) -> bool needs { std.sys.Fs, abdm.windows.Windows } {
+    for _ in 0..10u32 {
+        if files.find_index({ f => exists(f) }) is .None { return true }
+        abdm.windows.Windows.sleep(300)
+    }
+    false
+}
+
+test "origins do not tell secrets" {
+    let text = zone_identifier("https://user:pw@example.com/a.zip?token=1#x", .Some("https://example.com/?session=2"))
+    assert text == "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.com/\r\nHostUrl=https://example.com/a.zip\r\n"
+}

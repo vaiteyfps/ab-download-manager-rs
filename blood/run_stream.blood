@@ -1,0 +1,57 @@
+/// Downloading a video stream (HLS).
+namespace abdm.manager
+
+pub fn Run.download_stream(mut r: Run) needs { Core } fails { abdm.failure.Error } {
+    let request = r.request()?
+    let tracks = abdm.live.persistently(r.settings.max_retries, { => r.is_stopped() }, { => try abdm.hls.plan(r.client, request, r.item.hls_variant, { => r.is_stopped() }) })?
+    if tracks.is_empty() { fail .Hls { why: "the stream is empty" } }
+    r.name_after(tracks[0].container())?
+    let job = abdm.hls.Job { id: r.id, client: r.client.clone(), request, work_dir: r.item.stream_folder(), connections: r.connections(), max_retries: r.settings.max_retries, min_free_space: r.settings.min_free_space }
+    let result = try job.download(tracks)
+    // Kept for display while it is not running.
+    let progress: Vec<u64> = []
+    abdm.live.change(r.id) { mut j => if j.segments > 0 { progress = [j.segments_done.to_u64(), j.segments.to_u64(), j.stream_bytes] } }
+    r.change { mut d => { d.hls_progress = if progress.is_empty() { .None } else { .Some(progress.clone()) }; d.content_length = .None } }?
+    result?
+    r.join(job, tracks)?
+}
+
+/// A stream is saved as "<name>.ts" or "<name>.mp4", never under the name of its playlist. A new download also moves to the
+/// folder for videos.
+pub fn Run.name_after(mut r: Run, container: str) needs { Core } fails { abdm.failure.Error } {
+    let old = r.item.clone()
+    let new = !exists(old.stream_folder())
+    let folder = if new && old.auto_folder { r.settings.folder_for("x.$container") } else { old.folder.clone() }
+    std.sys.Fs.make_dir_all(folder) catch { e => fail abdm.failure.of_file(e) }
+    Store.lock(NAMING)
+    defer Store.unlock(NAMING)
+    let wanted = if is_video(old.name) { old.name.clone() } else { abdm.names.safe("${abdm.item.stem(old.name)}.$container") }
+    let name = if new { free_name(folder, wanted, .Some(r.id)) } else { old.name.clone() }
+    r.change { mut d => { d.resume_support = .Some(true); d.folder = folder.clone(); d.name = name.clone() } }?
+    // Saved before there is a work folder: from then on, the name on the list counts.
+    if name != old.name || folder != old.folder { save_lists_or_log() }
+}
+
+/// Join the segments of each track into a file. Nothing gets its final name before every track is joined: if the sound failed
+/// after the video, the next try would save the video again.
+pub fn Run.join(mut r: Run, job: abdm.hls.Job, tracks: Vec<abdm.hls.Track>) needs { Core } fails { abdm.failure.Error } {
+    let needed: u64 = 0
+    for one in abdm.windows.found_in(abdm.windows.units(job.work_dir))? { needed += one.size }
+    abdm.windows.ensure_space(r.item.folder, needed, r.settings.min_free_space)?
+    let (size, sound): (u64, Option<str>) = (0, .None)
+    for i in 0..tracks.len() {
+        let temp = r.item.temp_path()
+        if !tracks[i].suffix.is_empty() {
+            sound = .Some(abdm.names.safe("${abdm.item.stem(r.item.name)}${tracks[i].suffix}.${tracks[i].container()}"))
+            temp = r.item.sound_temp_path()
+        }
+        size += job.join(i, tracks[i], temp)?
+    }
+    r.arrived(r.item.temp_path(), sound, size)?
+    r.finish(tracks[0].url)?
+}
+
+priv fn is_video(name: str) -> bool {
+    let at = abdm.names.extension_at(name)
+    match name[at..name.len()].lower() { ".ts" | ".mp4" | ".m4v" | ".mkv" => true, _ => false }
+}

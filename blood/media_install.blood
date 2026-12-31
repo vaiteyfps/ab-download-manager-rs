@@ -1,0 +1,385 @@
+/// Fetching yt-dlp and FFmpeg from their official releases. Nothing takes its place in the tools folder before it has passed
+/// its checks.
+namespace abdm.media
+
+const YTDLP_RELEASES: str = "https://github.com/yt-dlp/yt-dlp/releases"
+const FFMPEG_RELEASE: str = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest"
+const FFMPEG_ZIP: str = "ffmpeg-master-latest-win64-gpl-shared.zip"
+
+const MAX_YTDLP: u64 = 209_715_200
+const MAX_FFMPEG: u64 = 629_145_600
+const MAX_CHECKSUMS: u64 = 65536
+const MAX_SIGNATURE: u64 = 16384
+
+const UPDATE_EVERY_MILLIS: i64 = 86_400_000
+const LOOKUP_TIMEOUT: u64 = 30_000_000_000
+const LIST_TIMEOUT: u64 = 60_000_000_000
+const REPORT_EVERY: u64 = 250_000_000
+
+/// Install yt-dlp and FFmpeg. If they are there already, yt-dlp is installed again in its latest version, and FFmpeg stays unless
+/// something is wrong with it. `progress` is told the name of what is fetched, the bytes received and the size, if known.
+pub fn install_all(client: abdm.net.Client, progress: (str, u64, Option<u64>) -> (), stop: () -> bool) -> ToolsStatus needs { Tools } fails { abdm.failure.Error } {
+    start_changing(stop)?
+    defer done_changing()
+    let version = latest_ytdlp(client, stop)?
+    install_ytdlp(client, version, progress, stop)?
+    if (try is_intact(.Ffmpeg, stop)) != .Ok(true) { install_ffmpeg(client, progress, stop)? }
+    status()
+}
+
+/// Update yt-dlp when a newer release is out (looked up at most once a day).
+pub fn update_if_due(client: abdm.net.Client, stop: () -> bool) needs { Tools } {
+    // An install that is under way ends with the latest version anyway.
+    if !try_changing() { return }
+    defer done_changing()
+    let is_due = match last_check() { .Some(last) => abdm.clock.now_millis() - last > UPDATE_EVERY_MILLIS, .None => false }
+    if !is_due || !take_alone() { return }
+    share()
+    // Without a connection, the next time is soon enough.
+    let latest = latest_ytdlp(client, stop) catch { _ => return }
+    if version(.YtDlp) == .Some(latest.clone()) { let _ = try record({ mut s => s.last_check = abdm.clock.now_millis() }) }
+    else { let _ = try install_ytdlp(client, latest, { _, _, _ => () }, stop) }
+}
+
+/// Install this release of yt-dlp. Only while it is `changing`.
+priv fn install_ytdlp(client: abdm.net.Client, version: str, progress: (str, u64, Option<u64>) -> (), stop: () -> bool) needs { Tools } fails { abdm.failure.Error } {
+    let release = "$YTDLP_RELEASES/download/$version"
+    let sums = fetch_small(client, "$release/SHA2-256SUMS", MAX_CHECKSUMS, stop)?
+    let signature = fetch_small(client, "$release/SHA2-256SUMS.sig", MAX_SIGNATURE, stop)?
+    verify_signature(sums, signature)?
+    let .Some(expected) = checksum_of("yt-dlp.exe", sums) else { fail problem("the signed checksum list has no yt-dlp.exe") }
+    let new = path("yt-dlp.exe.download")
+    make_room(new)?
+    defer clear(new)
+    let got = fetch_file(client, "$release/yt-dlp.exe", new, MAX_YTDLP, { received, size => progress("yt-dlp", received, size) }, stop)?
+    if got != expected { fail problem("yt-dlp.exe does not match its signed checksum; nothing was installed") }
+    let now = abdm.clock.now_millis()
+    put_in_place(new, "yt-dlp.exe", { mut s => {
+        s.ytdlp = .Some(Installed { version: version.clone(), hashes: [["yt-dlp.exe", expected.clone()]] })
+        s.last_check = now
+    } })?
+}
+
+/// Install the latest build of FFmpeg. Only while it is `changing`.
+priv fn install_ffmpeg(client: abdm.net.Client, progress: (str, u64, Option<u64>) -> (), stop: () -> bool) needs { Tools } fails { abdm.failure.Error } {
+    let sums = fetch_small(client, "$FFMPEG_RELEASE/checksums.sha256", MAX_CHECKSUMS, stop)?
+    let .Some(expected) = checksum_of(FFMPEG_ZIP, sums) else { fail problem("the FFmpeg checksum list has no Windows build") }
+    let zip = path("ffmpeg.zip.download")
+    make_room(zip)?
+    defer clear(zip)
+    let got = fetch_file(client, "$FFMPEG_RELEASE/$FFMPEG_ZIP", zip, MAX_FFMPEG, { received, size => progress("FFmpeg", received, size) }, stop)?
+    if got != expected { fail problem("the FFmpeg download does not match its checksum; nothing was installed") }
+    let new = path("ffmpeg.new")
+    make_room(new)?
+    defer clear(new)
+    unpack_ffmpeg(zip, new, stop)?
+    let hashes = hash_ffmpeg(new)?
+    if !has_ffmpeg(hashes) { fail problem("the FFmpeg archive is not complete; nothing was installed") }
+    put_in_place(new, "ffmpeg", { mut s => s.ffmpeg = .Some(Installed { version: "build ${expected[0..12]}", hashes: hashes.clone() }) })?
+}
+
+/// Move something new to its place in the tools folder, and remember it there.
+priv fn put_in_place(new: str, name: str, remember: (mut State) -> ()) needs { Kept, std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    // Until its hash is remembered, the new program would look like one that was changed.
+    if !take_alone() { fail problem("a video download is running; try again when it has finished") }
+    defer share()
+    // An old folder has to go first. An old file is replaced.
+    let to = path(name)
+    if !is_file(to) { let _ = try abdm.windows.delete_folder(to) }
+    std.sys.Fs.rename(new, to) catch { e => fail abdm.failure.of_file(e) }
+    record(remember)?
+}
+
+/// Make room for something new: what a crash may have left there is deleted. `clear` it afterwards: if it was not moved to its
+/// place, it is not finished.
+priv fn make_room(file: str) needs { std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    std.sys.Fs.make_dir_all(abdm.names.folder_of(file)) catch { e => fail abdm.failure.of_file(e) }
+    clear(file)
+}
+priv fn clear(file: str) needs { std.sys.Fs, abdm.windows.Windows } { if (try std.sys.Fs.remove(file)) is .Err(_) { let _ = try abdm.windows.delete_folder(file) } }
+
+// ------------------------------------------------------------------ yt-dlp
+
+/// The name of yt-dlp's latest release. GitHub answers `releases/latest` with a redirect to `releases/tag/<name>`.
+priv fn latest_ytdlp(client: abdm.net.Client, stop: () -> bool) -> str needs { Tools } fails { abdm.failure.Error } {
+    let end = std.sys.Clock.now() + LOOKUP_TIMEOUT
+    let request = abdm.request.new("$YTDLP_RELEASES/latest", [])?
+    let answer = abdm.net.send(client, request, abdm.net.Ask { head_only: true }, { => stop() || std.sys.Clock.now() > end })?
+    let (status, url) = (answer.status, answer.url.href())
+    answer.close()
+    if status < 200 || status > 299 { fail problem("could not look up the latest yt-dlp: ${abdm.failure.Error.HttpStatus { status }.text()}") }
+    release_name(url)?
+}
+
+/// The release that a `releases/tag/<name>` address is about.
+priv fn release_name(url: str) -> str fails { abdm.failure.Error } {
+    let start = "$YTDLP_RELEASES/tag/"
+    if !url.starts_with(start) { fail problem("could not look up the latest yt-dlp") }
+    let name = url[start.len()..url.len()].clone()
+    // Releases are dated: 2026.12.12 or 2026.12.12.1. Anything else is refused.
+    let is_good = !name.is_empty() && name.len() <= 20
+    for i in 0..name.len() { if name.byte(i) != '.' && (name.byte(i) < '0' || name.byte(i) > '9') { is_good = false } }
+    if !is_good { fail problem("unexpected yt-dlp release name \"$name\"") }
+    name
+}
+
+/// Check yt-dlp's signature of its checksum list.
+priv fn verify_signature(sums: Vec<u8>, signature: Vec<u8>) needs { abdm.crypt.Cng, abdm.windows.Windows, std.sys.Clock } fails { abdm.failure.Error } {
+    let result = try {
+        let key = abdm.openpgp.key_from(YTDLP_KEY)?
+        if key.fingerprint_hex() != YTDLP_FINGERPRINT { fail abdm.openpgp.Bad { text: "wrong signing key" } }
+        key.verify(sums, signature)?
+    }
+    if result is .Err(e) { fail .Media { why: "yt-dlp's release signature is not valid: ${e.text}" } }
+}
+
+/// The hash of `file` in a list of `<hash>  <file>` lines (`*` before the name marks binary mode).
+priv fn checksum_of(file: str, list: Vec<u8>) -> Option<str> {
+    for line in std.text.from_utf8_lossy(list.view_of()).split("\n") {
+        let line = line.trim().replace("\t", " ")
+        let .Some(pair) = abdm.names.cut(line, " ") else { continue }
+        let name = pair.1.trim().clone()
+        while name.starts_with("*") { name = name[1..name.len()].clone() }
+        if name == file && (try abdm.checksum.parse("sha256:${pair.0}")) is .Ok(_) { return .Some(pair.0.lower()) }
+    }
+    .None
+}
+
+// ------------------------------------------------------------------ FFmpeg
+
+/// Unpack the programs and their libraries into the new folder `to`.
+priv fn unpack_ffmpeg(zip: str, to: str, stop: () -> bool) needs { abdm.process.Tools, std.sys.Fs } fails { abdm.failure.Error } {
+    let entries = abdm.extract.list(zip, stop) catch { e => fail problem(e.text) }
+    let wanted: Vec<str> = []
+    for entry in entries { if is_ffmpeg_file(entry) { wanted.push(entry.clone()) } }
+    // Without names, everything would be unpacked.
+    if wanted.is_empty() { fail problem("the FFmpeg archive has no programs in it") }
+    abdm.windows.create_folder(to)?
+    abdm.extract.pick(zip, wanted, 2, to, stop) catch { e => fail problem("FFmpeg could not be unpacked: ${e.text}") }
+}
+
+/// Whether an entry of the archive is needed: `<build>/bin/` holds the programs and their libraries.
+priv fn is_ffmpeg_file(entry: str) -> bool {
+    let parts = entry.split("/")
+    if parts.len() != 3 || parts[1] != "bin" { return false }
+    let file = parts[2].clone()
+    // `tar.exe` would take a name that begins with a dash for an option.
+    if parts[0].starts_with("-") || file.starts_with("-") { return false }
+    (file.ends_with(".dll") && file.len() > 4) || file == "ffmpeg.exe" || file == "ffprobe.exe"
+}
+
+priv fn has_ffmpeg(hashes: Vec<Vec<str>>) -> bool { let p: Program = .Ffmpeg; p.is_complete(hashes) }
+
+/// The hashes of the programs and their libraries, which are still in `folder`.
+priv fn hash_ffmpeg(folder: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { abdm.failure.Error } {
+    let out: Vec<Vec<str>> = []
+    for one in std.sys.Fs.list(folder) catch { e => fail abdm.failure.of_file(e) } { out.push(["ffmpeg/${one.name}", abdm.checksum.sha256(abdm.names.join(folder, one.name))?]) }
+    out
+}
+
+// ------------------------------------------------------------------ downloads
+
+/// Ask for a file of a release.
+priv fn ask(client: abdm.net.Client, url: str, stop: () -> bool) -> abdm.net.Response needs { Tools } fails { abdm.failure.Error } {
+    let answer = abdm.net.send(client, abdm.request.new(url, [])?, abdm.net.Ask {}, stop)?
+    let status = answer.status
+    if status < 200 || status > 299 { answer.close(); fail .HttpStatus { status } }
+    answer
+}
+
+/// Download a small file into memory.
+priv fn fetch_small(client: abdm.net.Client, url: str, most: u64, stop: () -> bool) -> Vec<u8> needs { Tools } fails { abdm.failure.Error } {
+    let (end, is_late) = (std.sys.Clock.now() + LIST_TIMEOUT, false)
+    let result = try {
+        let answer = ask(client, url, { => is_late = std.sys.Clock.now() > end; is_late || stop() })?
+        let body = try answer.read_all(most, { => is_late = std.sys.Clock.now() > end; is_late || stop() })
+        answer.close()
+        body?
+    }
+    if is_late { fail problem("the server took too long to answer") }
+    let .Some(bytes) = result? else { fail problem("the server sent more data than expected") }
+    std.slice.to_vec(bytes.view_of())
+}
+
+/// Download `url` into the new file `to`. Returns its SHA-256 in lower-case hex.
+priv fn fetch_file(client: abdm.net.Client, url: str, to: str, most: u64, progress: (u64, Option<u64>) -> (), stop: () -> bool) -> str needs { Tools } fails { abdm.failure.Error } {
+    let answer = ask(client, url, stop)?
+    let size = (try std.num.parse_u64(answer.header("content-length") ?? "")).ok()
+    if (size ?? 0) > most { answer.close(); fail problem(TOO_LARGE) }
+    let fd: std.os.Fd = match try std.sys.Fs.open(to, .CreateNew) {
+        .Ok(fd) => fd
+        .Err(e) => { answer.close(); fail abdm.failure.of_file(e) }
+    }
+    let (hash, received, reported, piece, going) = (std.crypto.Sha256.new(), 0u64, std.sys.Clock.now(), std.bytes.Bytes.new(), true)
+    let result: std.Result<(), abdm.failure.Error> = .Ok(())
+    while going {
+        piece.clear()
+        let step = try answer.read(mut piece, stop)
+        match step {
+            .Ok(0) => { going = false }
+            .Ok(got) => {
+                received += got
+                hash.update(piece.view_of())
+                if received > most { result = .Err(problem(TOO_LARGE)) }
+                else if (try std.sys.Fs.write_all(fd, piece.view_of())) is .Err(e) { result = .Err(abdm.failure.of_file(e)) }
+                if std.sys.Clock.now() - reported > REPORT_EVERY { progress(received, size); reported = std.sys.Clock.now() }
+            }
+            .Err(e) => { result = .Err(e.clone()) }
+        }
+        if result is .Err(_) { going = false }
+    }
+    answer.close()
+    let synced = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close_quiet(move fd)
+    result?
+    if synced is .Err(e) { fail abdm.failure.of_file(e) }
+    progress(received, size)
+    abdm.checksum.hex(hash.finish())
+}
+
+const TOO_LARGE: str = "the download is larger than expected"
+
+// ------------------------------------------------------------------ tests
+
+test "checksum lists" {
+    let hash = "471abcd479906e834f49ab5fdae842f6f34560a55df7301866621968b093a596"
+    let list = std.bytes.of_str("abc  short\n$hash  $FFMPEG_ZIP\n${hash.upper()} *binary.exe\n")
+    assert checksum_of(FFMPEG_ZIP, list) == .Some(hash.clone()) && checksum_of("binary.exe", list) == .Some(hash.clone())
+    assert checksum_of("short", list) is .None && checksum_of("other.zip", list) is .None
+}
+
+priv fn name_in(path: str) -> str { release_name("https://github.com/$path") ?? "refused" }
+
+test "release names are dates" {
+    assert name_in("yt-dlp/yt-dlp/releases/tag/2026.12.12") == "2026.12.12" && name_in("yt-dlp/yt-dlp/releases/tag/2026.12.12.1") == "2026.12.12.1"
+    for bad in ["yt-dlp/yt-dlp/releases", "yt-dlp/yt-dlp/releases/tag/", "yt-dlp/yt-dlp/releases/tag/nightly", "yt-dlp/yt-dlp/releases/tag/2026.12.12/../../x", "yt-dlp/yt-dlp/releases/tag/2026.12.12.2026.12.12.1", "someone/yt-dlp/releases/tag/2026.12.12"] {
+        assert name_in(bad) == "refused"
+    }
+    assert (try release_name("https://example.com/yt-dlp/yt-dlp/releases/tag/2026.12.12")) is .Err(_)
+}
+
+test "only programs and libraries are unpacked" {
+    for wanted in ["b/bin/ffmpeg.exe", "b/bin/ffprobe.exe", "b/bin/avcodec-62.dll"] { assert is_ffmpeg_file(wanted) }
+    for other in ["b/bin/", "b/bin/ffplay.exe", "b/bin/readme.txt", "b/bin/-x.dll", "-b/bin/x.dll", "b/lib/x.dll", "b/bin/x/y.dll", "bin/ffmpeg.exe", "b/bin/.dll"] { assert !is_ffmpeg_file(other) }
+}
+
+test "hashes are those of the unpacked files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        std.sys.write_text(abdm.names.join(dir, "ffmpeg.exe"), "abc")?
+        // ffprobe.exe is missing.
+        assert !has_ffmpeg(hash_ffmpeg(dir)?)
+        std.sys.write_text(abdm.names.join(dir, "ffprobe.exe"), "")?
+        std.sys.write_text(abdm.names.join(dir, "avcodec-62.dll"), "")?
+        let hashes = hash_ffmpeg(dir)?
+        assert has_ffmpeg(hashes) && hashes.len() == 3
+        // The libraries are watched as well.
+        assert hashes.contains(["ffmpeg/ffmpeg.exe", ABC.clone()]) && hashes.find_index({ pair => pair[0] == "ffmpeg/avcodec-62.dll" }) is .Some(_)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+/// Pack these files, each with "abc" in it, into a new archive.
+priv fn pack(dir: str, zip: str, files: Vec<str>) needs { std.sys.Fs, abdm.process.Tools } fails { abdm.failure.Error, std.sys.IoError } {
+    let build = abdm.names.join(dir, "build")
+    let _ = try std.sys.Fs.remove_tree(build)
+    for file in files {
+        let to = abdm.names.join(build, file.replace("/", "\\"))
+        std.sys.Fs.make_dir_all(abdm.names.folder_of(to))?
+        std.sys.write_text(to, "abc")?
+    }
+    let tar = abdm.process.Program { path: abdm.names.join(abdm.process.system_folder() ?? "", "tar.exe"), args: ["-acf", zip.clone(), "-C", build, "b"] }
+    let (code, _) = abdm.process.run(tar, 1000, { => false })?
+    assert code == 0
+}
+
+test "only what FFmpeg needs is unpacked" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        let (zip, to) = (abdm.names.join(dir, "ffmpeg.zip"), abdm.names.join(dir, "ffmpeg.new"))
+        pack(dir, zip, ["b/LICENSE.txt", "b/bin/avcodec-62.dll", "b/bin/ffmpeg.exe", "b/bin/ffplay.exe", "b/bin/ffprobe.exe", "b/lib/x.dll"])?
+        unpack_ffmpeg(zip, to, { => false })?
+        let names: Vec<str> = []
+        for one in std.sys.Fs.list(to)? { names.push(one.name.clone()) }
+        names.sort()
+        assert names == ["avcodec-62.dll", "ffmpeg.exe", "ffprobe.exe"]
+        pack(dir, zip, ["b/ffmpeg.exe", "b/doc/bin/ffmpeg.exe"])?
+        let why = match try unpack_ffmpeg(zip, abdm.names.join(dir, "other"), { => false }) { .Ok(_) => "it worked", .Err(e) => e.text() }
+        assert why == "the FFmpeg archive has no programs in it"
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "unfinished things do not stay" {
+    provide { std.sys.Host, abdm.windows.Windows } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        let (file, folder) = ("$dir\\tools\\file", "$dir\\tools\\folder")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("$folder\\x", "left by a crash")?
+        std.sys.write_text(file, "left by a crash")?
+        make_room(file)?
+        make_room(folder)?
+        assert !std.sys.Fs.exists(file)? && !std.sys.Fs.exists(folder)?
+        std.sys.write_text(file, "new")?
+        std.sys.Fs.create_dir(folder)?
+        std.sys.write_text("$folder\\x", "new")?
+        // One is finished, the other is not.
+        std.sys.Fs.rename(file, "$dir\\done")?
+        clear(file)
+        clear(folder)
+        assert std.sys.Fs.exists("$dir\\done")? && !std.sys.Fs.exists(file)? && !std.sys.Fs.exists(folder)?
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+/// Install this as yt-dlp. Returns why it did not work, or nothing.
+priv fn installed_as(version: str, content: str) -> str needs { Tools } fails { abdm.failure.Error, std.sys.IoError } {
+    let new = path("yt-dlp.exe.download")
+    make_room(new)?
+    std.sys.write_text(new, content)?
+    let hash = abdm.checksum.sha256(new)?
+    match try put_in_place(new, "yt-dlp.exe", { mut s => s.ytdlp = .Some(Installed { version: version.clone(), hashes: [["yt-dlp.exe", hash.clone()]] }) }) { .Ok(_) => "", .Err(e) => e.text() }
+}
+
+test "programs in use are not replaced" {
+    provide { std.sys.Host, Kept.Live, abdm.process.Processes, abdm.windows.Windows, abdm.live.Jobs.Live, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        open(dir)
+        assert installed_as("1", "abc")? == ""
+        let running = programs({ => false })?
+        assert installed_as("2", "abd")?.contains("a video download is running")
+        assert std.sys.Fs.read_text(running.ytdlp)? == "abc" && status().ytdlp == .Some("1")
+        let_go()
+        assert installed_as("2", "abd")? == ""
+        assert std.sys.Fs.read_text(programs({ => false })?.ytdlp)? == "abd"
+        let_go()
+        // It is remembered.
+        open(dir)
+        assert status().ytdlp == .Some("2")
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+priv fn why<T>(result: std.Result<T, abdm.failure.Error>) -> str { match result { .Ok(_) => "it worked", .Err(e) => e.text() } }
+
+fn limited_downloads(dir: str, server: str) needs { Tools } fails { abdm.failure.Error } {
+    let client = abdm.net.client(abdm.settings.Proxy { mode: .None })?
+    defer client.close()
+    let sizes: Vec<Option<u64>> = [.Some(3), .None]
+    for i in 0..2u64 {
+        let name = ["abc", "abc-stream"][i]
+        let (url, file, last): (str, str, (u64, Option<u64>)) = ("$server/$name", abdm.names.join(dir, name), (0, .None))
+        assert fetch_file(client, url, file, 3, { received, size => last = (received, size) }, { => false })? == ABC
+        assert (std.sys.Fs.read_text(file) ?? "") == "abc" && last == (3, sizes[i])
+        // Never over a file that is there.
+        assert (try fetch_file(client, url, file, 3, { _, _ => () }, { => false })) is .Err(_)
+        assert why(try fetch_file(client, url, "$file.large", 2, { _, _ => () }, { => false })) == TOO_LARGE
+        assert fetch_small(client, url, 3, { => false })? == std.bytes.of_str("abc")
+        assert why(try fetch_small(client, url, 2, { => false })) == "the server sent more data than expected"
+    }
+    assert (try fetch_small(client, "$server/missing", 3, { => false })) == .Err(.HttpStatus { status: 404 })
+    let head = abdm.net.send(client, abdm.request.new("$server/abc", [])?, abdm.net.Ask { head_only: true }, { => false })?
+    let status = head.status
+    head.close()
+    assert status == 200
+}

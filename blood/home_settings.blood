@@ -1,0 +1,214 @@
+/// Settings page. The left column stays still while the section scrolls.
+namespace abdm.home
+
+priv fn rows_of(page: Preferences) -> Vec<Item> {
+    let rows: Vec<Item> = []
+    for item in items(page.section,page.settings) { if enabled(item.key,page.settings) { rows.push(item.clone()) } }
+    rows
+}
+
+priv fn ends(rows: Vec<Item>, i: u64) -> (bool,bool) {
+    (i == 0 || rows[i].group.len() > 0, i+1 == rows.len() || rows[i+1].group.len() > 0)
+}
+
+priv fn Home.setting_row(mut h: Home, mut p: abdm.pane.Pane, row: Item, first: bool, last: bool, x: f64, y: f64, w: f64) -> f64 needs { abdm.letters.Gdi } {
+    let (th,key,id) = (p.theme,row.key,"setting/${row.key}")
+    let width: f64 = match row.kind {
+        .Toggle => 42.0
+        .Choice => 318.0
+        .Stepper => 116.0
+        .Number => 150.0
+        .Folder => p.button_width("Change…",.Folder,.Plain)
+        _ => 290.0
+    }
+    let (font,small,room) = (abdm.letters.body().weighing(500),abdm.letters.small(),w-54.0-width)
+    let why = h.prefs.problems.lookup_str("$key") ?? ""
+    let hint = if why.len() > 0 { why.clone() } else { row.hint.clone() }
+    let a = p.lines_height(row.title,font,room)
+    let b = if hint.is_empty() { 0.0 } else { 2.0+p.lines_height(hint,small,room) }
+    let height = 26.0+std.f64.max(36.0,a+b)
+    let box = abdm.paint.rect(x,y,w,height)
+    p.canvas.fill_plain(box,if first || last { 16.0 } else { 0.0 },th.surface)
+    if !first {
+        if last { p.canvas.fill_plain(abdm.paint.rect(x,y,w,16.0),0.0,th.surface) }
+        p.canvas.fill_plain(abdm.paint.rect(x,y,w,1.0),0.0,th.line)
+    }
+    if first && !last { p.canvas.fill_plain(abdm.paint.rect(x,y+height-16.0,w,16.0),0.0,th.surface) }
+    let top = y+(height-a-b)/2.0
+    let _ = p.lines(row.title,font,x+18.0,top,room,th.text)
+    if b > 0.0 { let _ = p.lines(hint,small,x+18.0,top+a+2.0,room,if why.len() > 0 { th.bad } else { th.faint }) }
+    let (left,at) = (x+w-18.0-width,y+height/2.0-18.0)
+    match row.kind {
+        .Toggle => if p.switch(id,left,at+6.0,row.value != 0,true) { h.set_setting(key,1-row.value,"") }
+        .Choice => if p.segments(id,left,at,row.options,row.value.to_u64(),104.0,true) is .Some(n) { h.set_setting(key,n.to_u32(),"") }
+        .Stepper => if p.stepper(id,left,at,row.value,row.minimum,row.maximum,true) is .Some(n) { h.set_setting(key,n,"") }
+        .Folder => if p.button(id,abdm.paint.rect(left,at+1.0,width,34.0),"Change…",.Folder,.Plain,true) {
+            h.asks.push(.Browse { category: .None, start: row.hint.clone() })
+        }
+        _ => {
+            let look = abdm.pane.FieldLook { placeholder: row.placeholder.clone(), unit: row.unit.clone(), number: row.kind == .Number, secret: row.kind == .Secret, wrong: !why.is_empty() }
+            let news = p.field(id,abdm.paint.rect(left,at,width,36.0),row.text,look)
+            if news.entered { h.set_setting(key,0,news.text) }
+        }
+    }
+    height
+}
+
+priv fn Home.category_row(mut h: Home, mut p: abdm.pane.Pane, index: u64, x: f64, y: f64, w: f64) -> bool needs { abdm.letters.Gdi } {
+    let (th,key,c) = (p.theme,"category/$index",h.prefs.settings.categories[index].clone())
+    let font = abdm.letters.small().weighing(600)
+    let height = 72.0+font.height()
+    p.panel(abdm.paint.rect(x,y,w,height))
+    p.tile(abdm.state.of_category(c.extensions),x+14.0,y+height/2.0-22.0,44.0,0.0)
+    let (left,right) = (x+72.0,x+w-60.0)
+    let name = p.field("$key/name",abdm.paint.rect(left,y+14.0,150.0,36.0),c.name,abdm.pane.FieldLook {})
+    if name.entered {
+        let next = name.text.trim().clone()
+        let taken = false
+        for i in 0..h.prefs.settings.categories.len() {
+            if i != index && std.text.ascii_lower_str(h.prefs.settings.categories[i].name) == std.text.ascii_lower_str(next) { taken = true }
+        }
+        if taken || next.is_empty() {
+            h.complain(if taken { "There is a category with this name already." } else { "A category needs a name." })
+            p.set_text("$key/name",c.name)
+        } else { h.edit(.Rename { index,name: next }) }
+    }
+    let types = p.field("$key/types",abdm.paint.rect(left+158.0,y+14.0,right-left-158.0,36.0),std.text.join(c.extensions," "),abdm.pane.FieldLook { placeholder: "File types, like: zip rar 7z" })
+    if types.entered { h.edit(.Extensions { index,types: extensions(types.text) }) }
+    let (folder,own) = category_folder(h.prefs.settings,c)
+    let tint = if h.prefs.settings.category_subfolders { th.muted } else { th.faint }
+    p.icon(.Folder,16.0,left,y+58.0,tint)
+    let change = right-p.letters.width("Change folder…",font)
+    let end = if own { change-8.0-p.letters.width("Reset",font) } else { change }
+    p.line(folder,abdm.letters.small(),abdm.paint.rect(left+24.0,y+58.0,end-left-32.0,font.height()),.Left,tint)
+    if own && p.link("$key/reset",end,y+58.0,"Reset") { h.edit(.Folder { index,folder: .None }) }
+    if p.link("$key/change",change,y+58.0,"Change folder…") { h.asks.push(.Browse { category: .Some(index),start: folder }) }
+    p.icon_button("$key/remove",abdm.paint.rect(x+w-46.0,y+height/2.0-18.0,36.0,36.0),.Trash,"Remove category",abdm.pane.IconLook { hover_tint: th.bad })
+}
+
+priv fn Home.rule_edit(mut h: Home, index: u64, move edit: Edit) {
+    let _ = h.prefs.rules.remove(index)
+    h.edit(edit)
+}
+
+priv fn Home.rule_row(mut h: Home, mut p: abdm.pane.Pane, index: u64, x: f64, y: f64, w: f64) -> (f64,bool) needs { abdm.letters.Gdi } {
+    let (th,key,r) = (p.theme,"rule/$index",h.prefs.settings.speed_schedule[index].clone())
+    let why = h.prefs.rules.lookup(index) ?? ""
+    let height = 116.0+if why.len() > 0 { 12.0+p.notice_height(why,.Bad,w-32.0) } else { 0.0 }
+    p.panel(abdm.paint.rect(x,y,w,height))
+    if p.days(key,x+16.0,y+18.0,day_mask(r.days),true) is .Some(day) {
+        let days = toggled(r.days,day)
+        if days.is_empty() { h.prefs.rules.insert(index,"At least one day is needed.") }
+        else { h.rule_edit(index,.Days { index,days }) }
+    }
+    let remove = p.icon_button("$key/remove",abdm.paint.rect(x+w-52.0,y+16.0,36.0,36.0),.Trash,"Remove rule",abdm.pane.IconLook { hover_tint: th.bad })
+    let left = x+16.0
+    let font = abdm.letters.body()
+    for label in ["From","to","at most"] {
+        p.write(label,font,left,y+82.0-font.height()/2.0,th.muted)
+        left += p.letters.width(label,font)+10.0
+        let limit = label == "at most"
+        let width: f64 = if limit { 150.0 } else { 84.0 }
+        let text = if limit { limit_text(r.limit) } else { abdm.words.time(if label == "From" { r.start_minute } else { r.end_minute }) }
+        let look = if limit { abdm.pane.FieldLook { number: true, unit: "KB/s", placeholder: "no limit" } } else { abdm.pane.FieldLook {} }
+        let news = p.field("$key/$label",abdm.paint.rect(left,y+64.0,width,36.0),text,look)
+        if news.entered {
+            if limit {
+                if abdm.words.parse_number(news.text).is_none() { h.prefs.rules.insert(index,"The limit is a number of KB/s, or empty for no limit.") }
+                else { h.rule_edit(index,.Limit { index,bytes: scaled(news.text,1024) }) }
+            } else if abdm.words.parse_time(news.text) is .Some(minute) {
+                h.rule_edit(index,if label == "From" { .Start { index,minute } } else { .End { index,minute } })
+            } else { h.prefs.rules.insert(index,"This is not a time. Write it like 09:30.") }
+        }
+        left += width+10.0
+    }
+    if why.len() > 0 { let _ = p.notice(why,.Bad,x+16.0,y+112.0,w-32.0) }
+    (height,remove)
+}
+
+priv fn Home.settings_lists(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) -> f64 needs { abdm.letters.Gdi } {
+    let folders = h.prefs.section == .Folders
+    let font = abdm.letters.strong().weighing(600)
+    p.write(if folders { "Categories" } else { "Schedule" },font,x,y+22.0,p.theme.text)
+    let hint = if folders { "Files go into a category by their type. Separate the types with spaces." } else { "Another limit at set times, for example slower while you work. The first rule that applies counts." }
+    let top = y+32.0+font.height()
+    top += p.lines(hint,abdm.letters.small(),x,top,w,p.theme.faint)+10.0
+    let gone: Option<u64> = .None
+    if folders {
+        for i in 0..h.prefs.settings.categories.len() {
+            if h.category_row(mut p,i,x,top,w) { gone = .Some(i) }
+            top += 82.0+abdm.letters.small().height()
+        }
+    } else {
+        for i in 0..h.prefs.settings.speed_schedule.len() {
+            let (height,remove) = h.rule_row(mut p,i,x,top,w)
+            if remove { gone = .Some(i) }
+            top += height+10.0
+        }
+    }
+    if gone is .Some(index) {
+        if folders { h.edit(.RemoveCategory { index }) }
+        else { h.prefs.rules.clear(); h.edit(.RemoveRule { index }) }
+    }
+    let text = if folders { "Add category" } else { "Add rule" }
+    let width = p.button_width(text,.Plus,.Plain)
+    if p.button(text,abdm.paint.rect(x,top,width,34.0),text,.Plus,.Plain,true) { h.edit(if folders { .AddCategory } else { .AddRule }) }
+    top+34.0
+}
+
+fn Home.show_settings(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi } {
+    let sections: Vec<(Section,abdm.icons.Glyph,str)> = [
+        (.General,.Sliders,"General"),(.Folders,.Folder,"Folders"),(.Downloads,.Download,"Downloads"),(.Speed,.Gauge,"Speed limit"),
+        (.Connection,.Globe,"Connection"),(.Video,.Video,"Video sites"),(.Browser,.Link,"Browser"),(.Updates,.Sparkle,"Updates and about")
+    ]
+    let (th,left,top) = (p.theme,area.x+24.0,area.y+4.0)
+    for (section,glyph,text) in sections {
+        let id = "section/$section"
+        let box = abdm.paint.rect(left,top,178.0,42.0)
+        if p.press(id,box,true) { h.prefs.choose(section) }
+        let selected = h.prefs.section == section
+        let lit = p.fade("$id/lit",selected,abdm.theme.QUICK)
+        let over = p.fade("$id/over",p.hover(id),abdm.theme.QUICK)
+        let base = if p.is_down(id) { th.press } else { abdm.paint.with_alpha(th.hover,abdm.paint.alpha_of(th.hover)*over) }
+        p.canvas.fill_plain(box,12.0,abdm.paint.mix(base,abdm.paint.with_alpha(th.accent,if th.dark { 0.22 } else { 0.13 }),lit))
+        p.icon(glyph,20.0,left+14.0,top+11.0,if selected { th.accent_ink } else { th.muted })
+        p.line(text,abdm.letters.body().weighing(if selected { 600 } else { 500 }),abdm.paint.rect(left+46.0,top,132.0,42.0),.Left,if selected { th.text } else { th.muted })
+        p.ring(id,box,12.0)
+        top += 46.0
+    }
+    if h.prefs.reset { p.scroll_to("settings",0.0,0.0); h.prefs.reset = false }
+    let s = p.scroll("settings",abdm.paint.rect(left+186.0,area.y,area.w-210.0,area.h),h.prefs.height)
+    let (x,y,w,section) = (left+200.0,s.y,area.w-248.0,h.prefs.section)
+    if section == .Video || section == .Updates { y += h.status_panel(mut p,x,y,w) }
+    let rows = rows_of(h.prefs)
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        if row.group.len() > 0 {
+            y += if i == 0 && section != .Video && section != .Updates { 24.0 } else { 46.0 }
+            let font = abdm.letters.strong().weighing(600)
+            p.write(row.group,font,x,y-font.height(),th.text)
+            y += 10.0
+        }
+        let (first,last) = ends(rows,i)
+        y += h.setting_row(mut p,row,first,last,x,y,w)
+    }
+    match section {
+        .Folders | .Speed => y = h.settings_lists(mut p,x,y,w)
+        .Browser => y = h.browser_panels(mut p,x,y+14.0,w)
+        .Updates => y = h.about_panel(mut p,x,y+14.0,w)
+        _ => ()
+    }
+    let height = y-s.y+28.0
+    if std.f64.abs(height-h.prefs.height) > 0.01 { h.prefs.height = height; p.again(0.0) }
+    p.scrolled("settings",s)
+}
+
+test "groups have round ends" {
+    let rows = items(.Connection,abdm.settings.Settings {})
+    let row = rows[0].clone()
+    assert row.group == "Connections" && row.kind == .Stepper && row.value == 8 && row.maximum == 100
+    assert ends(rows,0) == (true,false)
+    assert ends(rows,2) == (false,true)
+    assert ends(rows,3) == (true,false)
+    assert ends(rows,6) == (false,true)
+}

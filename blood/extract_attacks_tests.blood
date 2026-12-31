@@ -1,0 +1,48 @@
+/// Archives that were made to do harm.
+namespace abdm.extract
+
+priv fn octal(n: u64, digits: u64) -> str { let (text, left) = ("", n); for _ in 0..digits { text = "${left % 8}$text"; left = left / 8 }; text }
+
+/// One entry of a tar archive. `kind`: "0" a file, "5" a folder.
+priv fn tar_entry(mut out: Vec<u8>, name: str, mode: str, kind: str, content: str) {
+    let h = Vec.filled<u8>(512, 0)
+    for (at, text) in [(0u64, name.clone()), (100, mode.clone()), (108, "0000000"), (116, "0000000"), (124, octal(content.len(), 11u64)), (136, "14000000000"), (148, "        "), (156, kind.clone()), (257, "ustar"), (263, "00")] {
+        for i in 0..text.len() { h[at + i] = text.byte(i) }
+    }
+    let sum: u64 = 0
+    for b in h { sum += b.to_u64() }
+    let text = octal(sum, 6u64)
+    for i in 0..6u64 { h[148 + i] = text.byte(i) }
+    h[154] = 0
+    for b in h { out.push(b) }
+    for b in std.bytes.of_str(content) { out.push(b) }
+    while out.len() % 512 != 0 { out.push(0) }
+}
+
+test "a name of an archive with letters that become longer or shorter" {
+    for (name, folder) in [("\u{130}\u{130}.zip", "\u{130}\u{130}"), ("\u{212A}.TAR.GZ", "\u{212A}"), ("\u{23A}\u{1E9E}.Part1.RAR", "\u{23A}\u{1E9E}"), ("\u{130}.\u{212A}", "\u{130}.\u{212A}"), ("\u{130}", "\u{130}"), (".zip", "archive"), ("Photos.Part01.rar", "Photos")] {
+        check(folder_name(name), folder_name(name) == folder)
+        let _ = is_archive(name)
+    }
+}
+
+test "Explorer ignores a desktop.ini from an archive" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows } {
+        let dir = new_folder()?
+        for (archive, top) in [("one", ""), ("two", "other/")] {
+            let out: Vec<u8> = []
+            if top != "" { tar_entry(mut out, "./", "0000555", "5", ""); tar_entry(mut out, "read.txt", "0000644", "0", "hello") }
+            tar_entry(mut out, "${top}pics/", "0000555", "5", "")
+            tar_entry(mut out, "${top}pics/desktop.ini", "0000644", "0", "[.ShellClassInfo]\r\n")
+            for _ in 0..1024u32 { out.push(0) }
+            std.sys.Fs.write("$dir\\$archive.tar", out)?
+            let e = match try unpack("$dir\\$archive.tar", 7, 0, .None, { => false }) { .Ok(e) => e, .Err(why) => { check(why.text, false); return } }
+            let place = match try e.place() { .Ok(place) => place.clone(), .Err(why) => { check(why.text, false); return } }
+            let inner = if top == "" { place.clone() } else { "$place\\other\\pics" }
+            for folder in [place.clone(), inner.clone()] { check(folder, (abdm.windows.attributes(folder) ?? 5) & 5 == 0) }
+            check("the file", abdm.windows.attributes("$inner\\desktop.ini") is .Some(_))
+            clean_up(dir, 7)
+        }
+        abdm.windows.delete_folder(dir)?
+    }
+}

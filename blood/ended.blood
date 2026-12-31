@@ -1,0 +1,333 @@
+/// What the user hears of when a download ends, as in the original app: "Download Completed", or "Download Error" with an
+/// explanation.
+namespace abdm.ended
+
+@derive(Copy, Eq, std.Show)
+pub enum Wish {
+    Open, OpenWith, ShowFolder, ShowExtracted
+    /// The user pulls the file out of the window.
+    DragOut
+    /// Do what helps against the failure.
+    Act
+    Copy
+}
+
+// -------------------------------------------------------------- "Download Completed"
+
+pub const DONE_WIDTH: f64 = 450.0
+pub const DONE_HEIGHT: f64 = 158.0
+
+/// The line under the name: what came of extracting the file, or else of the virus scan.
+@derive(Eq, std.Show)
+pub struct Note {
+    pub text: str = ""
+    pub tone: abdm.compact.Tone = .Plain
+    /// Pressing it shows the extracted files.
+    pub opens: bool = false
+}
+
+pub fn note_about(d: abdm.manager.Snapshot) -> Note {
+    match d.extracted {
+        .Some(o) if o.result == "extracted" => return Note { text: "Extracted to \"${last_part(o.detail)}\" (click to show)", tone: .Good, opens: true }
+        .Some(o) => return Note { text: "Not extracted: ${o.detail}", tone: .Bad }
+        .None => ()
+    }
+    if d.scan is .Some(o) { if o.result == "clean" { return Note { text: "Virus scan: no threats found" } } }
+    Note {}
+}
+priv fn last_part(path: str) -> str { let name = abdm.names.file_name(path); if name.is_empty() { path.clone() } else { name } }
+
+pub struct Completed {
+    pub id: u64
+    pub kind: abdm.state.FileKind
+    pub name: str
+    pub size: str
+    pub note: Note
+    pub wish: Option<Wish> = .None
+    /// Something is done with the file at the moment.
+    pub is_busy: bool = false
+    above: abdm.compact.Above = abdm.compact.Above {}
+    slide: Slide = Slide {}
+    /// The file has left with this press already.
+    is_pulled: bool = false
+}
+
+pub fn completed(d: abdm.manager.Snapshot) -> Completed {
+    Completed { id: d.id, kind: abdm.state.of_download(d), name: d.name.clone(), size: abdm.words.size(d.content_length ?? d.downloaded), note: note_about(d) }
+}
+pub fn Completed.title(w: Completed) -> str { "100%-${w.name}" }
+
+/// A line of text that slides through when it is too long for its place: three times, then it rests. Pointing at it starts it
+/// again.
+struct Slide { is_there: bool = false, had_mouse: bool = false, since: f64 = -1.0 }
+
+/// It rests, and then goes 30 pixels each second.
+const REST: f64 = 1200.0
+
+priv fn Slide.show(mut s: Slide, mut p: abdm.pane.Pane, text: str, room: abdm.paint.Rect) needs { abdm.letters.Gdi } {
+    let (font, ink) = (abdm.compact.body(), abdm.compact.of(p).text)
+    let whole = p.letters.width(text, font)
+    p.region("slide", room)
+    let has_mouse = p.hover("slide")
+    if (!s.is_there || (has_mouse && !s.had_mouse && s.since < 0.0)) && whole > room.w && !p.calm { s.since = p.now }
+    s.is_there = true
+    s.had_mouse = has_mouse
+    // From the text to the same text behind it.
+    let step = whole + room.w / 3.0
+    let round = REST + step / 30.0 * 1000.0
+    if s.since >= 0.0 && p.now - s.since >= round * 3.0 { s.since = -1.0 }
+    if s.since < 0.0 { p.line(text, font, room, .Left, ink); return }
+    let at = (p.now - s.since) - std.f64.floor((p.now - s.since) / round) * round
+    let gone = std.f64.max(at - REST, 0.0) / 1000.0 * 30.0
+    p.again(if at < REST { REST - at } else { 32.0 })
+    let old = p.canvas.clip_to(room)
+    for x in [0.0f64, step] { p.write(text, font, room.x + x - gone, room.y + (room.h - font.height()) / 2.0, ink) }
+    p.canvas.unclip(old)
+}
+
+pub fn Completed.show(mut w: Completed, mut p: abdm.pane.Pane) -> abdm.small.Reply needs { abdm.letters.Gdi } {
+    let reply = abdm.compact.frame(mut p, w.title(), false, false)
+    let (c, body, strong) = (abdm.compact.of(p), abdm.compact.body(), abdm.compact.heading().weighing(700))
+    let has_note = !w.note.text.is_empty()
+    let (top, high) = (abdm.compact.TITLE + 8.0, if has_note { 63.0f64 } else { 48.0 })
+    // The icon and the size.
+    let left = std.f64.max(p.letters.width(w.size, body), 24.0)
+    let y = top + (high - 28.0 - body.height()) / 2.0
+    p.icon(abdm.compact.glyph(w.kind), 24.0, 16.0 + (left - 24.0) / 2.0, y, c.text)
+    p.line(w.size, body, abdm.paint.rect(16.0, y + 28.0, left + 0.5, body.height()), .Middle, c.text)
+    // The tick is drawn like with a pen, from its left end to its right one.
+    let (x, room) = (left + 32.0, p.w - left - 48.0)
+    let drawn = abdm.theme.eased(.Sine, (p.go_from("drawn", 0.0, 480.0, 480.0, .Linear) - 120.0) / abdm.theme.SLOW)
+    let old = p.canvas.clip_to(abdm.paint.rect(x, top, 24.0 * drawn, 24.0))
+    p.icon(.CompactCheck, 24.0, x, top, c.good)
+    p.canvas.unclip(old)
+    p.line("Download Completed", strong, abdm.paint.rect(x + 28.0, top, room - 28.0, 24.0), .Left, c.good)
+    let name = w.name.clone()
+    w.slide.show(mut p, name, abdm.paint.rect(x, top + 32.0, room, 16.0))
+    if has_note {
+        let (line, ink) = (abdm.paint.rect(x, top + 48.0, room, 15.0), if w.note.tone == .Plain { c.faded(0.75) } else { c.ink(w.note.tone) })
+        let small = abdm.compact.small()
+        if w.note.opens { if abdm.compact.link(mut p, "note", line, w.note.text, ink) { w.ask(.ShowExtracted) } }
+        else { p.line(w.note.text, small, abdm.paint.rect(x, line.bottom() - small.height(), room, small.height()), .Left, ink) }
+    }
+    // The buttons. Holding the first one down lets the user choose the program.
+    let y = abdm.compact.footer(mut p)
+    let look = abdm.compact.ButtonLook {}
+    let x = 16.0
+    let pressed = abdm.compact.button(mut p, "open", x, y, "Open", look)
+    if w.above.hold(mut p, "open") { w.wish = .Some(.OpenWith) } else if pressed && !w.above.is_over { w.ask(.Open) }
+    if pressed { w.above.is_over = false }
+    x += abdm.compact.button_width(mut p, "Open", 24.0) + 8.0
+    if abdm.compact.button(mut p, "folder", x, y, "Open Folder", look) { w.ask(.ShowFolder) }
+    x += abdm.compact.button_width(mut p, "Open Folder", 24.0) + 8.0
+    w.grip(mut p, abdm.paint.rect(x, y, 28.0, 28.0))
+    if abdm.compact.button(mut p, "close", p.w - 16.0 - abdm.compact.button_width(mut p, "Close", 24.0), y, "Close", look) { reply = .No }
+    if p.take(.Escape).is_some() { reply = .No }
+    reply
+}
+
+/// Do something with the file, once. If that works, the window has done its job.
+priv fn Completed.ask(mut w: Completed, wish: Wish) { if !w.is_busy { w.is_busy = true; w.wish = .Some(wish) } }
+
+/// Pulling at it takes the file to another program.
+priv fn Completed.grip(mut w: Completed, mut p: abdm.pane.Pane, area: abdm.paint.Rect) {
+    let (c, id) = (abdm.compact.of(p), "grip")
+    p.region_with(id, area, .Grab, false)
+    if p.pressed(id) { w.is_pulled = false }
+    abdm.compact.face(mut p, id, area, abdm.paint.plain(c.line), c.surface, abdm.paint.plain(0), p.hover(id), p.held(id))
+    p.icon_in(.CompactDrag, 16.0, area, c.text)
+    p.hint(id, "Drag the file to another app")
+    let (dx, dy) = p.dragged(id)
+    if p.held(id) && !w.is_pulled && (std.f64.abs(dx) > 4.0 || std.f64.abs(dy) > 4.0) { w.is_pulled = true; w.wish = .Some(.DragOut) }
+}
+
+// -------------------------------------------------------------- "Download Error"
+
+pub const FAILED_WIDTH: f64 = 400.0
+pub const FAILED_HEIGHT: f64 = 298.0
+/// So many characters of the link fit into the window.
+const LINK_LENGTH: u64 = 54
+
+pub struct Failed {
+    pub id: u64
+    pub way_out: abdm.explain.WayOut
+    pub wish: Option<Wish> = .None
+    name: str
+    link: str
+    about: abdm.explain.Explanation
+}
+
+pub fn failed(d: abdm.manager.Snapshot) -> Failed {
+    let about = abdm.explain.why(d)
+    Failed { id: d.id, way_out: about.way_out, name: d.name.clone(), link: d.link.clone(), about }
+}
+
+/// What the button is called that leads out of a failure.
+pub fn name_of(way: abdm.explain.WayOut) -> str { match way { .None => "", .Retry => "Try Again", .Restart => "Restart Download", .Renew => "Get New Address" } }
+
+/// All of it, to ask somebody for help.
+pub fn Failed.report(w: Failed) -> str { "${w.about.title}\n${w.name}\n${w.link}\n\n${w.about.what_happened}\n\nSuggestion: ${w.about.what_to_do}" }
+
+pub fn Failed.show(mut w: Failed, mut p: abdm.pane.Pane) -> abdm.small.Reply needs { abdm.letters.Gdi } {
+    let reply = abdm.compact.frame(mut p, "Download Error", false, false)
+    let (c, body, strong) = (abdm.compact.of(p), abdm.compact.body(), abdm.compact.heading().weighing(700))
+    let words = strong.height() + 4.0 + body.height()
+    let middle = abdm.compact.TITLE + 16.0 + words / 2.0
+    // The icon, with a ring that spreads from it once.
+    let spread = abdm.theme.eased(.Out, (p.go_from("spread", 0.0, 800.0, 800.0, .Linear) - 150.0) / 650.0)
+    if spread < 1.0 {
+        let size = 28.0 + 22.0 * spread
+        p.canvas.border(abdm.paint.rect(32.0 - size / 2.0, middle - size / 2.0, size, size), size / 2.0, 2.0, abdm.paint.with_alpha(c.bad, 0.5 * (1.0 - spread)))
+    }
+    let a = abdm.compact.arriving(mut p, "alarm")
+    p.icon(.CompactInfo, 32.0, 16.0, middle - 16.0, c.bad)
+    abdm.compact.arrived(mut p, a)
+    let y = middle - words / 2.0
+    p.line(w.about.title, strong, abdm.paint.rect(64.0, y, p.w - 80.0, strong.height()), .Left, c.text)
+    p.line(abdm.words.middle(w.link, LINK_LENGTH), body, abdm.paint.rect(64.0, y + strong.height() + 4.0, p.w - 80.0, body.height()), .Left, c.faded(0.8))
+    let below = middle + words / 2.0 + 8.0
+    abdm.compact.line(mut p, 16.0, below, p.w - 32.0)
+    // What happened, and what to do.
+    let area = abdm.paint.rect(16.0, below + 1.0, p.w - 32.0, p.h - 45.0 - below - 1.0)
+    let (room, first) = (area.w - 26.0, "${w.name}\n\n${w.about.what_happened}")
+    let (h, more) = (p.lines_height(first, body, room), p.lines_height(w.about.what_to_do, body, room))
+    let s = abdm.compact.scroll(mut p, "why", area, 16.0 + h + 8.0 + strong.height() + 2.0 + more, 0.0)
+    let y = s.y + 8.0
+    let _ = p.lines(first, body, area.x + 8.0, y, room, c.text)
+    y += h + 8.0
+    p.write("Suggestion:", strong, area.x + 8.0, y, c.good)
+    let _ = p.lines(w.about.what_to_do, body, area.x + 8.0, y + strong.height() + 2.0, room, c.text)
+    abdm.compact.scrolled(mut p, "why", s, 12.0, 0.0)
+    // The buttons.
+    let (y, look) = (abdm.compact.footer(mut p), abdm.compact.ButtonLook {})
+    let way = name_of(w.way_out)
+    if !way.is_empty() && abdm.compact.button(mut p, "act", 16.0, y, way, look) { w.wish = .Some(.Act) }
+    let ok = p.w - 16.0 - abdm.compact.button_width(mut p, "OK", 24.0)
+    if abdm.compact.button(mut p, "copy", ok - 8.0 - abdm.compact.button_width(mut p, "Copy", 24.0), y, "Copy", look) { w.wish = .Some(.Copy) }
+    if abdm.compact.button(mut p, "ok", ok, y, "OK", look) { reply = .No }
+    if p.take(.Escape).is_some() { reply = .No }
+    reply
+}
+
+// -------------------------------------------------------------- tests
+
+priv fn done(scan: Option<str>, extracted: Option<(str, str)>) -> Note {
+    let d = abdm.state.sample()
+    if scan is .Some(result) { d.scan = .Some(abdm.item.Outcome { result: result.clone() }) }
+    if extracted is .Some(e) { d.extracted = .Some(abdm.item.Outcome { result: e.0.clone(), detail: e.1.clone() }) }
+    note_about(d)
+}
+
+test "the note tells the last step" {
+    assert done(.None, .None) == Note {} && done(.Some("not_scanned"), .None) == Note {}
+    assert done(.Some("clean"), .None).text == "Virus scan: no threats found"
+    assert done(.Some("clean"), .Some(("extracted", "C:\\Downloads\\photos"))) == Note { text: "Extracted to \"photos\" (click to show)", tone: .Good, opens: true }
+    assert done(.None, .Some(("failed", "it is damaged"))) == Note { text: "Not extracted: it is damaged", tone: .Bad }
+}
+
+priv fn once(mut p: abdm.pane.Pane, ms: f64, what: (mut abdm.pane.Pane) -> abdm.small.Reply) -> abdm.small.Reply needs { abdm.letters.Gdi } {
+    p.begin(ms)
+    let reply = what(mut p)
+    p.end()
+    reply
+}
+priv fn at(mut p: abdm.pane.Pane, id: str) -> (f64, f64) { let a = p.area_of(id); (a.x + a.w / 2.0, a.y + a.h / 2.0) }
+
+test "the window of a finished download opens the file once" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.letters.Gdi } {
+        for dark in [true, false] {
+            let p = abdm.pane.pane(DONE_WIDTH, DONE_HEIGHT, 1.5, if dark { abdm.theme.dark() } else { abdm.theme.light() })
+            p.compact = true
+            defer { p.letters.end() }
+            let d = abdm.state.sample()
+            d.name = "A film with a long name that does not fit into the window, part 1 of 2 (Full HD).mkv"
+            d.content_length = .Some(52_428_800)
+            d.extracted = .Some(abdm.item.Outcome { result: "extracted", detail: "C:\\Downloads\\photos" })
+            let w = completed(d)
+            assert w.title().starts_with("100%-A film")
+            assert once(mut p, 0.0, { mut p => w.show(mut p) }) == .None
+            // The long name begins to move.
+            assert once(mut p, 1000.0, { mut p => w.show(mut p) }) == .None && p.next <= 200.0 && p.next > 0.0
+            abdm.bitmap.keep("completed-$dark", p)
+            let (x, y) = at(mut p, "open")
+            p.happen(.MouseDown { button: .Left, x, y, double: false, held: abdm.pane.Held {} })
+            assert once(mut p, 1100.0, { mut p => w.show(mut p) }) == .None
+            p.happen(.MouseUp { button: .Left, x, y })
+            assert once(mut p, 1200.0, { mut p => w.show(mut p) }) == .None && w.wish == .Some(.Open) && w.is_busy
+            // Not a second time.
+            w.wish = .None
+            w.ask(.ShowFolder)
+            assert w.wish is .None
+            // Held down for longer, it is about the program instead.
+            p.happen(.MouseDown { button: .Left, x, y, double: false, held: abdm.pane.Held {} })
+            let _ = once(mut p, 2000.0, { mut p => w.show(mut p) })
+            assert w.wish is .None
+            let _ = once(mut p, 2501.0, { mut p => w.show(mut p) })
+            assert w.wish == .Some(.OpenWith)
+            w.wish = .None
+            w.is_busy = false
+            p.happen(.MouseUp { button: .Left, x, y })
+            let _ = once(mut p, 2600.0, { mut p => w.show(mut p) })
+            assert w.wish is .None
+            // The name rests after three rounds.
+            let _ = once(mut p, 200_000.0, { mut p => w.show(mut p) })
+            let _ = once(mut p, 200_500.0, { mut p => w.show(mut p) })
+            assert p.next < 0.0
+            p.happen(.KeyDown { key: .Escape, held: abdm.pane.Held {} })
+            assert once(mut p, 201_000.0, { mut p => w.show(mut p) }) == .No
+        }
+    }
+}
+
+test "the grip lets the file go once it is pulled" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        let p = abdm.pane.pane(DONE_WIDTH, DONE_HEIGHT, 1.0, abdm.theme.dark())
+        p.compact = true
+        defer { p.letters.end() }
+        let w = completed(abdm.state.sample())
+        let _ = once(mut p, 0.0, { mut p => w.show(mut p) })
+        let (x, y) = at(mut p, "grip")
+        p.happen(.MouseDown { button: .Left, x, y, double: false, held: abdm.pane.Held {} })
+        p.happen(.MouseMoved { x: x + 4.0, y })
+        let _ = once(mut p, 1.0, { mut p => w.show(mut p) })
+        assert w.wish is .None
+        p.happen(.MouseMoved { x: x + 5.0, y })
+        let _ = once(mut p, 2.0, { mut p => w.show(mut p) })
+        assert w.wish == .Some(.DragOut)
+        w.wish = .None
+        p.happen(.MouseMoved { x: x + 50.0, y })
+        let _ = once(mut p, 3.0, { mut p => w.show(mut p) })
+        assert w.wish is .None
+    }
+}
+
+test "the window of a failure offers what helps" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.letters.Gdi } {
+        let ways: Vec<str> = []
+        for way in [abdm.explain.WayOut.None, .Retry, .Restart, .Renew] { ways.push(name_of(way)) }
+        assert ways == ["", "Try Again", "Restart Download", "Get New Address"]
+        for dark in [true, false] {
+            let p = abdm.pane.pane(FAILED_WIDTH, FAILED_HEIGHT, 1.5, if dark { abdm.theme.dark() } else { abdm.theme.light() })
+            p.compact = true
+            defer { p.letters.end() }
+            let d = abdm.state.sample()
+            d.status = .Error
+            d.failure = .Some(abdm.manager.Failure { kind: .ServerError, message: "the server answered 503" })
+            let w = failed(d)
+            assert w.report().contains("\nsetup.exe\nhttps://example.com/setup.exe\n\n") && w.report().contains("\n\nSuggestion: ")
+            let _ = once(mut p, 0.0, { mut p => w.show(mut p) })
+            let _ = once(mut p, 2000.0, { mut p => w.show(mut p) })
+            abdm.bitmap.keep("failed-$dark", p)
+            for (id, wish) in [("act", Wish.Act), ("copy", .Copy)] {
+                let (x, y) = at(mut p, id)
+                p.happen(.MouseDown { button: .Left, x, y, double: false, held: abdm.pane.Held {} })
+                p.happen(.MouseUp { button: .Left, x, y })
+                assert once(mut p, 2100.0, { mut p => w.show(mut p) }) == .None && w.wish == .Some(wish)
+            }
+            let (x, y) = at(mut p, "ok")
+            p.happen(.MouseDown { button: .Left, x, y, double: false, held: abdm.pane.Held {} })
+            p.happen(.MouseUp { button: .Left, x, y })
+            assert once(mut p, 2200.0, { mut p => w.show(mut p) }) == .No
+        }
+    }
+}

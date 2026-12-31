@@ -1,0 +1,151 @@
+/// A download as it is saved, in the same form as in the Rust version.
+namespace abdm.item
+
+@derive(std.Json, Eq, std.Show, Copy)
+pub enum Status { Added, Paused, Downloading, Completed, Error }
+
+/// How a download is fetched: a file, a video stream, or a video from a web page.
+@derive(std.Json, Eq, std.Show, Copy)
+pub enum Kind { Http, Hls, Media }
+
+/// What a download was about to do when the app was closed, or crashed.
+@derive(std.Json, Eq, std.Show, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum Interrupted { Running, InQueue }
+
+/// What came of a virus scan ("clean", "threat", "not_scanned") or of extracting ("extracted", "failed").
+@derive(std.Json, Eq, std.Show)
+pub struct Outcome { pub result: str, @std.Json(omit_empty) pub detail: str = "" }
+
+/// What is saved with a download from a video site.
+@derive(std.Json, Eq, std.Show)
+pub struct Media {
+    /// "best", "2160p" ... "360p", "audio" or "mp3".
+    pub format: str = "best"
+    pub title: str = ""
+    pub downloaded: u64 = 0
+    pub total: Option<u64> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct Item {
+    pub id: u64
+    pub link: str
+    pub headers: Map<str, str> = Map.new<str, str>()
+    pub username: Option<str> = .None
+    pub password: Option<str> = .None
+    pub download_page: Option<str> = .None
+    pub user_agent: Option<str> = .None
+    pub folder: str
+    pub name: str
+    /// The user chose the name: the server's suggestion does not replace it.
+    pub name_is_fixed: bool = false
+    /// The folder follows the name into the right category's folder.
+    pub auto_folder: bool = false
+    pub kind: Kind = .Http
+    pub hls_variant: Option<str> = .None
+    /// Video streams: segments that are there, all segments, and bytes.
+    pub hls_progress: Option<Vec<u64>> = .None
+    pub content_length: Option<u64> = .None
+    pub resume_support: Option<bool> = .None
+    pub server_etag: Option<str> = .None
+    pub server_last_modified: Option<str> = .None
+    /// Milliseconds since 1970, like all times here.
+    pub date_added: i64
+    pub start_time: Option<i64> = .None
+    pub last_try: Option<i64> = .None
+    pub complete_time: Option<i64> = .None
+    pub status: Status
+    pub error: Option<str> = .None
+    /// The name of an `abdm.failure.Kind`.
+    pub error_code: Option<str> = .None
+    /// Every byte is on the disk. Only the last steps are left.
+    pub received: bool = false
+    /// Where a received file is until it gets its final name.
+    pub arrived_as: Option<str> = .None
+    /// The name of the file with the sound of a stream, if that comes separately.
+    pub sound: Option<str> = .None
+    pub connections: Option<u32> = .None
+    pub speed_limit: u64 = 0
+    pub checksum: Option<str> = .None
+    pub queue_id: u64 = 0
+    pub scan: Option<Outcome> = .None
+    pub media: Option<Media> = .None
+    pub extract: Option<bool> = .None
+    pub extracted: Option<Outcome> = .None
+    @std.Json(omit_empty) pub interrupted: Option<Interrupted> = .None
+    /// It has a new address, and nobody has checked yet whether the same file is there.
+    /// Only saved while it is so, as in the Rust version.
+    @std.Json(omit_empty) pub renewed: Option<bool> = .None
+}
+
+pub fn new(id: u64, kind: Kind, link: str, folder: str, name: str, now: i64) -> Item {
+    Item { id, kind, link: link.clone(), folder: folder.clone(), name: name.clone(), date_added: now, status: .Added }
+}
+
+/// Where the finished file is.
+pub fn Item.final_path(d: Item) -> str { abdm.names.join(d.folder, d.name) }
+
+/// Where the file is until it gets its final name.
+pub fn Item.temp_path(d: Item) -> str {
+    match d.arrived_as { .Some(place) => abdm.names.join(d.folder, place), .None => abdm.names.join(d.folder, "${d.name}.abdm-part") }
+}
+
+pub fn Item.sound_path(d: Item) -> Option<str> {
+    match d.sound { .Some(name) => .Some(abdm.names.join(d.folder, name)), .None => .None }
+}
+
+/// Where the segments of a video stream are kept until they are joined.
+pub fn Item.stream_folder(d: Item) -> str { abdm.names.join(d.folder, ".abdm-hls-${d.id}") }
+pub fn Item.sound_temp_path(d: Item) -> str { abdm.names.join(d.stream_folder(), "sound.joined") }
+/// Where a download from a video site is put together.
+pub fn Item.site_folder(d: Item) -> str { abdm.names.join(d.folder, ".abdm-media-${d.id}") }
+
+/// The name without its extension. In a title like "Dr. Strange" or "Rocky Vol. 2" there is none, although
+/// there is a dot.
+pub fn stem(name: str) -> str {
+    let .Some(dot) = (try name.rfind(".")).ok() else { return name.clone() }
+    let ending = name[dot + 1..name.len()]
+    let has_letter = false
+    if ending.is_empty() || ending.len() > 5 { return name.clone() }
+    for i in 0..ending.len() {
+        let c = ending.byte(i)
+        let is_letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !is_letter && !(c >= '0' && c <= '9') { return name.clone() }
+        has_letter = has_letter || is_letter
+    }
+    if has_letter { name[0..dot].clone() } else { name.clone() }
+}
+
+/// The download is done: passwords and cookies are not needed any more, so they do not stay on the disk.
+pub fn Item.forget_secrets(mut d: Item) {
+    d.password = .None
+    for name in d.headers.keys() { if abdm.request.is_secret(name) { let _ = d.headers.shift_remove(name) } }
+}
+
+test "titles are not cut at a dot" {
+    assert stem("master.m3u8") == "master" && stem("a.b.MKV") == "a.b" && stem("Dr. Strange.mp4") == "Dr. Strange"
+    for title in ["Dr. Strange", "Rocky Vol. 2", "S01E01. The start", "Version 1.5", "watch", "The end."] { assert stem(title) == title }
+}
+
+test "downloads of the Rust version can be read" {
+    let old = "{\"id\":4,\"link\":\"https://x.com/a.m3u8\",\"folder\":\"C:\\\\d\",\"name\":\"a.ts\",\"kind\":\"Hls\",\"hls_progress\":[3,10,4096],\"date_added\":5,\"status\":\"Error\",\"error\":\"server responded with HTTP 403\",\"error_code\":\"http_403\",\"some_old_field\":1,\"scan\":{\"result\":\"clean\"},\"interrupted\":\"in_queue\",\"headers\":{\"Cookie\":\"a=1\"}}"
+    let d = std.json.decode<Item>(old)?
+    assert d.hls_progress == .Some([3, 10, 4096]) && abdm.failure.kind_named(d.error_code ?? "") == .Forbidden
+    assert d.interrupted == .Some(.InQueue) && d.scan == .Some(Outcome { result: "clean" }) && d.folder == "C:\\d"
+    assert d.headers.get_cloned("Cookie") == .Some("a=1") && d.temp_path() == "C:\\d\\a.ts.abdm-part"
+    let saved = std.json.encode(d)
+    assert saved.contains("\"hls_progress\":[3,10,4096]") && saved.contains("\"scan\":{\"result\":\"clean\"}") && saved.contains("\"error_code\":\"http_403\"")
+    assert !saved.contains("renewed") && saved.contains("\"kind\":\"Hls\"") && saved.contains("\"interrupted\":\"in_queue\"")
+    assert std.json.decode<Item>(saved)? == d
+    assert (try std.json.decode<Item>("{\"id\":4,\"link\":\"https://x.com/a\"}")).ok() is .None
+}
+
+test "secrets are forgotten" {
+    let d = new(1, .Http, "https://x.com/", "C:\\d", "a", 1)
+    d.password = .Some("pw")
+    d.headers.insert("Cookie", "a=1")
+    d.headers.insert("Accept", "x")
+    d.forget_secrets()
+    assert d.password is .None && d.headers.keys() == ["Accept"]
+}

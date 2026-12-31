@@ -1,0 +1,67 @@
+namespace abdm.manager
+
+/// The page is asked for its title when the download starts.
+test "a video can be added without its title" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let r = app.request("watch?v=1")
+            r.kind = .Some(.Media)
+            r.start = false
+            check("without a name", named(r) == "video.mp4")
+            r.name = .Some("mine.mp4")
+            check("with one", named(r) == "mine.mp4")
+        }?
+    }
+}
+
+priv fn named(r: NewDownload) -> str needs { Core } { match item(add(r) ?? 0) { .Some(d) => d.name.clone(), .None => "nothing" } }
+
+test "a video without the programs says what to do" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let r = app.request("watch?v=1")
+            r.media_format = .Some("360p")
+            r.media_title = .Some("A title")
+            let id = add(r) ?? 0
+            let d = until(id, .Error)
+            check("why", d.failure is .Some(why) && why.message.contains("not set up yet"))
+            check("its name", d.name == "A title.mp4")
+            check("no programs", media_tools_status() == abdm.media.ToolsStatus {})
+        }?
+    }
+}
+
+/// The first video on YouTube, 19 seconds long. This downloads about 120 MB from GitHub, so it only runs when the variable
+/// `ABDM_REAL_SITES` is set.
+test "real site: the programs are installed and a video is downloaded" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        if abdm.process.variable("ABDM_REAL_SITES") is .None { return }
+        with_app { app, raw =>
+            let video = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+            check("not installed yet", (try probe_media(video, { => false })) is .Err(_))
+            let begun = std.sys.Clock.now()
+            match try install_media_tools({ _, _, _ => () }) {
+                .Ok(s) => { let _ = dbg("installed $s in ${(std.sys.Clock.now() - begun) / 1_000_000} ms") }
+                .Err(e) => panic(e.text())
+            }
+            check("ready", media_tools_status().ready())
+            let checking = std.sys.Clock.now()
+            let info = match try probe_media(video, { => false }) { .Ok(info) => info, .Err(e) => { panic(e.text()); abdm.media.Info {} } }
+            { let _ = dbg("looked at the page in ${(std.sys.Clock.now() - checking) / 1_000_000} ms: ${info.heights}") }
+            check("the page", info.title == "Me at the zoo" && !info.heights.is_empty())
+            let r = app.request("")
+            r.link = video.clone()
+            r.media_format = .Some("360p")
+            r.media_title = .Some(info.title.clone())
+            let d = finished(add(r) ?? 0)
+            check(d.name, d.name.starts_with("Me at the zoo.") && app.read(d.name).len() > 100_000)
+            check("no temporary folder is left", (std.sys.Fs.list(app.path("")) ?? []).len() == 1)
+            // A program that was changed is not started.
+            let program = abdm.names.join(data_dir(), "tools\\yt-dlp.exe")
+            let content = std.sys.Fs.read(program) ?? []
+            content.push(0)
+            std.sys.Fs.write(program, content) ?? ()
+            check("changed", match try probe_media(video, { => false }) { .Err(e) => e.text().contains("changed after it was installed"), .Ok(_) => false })
+        }?
+    }
+}

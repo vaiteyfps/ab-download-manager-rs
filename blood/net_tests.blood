@@ -1,0 +1,57 @@
+namespace abdm.net
+
+/// Run `body` with a network and a test site, and stop both after it.
+priv fn shown(r: std.Result<(u64, u64), abdm.failure.Error>) -> str { match r { .Ok(pair) => "${pair.0} ${pair.1}", .Err(e) => e.text() } }
+
+priv fn never() -> bool { false }
+
+priv fn ask(c: Client, link: str, range: Option<(u64, Option<u64>)>) -> (u64, u64) needs { WinHttp, Post, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let r = send(c, abdm.request.new(link, [])?, Ask { range }, { => never() })?
+    let status = r.status
+    match try r.read_all(10_000_000, { => never() }) {
+        .Ok(body) => { r.close(); (status, match body { .Some(b) => b.len(), .None => 0 }) }
+        .Err(e) => { r.close(); fail e }
+    }
+}
+
+test "requests arrive and can be given up" {
+    provide { std.sys.Host, WinHttp, Post.Live, abdm.windows.Windows, std.tasks.PoolTasks } {
+        let site = abdm.site.new(abdm.site.bytes(3_000_000))
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { let _ = try std.sys.Net.close(move listener) }
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let base = "http://127.0.0.1:$port/files"
+        let c = client(abdm.settings.Proxy { mode: .None })?
+        let results: Vec<str> = []
+        scope {
+            let post = fork { run() }
+            let server = fork { site.run(listener) }
+            results.push(shown(try ask(c, "$base/a", .None)))
+            results.push(shown(try ask(c, "$base/a", .Some((10, .Some(19))))))
+            results.push(shown(try ask(c, "http://127.0.0.1:9/a", .None)))
+            // Many at the same time, more than the PC has processors.
+            let all = std.tasks.for_n_bounded(60, 60) { _ => match try ask(c, "$base/a", .None) { .Ok(pair) => pair.1, .Err(_) => 0 } }
+            let sum: u64 = 0
+            for n in all { sum += n }
+            results.push("$sum")
+            // Given up in the middle.
+            let begun = std.sys.Clock.now()
+            results.push(shown(try give_up(c, "$base/a?slow", begun + 300_000_000)))
+            assert std.sys.Clock.now() - begun < 1_000_000_000
+            Post.finish()
+            std.tasks.Task.join_ok(move post)
+            site.stop(port)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert results == ["200 3000000", "206 10", "network error: no connection to the server", "180000000", "cancelled"]
+        c.close()
+    }
+}
+
+priv fn give_up(c: Client, link: str, when: u64) -> (u64, u64) needs { WinHttp, Post, abdm.windows.Windows, std.sys.Clock } fails { abdm.failure.Error } {
+    let r = send(c, abdm.request.new(link, [])?, Ask {}, { => never() })?
+    let result = try r.read_all(10_000_000, { => std.sys.Clock.now() > when })
+    r.close()
+    let _ = result?
+    (0, 0)
+}

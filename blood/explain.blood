@@ -1,0 +1,94 @@
+/// What went wrong with a download, explained like in the original app.
+namespace abdm.explain
+
+/// What the user can do about a failure here.
+@derive(Copy, Eq, std.Show)
+pub enum WayOut {
+    /// Nothing in this app.
+    None
+    /// Go on where it stopped.
+    Retry
+    /// Begin again: what is there cannot be used.
+    Restart
+    /// Find the file at a new address, and go on there.
+    Renew
+}
+
+/// A failure in plain words.
+pub struct Explanation { pub title: str, pub what_happened: str, pub what_to_do: str, pub way_out: WayOut }
+
+/// Whether the download failed in a way that only starting over helps.
+pub fn needs_restart(d: abdm.manager.Snapshot) -> bool { d.status == .Error && why(d).way_out == .Restart }
+
+/// Explain why a download failed.
+pub fn why(d: abdm.manager.Snapshot) -> Explanation {
+    let (kind, message): (abdm.failure.Kind, str) = match d.failure { .Some(f) => (f.kind, f.message.clone()), .None => (.Other, "") }
+    let (title, what_happened, what_to_do, way_out) = texts(kind)
+    // Streams and video sites find their addresses themselves.
+    if way_out == .Renew && !abdm.state.can_renew(d) { way_out = .Retry }
+    if message.len() > 0 {
+        // The message names the threat.
+        if kind == .Threat { what_happened = message } else if tells_more(kind) { what_happened = "$what_happened\n\nMessage: $message" }
+    }
+    Explanation { title, what_happened, what_to_do, way_out }
+}
+
+/// Whether the error itself says something that the explanation does not.
+priv fn tells_more(kind: abdm.failure.Kind) -> bool {
+    match kind { .ClientError | .ServerError | .UnexpectedStatus | .Checksum | .DiskFull | .Write | .Unreachable | .Other => true, _ => false }
+}
+
+/// Title, what happened, what to do, and what the button does.
+priv fn texts(kind: abdm.failure.Kind) -> (str, str, str, WayOut) {
+    match kind {
+        .Unauthorized => ("Authentication Required", "The server requires authentication before allowing the download. Your current session does not have valid credentials.", "Log in through your browser, and get a new address: click the download there again. It then goes on where it stopped.", .Renew)
+        .Forbidden => ("Access Denied", "The server is blocking access to this file. This may be due to missing permissions, region restrictions, or expired access.", "The link has probably expired. Get a new address: click the download on the website again. It then goes on where it stopped.", .Renew)
+        .NotFound => ("Not Found", "The requested file does not exist on the server. It may have been moved, renamed, or deleted.", "Look for the file on the website, and get its new address: click the download there again. It then goes on where it stopped.", .Renew)
+        .ProxyAuthentication => ("Proxy Authentication Required", "The proxy server requires authentication before it can forward your request.", "Check your proxy credentials in settings or disable the proxy if it is not required.", .Retry)
+        .TooManyRequests => ("Too Many Requests", "The server is limiting requests because too many downloads were started in a short period of time.", "Wait before retrying or reduce the number of parallel downloads and connections.", .Retry)
+        .ClientError => ("Request Failed", "The server rejected the download request due to a client-side issue such as an invalid request, missing permissions, or an incorrect URL.", "Check the download link, login status, or access permissions.", .Retry)
+        .ServiceUnavailable => ("Service Unavailable", "The server is temporarily unavailable due to maintenance or overload.", "Try again later or check the service status if available.", .Retry)
+        .ServerError => ("Server Error", "The server encountered an internal error while processing the download request. This is usually temporary and not caused by your device.", "Try again later.", .Retry)
+        .UnexpectedStatus => ("Download Failed", "The server responded with an unexpected HTTP status.", "Try again later or verify the download link. If you are using a proxy or VPN, try disabling it.", .Retry)
+        .FileChanged => ("File Changed", "The file on the server has changed since the download started. The partial download may no longer match the current file.", "Restart the download to ensure file integrity.", .Restart)
+        .Checksum => ("File Damaged", "The file that arrived is not the one the checksum belongs to.", "Restart the download. If it happens again, check that the checksum is the right one for this file.", .Restart)
+        .ResumeNotSupported => ("Resume No Longer Supported", "The server no longer supports resuming this download.", "Restart the download from the beginning.", .Restart)
+        .DiskFull => ("Not Enough Disk Space", "There is not enough free disk space to complete the download.", "Free up disk space and try again.", .Retry)
+        .Write => ("Write Error", "Cannot write to the download destination.", "Choose a different download folder or update folder permissions. Ensure the application has the correct permissions to write to this location.", .Retry)
+        .Timeout => ("Connection Timed Out", "The server took too long to respond and the connection was closed. This usually happens due to slow internet, high server load, or unstable network conditions.", "Check your internet connection and try again.", .Retry)
+        .UnknownHost => ("Server Not Found", "The server address could not be resolved. This usually means the domain name is incorrect, the server is down, or there is a DNS issue on your network.", "Ensure you are connected to the internet, verify the download URL, and try again. If the issue continues, try switching networks.", .Retry)
+        .Unreachable => ("Cannot Connect", "The server could not be reached, or it refused the connection.", "Check your internet connection and try again. If you are using a VPN or proxy, try disabling it.", .Retry)
+        .ConnectionReset => ("Connection Reset", "The connection was unexpectedly closed while downloading the file. This usually happens due to network instability, server interruption, or a firewall closing the connection.", "Check your internet connection and try again. If you are using a VPN or proxy, try disabling it. If the issue persists, it may be caused by the server.", .Retry)
+        .Certificate => ("Secure Connection Failed", "The secure connection could not be established because the server's certificate could not be verified. This may be caused by an incorrect system clock, a misconfigured server, or network interception.", "Check your system date and time.\nIf you are using a proxy, VPN, or antivirus with HTTPS inspection, try disabling it.\nIf the issue persists, the server may have an invalid or misconfigured certificate.", .Retry)
+        .WebPage => ("Web Page Instead of the File", "The server sent a web page instead of the file. The link has probably expired, or the website wants you to sign in first.", "Get a new address: click the download on the website again. It then goes on where it stopped.", .Renew)
+        .Threat => ("Threat Found", "Microsoft Defender found a threat in this file.", "Do not open the file. Delete this download together with its file, and only get it again from a source you trust.", .None)
+        .Other => ("Something Went Wrong", "An unexpected error occurred while downloading the file.", "Try restarting the download. If the issue continues, check your internet connection and the download link.", .Retry)
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+priv fn failed(kind: abdm.failure.Kind, message: str) -> abdm.manager.Snapshot {
+    let d = abdm.state.sample()
+    d.status = .Error
+    d.failure = .Some(abdm.manager.Failure { kind, message: message.clone() })
+    d
+}
+
+test "only some failures need a new start" {
+    let restart: Vec<abdm.failure.Kind> = [.FileChanged, .Checksum, .ResumeNotSupported]
+    let others: Vec<abdm.failure.Kind> = [.Timeout, .NotFound, .WebPage, .Other]
+    for kind in restart { assert needs_restart(failed(kind, "")) }
+    for kind in others { assert !needs_restart(failed(kind, "")) }
+    assert !needs_restart(abdm.state.sample())
+}
+
+test "the error itself is shown where it says more" {
+    assert why(failed(.Other, "boom")).what_happened.ends_with("Message: boom")
+    assert !why(failed(.NotFound, "boom")).what_happened.contains("boom")
+    assert why(failed(.Threat, "Threat: EICAR")).what_happened == "Threat: EICAR"
+    // Lists from older versions do not say why.
+    let old = failed(.Other, "")
+    old.failure = .None
+    assert why(old).title == "Something Went Wrong"
+}

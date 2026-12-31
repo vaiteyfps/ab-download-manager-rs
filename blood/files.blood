@@ -1,0 +1,176 @@
+/// Opening files that were downloaded. The paths always come from the engine, never from a window.
+namespace abdm.files
+
+pub shareable extern service Explorer {
+    fn start_com(reserved: u64, how: u32) -> i32 = "CoInitializeEx"
+    fn end_com() = "CoUninitialize"
+    fn execute(window: u64, @ptr verb: [u16], @ptr file: [u16], arguments: u64, folder: u64, show: i32) -> u64 = "ShellExecuteW"
+    fn choose(window: u64, info: OpenAs) -> i32 = "SHOpenWithDialog"
+    fn parse(@ptr path: [u16], context: u64, mut item: u64, wanted: u32, attributes: u64) -> i32 = "SHParseDisplayName"
+    fn reveal(folder: u64, count: u32, items: u64, flags: u32) -> i32 = "SHOpenFolderAndSelectItems"
+    fn free(item: u64) = "CoTaskMemFree"
+    fn allocate(flags: u32, size: u64) -> u64 = "LocalAlloc"
+    fn put(into: u64, @ptr text: [u16], size: u64) = "RtlMoveMemory"
+    fn let_go(at: u64) -> u64 = "LocalFree"
+    fn known_folder(@ptr id: [u8], flags: u32, user: u64, mut path: u64) -> i32 = "SHGetKnownFolderPath"
+    fn length(text: u64) -> i32 = "lstrlenW"
+    fn read(@ptr mut into: [u16], from: u64, size: u64) = "RtlMoveMemory"
+}
+
+/// The number of the folder "Downloads" (FOLDERID_Downloads).
+const DOWNLOADS: [u8; 16] = [0x90, 0xE2, 0x4D, 0x37, 0x3F, 0x12, 0x65, 0x45, 0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B]
+
+/// The folder "Downloads" of the user: where Windows says it is (it can be moved), or `Downloads` in the home folder.
+pub fn downloads_folder() -> str needs { Explorer, abdm.process.Processes } {
+    let (at, found, id) = (0u64, "", DOWNLOADS)
+    if Explorer.known_folder(id[0..16], 0, 0, mut at) >= 0 && at != 0 {
+        let count = Explorer.length(at).to_u64()
+        let text = Vec.filled<u16>(count + 1, 0)
+        Explorer.read(mut text[0..count + 1], at, count * 2)
+        found = std.utf16.utf16_to_utf8_lossy(text[0..count])
+    }
+    // Also after a failure. Nothing happens without an address.
+    Explorer.free(at)
+    if abdm.names.is_good_folder(found) { return found }
+    abdm.names.join(abdm.process.variable("USERPROFILE") ?? "", "Downloads")
+}
+
+@repr(C)
+pub struct OpenAs { file: u64 = 0, class: u64 = 0, flags: u32 = 5 }
+
+pub bundle Tools = { Explorer, abdm.manager.Store, std.sys.Fs, abdm.windows.Windows }
+
+/// Why a file cannot be opened, for the user.
+@derive(Copy, Eq, std.Show)
+pub enum Problem { Unknown, Unfinished, Threat, Gone, ExtractedGone, FolderGone, Windows { code: u64 } }
+
+pub fn Problem.text(p: Problem) -> str {
+    match p {
+        .Unknown => "The download is no longer in the list."
+        .Unfinished => "The download is not finished yet."
+        .Threat => "Microsoft Defender found a threat in this file."
+        .Gone => "The file is no longer in its folder. It was moved, renamed or deleted."
+        .ExtractedGone => "The extracted files are no longer there."
+        .FolderGone => "The folder is no longer there. It was moved, renamed or deleted."
+        .Windows { code } => "Windows could not open it: Windows error $code"
+    }
+}
+
+/// What can be done with the file of a download.
+@derive(Copy, Eq, std.Show)
+pub enum How { Open, OpenOrShow, OpenWith, ShowInFolder, ShowExtracted }
+
+pub fn carry_out(id: u64, how: How) needs { Tools } fails { Problem } {
+    let com = Explorer.start_com(0, 6)
+    defer { if com >= 0 { Explorer.end_com() } }
+    match how {
+        .Open => open(id)?
+        .OpenOrShow => open_or_show(id)?
+        .OpenWith => choose_program(finished(id)?)
+        .ShowInFolder => show_in_folder(id)?
+        .ShowExtracted => show_extracted(id)?
+    }
+}
+
+priv fn item(id: u64) -> abdm.item.Item needs { Tools } fails { Problem } { match abdm.manager.item(id) { .Some(item) => item, .None => fail .Unknown } }
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+priv fn is_folder(path: str) -> bool needs { abdm.windows.Windows } { match abdm.windows.attributes(path) { .Some(a) => a & 0x10 != 0, .None => false } }
+
+/// The path of a finished file that may be opened.
+pub fn finished(id: u64) -> str needs { Tools } fails { Problem } {
+    let d = item(id)?
+    if d.scan is .Some(scan) { if scan.result == "threat" { fail .Threat } }
+    if d.status != .Completed { fail .Unfinished }
+    let path = d.final_path()
+    if !is_there(path) { fail .Gone }
+    path
+}
+
+/// Open a finished file with its usual program.
+priv fn open(id: u64) needs { Tools } fails { Problem } {
+    let file = finished(id)?
+    if has_usual_program(file) { open_path(file)? } else { choose_program(file) }
+}
+
+/// Whether a program can belong to a file. Without an extension, none does, and Windows makes a guess: asked for `setup`, it
+/// could start a `setup.cmd` beside it.
+fn has_usual_program(file: str) -> bool { abdm.state.extension(abdm.names.file_name(file)) is .Some(_) }
+
+/// Let the user choose the program for a file. Returns when that is done.
+priv fn choose_program(file: str) needs { Explorer } {
+    let units = std.sys.utf8_to_utf16_nul(file)
+    let at = Explorer.allocate(0, units.len() * 2)
+    if at == 0 { return }
+    defer { let _ = Explorer.let_go(at) }
+    Explorer.put(at, units.view_of(), units.len() * 2)
+    let _ = Explorer.choose(0, OpenAs { file: at })
+}
+
+/// Show a download in its folder: the file, what there is of it so far, or just the folder.
+priv fn show_in_folder(id: u64) needs { Tools } fails { Problem } {
+    let d = item(id)?
+    for path in [d.final_path(), d.temp_path()] { if is_there(path) { reveal(path)?; return } }
+    open_folder(d.folder)?
+}
+
+/// Only a folder that is there: asked for a folder `Video` that is gone, Windows starts a `Video.cmd` beside it.
+fn open_folder(folder: str) needs { Tools } fails { Problem } {
+    if !is_folder(folder) { fail .FolderGone }
+    open_path(folder)?
+}
+
+/// Show what an archive was extracted to.
+priv fn show_extracted(id: u64) needs { Tools } fails { Problem } {
+    if item(id)?.extracted is .Some(out) { if out.result == "extracted" && is_there(out.detail) { reveal(out.detail)?; return } }
+    fail .ExtractedGone
+}
+
+/// Open a finished file. If the app itself has deleted an archive after it was extracted, show what came out of it instead.
+priv fn open_or_show(id: u64) needs { Tools } fails { Problem } {
+    match try open(id) {
+        .Ok(_) => ()
+        .Err(.Gone) => if (try show_extracted(id)).is_err() { fail .Gone }
+        .Err(e) => fail e
+    }
+}
+
+priv fn execute(what: str) needs { Explorer } fails { Problem } {
+    let code = Explorer.execute(0, std.sys.utf8_to_utf16_nul("open").view_of(), std.sys.utf8_to_utf16_nul(what).view_of(), 0, 0, 1)
+    if code <= 32 { fail .Windows { code } }
+}
+
+priv fn open_path(path: str) needs { Explorer } fails { Problem } { execute(path.replace("/", "\\"))? }
+
+/// Open a website in the user's browser. Only a web address: Windows would start programs, too.
+pub fn open_website(link: str) needs { Explorer } fails { Problem } {
+    execute(web_address(link)?)?
+}
+
+/// A link as Windows gets it. Quotation marks and spaces are encoded in it, or the browser could take them for more options.
+priv fn web_address(link: str) -> str fails { Problem } {
+    if !abdm.extension.is_web_link(link) { fail .Gone }
+    match try std.url.parse(link.trim()) { .Ok(url) => url.href(), .Err(_) => fail .Gone }
+}
+
+priv fn reveal(path: str) needs { Explorer } fails { Problem } {
+    let place = 0u64
+    let hr = Explorer.parse(std.sys.utf8_to_utf16_nul(path.replace("/", "\\")).view_of(), 0, mut place, 0, 0)
+    if hr < 0 { fail .Windows { code: (hr & 0xFFFF).to_u64() } }
+    defer { Explorer.free(place) }
+    let hr = Explorer.reveal(place, 0, 0, 0)
+    if hr < 0 { fail .Windows { code: (hr & 0xFFFF).to_u64() } }
+}
+
+test "Windows does not have to guess a program" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows, abdm.manager.Store.Live, Explorer } {
+        let dir = std.r#test.TempDir.new()?
+        let _ = try std.sys.write_text(abdm.names.join(dir.path(), "Video.cmd"), "exit")
+        for no_folder in ["Video", "Video.cmd"] { assert (try open_folder(abdm.names.join(dir.path(), no_folder))) == .Err(.FolderGone) }
+        assert has_usual_program("C:\\Downloads\\report.pdf") && !has_usual_program("C:\\Downloads.old\\setup")
+        assert (try open_website("C:\\Windows\\notepad.exe")) == .Err(.Gone) && (try open_website("file:///C:/Windows/notepad.exe")) == .Err(.Gone)
+        assert (try web_address(" https://a.b/x\" --evil \"y?q=\" z\"#\" f ")) == .Ok("https://a.b/x%22%20--evil%20%22y?q=%22%20z%22#%22%20f")
+        assert (try web_address("https://a.b/?a=1&b=%20c#d")) == .Ok("https://a.b/?a=1&b=%20c#d") && (try web_address("file:///C:/x")) == .Err(.Gone)
+        std.r#test.TempDir.close(move dir)?
+    }
+}

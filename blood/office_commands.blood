@@ -1,0 +1,306 @@
+/// What the buttons, keys and menu entries of the main window do, and what follows from the answers to questions.
+namespace abdm.app
+
+/// Only so many windows open when many downloads are to be downloaded again.
+const MOST_AGAIN: u64 = 6
+
+fn Windows.toast(mut ui: Windows, glyph: abdm.icons.Glyph, text: str) { for i in 0..ui.mains.len() { ui.mains[i].home.say(glyph, text); ui.mains[i].win.dirty = true } }
+fn Windows.complain(mut ui: Windows, text: str) { for i in 0..ui.mains.len() { ui.mains[i].home.complain(text); ui.mains[i].win.dirty = true } }
+
+fn Windows.carry_out(mut ui: Windows, ask: abdm.home.Ask) needs { Screen } {
+    match ask {
+        .Run { command, ids, argument } => ui.run_command(command, ids, argument)
+        .SetConnections { id, count } => if (try abdm.manager.set_connections(id, count)) is .Err(e) { ui.complain(e.text()) }
+        .SetLimit { id, limit } => if (try abdm.manager.set_speed_limit(id, std.num.min(limit, 18014398509481983) * 1024)) is .Err(e) { ui.complain(e.text()) }
+        .SetQueue { id, queue } => if (try abdm.manager.move_to_queue(id, queue)) is .Err(e) { ui.complain(e.text()) }
+        .Answer { yes, option } => {
+            let then = std.mem.replace(mut ui.mains[0].then, Then.Nothing)
+            ui.answered(then, yes, option)
+        }
+        .Queue { id, change } => ui.change_queue(id, change)
+        .AddQueue { name } => match try abdm.manager.create_queue(name, 1) {
+            .Ok(id) => { ui.mains[0].queues(); ui.mains[0].home.schedule.choose(id) }
+            .Err(e) => ui.mains[0].home.schedule.problem = e.text()
+        }
+        .Save { edit } => change(.Edit { edit: edit.clone() })
+        .Browse { category, start } => Office.give(.ChooseFolder { window: ui.mains[0].win.hwnd, category, start: start.clone() })
+        .Extension { url } => Office.give(.Website { link: url.clone() })
+        .CopyKey => { copy(ui.mains[0].home.prefs.settings.integration.api_key); ui.toast(.Copy, "Key copied") }
+        .NewKey => if (try abdm.extension.random_token()) is .Ok(key) { ui.mains[0].home.prefs.settings.integration.api_key = key.clone(); change(.Key { key }) }
+        .ChangeTools { remove } => { ui.changing = ui.mains[0].home.prefs.changing.clone(); Office.give(.ChangeTools { remove }) }
+        .Minimize | .ToggleMaximized | .MoveWindow => ()
+        .Close => ui.mains[0].win.asked_close = true
+    }
+}
+
+priv fn Windows.change_queue(mut ui: Windows, id: u64, change: abdm.home.QueueChange) needs { Screen } {
+    let known = abdm.manager.queues()
+    let .Some(at) = known.find_index({ q => q.id == id }) else { return }
+    let (name, at_once) = (known[at].name.clone(), known[at].max_concurrent)
+    let result = match change {
+        .Start => try abdm.manager.start_queue(id)
+        .Stop => try abdm.manager.stop_queue(id)
+        .Delete => try abdm.manager.delete_queue(id)
+        .Rename { name: new } => try abdm.manager.update_queue(id, new, at_once)
+        .AtOnce { count } => try abdm.manager.update_queue(id, name, count)
+        .Plan { plan } => try abdm.manager.set_queue_schedule(id, plan)
+    }
+    ui.mains[0].home.schedule.problem = match result { .Ok(_) => "", .Err(e) => e.text() }
+    ui.mains[0].queues()
+}
+
+// -------------------------------------------------------------- commands
+
+fn Windows.run_command(mut ui: Windows, command: abdm.menus.Command, ids: Vec<u64>, argument: u64) needs { Screen } {
+    match command {
+        .Add => ui.add_new()
+        .AddFromClipboard => ui.add_copied()
+        .StartQueue => ui.run_queue(true)
+        .StopQueue => ui.run_queue(false)
+        .PauseAll => abdm.manager.pause_all()
+        .Activate => ui.activate(ids)
+        .Open => ui.with_finished(ids, .OpenOrShow)
+        .OpenWith => ui.with_finished(ids, .OpenWith)
+        .ShowInFolder => if !ids.is_empty() { Office.give(.File { id: ids[0], how: .ShowInFolder }) }
+        .ShowExtracted => if !ids.is_empty() { Office.give(.File { id: ids[0], how: .ShowExtracted }) }
+        .CopyLink => ui.copy_links(ids)
+        .Resume => ui.resume(ids)
+        .Pause => pause(ui.mains[0].home.list.those(ids, { d => abdm.state.can_pause(d) }))
+        .Toggle => {
+            // Go on with what stands still. If nothing does, pause.
+            if ui.mains[0].home.list.any(ids, { d => abdm.state.can_start(d) }) { ui.resume(ids) }
+            else { pause(ui.mains[0].home.list.those(ids, { d => abdm.state.can_pause(d) })) }
+        }
+        .Restart => ui.restart(ids)
+        .Renew => if !ids.is_empty() { ui.renew(ids[0]) }
+        .DownloadAgain => ui.download_again(ids)
+        .MoveToQueue => ui.move_to_queue(ids, argument)
+        .Delete => ui.delete(ids)
+        .DeleteFinished => ui.delete(ui.mains[0].home.list.those(ui.mains[0].home.list.all(), { d => d.status == .Completed }))
+        .SortBy => {
+            let sorts = abdm.listing.sorts()
+            if argument < sorts.len() { ui.mains[0].home.list.sort_by(sorts[argument]); ui.mains[0].home.list_changed(); ui.mains[0].win.dirty = true }
+        }
+        .WhenDone => if abdm.power.action_at(argument) is .Some(action) { ui.set_when_done(action) }
+        .Theme => change(.Theme { theme: match argument { 0 => .System, 1 => .Light, _ => .Dark } })
+        .CheckForUpdates => Office.give(.CheckForUpdates)
+        .InstallUpdate => Office.give(.InstallUpdate)
+        .Quit => ui.leaving = true
+        _ => ()
+    }
+}
+
+/// Open a finished file, and show what is going on with every other download.
+priv fn Windows.activate(mut ui: Windows, ids: Vec<u64>) needs { Screen } {
+    if ids.is_empty() { return }
+    let .Some(d) = abdm.manager.get(ids[0]) else { return }
+    match d.status {
+        .Completed => Office.give(.File { id: ids[0], how: .OpenOrShow })
+        .Downloading => ui.open_progress(ids[0])
+        _ => { ui.mains[0].home.open_details(.Some(ids[0])); ui.mains[0].win.dirty = true }
+    }
+}
+
+priv fn Windows.with_finished(ui: Windows, ids: Vec<u64>, how: abdm.files.How) needs { Screen } {
+    let done = ui.mains[0].home.list.those(ids, { d => d.status == .Completed })
+    if !done.is_empty() { Office.give(.File { id: done[0], how }) }
+}
+
+priv fn pause(ids: Vec<u64>) needs { abdm.manager.Core } { for id in ids { let _ = try abdm.manager.pause(id) } }
+
+/// Start downloads, or go on with them. Each gets its progress window, if the user wants that.
+fn Windows.start(mut ui: Windows, ids: Vec<u64>) needs { Screen } {
+    let (why, started): (str, Vec<u64>) = ("", [])
+    for id in ids { match try abdm.manager.start(id) { .Ok(_) => started.push(id), .Err(e) => why = e.text() } }
+    ui.show_started(started)
+    if !why.is_empty() { ui.say("The download did not start", why) }
+}
+
+/// Go on with downloads. What failed in a way that only a new start helps begins again.
+priv fn Windows.resume(mut ui: Windows, ids: Vec<u64>) needs { Screen } {
+    let on = ui.mains[0].home.list.those(ids, { d => abdm.state.can_start(d) && !abdm.explain.needs_restart(d) })
+    let over = ui.mains[0].home.list.those(ids, { d => abdm.state.can_start(d) && abdm.explain.needs_restart(d) })
+    ui.start(on)
+    if !over.is_empty() { ui.restart(over) }
+}
+
+/// Start downloads again from the beginning. Asks first if something would be lost by that.
+fn Windows.restart(mut ui: Windows, ids: Vec<u64>) needs { Screen } {
+    let (those, lost): (Vec<u64>, u64) = ([], 0)
+    for id in ids { if abdm.manager.get(id) is .Some(d) { if abdm.state.can_restart(d) {
+        those.push(id)
+        if !abdm.explain.needs_restart(d) { lost += d.downloaded }
+    } } }
+    if those.is_empty() { return }
+    if lost == 0 { Office.give(.Restart { ids: those }); return }
+    ui.ask(abdm.home.Question {
+        glyph: .Refresh, title: "Start over?", yes: "Start over", no: "Cancel", danger: true
+        text: "The ${abdm.words.size(lost)} downloaded so far are deleted, and the download starts again from the beginning."
+    }, .Restart { ids: those })
+}
+
+/// Ask, and take downloads off the list.
+priv fn Windows.delete(mut ui: Windows, ids: Vec<u64>) needs { Screen } {
+    let downloads: Vec<abdm.manager.Snapshot> = []
+    for id in ids { if abdm.manager.get(id) is .Some(d) { downloads.push(d) } }
+    if !downloads.is_empty() { ui.ask(delete_question(downloads), .Delete { ids: ids.clone() }) }
+}
+
+fn delete_question(downloads: Vec<abdm.manager.Snapshot>) -> abdm.home.Question {
+    let (all, finished) = (downloads.len(), 0u64)
+    for d in downloads { if d.status == .Completed { finished += 1 } }
+    abdm.home.Question {
+        glyph: .Trash, yes: "Delete", no: "Cancel", danger: true
+        title: if all == 1 { "Delete \"${abdm.words.middle(downloads[0].name, 60)}\"?" } else { "Delete ${abdm.words.count(all, "download")}?" }
+        text: if finished == 0 { "What was downloaded so far is deleted too." }
+            else if all == 1 { "The file stays on the disk unless you tick the box." }
+            else if finished == all { "The files stay on the disk unless you tick the box." }
+            else { "Unfinished downloads are deleted with what there is of them. Finished files stay on the disk unless you tick the box." }
+        option: if finished == 0 { "" } else if finished == 1 { "Also delete the file from the disk" } else { "Also delete the $finished files from the disk" }
+    }
+}
+
+priv fn Windows.copy_links(mut ui: Windows, ids: Vec<u64>) needs { Screen } {
+    let links: Vec<str> = []
+    for id in ids { if ui.mains[0].home.list.get(id) is .Some(d) { links.push(d.link.clone()) } }
+    if links.is_empty() { return }
+    copy(std.text.join(links, "\r\n"))
+    ui.toast(.Copy, if links.len() == 1 { "Address copied" } else { "Addresses copied" })
+}
+
+priv fn Windows.run_queue(mut ui: Windows, start: bool) needs { Screen } {
+    let .Some(q) = ui.mains[0].home.list.current_queue() else { return }
+    let result = if start { try abdm.manager.start_queue(q.id) } else { try abdm.manager.stop_queue(q.id) }
+    match result {
+        .Ok(_) => if start { ui.toast(.ListPlay, "Queue \"${q.name}\" started") } else { ui.toast(.ListStop, "Queue \"${q.name}\" stopped") }
+        .Err(e) => ui.complain(e.text())
+    }
+}
+
+priv fn Windows.move_to_queue(mut ui: Windows, ids: Vec<u64>, queue: u64) needs { Screen } {
+    let queues = abdm.manager.queues()
+    if queue >= queues.len() { return }
+    for id in ids { if (try abdm.manager.move_to_queue(id, queues[queue].id)) is .Err(e) { ui.complain(e.text()); return } }
+    ui.toast(.Layers, "Moved to \"${queues[queue].name}\"")
+}
+
+// -------------------------------------------------------------- new downloads
+
+/// The copied link, if there is nothing else on the clipboard.
+fn copied_link() -> Option<str> needs { abdm.clipboard.Tools } { abdm.adding.only_link(abdm.clipboard.text() ?? "") }
+
+/// Ask for a link. A copied one is filled in.
+fn Windows.add_new(mut ui: Windows) needs { Screen } { ui.open_add(abdm.adding.just(copied_link() ?? ""), false, false) }
+
+priv fn Windows.add_copied(mut ui: Windows) needs { Screen } {
+    let (links, left_out) = abdm.adding.links_in(abdm.clipboard.text() ?? "")
+    if links.is_empty() { ui.say("Add links from the clipboard", "The clipboard has no http:// or https:// links."); return }
+    let all: Vec<abdm.adding.Link> = []
+    for link in links { all.push(abdm.adding.just(link)) }
+    ui.ask_about(all, left_out, false, false)
+}
+
+priv fn Windows.download_again(mut ui: Windows, ids: Vec<u64>) needs { Screen } {
+    for id in ids.slice(0, std.num.min(ids.len(), MOST_AGAIN)) { if abdm.manager.item(id) is .Some(d) { ui.open_add(abdm.adding.again(d), false, false) } }
+}
+
+// -------------------------------------------------------------- a new address
+
+/// Help the user to find the new address of a download whose old one does not work any more. Many websites make links that
+/// expire. The user clicks the download there again, and the link that comes from the browser goes to this download.
+fn Windows.renew(mut ui: Windows, id: u64) needs { Screen } {
+    let .Some(d) = abdm.manager.item(id) else { return }
+    // Most of what people copy has nothing to do with this download, and nobody is asked about it.
+    if copied_link() is .Some(link) { if link != d.link && could_be(d, link) {
+        ui.ask(abdm.home.Question {
+            glyph: .Link, title: "Use the address you have copied?", yes: "Use it", no: "No, find another"
+            text: "${abdm.words.middle(link, 120)}\n\nThe download goes on there where it stopped, if it is the same file."
+        }, .UseCopied { id, link })
+        return
+    } }
+    ui.find_address(id)
+}
+
+priv fn Windows.find_address(mut ui: Windows, id: u64) needs { Screen } {
+    let .Some(d) = abdm.manager.item(id) else { return }
+    let page: Option<str> = match d.download_page { .Some(page) => if abdm.extension.is_web_link(page) { .Some(page.clone()) } else { .None }, .None => .None }
+    let q = abdm.home.Question { glyph: .Globe, title: "Get a new address", no: "Cancel" }
+    match page {
+        .Some(page) => { q.text = "Click the download again on the website (${abdm.words.host(page)}). It then goes on here where it stopped."; q.yes = "Open the website" }
+        .None => { q.text = "Go to the website in your browser, and click the download there again. It then goes on here where it stopped."; q.yes = "OK" }
+    }
+    ui.ask(q, .Look { id, page })
+}
+
+// -------------------------------------------------------------- answers
+
+fn Windows.answered(mut ui: Windows, then: Then, yes: bool, option: bool) needs { Screen } {
+    match then {
+        .UseCopied { id, link } => if yes { Office.give(.Renew { id, address: abdm.manager.NewAddress { link: link.clone() } }) } else { ui.find_address(id) }
+        _ if !yes => ()
+        .Nothing => ()
+        .Restart { ids } => Office.give(.Restart { ids: ids.clone() })
+        .Delete { ids } => Office.give(.Delete { ids: ids.clone(), files: option })
+        .Look { id, page } => {
+            wait_for_address(.Some(id))
+            if page is .Some(page) { Office.give(.Website { link: page.clone() }) }
+        }
+    }
+}
+
+// -------------------------------------------------------------- the end of a download
+
+/// How the user hears of something.
+@derive(Copy, Eq, std.Show)
+enum Way { Nothing, Notification, Window }
+
+/// `is_watched`: its progress window is open. `has_room`: a window may pop up, because there are not too many yet, and no game
+/// or presentation is on.
+fn way_of(d: abdm.manager.Snapshot, s: abdm.settings.Behavior, is_watched: bool, has_room: bool) -> Way {
+    // What a queue starts by itself does not pop up, unless the user watches it. A failure is seen in the progress window.
+    let (pops_up, notifies) = match d.status {
+        .Completed => (!d.by_queue || is_watched, s.notify_on_complete)
+        .Error => (!d.by_queue && !is_watched, s.notify_on_error)
+        _ => return .Nothing
+    }
+    if pops_up && s.complete_window { return if has_room { .Window } else { .Notification } }
+    if notifies { .Notification } else { .Nothing }
+}
+
+// -------------------------------------------------------------- tests
+
+priv fn some_download(status: abdm.item.Status) -> abdm.manager.Snapshot { let d = abdm.state.sample(); d.status = status; d.by_queue = false; d.name = "a.zip"; d }
+
+test "the question says what is lost" {
+    let q = delete_question([some_download(.Completed)])
+    assert q.title == "Delete \"a.zip\"?" && q.option == "Also delete the file from the disk" && q.text.starts_with("The file stays")
+    let q = delete_question([some_download(.Paused)])
+    assert q.option.is_empty() && q.text == "What was downloaded so far is deleted too."
+    let q = delete_question([some_download(.Completed), some_download(.Completed)])
+    assert q.title == "Delete 2 downloads?" && q.option == "Also delete the 2 files from the disk" && q.text.starts_with("The files stay")
+    assert delete_question([some_download(.Completed), some_download(.Error)]).text.starts_with("Unfinished downloads")
+}
+
+test "the user hears of the end once, in one way" {
+    let s = abdm.settings.Behavior {}
+    s.complete_window = true
+    s.notify_on_complete = false
+    s.notify_on_error = true
+    let (done, failed) = (some_download(.Completed), some_download(.Error))
+    assert way_of(done, s, false, true) == .Window && way_of(done, s, false, false) == .Notification
+    assert way_of(failed, s, false, true) == .Window && way_of(failed, s, true, true) == .Notification
+    assert way_of(some_download(.Paused), s, true, true) == .Nothing
+    done.by_queue = true
+    assert way_of(done, s, false, true) == .Nothing && way_of(done, s, true, true) == .Window
+    s.complete_window = false
+    assert way_of(done, s, true, true) == .Nothing
+    s.notify_on_complete = true
+    assert way_of(done, s, false, true) == .Notification
+}
+
+test "the note has the limit and what the PC does later" {
+    assert note_of((0, false), .Nothing) == ""
+    assert note_of((1_048_576, true), .Nothing) == "Limited to 1 MB/s by schedule" || note_of((1_048_576, true), .Nothing) == "Limited to 1.00 MB/s by schedule"
+    assert note_of((0, false), .Sleep) == "Sleeps when done"
+    assert note_of((1024, false), .ShutDown).ends_with("/s  ·  Shuts down when done")
+}

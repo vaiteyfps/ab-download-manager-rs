@@ -1,0 +1,704 @@
+/// Extracting finished archives with Windows' own `tar.exe` (libarchive: zip, 7z, rar, tar and `.tar.gz`, `.bz2`, `.xz`,
+/// `.zst`).
+///
+/// An archive can come from anyone, so this happens in steps:
+/// 1. It is listed first, and refused if a name in it is absolute, has a drive or climbs out with `..`, or if it holds too
+///    many entries.
+/// 2. It is extracted into a new folder of its own (libarchive itself also refuses `..`, absolute names and writing through
+///    links). The free disk space is watched meanwhile, so an archive bomb cannot fill the disk.
+/// 3. Every link that came out of it is deleted, and every file is marked as downloaded from the internet.
+/// 4. The caller can check the files, and only then are they moved into place, under a name that is not taken. Nothing that
+///    exists is ever replaced.
+///
+/// Links, and names that Windows or `tar.exe` cannot handle, are left out. The rest still arrives, and the user is told what
+/// is missing.
+namespace abdm.extract
+
+/// Why nothing, or not everything, was extracted: a text for the user.
+@derive(Eq, std.Show)
+pub struct Why { pub text: str }
+
+const EXTENSIONS: [str; 13] = [".zip", ".7z", ".rar", ".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"]
+const MAX_ENTRIES: u64 = 100_000
+/// A longer list of names is refused (this holds about 100,000 long ones).
+const MAX_LISTING: u64 = 33_554_432
+/// Of what `tar.exe` has to complain about, this much is read.
+const MAX_ERRORS: u64 = 1_048_576
+const SECOND: u64 = 1_000_000_000
+/// Names that are tried for the contents before giving up.
+const MAX_ATTEMPTS: i64 = 999
+const EMPTY: str = "the archive is empty"
+/// Notes in the work folder under which name the contents are going to be.
+const NOTE: str = "placed"
+/// The folder with the contents in the work folder.
+const CONTENTS: str = "out"
+/// Says in the work folder what of the archive is not in the contents.
+const MISSING: str = "missing"
+const IN_PARTS: str = "it comes in several parts, which Windows' tar.exe cannot put together; when all of them are there, use a program like 7-Zip"
+
+/// What this needs.
+pub bundle Unpacking = { abdm.process.Tools, std.sys.Fs }
+
+// ---- names
+
+/// Whether a file with this name is an archive to extract. Of a RAR archive in several files (`.part1.rar`) only the first
+/// one counts, so that the user is told once, and not for every file, that Windows cannot put them together.
+pub fn is_archive(name: str) -> bool {
+    let name = std.text.ascii_lower_str(name)
+    if name.ends_with(".rar") { if volume(name[0..name.len() - 4].clone()) is .Some(pair) { if pair.1 != 1 { return false } } }
+    for ending in EXTENSIONS { if name.ends_with(ending) { return true } }
+    false
+}
+
+/// The name of the folder for an archive's contents: its own name without the extension ("photos.tar.gz" becomes "photos").
+priv fn folder_name(archive: str) -> str {
+    // Only A to Z become small: other letters can have another length then, and the end would be somewhere else.
+    let (lower, length) = (std.text.ascii_lower_str(archive), archive.len())
+    for ending in EXTENSIONS { if lower.ends_with(ending) { length = std.num.min(length, lower.len() - ending.len()) } }
+    if volume(lower[0..length].clone()) is .Some(pair) { length = pair.0 }
+    let stem = archive[0..length].trim().clone()
+    if stem.is_empty() { "archive" } else { abdm.names.safe(stem) }
+}
+
+/// For "name.part03": the length of "name", and 3.
+priv fn volume(stem: str) -> Option<(u64, u64)> {
+    let at = (try stem.rfind(".part")).ok()?
+    let number = stem[at + 5..stem.len()]
+    if number.is_empty() || number.len() > 4 { return .None }
+    for i in 0..number.len() { if number.byte(i) < '0' || number.byte(i) > '9' { return .None } }
+    .Some((at, std.num.parse_u64(number) ?? 0))
+}
+
+/// Refuse names that could end up outside of the folder that is extracted to. A `:` in the middle of a name cannot do that:
+/// `tar.exe` writes a `_` instead.
+priv fn check_name(name: str) fails { Why } {
+    let path = name.replace("\\", "/")
+    let is_bad = path.starts_with("/")
+    for part in path.split("/") {
+        let has_drive = part.len() >= 2 && part.byte(1) == ':' && ((part.byte(0) | 32) >= 'a' && (part.byte(0) | 32) <= 'z')
+        if part == ".." || has_drive { is_bad = true }
+    }
+    if is_bad { fail Why { text: "the archive contains an unsafe path (${beginning(path, 120)})" } }
+}
+
+/// The first letters of a text.
+priv fn beginning(text: str, most: u64) -> str {
+    let (out, count) = ("", 0u64)
+    for c in text.chars() { if count == most { break }; std.text.push_char(mut out, c); count += 1 }
+    out
+}
+
+/// Whether programs can open something with this name. Windows drops dots and spaces at the end, and `nul` is a device.
+priv fn can_be_opened(name: str) -> bool { !name.ends_with(".") && !name.ends_with(" ") && name.lower() != "nul" }
+
+// ---- RAR archives that come in several files ("volumes")
+
+/// Whether a file is only one part of a RAR archive, by its first bytes. `tar.exe` reads one file only. Of a film that goes
+/// on in the next volume it writes the beginning, fills up the rest with zeros, and reports success.
+priv fn begins_a_volume(start: [u8]) -> bool {
+    let signature = std.bytes.of_str("Rar!\u{1a}\u{7}")
+    if start.len() < 7 { return false }
+    for i in 0..6u64 { if start[i] != signature[i] { return false } }
+    // RAR 4: a checksum (2 bytes), what it is, and flags. The lowest one means "volume".
+    if start[6] == 0 { return start.len() > 10 && start[9] == 0x73 && start[10] & 1 != 0 }
+    if start.len() < 12 || start[6] != 1 || start[7] != 0 { return false }
+    // RAR 5: a checksum (4 bytes), and numbers: the size, what it is (1), flags, the size of extra data if the lowest flag
+    // is set, and the flags of the archive.
+    let found: Vec<u64> = []
+    let (number, shift) = (0u64, 0u64)
+    for i in 12..start.len() {
+        if shift < 63 { number |= (start[i] & 0x7F).to_u64() << shift }
+        shift += 7
+        if start[i] & 0x80 == 0 { found.push(number); number = 0; shift = 0 } else if shift >= 70 { break }
+    }
+    if found.len() < 3 || found[1] != 1 { return false }
+    let at = 3 + (found[2] & 1)
+    found.len() > at && found[at] & 1 != 0
+}
+
+priv fn is_in_parts(archive: str) -> bool needs { abdm.windows.Windows } fails { Why } {
+    let handle = abdm.windows.hold(archive, 7)
+    if handle == std.u64.MAX { fail unreadable() }
+    let (start, got): (Vec<u8>, u32) = (Vec.filled<u8>(76, 0), 0)
+    let result = abdm.windows.Windows.read_file(handle, mut start[0..76], 76, mut got, 0)
+    if result == 0 { let why = unreadable(); let _ = abdm.windows.Windows.close_handle(handle); fail why }
+    let _ = abdm.windows.Windows.close_handle(handle)
+    begins_a_volume(start[0..got.to_u64()])
+}
+
+priv fn unreadable() -> Why needs { abdm.windows.Windows } { Why { text: "the archive could not be read: Windows error ${abdm.windows.Windows.last_error()}" } }
+
+// ---- what is missing afterwards
+
+/// Entries of an archive that were not extracted.
+@derive(Eq, std.Show)
+struct LeftOut {
+    /// Links, and files with names that Windows does not allow.
+    names: Vec<str> = []
+    /// How many files have names that `tar.exe` cannot read. It only knows the letters in the code page of this PC: on an
+    /// English one no Persian or Japanese letters, for example.
+    unreadable: u64 = 0
+}
+
+/// Read what `tar.exe` wrote before it ended with an error. Nothing if anything else was wrong than that it had to leave
+/// something out.
+priv fn left_out(errors: str) -> Option<LeftOut> {
+    let (out, says_why) = (LeftOut {}, false)
+    for line in errors.split("\n") {
+        let line = line.trim()
+        if line.is_empty() { continue }
+        if line.starts_with("tar.exe: ") {
+            let text = line[9..line.len()]
+            if text.starts_with("Error exit delayed") { continue }
+            says_why = true
+            if text.starts_with("Archive entry has empty or unreadable filename") { out.unreadable += 1 }
+            else if !text.starts_with("Removing leading") && !text.ends_with("to current locale.") { return .None }
+            continue
+        }
+        // `<name>: Can't create '<path>': <reason>`
+        let pair = abdm.names.cut(line.clone(), ": Can't create '")
+        if pair is .None { pair = abdm.names.cut(line.clone(), ": Hard-link target '") }
+        let .Some((name, reason)) = pair else { return .None }
+        if reason.ends_with("No space left on device") { return .None }
+        says_why = true
+        out.names.push(name)
+    }
+    if says_why { .Some(out) } else { .None }
+}
+
+/// What is missing, for the user; nothing if nothing is.
+priv fn LeftOut.describe(l: LeftOut) -> Option<str> {
+    let parts: Vec<str> = []
+    if l.names.len() == 1 { parts.push("${beginning(l.names[0], 120)} (a link, or a name that Windows does not allow)") }
+    if l.names.len() > 1 { parts.push("${beginning(l.names[0], 120)} and ${l.names.len() - 1} more (links, or names that Windows does not allow)") }
+    if l.unreadable == 1 { parts.push("1 file with letters in its name that Windows' tar.exe cannot read (File Explorer can)") }
+    if l.unreadable > 1 { parts.push("${l.unreadable} files with letters in their names that Windows' tar.exe cannot read (File Explorer can)") }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, ", and ")) }
+}
+
+/// What to tell the user when something was left out. It counts as a failure, so that the archive is not deleted.
+priv fn incomplete(missing: str, place: str) -> str { "$missing. Everything else is in $place" }
+
+// ---- running tar.exe
+
+/// `tar.exe`, ready to read the archive that it gets as its input.
+///
+/// It could not open an archive or a folder with letters in its name that are not in the code page of this PC (say, Japanese
+/// ones on an English PC). So it is given neither of these names: the archive is already open, and the folder is the one it
+/// starts in.
+priv fn tar(archive: str, args: Vec<str>, folder: Option<str>) -> abdm.process.Program needs { abdm.process.Processes, std.sys.Fs } fails { Why } {
+    let system = abdm.process.system_folder() ?? ""
+    let path = abdm.names.join(system, "tar.exe")
+    if system.is_empty() || !(std.sys.Fs.exists(path) ?? false) { fail Why { text: "Windows' tar.exe was not found (it comes with Windows 10 1803 and later)" } }
+    // For a few rare kinds of compression it starts another program, which it looks for in the folder it starts in (Windows'
+    // own, or a new and empty one) and in PATH. This way it can only find programs that belong to Windows.
+    let environment: Vec<str> = ["PATH=$system"]
+    for name in ["SystemDrive", "SystemRoot", "TEMP", "TMP", "windir"] { if abdm.process.variable(name) is .Some(value) { environment.push("$name=$value") } }
+    abdm.process.Program { path, args: args.clone(), folder: (folder ?? system).clone(), environment: .Some(environment), input: archive.clone(), errors_apart: true }
+}
+
+/// Run it to its end. Returns what it printed, and what it had to leave out. Fails if it could not read the archive.
+priv fn run_tar(p: abdm.process.Program, most: u64, stop: () -> bool) -> (str, LeftOut) needs { Unpacking } fails { Why } {
+    match try abdm.process.run_apart(p, most, MAX_ERRORS, stop) {
+        .Err(.Io { why, .. }) => fail Why { text: if why.starts_with("the program") { "tar.exe could not be started: $why" } else { "the archive could not be read: $why" } }
+        .Err(_) => fail Why { text: "stopped" }
+        .Ok((code, said, errors)) => {
+            if said.len() > most { fail Why { text: "the archive lists too many files" } }
+            let printed = std.text.from_utf8_lossy(said.view_of())
+            if code == 0 { return (printed, LeftOut {}) }
+            let text = std.text.from_utf8_lossy(errors.view_of())
+            // Without the last line if that was cut off.
+            let lines = if errors.len() < MAX_ERRORS { text.clone() } else { match (try text.rfind("\n")).ok() { .Some(at) => text[0..at].clone(), .None => "" } }
+            let .Some(missing) = left_out(lines) else { fail Why { text: explain(text) } }
+            (printed, missing)
+        }
+    }
+}
+
+/// Why `tar.exe` failed, for the user.
+priv fn explain(errors: str) -> str {
+    let lower = errors.lower()
+    for word in ["encrypt", "crypto", "passphrase", "password"] { if lower.contains(word) { return "the archive is password-protected" } }
+    // The very last line often says only that there were errors.
+    let reason = ""
+    for line in errors.split("\n") { let line = line.trim(); if !line.is_empty() && !line.contains("Error exit delayed") { reason = line.clone() } }
+    for start in ["tar.exe: ", "tar: "] { while reason.starts_with(start) { reason = reason[start.len()..reason.len()].clone() } }
+    if reason.is_empty() { "the archive could not be read (damaged or not supported)" } else { "the archive could not be read: ${beginning(reason, 200)}" }
+}
+
+/// The names in an archive, but not those that `tar.exe` cannot read (it does not extract these either). Fails if one of
+/// them is not safe to extract.
+pub fn list(archive: str, stop: () -> bool) -> Vec<str> needs { Unpacking } fails { Why } {
+    let (end, is_late) = (std.sys.Clock.now() + 120 * SECOND, false)
+    let listed = try run_tar(tar(archive, ["-tf", "-"], .None)?, MAX_LISTING, { => is_late = std.sys.Clock.now() > end; is_late || stop() })
+    if is_late { fail Why { text: "reading the archive took too long" } }
+    let names: Vec<str> = []
+    for line in (listed?).0.split("\n") {
+        let name = if line.ends_with("\r") { line[0..line.len() - 1] } else { line }
+        if name.is_empty() { continue }
+        if names.len() == MAX_ENTRIES { fail Why { text: "the archive holds more than $MAX_ENTRIES entries" } }
+        check_name(name.clone())?
+        names.push(name.clone())
+    }
+    names
+}
+
+/// Extract an archive into a folder. Stops when `stop` says so, or when less than `min_free_space` bytes are left on the
+/// disk. Returns what could not be created.
+priv fn extract_into(archive: str, into: str, min_free_space: u64, stop: () -> bool) -> LeftOut needs { Unpacking } fails { Why } {
+    let (end, next_look, why) = (std.sys.Clock.now() + 7200 * SECOND, 0u64, "")
+    let result = try run_tar(tar(archive, ["-xf", "-"], .Some(into.clone()))?, MAX_ERRORS, { =>
+        let now = std.sys.Clock.now()
+        if stop() { why = "stopped" }
+        else if now > end { why = "extracting took too long" }
+        else if now >= next_look {
+            next_look = now + SECOND / 2
+            if abdm.windows.free_space(into) is .Some(free) { if free < min_free_space { why = "stopped: the disk is almost full (the archive unpacks to more than the free space)" } }
+        }
+        !why.is_empty()
+    })
+    if !why.is_empty() { fail Why { text: why } }
+    (result?).1
+}
+
+/// Extract only some files of an archive that we chose ourselves. `files` are their names in it; the first `depth` folders of
+/// these are left out in the folder `into`. All of them are needed.
+pub fn pick(archive: str, files: Vec<str>, depth: u32, into: str, stop: () -> bool) needs { Unpacking } fails { Why } {
+    let args: Vec<str> = ["-xf", "-", "--strip-components", "$depth"]
+    for file in files { args.push(file.clone()) }
+    let (end, is_late) = (std.sys.Clock.now() + 600 * SECOND, false)
+    let result = try run_tar(tar(archive, args, .Some(into.clone()))?, MAX_ERRORS, { => is_late = std.sys.Clock.now() > end; is_late || stop() })
+    if is_late { fail Why { text: "extracting took too long" } }
+    if (result?).1.describe() is .Some(missing) { fail Why { text: missing } }
+}
+
+// ---- the work folder
+
+/// The hidden folder that the archive of a download is extracted into.
+pub fn work_dir(folder: str, id: u64) -> str { abdm.names.join(folder, ".abdm-extract-$id") }
+
+/// What came of extracting the archive of a download, if a crash came right after its contents had been moved into place:
+/// where they are, or what is missing of them.
+pub fn placed_before(folder: str, id: u64) -> Option<abdm.item.Outcome> needs { std.sys.Fs, abdm.windows.Windows } {
+    let work = work_dir(folder, id)
+    let note: Option<str> = try std.sys.Fs.read_text(abdm.names.join(work, NOTE))
+    let place = abdm.names.join(folder, note?)
+    let inside: Option<Vec<abdm.windows.Found>> = try abdm.windows.found_in(abdm.windows.units(abdm.names.join(work, CONTENTS)))
+    if (match inside { .Some(all) => !all.is_empty(), .None => false }) || abdm.windows.attributes(place) is .None { return .None }
+    let missing: Option<str> = try std.sys.Fs.read_text(abdm.names.join(work, MISSING))
+    match missing {
+        .Some(text) => .Some(abdm.item.Outcome { result: "failed", detail: incomplete(text, place) })
+        .None => .Some(abdm.item.Outcome { result: "extracted", detail: place })
+    }
+}
+
+/// Delete the work folder of a download, once it is saved where the contents are.
+pub fn clean_up(folder: str, id: u64) needs { abdm.windows.Windows } { let _ = try abdm.windows.delete_folder(work_dir(folder, id)) }
+
+/// The contents of an archive, waiting to be checked and moved into place. Until then they are in a hidden work folder.
+/// Every one of these ends with `place` or `discard`.
+pub struct Extraction {
+    /// The hidden folder.
+    work: str
+    /// The contents, in a folder inside of it. That one is not hidden: it can become the folder the user gets.
+    pub contents: str
+    /// Where the archive is, and the contents will be.
+    folder: str
+    /// The name of the contents' folder, if they need one.
+    name: str
+    /// What of the archive is not in the contents.
+    left_out: LeftOut = LeftOut { names: [], unreadable: 0 }
+}
+
+/// Extract the archive of a download into a hidden work folder next to it (steps 1 to 3 above). `mark` is the text that says
+/// where the files came from, if they get one.
+pub fn unpack(archive: str, id: u64, min_free_space: u64, mark: Option<str>, stop: () -> bool) -> Extraction needs { Unpacking } fails { Why } {
+    if is_in_parts(archive)? { fail Why { text: IN_PARTS.clone() } }
+    let _ = list(archive, stop)?
+    let e = prepare(archive, id)?
+    match try e.fill(archive, min_free_space, mark, stop) {
+        .Ok(_) => e
+        .Err(why) => { e.discard(); fail why }
+    }
+}
+
+priv fn Extraction.fill(mut e: Extraction, archive: str, min_free_space: u64, mark: Option<str>, stop: () -> bool) needs { Unpacking } fails { Why } {
+    e.left_out = extract_into(archive, e.contents, min_free_space, stop)?
+    e.clean(mark)?
+}
+
+/// Create an empty work folder.
+priv fn prepare(archive: str, id: u64) -> Extraction needs { abdm.windows.Windows } fails { Why } {
+    let folder = abdm.names.folder_of(archive)
+    let work = work_dir(folder, id)
+    let contents = abdm.names.join(work, CONTENTS)
+    // From an extraction that a crash ended.
+    if (try abdm.windows.delete_folder(work)) is .Err(e) { fail Why { text: "could not clear $work: ${e.text()}" } }
+    for new in [work.clone(), contents.clone()] { if (try abdm.windows.create_folder(new)) is .Err(e) { fail Why { text: "could not create a folder for extracting: ${e.text()}" } } }
+    abdm.windows.hide(work)
+    Extraction { work, contents, folder, name: folder_name(abdm.names.file_name(archive)) }
+}
+
+/// Delete every link without following it, since it could lead anywhere on the PC, and every file with a name that no program
+/// could open. Mark the other files.
+priv fn Extraction.clean(mut e: Extraction, mark: Option<str>) needs { abdm.windows.Windows } fails { Why } {
+    let top = abdm.windows.units(e.contents)
+    // The folders to look at, and how they are called in the archive.
+    let folders: Vec<(Vec<u16>, str)> = [(top, "")]
+    let next: u64 = 0
+    while next < folders.len() {
+        let (folder, before) = folders[next].clone()
+        next += 1
+        abdm.windows.make_ordinary(folder)
+        let all: std.Result<Vec<abdm.windows.Found>, abdm.failure.Error> = try abdm.windows.found_in(folder)
+        let found = match all { .Ok(found) => found, .Err(error) => fail Why { text: error.text() } }
+        for one in found {
+            if one.is_link() || !can_be_opened(one.name) {
+                if (try abdm.windows.delete_found(one)) is .Err(error) { fail Why { text: error.text() } }
+                e.left_out.names.push("$before${one.name}")
+            }
+            else if one.is_folder() { folders.push((one.path.clone(), "$before${one.name}/")) }
+            else if mark is .Some(text) { let _ = abdm.windows.write_stream_at(one.path, "Zone.Identifier", text) }
+        }
+    }
+}
+
+/// Move the contents next to the archive: the only file or folder it held, or else a new folder that is named after it.
+/// Returns where they are. When that is saved, it is time to `clean_up`; after a crash before that, `placed_before` knows it.
+///
+/// If something was left out, this fails and says what, and where the rest is: the user has to know, and the archive must not
+/// be deleted.
+pub fn Extraction.place(e: Extraction) -> str needs { std.sys.Fs, abdm.windows.Windows } fails { Why } {
+    let missing = e.left_out.describe()
+    match try e.move_into_place(missing) {
+        .Ok(place) => match missing { .Some(text) => fail Why { text: incomplete(text, place) }, .None => place }
+        .Err(why) => { e.discard(); fail if why.text == EMPTY { Why { text: missing ?? EMPTY } } else { why } }
+    }
+}
+
+/// Delete the contents.
+pub fn Extraction.discard(e: Extraction) needs { abdm.windows.Windows } { let _ = try abdm.windows.delete_folder(e.work) }
+
+priv fn Extraction.move_into_place(e: Extraction, missing: Option<str>) -> str needs { std.sys.Fs, abdm.windows.Windows } fails { Why } {
+    if missing is .Some(text) { note(abdm.names.join(e.work, MISSING), text)? }
+    let all: std.Result<Vec<abdm.windows.Found>, abdm.failure.Error> = try abdm.windows.found_in(abdm.windows.units(e.contents))
+    let entries = match all { .Ok(entries) => entries, .Err(error) => fail Why { text: error.text() } }
+    if entries.is_empty() { fail Why { text: EMPTY.clone() } }
+    let (source, name, is_folder) = if entries.len() == 1 { (abdm.names.join(e.contents, entries[0].name), abdm.names.safe(entries[0].name), entries[0].is_folder()) } else { (e.contents.clone(), e.name.clone(), true) }
+    for attempt in 1..=MAX_ATTEMPTS {
+        let free = if attempt == 1 { name.clone() } else if is_folder { "$name ($attempt)" } else { abdm.names.numbered(name, attempt) }
+        let target = abdm.names.join(e.folder, free)
+        if abdm.windows.attributes(target) is .Some(_) { continue }
+        // For `placed_before`.
+        note(abdm.names.join(e.work, NOTE), free)?
+        let code = abdm.windows.rename_new(source, target)
+        // Another program, like a virus scanner, may hold one of the files for a moment.
+        for _ in 1..15u32 { if !abdm.windows.is_busy(code) { break }; abdm.windows.Windows.sleep(100); code = abdm.windows.rename_new(source, target) }
+        if code == 0 { return target }
+        if !abdm.windows.is_taken(code) { fail Why { text: "could not move the extracted files into place: Windows error $code" } }
+    }
+    fail Why { text: "no free name for the extracted files" }
+}
+
+priv fn note(file: str, text: str) needs { std.sys.Fs } fails { Why } {
+    if (try std.sys.write_text(file, text)) is .Err(e) { fail Why { text: "$e" } }
+}
+
+// ---- tests
+
+test "archives are known by their name" {
+    for name in ["a.zip", "B.7Z", "c.rar", "d.tar.gz", "e.tgz", "f.part1.rar", "g.part01.rar", "h.tar", "i.part2.zip"] { assert is_archive(name) }
+    for name in ["a.exe", "b.part2.rar", "c.part02.rar", "d.gz", "e.zip.001", "f.r00", "zip"] { assert !is_archive(name) }
+}
+
+test "folders are named after the archive" {
+    for (archive, folder) in [("photos.tar.gz", "photos"), ("Photos 2026.TAR.GZ", "Photos 2026"), ("Game.part1.rar", "Game"), ("Übung.zip", "Übung"), ("x.zip", "x"), ("a.b.zip", "a.b"), (".zip", "archive"), ("nul.zip", "_nul"), (".abdm-media-7.zip", "_.abdm-media-7")] {
+        assert folder_name(archive) == folder
+    }
+}
+
+test "names that lead elsewhere are refused" {
+    for name in ["folder/file.txt", "./a/b", "a..b/c", "man/File::Spec.3", "Part 1: the start.txt", "file.txt:stream"] { assert (try check_name(name)) is .Ok(_) }
+    for name in ["../evil", "a/../../b", "/etc/passwd", "C:/Windows/x", "C:evil", "a\\..\\b", "\\\\server\\x", "./C:/x"] { assert (try check_name(name)) is .Err(_) }
+}
+
+test "some names cannot be opened" {
+    for name in ["a.txt", ".profile", "a. b", "null", "con.txt"] { assert can_be_opened(name) }
+    for name in ["notes.", "notes ", "NUL"] { assert !can_be_opened(name) }
+}
+
+priv fn begins(signature: Vec<u8>, header: Vec<u8>) -> bool {
+    let all = std.bytes.of_str("Rar!")
+    for b in signature { all.push(b) }
+    for b in header { all.push(b) }
+    begins_a_volume(all.view_of())
+}
+
+test "volumes are told from whole archives" {
+    let (four, five): (Vec<u8>, Vec<u8>) = ([0x1a, 7, 0], [0x1a, 7, 1, 0])
+    assert begins(four, [0xF1, 0xFB, 0x73, 0x01, 0x01, 13, 0])
+    assert !begins(four, [0xCF, 0x90, 0x73, 0x00, 0x00, 13, 0])
+    // The first volume, the second one with its number, and one with extra data and a size of two bytes.
+    assert begins(five, [1, 2, 3, 4, 3, 1, 0, 1]) && begins(five, [1, 2, 3, 4, 4, 1, 0, 3, 1]) && begins(five, [1, 2, 3, 4, 0x8a, 0, 1, 5, 6, 1])
+    assert !begins(five, [1, 2, 3, 4, 3, 1, 0, 0]) && !begins(five, [1, 2, 3, 4, 10, 1, 5, 6, 0])
+    // The names are encrypted: tar.exe says that.
+    assert !begins(five, [1, 2, 3, 4, 3, 4, 0, 1])
+    assert !begins([], []) && !begins(five, [1, 2]) && !begins_a_volume(std.bytes.of_str("PK\u{3}\u{4}").view_of()) && !begins_a_volume(std.bytes.of_str("").view_of())
+}
+
+test "errors are explained" {
+    for (errors, explanation) in [
+        ("a\ntar.exe: Encrypted file is unsupported\n", "the archive is password-protected"),
+        ("tar.exe: Couldn't read passphrase: No such file\r\n", "the archive is password-protected"),
+        ("a.txt: Crypto codec not supported yet (ID: 0x6F10701)\r\n", "the archive is password-protected"),
+        ("tar.exe: Unrecognized archive format\r\n\r\n", "the archive could not be read: Unrecognized archive format"),
+        ("tar.exe: Seek error\r\ntar.exe: Error exit delayed from previous errors\r\n", "the archive could not be read: Seek error"),
+        ("tar.exe: Error exit delayed from previous errors\r\n", "the archive could not be read (damaged or not supported)"),
+        ("", "the archive could not be read (damaged or not supported)"),
+    ] { assert explain(errors) == explanation }
+}
+
+const LINK: str = "a/lib.so: Can't create '\\\\\\\\?\\\\C:\\\\out\\\\a\\\\lib.so': Invalid argument\r\n"
+const UNREADABLE: str = "tar.exe: Archive entry has empty or unreadable filename ... skipping\r\n"
+const SUMMARY: str = "tar.exe: Error exit delayed from previous errors\r\n"
+
+priv fn missing_of(errors: str) -> str { match left_out(errors) { .Some(l) => l.describe() ?? "nothing", .None => "another failure" } }
+
+test "what is missing is told" {
+    assert missing_of("$LINK$SUMMARY") == "a/lib.so (a link, or a name that Windows does not allow)"
+    assert missing_of("$LINK$LINK$LINK$SUMMARY") == "a/lib.so and 2 more (links, or names that Windows does not allow)"
+    let both = missing_of("$UNREADABLE$LINK$UNREADABLE$SUMMARY")
+    assert both.starts_with("a/lib.so (") && both.contains("), and 2 files with letters in their names")
+    assert missing_of("$UNREADABLE$SUMMARY").starts_with("1 file with letters")
+    assert missing_of("tar.exe: Pathname cannot be converted from UTF-8 to current locale.\r\n$SUMMARY") == "nothing"
+}
+
+test "other failures are none of its business" {
+    for error in ["tar.exe: Truncated input file (needed 5 bytes, only 0 available)\r\n", "a.txt: ZIP bad CRC: 0x1 should be 0x2\r\n", "a.txt: Can't create '\\\\\\\\?\\\\C:\\\\a.txt': No space left on device\r\n"] {
+        assert missing_of("$LINK$error$SUMMARY") == "another failure"
+    }
+    // Nothing says why.
+    assert missing_of(SUMMARY) == "another failure" && missing_of("") == "another failure"
+}
+
+/// Everything a test with files needs.
+bundle Trying = { Unpacking, std.sys.Env }
+
+priv fn check(what: str, is_so: bool) { if !is_so { let _ = dbg(what.clone()); assert what == "" } }
+
+/// A new folder. The test deletes it.
+priv fn new_folder() -> str needs { Trying } fails { std.sys.IoError } { std.r#test.TempDir.keep(std.r#test.TempDir.new()?) }
+
+priv fn names_in(folder: str) -> Vec<str> needs { Trying } {
+    let out: Vec<str> = []
+    for one in abdm.windows.found_in(abdm.windows.units(folder)) ?? [] { out.push(one.name.clone()) }
+    out.sort_by_key { n => n.clone() }
+    out
+}
+
+/// An extraction that put these files (paths with `\`) into its folder.
+priv fn extracted(folder: str, archive: str, files: Vec<str>) -> Extraction needs { Trying } fails { std.sys.IoError, Why } {
+    let e = prepare(abdm.names.join(folder, archive), 7)?
+    for file in files {
+        let path = abdm.names.join(e.contents, file)
+        std.sys.Fs.make_dir_all(abdm.names.folder_of(path))?
+        std.sys.write_text(path, file)?
+    }
+    e
+}
+
+priv fn failure(result: std.Result<str, Why>) -> str { match result { .Ok(place) => "it worked: $place", .Err(why) => why.text.clone() } }
+
+test "contents get a folder of their own, a single file or folder needs none" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows } {
+        let dir = new_folder()?
+        std.sys.Fs.make_dir_all("$dir\\pack")?
+        let placed = extracted(dir, "pack.tar.gz", ["a.txt", "sub\\b.txt"])?.place()?
+        // The folder that was there is not touched.
+        check(placed, placed == "$dir\\pack (2)" && std.sys.Fs.read_text("$placed\\sub\\b.txt")? == "sub\\b.txt")
+        clean_up(dir, 7)
+        check("cleaned up", abdm.windows.attributes(work_dir(dir, 7)) is .None)
+        std.sys.write_text("$dir\\only.txt", "mine")?
+        let placed = extracted(dir, "x.zip", ["only.txt"])?.place()?
+        check(placed, placed == "$dir\\only (2).txt" && std.sys.Fs.read_text("$dir\\only.txt")? == "mine")
+        std.sys.Fs.make_dir_all("$dir\\Tool v1.2")?
+        let placed = extracted(dir, "y.zip", ["Tool v1.2\\run.txt"])?.place()?
+        check(placed, placed == "$dir\\Tool v1.2 (2)")
+        abdm.windows.delete_folder(dir)?
+    }
+}
+
+// A crash right before the contents get their final name, and right after that.
+test "after a crash the contents are found" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows } {
+        let dir = new_folder()?
+        let kinds: Vec<Vec<str>> = [["a.txt", "b.txt"], ["only.txt"]]
+        for files in kinds {
+            let e = extracted(dir, "pack.zip", files)?
+            check("nothing has been moved yet", placed_before(dir, 7) is .None)
+            let place = e.place()?
+            check("there", abdm.windows.attributes(place) is .Some(_) && placed_before(dir, 7) == .Some(abdm.item.Outcome { result: "extracted", detail: place }))
+            clean_up(dir, 7)
+            check("only until then", placed_before(dir, 7) is .None)
+        }
+        let work = work_dir(dir, 7)
+        std.sys.Fs.make_dir_all("$work\\$CONTENTS\\half")?
+        std.sys.write_text("$work\\$NOTE", "pack")?
+        check("the crash came before the move", placed_before(dir, 7) is .None)
+        // What is missing is still known. Otherwise, an archive that is to be deleted would be gone, and with it that.
+        let e = extracted(dir, "more.zip", ["a.txt", "b.txt"])?
+        e.left_out.names.push("link")
+        let why = failure(try e.place())
+        check(why, why.starts_with("link (") && why.contains("Everything else is in"))
+        check("still known", placed_before(dir, 7) == .Some(abdm.item.Outcome { result: "failed", detail: why }))
+        abdm.windows.delete_folder(dir)?
+    }
+}
+
+test "nothing is left of a failed extraction" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows } {
+        let dir = new_folder()?
+        let why = failure(try extracted(dir, "x.zip", [])?.place())
+        check(why, why == "the archive is empty" && names_in(dir).is_empty())
+        extracted(dir, "x.zip", ["a", "b"])?.discard()
+        check("discarded", names_in(dir).is_empty())
+        // What a crash left is cleared first.
+        std.sys.Fs.make_dir_all(work_dir(dir, 7))?
+        std.sys.write_text("${work_dir(dir, 7)}\\old", "old")?
+        let placed = extracted(dir, "x.zip", ["new"])?.place()?
+        check(placed, placed == "$dir\\new")
+        abdm.windows.delete_folder(dir)?
+    }
+}
+
+priv fn make_link(at: str, target: str) needs { Trying } {
+    let cmd = abdm.names.join(abdm.process.system_folder() ?? "", "cmd.exe")
+    let made = try abdm.process.run(abdm.process.Program { path: cmd, args: ["/d", "/c", "mklink", "/J", at.clone(), target.clone()] }, 1000, { => false })
+    check("a link was made", made is .Ok((0, _)) && (std.sys.Fs.read_text("$at\\mine.txt") ?? "") == "mine")
+}
+
+// A junction needs no special rights, unlike a symbolic link.
+test "links are deleted and not followed" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows } {
+        let dir = new_folder()?
+        std.sys.Fs.make_dir_all("$dir\\outside")?
+        std.sys.write_text("$dir\\outside\\mine.txt", "mine")?
+        let e = extracted(dir, "x.zip", ["a.txt"])?
+        make_link("${e.contents}\\link", "$dir\\outside")
+        e.clean(.Some("[ZoneTransfer]\r\nZoneId=3\r\n"))?
+        check("the link is gone", abdm.windows.attributes("${e.contents}\\link") is .None)
+        check("what it pointed to is not", std.sys.Fs.read_text("$dir\\outside\\mine.txt")? == "mine" && abdm.windows.read_stream("$dir\\outside\\mine.txt", "Zone.Identifier") is .None)
+        check("marked", abdm.windows.read_stream("${e.contents}\\a.txt", "Zone.Identifier") is .Some(_))
+        let why = failure(try e.place())
+        check(why, why.starts_with("link (a link") && why.ends_with("a.txt") && std.sys.Fs.exists("$dir\\a.txt")?)
+        // Nor are they when a folder with them is deleted.
+        let e = extracted(dir, "x.zip", ["b.txt"])?
+        make_link("${e.contents}\\link", "$dir\\outside")
+        e.discard()
+        check("still there", std.sys.Fs.read_text("$dir\\outside\\mine.txt")? == "mine" && abdm.windows.attributes(work_dir(dir, 7)) is .None)
+        abdm.windows.delete_folder(dir)?
+    }
+}
+
+/// Run `tar.exe` itself, to make an archive.
+priv fn make(folder: str, args: Vec<str>) needs { Trying } {
+    let made = try abdm.process.run(abdm.process.Program { path: abdm.names.join(abdm.process.system_folder() ?? "", "tar.exe"), args: args.clone(), folder: folder.clone(), with_errors: true }, 1000, { => false })
+    check("tar.exe made it", made is .Ok((0, _)))
+}
+
+/// A folder with an archive that holds `readme.txt` and `sub/data.bin`.
+priv fn folder_with(archive: str) -> str needs { Trying } fails { std.sys.IoError } {
+    let (dir, contents) = (new_folder()?, new_folder()?)
+    std.sys.write_text("$contents\\readme.txt", "hello")?
+    std.sys.Fs.make_dir_all("$contents\\sub")?
+    std.sys.write_text("$contents\\sub\\data.bin", "12345")?
+    make(dir, ["-acf", archive.clone(), "-C", contents.clone(), "."])
+    std.sys.Fs.remove_tree(contents)?
+    dir
+}
+
+test "archives of every kind are extracted" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows } {
+        let id: u64 = 0
+        for extension in ["zip", "7z", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst"] {
+            id += 1
+            let dir = folder_with("x.$extension")?
+            let e = unpack("$dir\\x.$extension", id, 0, .Some("[ZoneTransfer]\r\nZoneId=3\r\n"), { => false })?
+            check(extension, e.contents.starts_with(work_dir(dir, id)) && std.sys.Fs.read_text("${e.contents}\\readme.txt")? == "hello")
+            let placed = e.place()?
+            clean_up(dir, id)
+            check("$extension: $placed", placed == "$dir\\x" && std.sys.Fs.read_text("$placed\\sub\\data.bin")? == "12345")
+            check("$extension: marked", (abdm.windows.read_stream("$placed\\sub\\data.bin", "Zone.Identifier") ?? "").contains("ZoneId=3"))
+            check("the user can see it", (abdm.windows.attributes(placed) ?? 2) & 2 == 0)
+            check("$extension: only the archive and its contents are left", names_in(dir).len() == 2)
+            abdm.windows.delete_folder(dir)?
+        }
+    }
+}
+
+test "names can be in any script" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows } {
+        let dir = folder_with("x.7z")?
+        let folder = "$dir\\Übung 日本語 😀"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.rename("$dir\\x.7z", "$folder\\فیلم 日本.7z")?
+        let placed = unpack("$folder\\فیلم 日本.7z", 1, 0, .None, { => false })?.place()?
+        check(placed, placed == "$folder\\فیلم 日本")
+        abdm.windows.delete_folder(dir)?
+    }
+}
+
+// Archives from Linux and macOS often hold links and names with a `:`.
+test "what cannot be created is left out" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows } {
+        let dir = new_folder()?
+        // From such a list of files `tar.exe` makes an archive with anything in it.
+        std.sys.write_text("$dir\\list", "#mtree\nproj type=dir mode=0755\nproj/lib.so type=link link=lib.so.1 mode=0777\nproj/File::Spec.3 type=file size=0 mode=0644\nproj/a.txt:stream type=file size=0 mode=0644\n")?
+        make(dir, ["-cf", "proj.tar", "@list"])
+        let why = failure(try unpack("$dir\\proj.tar", 1, 0, .None, { => false })?.place())
+        check(why, why == "proj/lib.so (a link, or a name that Windows does not allow). Everything else is in $dir\\proj")
+        // No hidden stream was made.
+        check("${names_in("$dir\\proj")}", names_in("$dir\\proj") == ["File__Spec.3", "a.txt_stream"])
+        abdm.windows.delete_folder(dir)?
+    }
+}
+
+test "what cannot be extracted leaves nothing behind" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows } {
+        let dir = folder_with("x.zip")?
+        let archive = "$dir\\x.zip"
+        let why = match try unpack(archive, 1, 0, .None, { => true }) { .Ok(_) => "", .Err(w) => w.text }
+        check(why, why == "stopped" && names_in(dir).len() == 1)
+        let whole = std.sys.Fs.read(archive)?
+        whole.truncate(whole.len() / 2)
+        for content in [whole, std.bytes.of_str("not a zip file at all")] {
+            std.sys.Fs.write(archive, content)?
+            let why = match try unpack(archive, 1, 0, .None, { => false }) { .Ok(_) => "", .Err(w) => w.text }
+            check(why, why.starts_with("the archive could not be read: ") && names_in(dir).len() == 1)
+        }
+        let why = match try list("$dir\\no such archive.zip", { => false }) { .Ok(_) => "", .Err(w) => w.text }
+        check(why, why.starts_with("the archive could not be read: "))
+        abdm.windows.delete_folder(dir)?
+    }
+}
+
+// The disk is looked at right away, before `tar.exe` can be done.
+test "a full disk stops it" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows } {
+        let (dir, into) = (folder_with("x.zip")?, new_folder()?)
+        let why = match try extract_into("$dir\\x.zip", into, std.u64.MAX, { => false }) { .Ok(_) => "", .Err(w) => w.text }
+        check(why, why.contains("the disk is almost full"))
+        // `tar.exe` has ended: nothing holds the folder any more.
+        for folder in [into, dir] { abdm.windows.delete_folder(folder)? }
+    }
+}
+
+test "only programs of Windows can be started" {
+    provide { std.sys.Host, abdm.process.Processes } {
+        let system = abdm.process.system_folder() ?? ""
+        for (folder, expected) in [(Option<str>.None, system.clone()), (.Some("empty"), "empty")] {
+            let p = tar("x", ["-tf", "-"], folder)?
+            assert p.path == "$system\\tar.exe" && p.folder == expected && (p.environment ?? []).contains("PATH=$system")
+        }
+    }
+}

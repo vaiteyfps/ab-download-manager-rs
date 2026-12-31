@@ -1,0 +1,101 @@
+/// Extracting archives, with the `tar.exe` that comes with Windows.
+namespace abdm.manager
+
+priv fn le(mut out: Vec<u8>, number: u64, bytes: u64) { for i in 0..bytes { out.push((number >> (i * 8) & 255).to_u8()) } }
+priv fn all_of(mut out: Vec<u8>, more: Vec<u8>) { for b in more { out.push(b) } }
+
+/// An uncompressed zip file, written by hand so that it can hold names which programs refuse.
+pub fn zip(entries: Vec<(str, str)>) -> Vec<u8> {
+    let (files, directory): (Vec<u8>, Vec<u8>) = ([], [])
+    for (name, text) in entries {
+        let (name, content, offset) = (std.bytes.of_str(name), std.bytes.of_str(text), files.len())
+        // Flags (the names are UTF-8), method (none), time, date, checksum, both sizes, and the name's length.
+        let common: Vec<u8> = []
+        for (number, bytes) in [(0x0800u64, 2u64), (0, 2), (0, 2), (0x21, 2), (crc32(content).to_u64(), 4), (content.len(), 4), (content.len(), 4), (name.len(), 2)] { le(mut common, number, bytes) }
+        le(mut files, 0x0403_4B50, 4)
+        le(mut files, 20, 2)
+        all_of(mut files, common)
+        le(mut files, 0, 2)
+        all_of(mut files, name)
+        all_of(mut files, content)
+        le(mut directory, 0x0201_4B50, 4)
+        le(mut directory, 20, 2)
+        le(mut directory, 20, 2)
+        all_of(mut directory, common)
+        le(mut directory, 0, 8)
+        le(mut directory, 0, 4)
+        le(mut directory, offset, 4)
+        all_of(mut directory, name)
+    }
+    let (start, size) = (files.len(), directory.len())
+    all_of(mut files, directory)
+    for (number, bytes) in [(0x0605_4B50u64, 4u64), (0, 4), (entries.len(), 2), (entries.len(), 2), (size, 4), (start, 4), (0, 2)] { le(mut files, number, bytes) }
+    files
+}
+
+priv fn crc32(data: Vec<u8>) -> u32 {
+    let crc: u32 = 0xFFFF_FFFF
+    for byte in data { crc = crc ^ byte.to_u32(); for _ in 0..8u32 { crc = if crc & 1 == 1 { crc >> 1 ^ 0xEDB8_8320 } else { crc >> 1 } } }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// The zip files of the test server ("zip/<name>").
+pub fn zip_named(name: str) -> Vec<u8> {
+    match name {
+        "pack.zip" => zip([("readme.txt", "hello"), ("sub/data.bin", "12345")])
+        "single.zip" => zip([("Tool/", ""), ("Tool/run.txt", "x")])
+        "film.zip" => zip([("readme.txt", "hello"), ("Film：1.txt", "1"), ("notes.", "2"), ("زیرنویس.srt", "3")])
+        "up.zip" => zip([("ok.txt", "fine"), ("../escaped.txt", "bad")])
+        "drive.zip" => zip([("C:/Windows/evil.txt", "bad")])
+        _ => std.bytes.of_str("PK\u{3}\u{4} this is not really a zip")
+    }
+}
+
+priv fn extracted(d: Snapshot) -> str { match d.extracted { .Some(o) => "${o.result} ${o.detail}", .None => "nothing" } }
+priv fn text_of(app: App, name: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(app.path(name)) ?? "" }
+
+test "archives get a folder of their own" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            app.write("pack\\readme.txt", "mine")
+            let what = extracted(app.get_all(app.link("zip/pack.zip")))
+            check(what, what == "extracted ${app.path("pack (2)")}")
+            check("content", text_of(app, "pack (2)\\readme.txt") == "hello" && text_of(app, "pack (2)\\sub\\data.bin") == "12345")
+            check("what was there stays", text_of(app, "pack\\readme.txt") == "mine")
+            check("the archive stays, no temporary folder does", app.names() == ["pack", "pack (2)", "pack.zip"])
+            // An archive with one folder in it does not need another one around that.
+            set { mut s => s.extract.delete_archive = true }
+            let what = extracted(app.get_all(app.link("zip/single.zip")))
+            check(what, what == "extracted ${app.path("Tool")}")
+            check("the archive is deleted, as set", app.names() == ["Tool", "pack", "pack (2)", "pack.zip"])
+        }?
+    }
+}
+
+test "what cannot be extracted is told and the archive stays" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            set { mut s => s.extract.delete_archive = true }
+            let why = extracted(app.get_all(app.link("zip/film.zip")))
+            check(why, why.starts_with("failed notes. (") && why.ends_with("Everything else is in ${app.path("film")}"))
+            check("content", text_of(app, "film\\readme.txt") == "hello" && text_of(app, "film\\Film：1.txt") == "1")
+            // `tar.exe` can only read such a name where Windows is set to UTF-8 or to that language.
+            check(why, app.is_there("film\\زیرنویس.srt") != why.contains("1 file with letters in its name"))
+            check("the archive still has what is missing", app.names() == ["film", "film.zip"])
+        }?
+    }
+}
+
+test "archives cannot write outside their folder" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            for (name, reason) in [("up.zip", "unsafe path"), ("drive.zip", "unsafe path"), ("broken.zip", "")] {
+                // The download itself is fine.
+                let why = extracted(app.get_all(app.link("zip/$name")))
+                check("$name: $why", why.starts_with("failed ") && why.contains(reason))
+            }
+            check("nothing was extracted: ${app.names()}", app.names() == ["broken.zip", "drive.zip", "up.zip"])
+        }?
+    }
+}
+

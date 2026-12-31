@@ -1,0 +1,283 @@
+/// What yt-dlp says: its progress lines, its errors, and its description of a page.
+namespace abdm.media
+
+/// Makes yt-dlp write the lines that `Report` understands.
+priv fn report_arguments() -> Vec<str> {
+    [
+        "--newline", "--progress"
+        "--print", "before_dl:ABDM-S %(filesize,filesize_approx)s"
+        "--print", "after_move:ABDM-F %(filepath)j"
+        "--progress-template", "download:ABDM-P %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(info.format_id)j"
+        "--progress-template", "postprocess:ABDM-PP %(progress.postprocessor)s %(progress.status)s"
+    ]
+}
+
+/// The longest error text that is shown.
+const MAX_MESSAGE: u64 = 300
+
+/// Follows a download line by line. Video and sound often come one after the other, as two streams; this adds them up.
+struct Report {
+    /// The size of everything, as far as yt-dlp knew before it began.
+    announced: u64 = 0
+    /// Bytes of the streams that are complete.
+    complete: u64 = 0
+    /// The stream that is being received.
+    format: str = ""
+    received: u64 = 0
+    size: u64 = 0
+    /// The finished file, as yt-dlp names it.
+    file: Option<str> = .None
+    error: str = ""
+}
+
+/// Take in one line, and pass on what it says to the running download `id`.
+pub fn Report.line(mut r: Report, line: str, id: u64) needs { abdm.live.Jobs } {
+    let .Some(pair) = abdm.names.cut(line, " ") else { return }
+    let rest = pair.1.trim()
+    match pair.0 {
+        "ABDM-S" => {
+            r.announced = number(rest) ?? 0
+            let total = r.total()
+            abdm.live.change(id) { mut j => j.site_total = total }
+        }
+        "ABDM-P" => {
+            r.take(rest)
+            let (received, total) = (r.complete + r.received, r.total())
+            abdm.live.change(id) { mut j => { j.site_received = received; j.site_total = total; j.activity = .Receiving } }
+        }
+        // Moving the finished file is over at once.
+        "ABDM-PP" if !rest.starts_with("MoveFiles") => {
+            let now: abdm.live.Activity = if rest.ends_with("started") || rest.ends_with("processing") { .Converting } else { .Receiving }
+            abdm.live.change(id) { mut j => j.activity = now }
+        }
+        "ABDM-F" => { if (try std.json.decode<str>(rest)) is .Ok(file) { r.file = .Some(file) } }
+        "ERROR:" if !rest.is_empty() => { r.error = rest.clone() }
+        _ => ()
+    }
+}
+
+/// `<received> <size> <estimated size> <format>`; what is not known is not a number.
+priv fn Report.take(mut r: Report, rest: str) {
+    let .Some(first) = abdm.names.cut(rest, " ") else { return }
+    let .Some(second) = abdm.names.cut(first.1, " ") else { return }
+    let .Some(third) = abdm.names.cut(second.1, " ") else { return }
+    if third.1 != r.format {
+        r.complete += std.num.max(r.received, r.size)
+        r.format = third.1.clone()
+        r.received = 0
+        r.size = 0
+    }
+    r.size = number(second.0) ?? number(third.0) ?? r.size
+    // Of a stream that is complete from an earlier run, only the size is reported.
+    r.received = number(first.0) ?? r.size
+}
+
+/// The size of everything, when it is known.
+priv fn Report.total(r: Report) -> Option<u64> {
+    let total = std.num.max(r.announced, r.complete + r.size)
+    if total > 0 { .Some(total) } else { .None }
+}
+
+/// A size in bytes. yt-dlp writes `NA` for what it does not know, and fractions for estimates.
+priv fn number(text: str) -> Option<u64> {
+    let .Some(n) = (try std.num.parse_f64(text)).ok() else { return .None }
+    if n >= 0.0 && n < 1e15 { .Some(n.to_u64()) } else { .None }
+}
+
+/// The error for what yt-dlp wrote before it gave up, readable for the user.
+priv fn failure(output: str) -> abdm.failure.Error {
+    let last = "yt-dlp failed"
+    for line in output.split("\n") {
+        let line = line.trim().clone()
+        while line.starts_with("ERROR: ") { line = line[7..line.len()].clone() }
+        if !line.is_empty() && !line.starts_with("WARNING") && !line.starts_with("Reading options from STDIN") { last = line }
+    }
+    if last.lower().contains("unsupported url") { return problem("this page has no video or audio that can be downloaded") }
+    // "[youtube] abc123: Video unavailable" becomes "Video unavailable".
+    if last.starts_with("[") {
+        if abdm.names.cut(last, "] ") is .Some(halves) { last = match abdm.names.cut(halves.1, ": ") { .Some(more) => more.1.clone(), .None => halves.1.clone() } }
+    }
+    problem(for_users(last))
+}
+
+/// The part of a message that everyone understands, and some advice.
+priv fn for_users(message: str) -> str {
+    let part = message.clone()
+    // From here on, it is for people who use yt-dlp on a command line.
+    for mark in [" Use --", " (use --", " See  http", " Please DO NOT", "; please report this issue"] {
+        if abdm.names.cut(part, mark) is .Some(halves) { part = halves.0.clone() }
+    }
+    let (text, count) = ("", 0u64)
+    for c in part.chars() { if count == MAX_MESSAGE { break }; std.text.push_char(mut text, c); count += 1 }
+    for (words, advice) in [
+        ("not a bot", "The site distrusts this connection: try again later, or without a VPN.")
+        ("--cookies", "This needs a sign-in, which this app cannot do.")
+        ("please report this issue", "A newer yt-dlp may help (Settings → Video sites).")
+    ] {
+        if !message.contains(words) { continue }
+        while text.ends_with(".") { text = text[0..text.len() - 1].clone() }
+        return "$text. $advice"
+    }
+    text
+}
+
+/// Text in a description; nothing if it is something else.
+priv fn text_of(page: std.json.Cursor, key: str) -> Option<str> { match try page.opt_str(key) { .Ok(text) => text, .Err(_) => .None } }
+
+priv fn whole_of(page: std.json.Cursor, key: str) -> Option<u64> { match try page.opt_u64(key) { .Ok(n) => n, .Err(_) => .None } }
+
+/// Look at each item of a list in a description. Returns how many there are; nothing if there is no such list.
+priv fn each_of(page: std.json.Cursor, key: str, look: (std.json.Cursor) -> ()) -> Option<u64> {
+    let found: Option<std.json.Cursor> = match try page.opt_field(key) { .Ok(found) => found, .Err(_) => .None }
+    let .Some(list) = found else { return .None }
+    if (try list.kind()) != .Ok(.Array) { return .None }
+    let (count, going) = (0u64, true)
+    while going { match try list.next_elem() { .Ok(.Some(one)) => { look(one); count += 1 }, _ => { going = false } } }
+    .Some(count)
+}
+
+/// Read yt-dlp's description of a page (`-J`).
+priv fn page_info(json: [u8]) -> Info fails { abdm.failure.Error } {
+    let page = std.json.Cursor.new(json)
+    let rest = page
+    if (try rest.skip_value()) is .Err(_) || !rest.at_end() || (try page.kind()) != .Ok(.Object) { fail problem("unexpected answer from yt-dlp") }
+    let info = Info {}
+    let title = text_of(page, "title") ?? ""
+    info.title = if title.trim().is_empty() { "video" } else { title }
+    info.duration = match try page.opt_f64("duration") { .Ok(n) => n, .Err(_) => .None }
+    info.uploader = text_of(page, "uploader")
+    if info.uploader is .None { info.uploader = text_of(page, "channel") }
+    info.site = text_of(page, "extractor_key") ?? text_of(page, "extractor") ?? ""
+    if text_of(page, "thumbnail") is .Some(url) { if url.starts_with("https://") { info.thumbnail = .Some(url) } }
+    if text_of(page, "_type") == .Some("playlist") {
+        info.playlist = true
+        info.playlist_count = whole_of(page, "playlist_count")
+        if info.playlist_count is .None { info.playlist_count = each_of(page, "entries", { _ => () }) }
+        return info
+    }
+    // A page with a single format describes it at the top.
+    if (each_of(page, "formats", { format => info.offer(format) }) ?? 0) == 0 { info.offer(page) }
+    for i in 0..2u32 {
+        let heights = if i == 0 { info.heights.clone() } else { info.combined_heights.clone() }
+        heights.sort()
+        let out: Vec<u32> = []
+        for at in 0..heights.len() { let h = heights[heights.len() - 1 - at]; if !out.contains(h) { out.push(h) } }
+        if i == 0 { info.heights = out } else { info.combined_heights = out }
+    }
+    info
+}
+
+/// Take in one of the formats a page offers.
+priv fn Info.offer(mut info: Info, format: std.json.Cursor) {
+    // The preview pictures that some sites list as a format.
+    if text_of(format, "protocol") == .Some("mhtml") || text_of(format, "ext") == .Some("mhtml") { return }
+    let has_audio = text_of(format, "acodec") != .Some("none")
+    if has_audio { info.has_audio = true }
+    let (height, width) = (whole_of(format, "height") ?? 0, whole_of(format, "width") ?? 0)
+    if text_of(format, "vcodec") == .Some("none") || height == 0 || height > 100_000 { return }
+    // If the video is upright, its width: this is what "1080p" stands for, and what yt-dlp goes by.
+    if width > 0 { height = std.num.min(height, width) }
+    info.heights.push(height.to_u32())
+    if has_audio { info.combined_heights.push(height.to_u32()) }
+}
+
+// ------------------------------------------------------------------ tests
+
+priv fn after(mut r: Report, line: str) -> (u64, Option<u64>, abdm.live.Activity) needs { abdm.live.Jobs } {
+    r.line(line, 1)
+    let out: (u64, Option<u64>, abdm.live.Activity) = (0, .None, .Receiving)
+    abdm.live.change(1) { mut j => out = (j.site_received, j.site_total, j.activity) }
+    out
+}
+
+test "progress across streams" {
+    provide { abdm.live.Jobs.Live } {
+        abdm.live.begin(1, 1, 0, 0)
+        let r = Report {}
+        assert after(mut r, "ABDM-S NA") == (0, .None, .Receiving)
+        assert after(mut r, "ABDM-S 475961") == (0, .Some(475_961), .Receiving)
+        assert after(mut r, "ABDM-P 1024 223779 NA \"395\"") == (1024, .Some(475_961), .Receiving)
+        assert after(mut r, "ABDM-P 223779 223779 NA \"395\"") == (223_779, .Some(475_961), .Receiving)
+        assert after(mut r, "ABDM-P 1000 252182 NA \"251\"") == (224_779, .Some(475_961), .Receiving)
+        // More than announced.
+        assert after(mut r, "ABDM-P 2000 NA 262182.7 \"251\"") == (225_779, .Some(485_961), .Receiving)
+        assert after(mut r, "ABDM-PP Merger started").2 == .Converting
+        // This one does not count.
+        assert after(mut r, "ABDM-PP MoveFiles finished").2 == .Converting
+        assert after(mut r, "ABDM-PP Merger finished").2 == .Receiving
+        for other in ["[download] some other line", "ABDM-P 5", "ABDM-P", "ABDM-F media.mkv", ""] { assert after(mut r, other) == (225_779, .Some(485_961), .Receiving) }
+        assert r.file is .None
+        r.line("ABDM-F \"C:\\\\x\\\\media.mkv\"", 1)
+        assert r.file == .Some("C:\\x\\media.mkv")
+    }
+}
+
+test "streams from an earlier run count" {
+    provide { abdm.live.Jobs.Live } {
+        abdm.live.begin(1, 1, 0, 0)
+        let r = Report {}
+        r.line("ABDM-S 475961", 1)
+        assert after(mut r, "ABDM-P NA 223779 NA \"395\"").0 == 223_779
+        let (received, total, _) = after(mut r, "ABDM-P 1000 252182 NA \"251\"")
+        assert received == 224_779 && total == .Some(475_961)
+    }
+}
+
+test "errors are readable" {
+    assert failure("WARNING: x\nERROR: [youtube] abc: Video unavailable").text() == "Video unavailable"
+    assert failure("ERROR: [youtube] abc: Video unavailable\nWARNING: x\n\n").text() == "Video unavailable"
+    assert failure("ERROR: Unsupported URL: https://x").text().contains("no video")
+    assert failure("ERROR: something else").text() == "something else"
+    assert failure("").text() == "yt-dlp failed"
+    assert failure("é".repeat(1000)).text() == "é".repeat(300)
+    provide { abdm.live.Jobs.Live } {
+        let r = Report {}
+        assert failure(r.error).text() == "yt-dlp failed"
+        r.line("ERROR: [x] 1: Private video. Use --cookies for the authentication", 1)
+        assert failure(r.error).text() == "Private video. This needs a sign-in, which this app cannot do."
+        r.line("ERROR: [vimeo] 1: Sign in first", 1)
+        r.line("ERROR: ", 1)
+        assert failure(r.error).text() == "Sign in first"
+    }
+}
+
+test "errors are for everyone" {
+    for (error, says) in [
+        ("[site] 1: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication. See  https://x/", "Sign in to confirm you’re not a bot. The site distrusts this connection: try again later, or without a VPN.")
+        ("[site] 1: Sign in to confirm your age. It may be inappropriate for some users. Use --cookies-from-browser or --cookies. See  https://x/", "Sign in to confirm your age. It may be inappropriate for some users. This needs a sign-in, which this app cannot do.")
+        ("[site] 1: Unable to extract title; please report this issue on  https://x/ , filling out the template. Confirm it with  yt-dlp -U", "Unable to extract title. A newer yt-dlp may help (Settings → Video sites).")
+        ("[site] 1: Requested format is not available. Use --list-formats for a list", "Requested format is not available.")
+        ("[site] Unable to download webpage: HTTP Error 404: Not Found", "HTTP Error 404: Not Found")
+    ] { assert failure("ERROR: $error").text() == says }
+}
+
+priv fn described(json: str) -> Info { page_info(std.bytes.of_str(json).view_of()) ?? Info { title: "refused" } }
+
+test "page descriptions" {
+    let info = described("{\"title\":\"T\",\"duration\":19,\"extractor_key\":\"Youtube\",\"thumbnail\":\"http://x/a.jpg\",\"formats\":[
+        {\"format_id\":\"sb0\",\"ext\":\"mhtml\",\"protocol\":\"mhtml\",\"vcodec\":\"none\",\"acodec\":\"none\",\"height\":180},
+        {\"format_id\":\"140\",\"vcodec\":\"none\",\"acodec\":\"mp4a.40.2\"},
+        {\"format_id\":\"18\",\"vcodec\":\"avc1\",\"acodec\":\"mp4a\",\"height\":360},
+        {\"format_id\":\"137\",\"vcodec\":\"avc1\",\"acodec\":\"none\",\"height\":1080},
+        {\"format_id\":\"399\",\"vcodec\":\"av01\",\"acodec\":\"none\",\"height\":1080}]}")
+    assert info.title == "T" && info.duration == .Some(19.0) && info.site == "Youtube"
+    assert info.heights == [1080, 360] && info.combined_heights == [360]
+    assert info.has_audio && !info.playlist
+    // Only over https.
+    assert info.thumbnail is .None
+
+    let single = described("{\"title\":\" \",\"height\":480,\"channel\":\"C\"}")
+    assert single.title == "video" && single.uploader == .Some("C")
+    // Nothing says that there is no sound.
+    assert single.heights == [480] && single.has_audio
+
+    // The shorter side counts.
+    assert described("{\"title\":\"S\",\"formats\":[{\"width\":1080,\"height\":1920},{\"width\":480,\"height\":854}]}").heights == [1080, 480]
+
+    let playlist = described("{\"_type\":\"playlist\",\"title\":\"P\",\"entries\":[{},{}]}")
+    assert playlist.playlist && playlist.playlist_count == .Some(2)
+    // What is not as expected is not known.
+    let odd = described("{\"title\":5,\"duration\":\"x\",\"height\":null,\"thumbnail\":[],\"formats\":{}}")
+    assert odd.title == "video" && odd.duration is .None && odd.heights.is_empty()
+    for wrong in ["<html>", "", "[]", "{\"title\":\"T\"", "{} x"] { assert described(wrong).title == "refused" }
+}

@@ -1,0 +1,209 @@
+/// The app receives individual edits, so pending disk writes cannot undo unrelated changes.
+namespace abdm.home
+
+pub enum Edit {
+    Value { key: Setting, value: u32, text: str }
+    AddCategory
+    RemoveCategory { index: u64 }
+    Rename { index: u64, name: str }
+    Extensions { index: u64, types: Vec<str> }
+    Folder { index: u64, folder: Option<str> }
+    AddRule
+    RemoveRule { index: u64 }
+    Days { index: u64, days: Vec<u8> }
+    Start { index: u64, minute: u32 }
+    End { index: u64, minute: u32 }
+    Limit { index: u64, bytes: u64 }
+}
+
+pub fn Edit.apply(e: Edit, mut s: abdm.settings.Settings) {
+    match e {
+        .Value { key,value,text } => apply_setting(mut s,key,value,text)
+        .AddCategory => add_category(mut s)
+        .RemoveCategory { index } => if index < s.categories.len() { let _ = try s.categories.remove(index) }
+        .Rename { index,name } => if index < s.categories.len() { s.categories[index].name = name.clone() }
+        .Extensions { index,types } => if index < s.categories.len() { s.categories[index].extensions = types.clone() }
+        .Folder { index,folder } => if index < s.categories.len() { s.categories[index].folder = folder.clone() }
+        .AddRule => if s.speed_schedule.len() < abdm.settings.MOST_RULES { s.speed_schedule.push(abdm.settings.Rule { days: [0,1,2,3,4] }) }
+        .RemoveRule { index } => if index < s.speed_schedule.len() { let _ = try s.speed_schedule.remove(index) }
+        .Days { index,days } => if index < s.speed_schedule.len() { s.speed_schedule[index].days = days.clone() }
+        .Start { index,minute } => if index < s.speed_schedule.len() { s.speed_schedule[index].start_minute = minute }
+        .End { index,minute } => if index < s.speed_schedule.len() { s.speed_schedule[index].end_minute = minute }
+        .Limit { index,bytes } => if index < s.speed_schedule.len() { s.speed_schedule[index].limit = bytes }
+    }
+}
+
+priv fn add_category(mut s: abdm.settings.Settings) {
+    if s.categories.len() >= 64 { return }
+    let names: Vec<str> = []
+    for c in s.categories { names.push(c.name.clone()) }
+    let (name,n) = ("New category",2u64)
+    while names.contains(name) { name = "New category $n"; n += 1 }
+    s.categories.push(abdm.settings.Category { name, extensions: [] })
+}
+
+fn extensions(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in text.replace(","," ").replace(";"," ").replace("\t"," ").split(" ") {
+        let i = 0u64
+        while i < word.len() && (word.byte(i) == 42 || word.byte(i) == 46) { i += 1 }
+        if i < word.len() { out.push(word[i..].clone()) }
+    }
+    out
+}
+
+pub struct Preferences {
+    pub settings: abdm.settings.Settings = abdm.settings.Settings {}
+    pub section: Section = .General
+    wants_proxy: bool = false
+    problems: Map<str,str> = Map.new<str,str>()
+    rules: Map<u64,str> = Map.new<u64,str>()
+    height: f64 = 0.0
+    reset: bool = true
+    pub version: str = abdm.identity.VERSION
+    pub update: Update = Update {}
+    pub tools: abdm.media.ToolsStatus = abdm.media.ToolsStatus {}
+    pub changing: str = ""
+    pub progress: f64 = -1.0
+    pub browser: str = "Turned off."
+    pub ready: bool = false
+}
+
+pub fn Preferences.keep(mut page: Preferences, move settings: abdm.settings.Settings) {
+    page.settings = settings
+    if page.settings.proxy.mode == .Manual { page.wants_proxy = false }
+    else if page.wants_proxy { page.settings.proxy.mode = .Manual }
+}
+
+pub fn Preferences.choose(mut page: Preferences, section: Section) {
+    if page.section != section { page.reset = true }
+    page.section = section
+    page.problems.clear()
+    page.rules.clear()
+}
+
+fn Home.edit(mut h: Home, move edit: Edit) {
+    edit.apply(mut h.prefs.settings)
+    h.asks.push(.Save { edit })
+}
+
+fn Home.set_setting(mut h: Home, key: Setting, value: u32, text: str) {
+    let why = problem(key,text)
+    if why.len() > 0 { h.prefs.problems.insert("$key",why); return }
+    let _ = h.prefs.problems.remove("$key")
+    if key == .Proxy {
+        h.prefs.wants_proxy = value == 2 && h.prefs.settings.proxy.url.is_empty()
+        if h.prefs.wants_proxy { h.prefs.settings.proxy.mode = .Manual; return }
+    }
+    if key == .Address { h.prefs.wants_proxy = false }
+    if key == .Theme { h.theme_choice = value.to_u64() }
+    h.edit(.Value { key,value,text: text.clone() })
+}
+
+pub enum UpdateStep { NotChecked, Checked, Checking, Downloading { received: u64, size: u64 }, Installing, Failed { why: str } }
+pub struct Update {
+    pub step: UpdateStep = .NotChecked
+    pub available: str = ""
+    pub notes: str = ""
+    pub size: u64 = 0
+}
+
+fn Update.words(u: Update, version: str) -> str {
+    match u.step {
+        .Checking => "Looking for updates…"
+        .Downloading { received,size } => "Downloading the update: ${abdm.words.size(received)} of ${abdm.words.size(size)}"
+        .Installing => "The update is installed now. The app starts again in a moment."
+        .Failed { why } => why.clone()
+        _ => {
+            if u.available.is_empty() {
+                return if u.step is .Checked { "This is the newest version." } else { "Updates come from GitHub. Each one is checked before it is installed." }
+            }
+            let out: Vec<str> = ["You have version $version. The download is ${abdm.words.size(u.size)}."]
+            for line in u.notes.split("\n") {
+                if !line.trim().is_empty() { out.push(line.trim_end().clone()) }
+                if out.len() == 13 { break }
+            }
+            std.text.join(out,"\n")
+        }
+    }
+}
+
+pub fn Preferences.browser_status(mut page: Preferences, port: Option<u16>, why: str, test_copy: bool) {
+    page.ready = port.is_some() && why.is_empty()
+    page.browser = match port {
+        .None => if test_copy { "This is a test copy: the extension reaches the real app." } else { "Turned off." }
+        .Some(n) => if page.ready { "Ready for the extension on port $n." } else { "Port $n cannot be used: $why. The app keeps trying. You can also choose another one, here and in the extension." }
+    }
+}
+
+pub fn Preferences.downloading(mut page: Preferences, what: str, received: u64, size: Option<u64>) {
+    let amount = abdm.words.size(received)
+    if size is .Some(n) { amount = "$amount of ${abdm.words.size(n)}" }
+    page.changing = "Downloading $what: $amount"
+    page.progress = if (size ?? 0) > 0 { received.to_f64() / (size ?? 1).to_f64() } else { -1.0 }
+}
+
+pub fn Home.tools_changed(mut h: Home, move status: abdm.media.ToolsStatus, removed: bool, error: str) {
+    h.prefs.tools = status
+    h.prefs.changing = ""
+    h.prefs.progress = -1.0
+    if error.len() > 0 { h.complain(error) }
+    else { h.say(.CheckCircle,if removed { "yt-dlp and FFmpeg were removed" } else { "Video downloads are ready" }) }
+}
+
+fn Preferences.tools_text(page: Preferences) -> str {
+    if !page.changing.is_empty() { return page.changing.clone() }
+    match (page.tools.ytdlp.clone(),page.tools.ffmpeg.clone()) {
+        (.Some(y),.Some(f)) => "Ready: yt-dlp $y, FFmpeg $f."
+        (.Some(y),.None) => "yt-dlp $y is there, but FFmpeg is missing."
+        (.None,.Some(_)) => "FFmpeg is there, but yt-dlp is missing."
+        (.None,.None) => "This needs yt-dlp and FFmpeg, about 120 MB. They come from their official releases on GitHub, and are checked before they are used."
+    }
+}
+
+fn category_folder(s: abdm.settings.Settings, c: abdm.settings.Category) -> (str,bool) { (s.folder_of(c),c.folder.is_some()) }
+
+test "file types can be written in many ways" {
+    assert extensions("zip, .rar;*.7z  tar") == ["zip","rar","7z","tar"]
+    assert extensions(" , ").is_empty()
+}
+
+test "new categories get a free name" {
+    let s = abdm.settings.Settings {}
+    let before = s.categories.len()
+    add_category(mut s)
+    add_category(mut s)
+    assert s.categories.len() == before+2
+    assert s.categories[before].name == "New category" && s.categories[before+1].name == "New category 2"
+    for _ in 0..200 { add_category(mut s) }
+    assert s.categories.len() == 64
+}
+
+test "a category shows its folder" {
+    let s = abdm.settings.Settings { default_folder: "C:\\Down" }
+    s.categories[0].folder = .Some("D:\\Zips")
+    assert category_folder(s,s.categories[0]) == ("D:\\Zips",true)
+    assert category_folder(s,s.categories[1]) == ("C:\\Down\\Documents",false)
+}
+
+test "a proxy without an address is only wanted" {
+    let page = Preferences {}
+    page.wants_proxy = true
+    page.keep(abdm.settings.Settings {})
+    assert page.settings.proxy.mode == .Manual
+    let s = abdm.settings.Settings {}
+    s.proxy.mode = .Manual
+    page.keep(s)
+    assert !page.wants_proxy
+    page.keep(abdm.settings.Settings {})
+    assert page.settings.proxy.mode == .System
+}
+
+test "updates in words" {
+    let u = Update { step: .Checked }
+    assert u.words("") == "This is the newest version."
+    u.step = .Failed { why: "no" }
+    assert u.words("") == "no"
+    u.step = .Downloading { received: 1024, size: 2048 }
+    assert u.words("") == "Downloading the update: 1 KB of 2 KB"
+}

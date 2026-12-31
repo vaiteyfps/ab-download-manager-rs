@@ -1,0 +1,411 @@
+/// The page with the downloads: the panel about what is going on, the filters, and a card for each download.
+namespace abdm.home
+
+/// A press on a card.
+@derive(Copy)
+struct Press { id: u64, right: bool, x: f64, y: f64, keys: abdm.listing.Keys }
+
+/// A colour with only a part of another one: `keep` is how much of the first stays.
+priv fn keep(a: u32, b: u32, keep: f64) -> u32 { abdm.paint.mix(a, b, 1.0 - keep) }
+
+fn Home.show_downloads(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect) -> Option<Press> needs { abdm.letters.Gdi, std.sys.Clock } {
+    let title = h.list.title()
+    if h.view_title != title { h.view_title = title; h.arrived = p.now; h.coming.clear(); p.scroll_to("list", 0.0, 0.0) }
+    let (x, right, y) = (area.x + 24.0, area.right() - 24.0, area.y)
+    if h.new_version.len() > 0 { h.show_banner(mut p, x, y, right - x); y += 66.0 }
+    y += h.show_live(mut p, x, y, right - x) + 14.0
+    h.show_chips(mut p, x, y, right - x)
+    y += 50.0
+    let list = abdm.paint.rect(x, y, area.right() - 10.0 - x, area.bottom() - y)
+    let focus = p.focusable("list")
+    let press = h.show_cards(mut p, abdm.paint.rect(x - 12.0, y, list.w + 12.0, std.f64.max(list.h, 40.0)))
+    if h.rows.is_empty() { h.show_nothing(mut p, list) }
+    h.show_selection(mut p, list)
+    if focus && !h.is_covered() { h.list_keys(mut p, list) }
+    press
+}
+
+/// The keys that belong to the list.
+priv fn Home.list_keys(mut h: Home, mut p: abdm.pane.Pane, list: abdm.paint.Rect) needs { std.sys.Clock } {
+    for (key, by) in [(abdm.pane.Key.Up, -1i64), (abdm.pane.Key.Down, 1), (abdm.pane.Key.PageUp, 0), (abdm.pane.Key.PageDown, 0), (abdm.pane.Key.Home, -1000000), (abdm.pane.Key.End, 1000000)] {
+        while p.take(key) is .Some(held) {
+            let by = if key == .PageUp { h.list.page(list.h, false) } else if key == .PageDown { h.list.page(list.h, true) } else { by }
+            let row = h.list.move_by(by, held.shift)
+            h.list_changed()
+            if row is .Some(row) { h.show_row(mut p, row, list.h) }
+        }
+    }
+    if p.take(.Delete).is_some() { h.ask_for(.Delete, 0) }
+    if p.take(.Return) is .Some(held) { h.ask_for(if held.alt { .Details } else { .Activate }, 0) }
+    if p.take(.Space).is_some() { h.ask_for(.Toggle, 0) }
+    if h.list.selected().len() > 1 && p.take(.Escape).is_some() { h.ask_for(.SelectNone, 0) }
+    if p.take(.Menu).is_some() { h.open_menu(mut p, .Download, list.x + 78.0, list.y + 60.0) }
+    if p.shortcut(65) { h.ask_for(.SelectAll, 0) }
+    if p.shortcut(67) { h.ask_for(.CopyLink, 0) }
+}
+
+/// The card was pressed, wherever its row is by now.
+fn Home.do_press(mut h: Home, mut p: abdm.pane.Pane, press: Press) needs { std.sys.Clock } {
+    if h.list.row_of(press.id) is .Some(row) {
+        if press.right { h.list.press_right(row) } else { h.list.press(row, press.keys) }
+        h.list_changed()
+        if press.right { h.open_menu(mut p, .Download, press.x, press.y) }
+    }
+}
+
+// ------------------------------------------------------------------ above the list
+
+priv fn Home.show_banner(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) needs { abdm.letters.Gdi } {
+    let (th, area) = (p.theme, abdm.paint.rect(x, y, w, 52.0))
+    p.canvas.fill_plain(area, 16.0, abdm.paint.with_alpha(th.accent, if th.dark { 0.24 } else { 0.12 }))
+    p.canvas.border(area, 16.0, 1.0, abdm.paint.with_alpha(th.accent, 0.5))
+    p.icon(.Sparkle, 20.0, x + 18.0, y + 16.0, th.accent_ink)
+    let at = x + w - 9.0
+    let buttons: Vec<(str, abdm.pane.Kind, abdm.menus.Command)> = [("Install and restart", .Primary, .InstallUpdate), ("Later", .Quiet, .DismissUpdate), ("What's new", .Quiet, .ShowAbout)]
+    for i in 0..buttons.len() {
+        let wide = p.button_width(buttons[i].0, .None, buttons[i].1)
+        at -= wide
+        if p.button("banner/$i", abdm.paint.rect(at, y + 9.0, wide, 34.0), buttons[i].0, .None, buttons[i].1, true) { h.ask_for(buttons[i].2, 0) }
+        at -= 12.0
+    }
+    p.line("Version ${h.new_version} is ready.", abdm.letters.strong().weighing(600), abdm.paint.rect(x + 50.0, y, at - x - 50.0, 52.0), .Left, th.text)
+}
+
+/// The chips in a row. If there are more than fit, they scroll sideways.
+priv fn Home.show_chips(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) needs { abdm.letters.Gdi, std.sys.Clock } {
+    let th = p.theme
+    let sort = h.list.view.sort.name()
+    let arrow: abdm.icons.Glyph = if h.list.view.ascending { .ChevronUp } else { .ChevronDown }
+    let wide = p.button_width(sort, arrow, .Quiet)
+    let button = abdm.paint.rect(x + w - wide, y, wide, 34.0)
+
+    let widths: Vec<f64> = []
+    let all: f64 = 0.0
+    for c in h.chips {
+        let v = 27.0 + p.letters.width(c.title, abdm.letters.body().weighing(if c.selected { 600 } else { 500 })) + (if c.glyph != .None { 23.0 } else { 0.0 }) + if c.count > 0 { 7.0 + p.letters.width("${c.count}", abdm.letters.small().weighing(500)) } else { 0.0 }
+        widths.push(v)
+        all += v + 8.0
+    }
+    let room = abdm.paint.rect(x, y, w - wide - 8.0, 34.0)
+    let beyond = std.f64.max(all - 8.0 - room.w, 0.0)
+    p.region_with("chips", room, .Arrow, true)
+    let (up, sideways) = p.wheeled("chips")
+    let to = p.scroll_place("chips") - (up + sideways) * 60.0
+    let (back, on) = (abdm.paint.rect(x, y, 34.0, 34.0), abdm.paint.rect(room.right() - 34.0, y, 34.0, 34.0))
+    if p.clicked("chips/back") { to -= 240.0 }
+    if p.clicked("chips/on") { to += 240.0 }
+    to = std.f64.clamp(to, 0.0, beyond)
+    p.set_scroll("chips", to)
+    let shift = p.go("chips/x", to, abdm.theme.NORMAL, .Out)
+
+    let old = p.canvas.clip_to(room)
+    let at = x - shift
+    let chosen: Option<u64> = .None
+    for i in 0..widths.len() {
+        let (title, glyph, count, selected, running) = (h.chips[i].title.clone(), h.chips[i].glyph, h.chips[i].count, h.chips[i].selected, h.chips[i].running)
+        let (id, area) = ("chip/$i", abdm.paint.rect(at, y, widths[i], 34.0))
+        if p.press(id, area, true) { chosen = .Some(i) }
+        let lit = p.fade("$id/lit", p.hover(id), abdm.theme.QUICK)
+        p.canvas.fill_plain(area, 17.0, if p.is_down(id) { th.surface_3 } else { abdm.paint.mix(th.surface, th.surface_2, lit) })
+        p.canvas.border(area, 17.0, 1.0, abdm.paint.mix(th.line, th.line_2, lit))
+        let here = p.fade("chip/$title/on", selected, abdm.theme.NORMAL)
+        if here > 0.0 { let o = p.canvas.opacity; p.canvas.opacity = o * here; p.canvas.fill(area, 17.0, th.gradient_fill()); p.canvas.opacity = o }
+        let from = at + 13.0
+        if glyph != .None { p.icon(glyph, 16.0, from, y + 9.0, if selected { 0xFFFFFFFF } else if running { th.good } else { th.muted }); from += 23.0 }
+        let font = abdm.letters.body().weighing(if selected { 600 } else { 500 })
+        p.write(title, font, from, y + 8.4, if selected { 0xFFFFFFFF } else { th.text })
+        if count > 0 { p.write("$count", abdm.letters.small().weighing(500), from + p.letters.width(title, font) + 7.0, y + 9.0, if selected { 0xF0FFFFFF } else { th.faint }) }
+        p.ring(id, area, 17.0)
+        at += widths[i] + 8.0
+    }
+    p.canvas.unclip(old)
+    let look = abdm.pane.IconLook { framed: true, tint: th.text, mouse_only: true }
+    if shift > 1.0 { let _ = p.icon_button("chips/back", back, .ChevronLeft, "Earlier file types", look) }
+    if shift < beyond - 1.0 { let _ = p.icon_button("chips/on", on, .ChevronRight, "More file types", look) }
+    if chosen is .Some(i) { h.list.show_chip(i); h.list_changed(); p.set_focus("list") }
+    if p.button("sort", button, sort, arrow, .Quiet, true) { h.open_menu(mut p, .Sort, button.right(), button.bottom() + 6.0) }
+}
+
+// ------------------------------------------------------------------ the cards
+
+/// How high a row is, with its heading and the room around it.
+priv fn height_of(r: abdm.listing.Row, flat: f64) -> (f64, f64, f64, f64) {
+    let head: f64 = if r.heading.len() > 0 { 34.0 } else { 0.0 }
+    let above = 5.0 * (1.0 - flat) + if r.first { 5.0 * flat } else { 0.0 }
+    let below = 5.0 * (1.0 - flat) + if r.last { 7.0 * flat } else { 0.0 }
+    (head, above, 78.0 - 20.0 * flat, below)
+}
+
+priv fn full_height(r: abdm.listing.Row) -> f64 { let (a, b, c, d) = height_of(r, if r.joined { 1.0 } else { 0.0 }); a + b + c + d }
+
+/// Scroll so far that a row is in view.
+priv fn Home.show_row(mut h: Home, mut p: abdm.pane.Pane, row: u64, height: f64) {
+    let top: f64 = 0.0
+    for i in 0..std.num.min(row, h.rows.len()) { top += full_height(h.rows[i]) }
+    if row >= h.rows.len() { return }
+    let bottom = top + full_height(h.rows[row])
+    let at = p.scroll_place("list")
+    if top < at { p.scroll_to("list", top, 0.0) } else if bottom > at + height { p.scroll_to("list", bottom - height, 0.0) }
+}
+
+priv fn Home.show_cards(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect) -> Option<Press> needs { abdm.letters.Gdi, std.sys.Clock } {
+    let heights = Vec.with_capacity<f64>(h.rows.len())
+    let all: f64 = 0.0
+    for r in h.rows { let v = full_height(r); heights.push(v); all += v }
+    let s = p.scroll("list", area, all)
+    let press: Option<Press> = .None
+    let y = s.y
+    let coming = Map.new<u64, f64>()
+    let rows = std.mem.replace(mut h.rows, [])
+    for i in 0..rows.len() {
+        if y >= area.bottom() { break }
+        if y + heights[i] > area.y {
+            let r = rows[i].clone()
+            // The cards come in one after the other when another view opens.
+            let start = h.coming.lookup(r.id) ?? if p.now - h.arrived < 500.0 { p.now + 16.0 + std.num.min(i, 9).to_f64() * 28.0 } else if r.settling { p.now + 16.0 } else { -1.0e9 }
+            if p.calm { start = -1.0e9 }
+            coming.insert(r.id, start)
+            let high = h.show_card(mut p, r, i, area, y, start, mut press)
+            // While a card becomes flat, those below it come closer.
+            y += high
+        } else { y += heights[i] }
+    }
+    if h.rows.is_empty() { h.rows = rows }
+    h.coming = coming
+    p.scrolled("list", s)
+    press
+}
+
+/// Returns how high it is now.
+priv fn Home.show_card(mut h: Home, mut p: abdm.pane.Pane, r: abdm.listing.Row, index: u64, area: abdm.paint.Rect, y: f64, start: f64, mut press: Option<Press>) -> f64 needs { abdm.letters.Gdi, std.sys.Clock } {
+    let (th, id) = (p.theme, "card/${r.id}")
+    // A card becomes a row in the block of its day.
+    let flat = p.go("$id/flat", if r.joined { 1.0 } else { 0.0 }, if p.calm { 0.0 } else { 340.0 }, .Settle)
+    let (head, above, body, below) = height_of(r, flat)
+    let here = abdm.theme.eased(.Out, (p.now - start) / 320.0)
+    if here < 1.0 { p.again(0.0) }
+    let (running, done) = (r.state == .Running || r.state == .Busy, r.state == .Done)
+    let stoppable = running || r.state == .Queued
+
+    // The moment of finishing: the bar fills up and melts, a tick is drawn, and light runs across the card.
+    let moment = p.go("$id/moment", if r.finishing { 1.0 } else { 0.0 }, if r.finishing { 1500.0 } else { 0.0 }, .Linear)
+    let melted = if !done { 0.0 } else if r.finishing { std.f64.clamp((moment - 0.3) / 0.2, 0.0, 1.0) } else { 1.0 }
+    let sweep = std.f64.clamp((moment - 0.32) / 0.55, 0.0, 1.0)
+    let flash = std.f64.sin(std.f64.clamp((moment - 0.2) / 0.8, 0.0, 1.0) * std.f64.PI)
+    // The tick makes room for the file's own picture when the card settles.
+    let ticked = p.go("$id/ticked", if r.finishing { 1.0 } else { 0.0 }, if r.finishing { 0.0 } else { 300.0 }, .Linear)
+    let lit = running && r.progress > 0.0
+    let arrived = p.go("$id/arrived", std.f64.clamp(r.progress, 0.0, 1.0), 480.0, .Out)
+
+    let before = p.canvas.opacity
+    p.canvas.opacity = before * here
+    if r.heading.len() > 0 { p.write(r.heading, abdm.letters.small().weighing(600), area.x + 18.0, y + if index == 0 { 6.0 } else { 11.0 }, th.muted) }
+    let card = abdm.paint.rect(area.x + 12.0, y + head + above + (1.0 - here) * 14.0, area.w - 26.0, body)
+    p.region(id, abdm.paint.rect(area.x, y + head, area.w - 12.0, above + body + below))
+    let hovered = p.hover(id) || p.hover("$id/main") || p.hover("$id/folder") || p.hover("$id/more")
+    if p.pressed(id) || p.right_pressed(id) {
+        press = .Some(Press { id: r.id, right: p.right_pressed(id), x: p.press_at.0, y: p.press_at.1, keys: abdm.listing.Keys { control: p.press_held.control, shift: p.press_held.shift } })
+        p.set_focus("list")
+    }
+    if p.double_clicked(id) { h.run_for([r.id], .Activate, 0) }
+
+    let light = p.fade("$id/lit", hovered, abdm.theme.QUICK)
+    let glow = p.fade("$id/hover", hovered && !r.joined, abdm.theme.QUICK)
+    if flash > 0.0 { p.canvas.shadow(abdm.paint.rect(card.x, card.y + 4.0, card.w, card.h), 10.0, abdm.paint.with_alpha(th.good, 0.45 * flash)) }
+    else if glow > 0.0 { p.canvas.shadow(abdm.paint.rect(card.x, card.y + 4.0, card.w, card.h), 10.0, abdm.paint.with_alpha(th.shadow, 0.3 * glow)) }
+    // A row in the middle of a block has no round corners: it reaches out of what is painted there.
+    let round = abdm.paint.rect(card.x, card.y - if r.joined && !r.first { 20.0 } else { 0.0 }, card.w, card.h + (if r.joined && !r.first { 20.0 } else { 0.0 }) + if r.joined && !r.last { 20.0 } else { 0.0 })
+    let old = p.canvas.clip_to(card)
+    if r.joined { p.canvas.fill_plain(round, 16.0, th.surface) }
+    else if r.selected { p.canvas.fill_plain(card, 16.0, keep(th.surface, th.accent, if th.dark { 0.84 } else { 0.92 })) }
+    else {
+        p.canvas.fill(card, 16.0, .Linear { angle: 180.0, stops: [(0.0, keep(th.surface, 0xFF8C9CFF, if th.dark { 0.94 } else { 1.0 })), (1.0, th.surface)] })
+        if light > 0.0 { p.canvas.fill_plain(card, 16.0, abdm.paint.with_alpha(th.surface_2, light)) }
+    }
+    if !r.joined { p.canvas.border(card, 16.0, 1.0, if flash > 0.0 { abdm.paint.with_alpha(th.good, flash) } else if r.selected { abdm.paint.with_alpha(th.accent_ink, 0.8) } else if hovered { th.line_2 } else { th.line }) }
+    else {
+        // In a block, the light of the mouse and of the selection keeps a distance from its edges.
+        let inner = abdm.paint.rect(card.x + 5.0, card.y + 3.0, card.w - 10.0, card.h - 6.0)
+        let chosen = p.fade("$id/chosen", r.selected, abdm.theme.QUICK)
+        let rest = abdm.paint.with_alpha(th.hover, abdm.paint.alpha_of(th.hover) * light)
+        p.canvas.fill_plain(inner, 12.0, abdm.paint.mix(rest, abdm.paint.with_alpha(th.accent, if th.dark { 0.2 } else { 0.1 }), chosen))
+        p.canvas.border(inner, 12.0, 1.0, abdm.paint.with_alpha(th.accent_ink, 0.6 * chosen))
+        if !r.first { p.canvas.fill_plain(abdm.paint.rect(card.x + 74.0, card.y, card.w - 90.0, 1.0), 0.0, th.line) }
+    }
+
+    let tile = 48.0 - 10.0 * flat
+    let left = card.x + 15.0 + 3.0 * flat
+    let column = left + tile + 16.0 + 2.0 * flat
+    let wide = card.right() - 12.0 - 116.0 - 16.0 - 2.0 * flat - column
+    if lit {
+        // What has arrived lights up the card, brightest where the download is.
+        let breath = 0.85 + 0.15 * p.pulse(2400.0)
+        let inner = card.inset(1.0)
+        let front = column - card.x + wide * arrived - 1.0
+        // On white, only a bright colour looks like light.
+        let shine = abdm.paint.with_alpha(if r.state == .Running { 0xFF22D3EE } else { 0xFFC084FC }, if th.dark { 0.6 } else { 0.42 })
+        p.canvas.fill_part(inner, 15.0, abdm.paint.rect(inner.x, inner.y, front, inner.h), .Linear { angle: 90.0, stops: [(0.0, abdm.paint.with_alpha(th.accent, 0.03)), (1.0, abdm.paint.with_alpha(th.accent, 0.19 * breath))] })
+        p.canvas.fill_part(inner, 15.0, abdm.paint.rect(inner.x + front, inner.y, 90.0, inner.h), .Linear { angle: 90.0, stops: [(0.0, abdm.paint.with_alpha(th.accent, 0.19 * breath)), (0.45, abdm.paint.with_alpha(th.accent, 0.06 * breath)), (1.0, abdm.paint.with_alpha(th.accent, 0.0))] })
+        p.canvas.shadow(abdm.paint.rect(inner.x + front - 38.0, inner.y + 24.0, 76.0, 34.0), 42.0, abdm.paint.with_alpha(shine, abdm.paint.alpha_of(shine) * breath))
+    }
+    // The upper edge catches the light.
+    if th.dark && (!r.joined || r.first) { p.canvas.fill(abdm.paint.rect(card.x + 16.0, card.y, card.w - 32.0, 1.0), 0.0, .Linear { angle: 90.0, stops: [(0.0, 0x00FFFFFF), (0.2, 0x2EFFFFFF), (0.8, 0x2EFFFFFF), (1.0, 0x00FFFFFF)] }) }
+    if sweep > 0.0 && sweep < 1.0 {
+        let inner = card.inset(1.0)
+        p.canvas.fill_part(inner, 15.0, abdm.paint.rect(inner.x + (inner.w + 300.0) * sweep - 300.0, inner.y, 300.0, inner.h), .Linear { angle: 100.0, stops: [(0.0, abdm.paint.with_alpha(th.good, 0.0)), (0.45, abdm.paint.with_alpha(th.good, 0.16)), (0.62, abdm.paint.with_alpha(if th.dark { 0xFF7DF2C6 } else { th.good }, 0.24)), (1.0, abdm.paint.with_alpha(th.good, 0.0))] })
+    }
+
+    // The tile, the picture and the tick.
+    let top = card.y + (body - tile) / 2.0
+    let shown = 1.0 - ticked * std.f64.clamp(moment * 6.0 - 0.6, 0.0, 1.0)
+    let full = p.canvas.opacity
+    p.canvas.opacity = full * shown
+    p.tile(r.kind, left, top, tile, if running { p.pulse(2000.0) } else { 0.0 })
+    p.canvas.opacity = full
+    if r.joined && r.has_preview {
+        let side = std.f64.floor(38.0 * p.canvas.scale + 0.5).to_u32()
+        let preview = h.previews.ask(abdm.previews.Of { id: r.id, finished: h.list.finished(r.id), size: side })
+        let is_there = h.previews.is_there(preview)
+        let seen = p.fade("$id/preview", is_there, 360.0)
+        if is_there && seen > 0.0 {
+            let place = abdm.paint.rect(left + (tile - 38.0) / 2.0, card.y + (body - 38.0) / 2.0, 38.0, 38.0)
+            p.canvas.opacity = full * seen
+            h.previews.show(preview, mut p.canvas, place)
+            p.canvas.border(place, 38.0 * 0.28, 1.0, if th.dark { 0x26FFFFFF } else { 0x26101828 })
+            if r.kind == .Video {
+                let play = abdm.paint.rect(place.x + 10.0, place.y + 10.0, 18.0, 18.0)
+                p.canvas.fill_plain(play, 9.0, 0xA605060A)
+                p.icon_in(.Play, 10.0, play, 0xFFFFFFFF)
+            }
+            p.canvas.opacity = full
+        }
+    }
+    if ticked > 0.0 {
+        p.canvas.opacity = full * ticked
+        draw_tick(mut p, abdm.paint.rect(left, top, tile, tile), if r.finishing { std.f64.clamp((moment - 0.08) / 0.5, 0.0, 1.0) } else { 1.0 })
+        p.canvas.opacity = full
+    }
+
+    // The words.
+    let line = card.y + (body - 57.0 + 14.0 * melted) / 2.0
+    let room = wide
+    if melted < 1.0 && r.percent.len() > 0 {
+        let large = running || done
+        let font = abdm.letters.Font { face: .Number, size: if large { 17.0 } else { 13.0 }, weight: if large { 700 } else { 600 } }
+        let w = p.letters.width(r.percent, font)
+        p.line(r.percent, font, abdm.paint.rect(column + wide - w - 1.0, line, w + 2.0, 23.0), .Right, abdm.paint.with_alpha(if done { th.good } else if running { th.text } else { th.muted }, 1.0 - melted))
+        room -= w + 14.0
+    }
+    p.line(r.name, abdm.letters.strong().weighing(600), abdm.paint.rect(column, line, room, 23.0), .Left, th.text)
+    if melted < 1.0 {
+        p.canvas.opacity = full * (1.0 - melted)
+        p.bar("$id/bar", abdm.paint.rect(column, line + 28.0, wide, 6.0), r.progress, r.state)
+        p.canvas.opacity = full
+    }
+    let under = line + 41.0 - 14.0 * melted
+    let small = abdm.letters.small()
+    let tint = th.state(r.state)
+    p.write(r.status, small.weighing(600), column, under, if lit { keep(tint, th.text, 0.75) } else { tint })
+    let after = p.letters.width(r.status, small.weighing(600)) + 7.0
+    let (end, end_font) = (if running { r.rate.clone() } else { r.date.clone() }, small.weighing(if running { 600 } else { 400 }))
+    let end_width = p.letters.width(end, end_font)
+    p.write(end, end_font, column + wide - end_width, under, if running { th.accent_2 } else { th.faint })
+    if r.detail.len() > 0 { p.line("·  ${r.detail}", small, abdm.paint.rect(column + after, under, wide - after - end_width - 7.0, 16.0), .Left, if r.state == .Failed { th.bad } else if lit { keep(th.muted, th.text, 0.65) } else { th.muted }) }
+
+    // The buttons.
+    let (bx, by) = (card.right() - 128.0, card.y + (body - 36.0) / 2.0)
+    let colour = if stoppable { th.caution } else if done { th.accent_ink } else { th.good }
+    let label = if stoppable { "Pause" } else if done { "Open" } else if r.state == .Failed { "Try again" } else if r.state == .Waiting { "Start" } else { "Resume" }
+    if p.icon_button("$id/main", abdm.paint.rect(bx, by, 36.0, 36.0), if stoppable { .Pause } else if done { .Open } else { .Play }, label, abdm.pane.IconLook { framed: true, mouse_only: true, tint: colour, hover_tint: colour }) {
+        h.select(r.id)
+        h.run_for([r.id], if stoppable { .Pause } else if done { .Open } else { .Resume }, 0)
+    }
+    if p.icon_button("$id/folder", abdm.paint.rect(bx + 40.0, by, 36.0, 36.0), .Folder, "Show in folder", abdm.pane.IconLook { mouse_only: true }) { h.select(r.id); h.run_for([r.id], .ShowInFolder, 0) }
+    if p.icon_button("$id/more", abdm.paint.rect(bx + 80.0, by, 36.0, 36.0), .More, "More", abdm.pane.IconLook { mouse_only: true }) { press = .Some(Press { id: r.id, right: true, x: bx + 80.0, y: by + 40.0, keys: abdm.listing.Keys {} }) }
+    p.canvas.unclip(old)
+    p.canvas.opacity = before
+    head + above + body + below
+}
+
+priv fn Home.select(mut h: Home, id: u64) { h.list.select_only(id); h.list_changed() }
+
+/// A tick that draws itself on a green tile, while `drawn` goes from 0 to 1.
+priv fn draw_tick(mut p: abdm.pane.Pane, area: abdm.paint.Rect, drawn: f64) {
+    let pop = std.f64.clamp(drawn / 0.4, 0.0, 1.0)
+    // It gets a little too large, and falls back.
+    let size = area.w * (0.55 + 0.45 * pop + 0.22 * std.f64.sin(pop * std.f64.PI))
+    let pen = std.f64.clamp((drawn - 0.25) / 0.6, 0.0, 1.0)
+    let (down, up) = (std.f64.min(1.0, pen / 0.34), std.f64.max(0.0, (pen - 0.34) / 0.66))
+    let tile = abdm.paint.rect(area.x + (area.w - size) / 2.0, area.y + (area.h - size) / 2.0, size, size)
+    let old = p.canvas.opacity
+    p.canvas.opacity = old * std.f64.min(1.0, pop * 2.0)
+    p.canvas.shadow(tile, 14.0, abdm.paint.with_alpha(p.theme.good, 0.55))
+    p.canvas.fill(tile, size * 0.28, .Linear { angle: 150.0, stops: [(0.0, 0xFF22C990), (1.0, 0xFF05966A)] })
+    if pen > 0.0 {
+        let side = size * 0.62
+        let k = p.canvas.scale
+        let n = std.f64.ceil(side * k).to_u64()
+        let by = side * k / 24.0
+        let (ax, ay) = (4.0 + 5.5 * down, 13.0 + 5.5 * down)
+        let line: Vec<abdm.vector.Line> = [abdm.vector.Line { points: [(4.0 * by, 13.0 * by), (ax * by, ay * by), ((ax + 10.5 * up) * by, (ay - 12.0 * up) * by)], closed: false }]
+        p.canvas.stamp(abdm.vector.mask(abdm.vector.stroked(line, n, n, 3.0 * k), n, n), ((tile.x + (size - side) / 2.0) * k).to_i64(), ((tile.y + (size - side) / 2.0) * k).to_i64(), 0xFFFFFFFF)
+    }
+    p.canvas.opacity = old
+}
+
+// ------------------------------------------------------------------ nothing, and several at once
+
+priv fn Home.show_nothing(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi } {
+    let th = p.theme
+    let here = p.go_from("nothing", 0.0, 1.0, 500.0, .Glide)
+    let (searching, has_any) = (h.list.is_searching(), h.list.count() > 0)
+    let with_button = !searching && !has_any
+    let high = 206.0 + if with_button { 62.0 } else { 0.0 }
+    let (x, y) = (area.x + area.w / 2.0, area.y + (area.h - high) / 2.0)
+    let old = p.canvas.clip_to(area)
+    for ring in 0..3u32 {
+        let size = (76.0 + (ring.to_f64() + 1.0) * 26.0) * (0.7 + 0.3 * here)
+        p.canvas.border(abdm.paint.rect(x - size / 2.0, y + 75.0 - size / 2.0, size, size), size / 2.0, 1.0, abdm.paint.with_alpha(th.accent, (0.3 - ring.to_f64() * 0.09) * here))
+    }
+    let tile = abdm.paint.rect(x - 34.0, y + 41.0 + (1.0 - here) * 12.0, 68.0, 68.0)
+    p.canvas.shadow(abdm.paint.rect(tile.x, tile.y + 8.0, 68.0, 68.0), 30.0, abdm.paint.with_alpha(th.accent, 0.55 * here))
+    p.canvas.fill(tile, 22.0, th.gradient())
+    p.icon_in(if searching { .Search } else if has_any { .Inbox } else { .Download }, 32.0, tile, 0xFFFFFFFF)
+    p.line(if searching { "Nothing matches your search" } else if has_any { "Nothing here" } else { "No downloads yet" }, abdm.letters.display(20.0, 600), abdm.paint.rect(area.x, y + 156.0, area.w, 26.6), .Middle, th.text)
+    p.line(if searching { "Try another name, address or folder." } else if has_any { "Downloads show up here as soon as they belong here." } else { "Click a download in your browser, copy a link, or add one here." }, abdm.letters.body(), abdm.paint.rect(area.x, y + 188.6, area.w, 17.3), .Middle, th.muted)
+    if with_button { let w = p.button_width("Add download", .Plus, .Primary); let _ = h.add_button(mut p, "add first", x - w / 2.0, y + 228.0) }
+    p.canvas.unclip(old)
+}
+
+/// What can be done with several downloads at once. It rises when more than one is selected.
+priv fn Home.show_selection(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi, std.sys.Clock } {
+    let selected = h.list.selected()
+    // Keeps the last number while the bar sinks.
+    if selected.len() > 1 { h.count_shown = selected.len() }
+    let up = p.go("selection", if selected.len() > 1 { 1.0 } else { 0.0 }, 380.0, .Spring { bounce: 15 })
+    if up <= 0.01 { return }
+    let (th, text) = (p.theme, "${h.count_shown} selected")
+    let font = abdm.letters.body().weighing(600)
+    let parts: Vec<(str, abdm.icons.Glyph, abdm.menus.Command, bool)> = [
+        ("Resume", .Play, .Resume, h.list.any(selected, { d => abdm.state.can_start(d) }))
+        ("Pause", .Pause, .Pause, h.list.any(selected, { d => abdm.state.can_pause(d) }))
+        ("Delete", .Trash, .Delete, true)
+    ]
+    let w = 22.0 + p.letters.width(text, font) + 18.0 + 36.0 + 9.0
+    for i in 0..parts.len() { w += p.button_width(parts[i].0, parts[i].1, .Quiet) + 4.0 }
+    let bar = abdm.paint.rect(area.x + (area.w - w) / 2.0, area.bottom() - 70.0 * up, w, 52.0)
+    let old = p.canvas.clip_to(abdm.paint.rect(area.x - 40.0, area.y, area.w + 80.0, area.h))
+    p.region("selection", bar)
+    p.canvas.shadow(abdm.paint.rect(bar.x, bar.y + 10.0, w, 52.0), 30.0, th.shadow)
+    p.canvas.fill_plain(bar, 26.0, th.floating)
+    p.canvas.border(bar, 26.0, 1.0, th.line_2)
+    p.write(text, font, bar.x + 22.0, bar.y + 17.4, th.text)
+    let x = bar.x + 22.0 + p.letters.width(text, font) + 18.0
+    for i in 0..parts.len() {
+        let wide = p.button_width(parts[i].0, parts[i].1, .Quiet)
+        if p.button("selection/$i", abdm.paint.rect(x, bar.y + 9.0, wide, 34.0), parts[i].0, parts[i].1, .Quiet, parts[i].3) { h.ask_for(parts[i].2, 0) }
+        x += wide + 4.0
+    }
+    if p.icon_button("selection/none", abdm.paint.rect(x, bar.y + 8.0, 36.0, 36.0), .Close, "Select none", abdm.pane.IconLook { glyph_size: 12.0 }) { h.ask_for(.SelectNone, 0) }
+    p.canvas.unclip(old)
+}

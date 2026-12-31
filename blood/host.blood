@@ -1,0 +1,237 @@
+/// The native-messaging host of the browser extension: a small program of its own.
+///
+/// The extension talks to the app over HTTP on this PC. While the app is closed that fails, and the extension has the browser
+/// start this program instead (it is registered as `com.abdownloadmanager`), to which it talks over the standard input and
+/// output. To add links, the program starts the app in the background if needed and hands them to the app's local API.
+///
+/// Only the official extension may use it. Browsers compare their extensions with the ones that the registration allows, and the
+/// program checks the caller that they name again.
+namespace abdm.host
+
+/// The id in the reply to a request that cannot be read.
+const UNKNOWN_ID: str = "N_error"
+/// Far more than the extension ever sends.
+const MOST_REQUEST: u64 = 4_194_304
+/// Chrome takes no longer replies.
+const MOST_REPLY: u64 = 1_048_576
+const START_TIMEOUT: u64 = 20_000_000_000
+const POLL_MS: i64 = 250
+const CONNECT_TIMEOUT: i64 = 500_000_000
+const TIMEOUT: u64 = 10_000_000_000
+/// The app's answers are much shorter.
+const MOST_ANSWER: u64 = 65536
+
+pub bundle Tools = { std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, abdm.windows.Windows, abdm.process.Processes }
+
+/// An error is a text for the user of the extension.
+struct Why { text: str }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let args = std.os.args()
+    provide { abdm.windows.Windows, abdm.process.Processes, std.tasks.PoolTasks } { run(args) }
+}
+
+/// Chrome and Edge name the caller in the first argument, Firefox in the second.
+priv fn run(args: Vec<str>) -> u8 needs { Tools } {
+    if !args.contains(abdm.extension.CHROME) && !args.contains(abdm.extension.FIREFOX) {
+        std.sys.Stdio.eprintln("This program is started by your browser for the AB Download Manager extension.")
+        return 2
+    }
+    // It only fails when the browser is gone, so there is nobody to tell.
+    let _ = try serve()
+    0
+}
+
+// -------------------------------------------------------------- messages
+
+/// A request or its reply. The payload is JSON as a text: what the action needs, or what came of it.
+@derive(std.Json, Eq)
+struct Message { id: str, content: Content }
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+struct Content { action: Option<str> = .None, is_error: bool = false, payload: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Problem { error_type: Option<str> = .None, message: str }
+
+priv fn reply(id: str, result: Result<(), Why>) -> str {
+    let content = match result { .Ok(_) => Content { payload: "true" }, .Err(why) => Content { is_error: true, payload: std.json.encode(Problem { message: why.text.clone() }) } }
+    std.json.encode(Message { id: id.clone(), content })
+}
+
+/// Tell the extension what came of its request `id`.
+priv fn write_reply(id: str, result: Result<(), Why>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let json = reply(id, result)
+    if json.len() > MOST_REPLY { json = reply(id, .Err(Why { text: "reply too large" })) }
+    let out = std.bytes.Bytes.new()
+    for i in 0..4u64 { out.push_byte((json.len() >> (i * 8) & 255).to_u8()) }
+    out.push_bytes(std.bytes.of_str(json).view_of())
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+/// Read until `got` holds `count` bytes. `false` if the browser has closed the connection before.
+priv fn fill(mut got: std.bytes.Bytes, count: u64) -> bool needs { std.sys.Stdio } {
+    while got.len() < count { if (std.sys.Stdio.read_in_max(mut got, count - got.len()) ?? 0) == 0 { return false } }
+    true
+}
+
+/// Answer requests until the browser closes the connection. (Each message is JSON, after its length in four bytes.)
+priv fn serve() needs { Tools } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    while true {
+        got.clear()
+        if !fill(mut got, 4) { return }
+        let length: u64 = 0
+        for i in 0..4u64 { length += got.view_of()[i].to_u64() << (i * 8) }
+        // Nobody knows where the next message begins.
+        if length == 0 || length > MOST_REQUEST { write_reply(UNKNOWN_ID, .Err(Why { text: "invalid message size $length" }))?; return }
+        got.clear()
+        if !fill(mut got, length) { write_reply(UNKNOWN_ID, .Err(Why { text: "failed to fill whole buffer" }))?; return }
+        match try std.json.decode_bytes<Message>(got.view_of()) {
+            .Ok(m) => { let result = try answer(m.content); write_reply(m.id, result)? }
+            .Err(_) => write_reply(UNKNOWN_ID, .Err(Why { text: "invalid message" }))?
+        }
+    }
+}
+
+/// Do what the extension asks for.
+priv fn answer(request: Content) needs { Tools } fails { Why } {
+    match request.action {
+        .Some("ping") => ()
+        .Some("add") => add(request.payload)?
+        .Some(other) => fail Why { text: "Handler for '$other' not found" }
+        .None => fail Why { text: "missing action" }
+    }
+}
+
+// -------------------------------------------------------------- handing links to the app
+
+/// Hand the links in `request` to the app, which is started if it is closed: the same JSON that the extension sends to `/add`.
+///
+/// The links come with the browser's cookies, and the app wants its API key with them. While the app is closed, any other
+/// program could take its port and wait for both. So nothing is sent before the program on the port has proved that it knows the
+/// key.
+priv fn add(request: str) needs { Tools } fails { Why } {
+    if !is_object(request) { fail Why { text: "invalid add request" } }
+    let settings = load_settings()?
+    if !settings.enabled { fail Why { text: "browser integration is turned off in AB Download Manager" } }
+    if !is_running(settings)? {
+        start()?
+        wait_until_running(settings)?
+    }
+    // The app may have created its key only now. It has to prove itself again, right before the key and the cookies are sent.
+    let settings = load_settings()?
+    if !is_running(settings)? { fail Why { text: "AB Download Manager stopped" } }
+    send(settings, request)?
+}
+
+/// Any JSON object. What is in it is for the app to check.
+priv fn is_object(json: str) -> bool {
+    let c = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+    if (try c.kind()) != .Ok(std.json.Kind.Object) { return false }
+    (try c.skip_value()) is .Ok(_) && c.at_end()
+}
+
+/// The app's settings for the extension.
+priv fn load_settings() -> abdm.settings.Integration needs { Tools } fails { Why } {
+    let .Some(folder) = abdm.identity.data_folder() else { fail Why { text: "APPDATA is not set" } }
+    let saved: Option<str> = try std.sys.Fs.read_text(abdm.names.join(folder, "settings.json"))
+    let settings = match saved {
+        .Some(json) => match try std.json.decode<abdm.settings.Settings>(json) { .Ok(s) => s, .Err(e) => fail Why { text: "settings: ${e.format()}" } }
+        // The app creates them on its first start.
+        .None => abdm.settings.Settings {}
+    }
+    settings.sanitize()
+    let out = settings.integration.clone()
+    out.api_key = abdm.windows.unprotect(out.api_key)
+    out
+}
+
+/// Whether the app listens on its port. If another program does, that is an error.
+priv fn is_running(settings: abdm.settings.Integration) -> bool needs { Tools } fails { Why } {
+    // The app creates its key on its first start.
+    if settings.api_key.is_empty() { return false }
+    let .Ok(challenge) = try abdm.extension.random_token() else { fail Why { text: "Windows gives no random numbers" } }
+    let .Some(answer) = post(settings.port, abdm.extension.PING, abdm.extension.CHALLENGE, challenge, "{}")? else { return false }
+    let proof = answer.header(abdm.extension.PROOF) ?? ""
+    if abdm.extension.secrets_match(proof, abdm.extension.key_proof(settings.api_key, challenge)) { return true }
+    fail Why { text: "another program is using port ${settings.port} and could not prove it is AB Download Manager; nothing was sent to it" }
+}
+
+/// Send the links, with the API key.
+priv fn send(settings: abdm.settings.Integration, request: str) needs { Tools } fails { Why } {
+    // A line break in the key would begin another header.
+    let key = ""
+    for i in 0..settings.api_key.len() { let b = settings.api_key.byte(i); if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { key.push(settings.api_key[i..i + 1]) } }
+    let .Some(answer) = post(settings.port, "/add", abdm.extension.API_KEY, key, request)? else { fail Why { text: "AB Download Manager stopped" } }
+    let status = answer.status() ?? 0
+    if status == 0 { fail Why { text: "invalid data" } }
+    if status < 200 || status > 299 { fail Why { text: "the app refused the request (HTTP $status): ${answer.body()}" } }
+}
+
+/// Start the app, which is installed next to this program, without its window.
+priv fn start() needs { Tools } fails { Why } {
+    let app = abdm.identity.neighbour(abdm.identity.PROGRAM) ?? abdm.identity.PROGRAM.clone()
+    if !(match abdm.windows.attributes(app) { .Some(a) => a & 0x10 == 0, .None => false }) { fail Why { text: "AB Download Manager not found at $app" } }
+    let code = abdm.process.start_apart(app, "--background")
+    if code != 0 { fail Why { text: "could not start AB Download Manager: Windows error $code" } }
+}
+
+priv fn wait_until_running(last_known: abdm.settings.Integration) needs { Tools } fails { Why } {
+    let due = std.sys.Clock.now() + START_TIMEOUT
+    while true {
+        let _ = try std.tasks.sleep(std.time.millis(POLL_MS))
+        // The app may be writing them at this moment.
+        let settings = match try load_settings() { .Ok(s) => s, .Err(_) => last_known.clone() }
+        if is_running(settings)? { return }
+        if std.sys.Clock.now() > due { fail Why { text: "AB Download Manager did not start in time" } }
+    }
+}
+
+// -------------------------------------------------------------- just enough HTTP for the app's API on this PC
+
+/// An answer as it came, with its head.
+struct Reply { text: str }
+
+pub fn Reply.status(a: Reply) -> Option<u64> {
+    let words = a.text.split(" ")
+    if words.len() < 2 { return .None }
+    let out: Option<u64> = try std.num.parse_u64(words[1])
+    out
+}
+
+pub fn Reply.header(a: Reply, name: str) -> Option<str> {
+    for line in a.text.split("\r\n\r\n")[0].split("\n") {
+        if abdm.names.cut(line, ":") is .Some(pair) { if pair.0.trim().lower() == name { return .Some(pair.1.trim().clone()) } }
+    }
+    .None
+}
+
+/// What comes after the head.
+pub fn Reply.body(a: Reply) -> str { (abdm.names.cut(a.text, "\r\n\r\n") ?? ("", "")).1.trim().clone() }
+
+/// Send a POST request with one more header to a port of this PC. Nothing if nobody listens there.
+priv fn post(port: u16, path: str, name: str, value: str, body: str) -> Option<Reply> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Why } {
+    let .Ok(fd) = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: CONNECT_TIMEOUT })) else { return .None }
+    let result = try exchange(fd, "POST $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n$name: $value\r\n\r\n$body")
+    std.sys.Net.close_quiet(move fd)
+    match result { .Ok(answer) => .Some(answer), .Err(e) => fail Why { text: "could not reach AB Download Manager: ${e.kind.message()}" } }
+}
+
+priv fn exchange(fd: std.os.Fd, request: str) -> Reply needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (due, got) = (std.sys.Clock.now() + TIMEOUT, std.bytes.Bytes.new())
+    std.sys.Net.send(fd, request)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    while got.len() < MOST_ANSWER {
+        match try std.sys.Net.recv_upto(fd, mut got, MOST_ANSWER - got.len()) {
+            .Ok(count) => if count == 0 { break }
+            .Err(e) => {
+                if e.kind != .WouldBlock || std.sys.Clock.now() > due { fail e }
+                let _ = try std.tasks.sleep(std.time.millis(4))
+            }
+        }
+    }
+    Reply { text: std.text.from_utf8_lossy(got.view_of()) }
+}

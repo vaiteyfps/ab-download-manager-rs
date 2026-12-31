@@ -1,0 +1,51 @@
+/// Step 2 window tests use the reference sandbox's six inactive rows. No request starts.
+namespace abdm.desktop
+
+fn prepare_fixture(folder: str) needs { abdm.manager.Core } fails { abdm.failure.Error } {
+    abdm.manager.open(folder)?
+    add_samples(folder)?
+}
+
+/// Keep a test copy away from the files of the user, and give it samples at its first start. The engine is open already:
+/// opening it twice would forget what was under way.
+pub fn add_samples(folder: str) needs { abdm.manager.Core } fails { abdm.failure.Error } {
+    let s = abdm.manager.settings()
+    if s.default_folder.is_empty() {
+        s.default_folder = abdm.names.join(folder,"Downloads")
+        s.app.clipboard_watch = false
+        let _ = abdm.manager.update_settings(s)?
+    }
+    abdm.manager.upgrade()
+    if !abdm.manager.list().is_empty() { return }
+    let requests: Vec<abdm.manager.NewDownload> = []
+    for link in [
+        "https://www.7-zip.org/a/7z2409-x64.exe",
+        "https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf",
+        "https://nbg1-speed.hetzner.com/100MB.bin",
+        "https://nbg1-speed.hetzner.com/1GB.bin",
+        "https://download.blender.org/release/Blender4.2/blender-4.2.3-windows-x64.msi",
+        "https://download.blender.org/demo/movies/ToS/tears_of_steel_720p.mov"
+    ] { requests.push(abdm.manager.NewDownload { link: link.clone(), start: false }) }
+    for result in move abdm.manager.add_all(requests) { let _ = result? }
+}
+
+fn main_home(view: abdm.listing.View) -> abdm.home.Home needs { abdm.manager.Store, abdm.live.Jobs, std.sys.Clock } {
+    let settings = abdm.manager.settings()
+    let h = abdm.home.home(abdm.listing.new(view.clone(),abdm.manager.list(),abdm.manager.queues(),settings.categories))
+    h.theme_choice = match settings.app.theme { .System => 0, .Light => 1, .Dark => 2 }
+    h.prefs.keep(settings)
+    h
+}
+
+test "the isolated window fixture has six inactive downloads and no clipboard watcher" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, abdm.manager.Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        let result = try prepare_fixture(dir.path())
+        if result is .Err(e) { std.r#test.TempDir.close(move dir)?; fail e }
+        let h = main_home(abdm.listing.View {})
+        assert h.list.count() == 6 && !h.totals.is_active()
+        assert !h.prefs.settings.app.clipboard_watch && h.prefs.settings.default_folder == abdm.names.join(dir.path(),"Downloads")
+        abdm.manager.shutdown()
+        std.r#test.TempDir.close(move dir)?
+    }
+}

@@ -1,0 +1,123 @@
+/// Drag a local file through Explorer's own IDataObject, on the window's apartment.
+namespace abdm.desktop
+
+@repr(C)
+struct Format { format: u32 = 15, target: u64 = 0, aspect: u32 = 1, index: i32 = -1, medium: u32 = 1 }
+
+@repr(C)
+struct Medium { kind: u32 = 0, handle: u64 = 0, owner: u64 = 0 }
+
+pub shareable extern service Shell {
+    fn absolute(@ptr path: [u16], size: u32, @ptr mut into: [u16], part: u64) -> u32 = "GetFullPathNameW"
+    fn item(@ptr path: [u16], context: u64, iid: Guid, mut out: u64) -> i32 = "SHCreateItemFromParsingName"
+    @indirect fn bind(fp: u64, item: u64, context: u64, handler: Guid, iid: Guid, mut data: u64) -> i32
+    fn key(code: i32) -> i16 = "GetKeyState"
+    fn drag(hwnd: u64, data: u64, source: u64, allowed: u32, mut effect: u32) -> i32 = "SHDoDragDrop"
+    @indirect fn get(fp: u64, data: u64, format: Format, mut medium: Medium) -> i32
+    fn clear(mut medium: Medium) = "ReleaseStgMedium"
+    fn count(drop: u64, index: u32, into: u64, length: u32) -> u32 = "DragQueryFileW"
+    fn name(drop: u64, index: u32, @ptr mut into: [u16], length: u32) -> u32 = "DragQueryFileW"
+    fn final_path(file: u64, @ptr mut into: [u16], size: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW"
+}
+
+fn shell_item(file: str, mut obj: u64) -> i32 needs { Shell } {
+    if file.is_empty() || file.contains("\0") { return -2147024809 }
+    let buf = Vec.filled<u16>(32768,0)
+    let n = Shell.absolute(std.sys.utf8_to_utf16_nul(file.replace("/","\\")).view_of(),32768,mut buf[0..32768],0)
+    if n == 0 || n >= 32768 { return -2147024809 }
+    let iid = Guid { first: 0x43826d1e, second: 0xe718, third: 0x42ee, tail: 0xfe7bc361e2a155bc }
+    Shell.item(buf.view_of(),0,iid,mut obj)
+}
+
+priv fn file_data(file: str, mut data: u64) -> i32 needs { Com, Shell } {
+    let obj = 0u64
+    let hr = shell_item(file,mut obj)
+    if hr < 0 { return hr }
+    defer { release(obj) }
+    let handler = Guid { first: 0xb8c0bd9f, second: 0xed24, third: 0x455c, tail: 0xc4e84f0c39d5e683 }
+    let iid = Guid { first: 0x10e, second: 0, third: 0, tail: 0x46000000000000c0 }
+    Shell.bind(method(obj,3),obj,0,handler,iid,mut data)
+}
+
+fn drag(hwnd: u64, file: str) -> i32 needs { Com, Shell } {
+    if hwnd == 0 { return 0 }
+    let started = Com.start(0)
+    if started < 0 { return started }
+    defer { Com.stop() }
+    let data = 0u64
+    let hr = file_data(file,mut data)
+    if hr < 0 { return hr }
+    defer { release(data) }
+    let effect = 0u32
+    Shell.drag(hwnd,data,0,if Shell.key(16) < 0 { 2 } else { 1 },mut effect)
+}
+
+/// The shell kept the button release. Dispatch it even when setup failed.
+pub fn out(hwnd: u64, file: str, mut p: abdm.pane.Pane) -> i32 needs { Com, Shell } {
+    let result = drag(hwnd,file)
+    p.happen(.MouseUp { button: .Left, x: -1.0, y: -1.0 })
+    p.happen(.MouseLeft)
+    result
+}
+
+priv fn files_in(data: u64) -> Vec<str> needs { Com, Shell } {
+    let medium = Medium {}
+    assert Shell.get(method(data,3),data,Format {},mut medium) >= 0
+    defer { Shell.clear(mut medium) }
+    let names: Vec<str> = []
+    let count = Shell.count(medium.handle,0xFFFFFFFF,0,0)
+    for i in 0..count {
+        let name = Vec.filled<u16>(1024,0)
+        let length = Shell.name(medium.handle,i,mut name[0..1024],1024)
+        assert length > 0 && length < 1024
+        names.push(std.utf16.utf16_to_utf8_lossy(name[0..length.to_u64()]))
+    }
+    names
+}
+
+priv fn canonical(path: str) -> str needs { Shell, abdm.windows.Windows } {
+    let file = abdm.windows.Windows.create_file(std.sys.utf8_to_utf16_nul(path).view_of(),0,7,0,3,0,0)
+    assert file != 0xFFFFFFFFFFFFFFFF
+    defer { let _ = abdm.windows.Windows.close_handle(file) }
+    let buf = Vec.filled<u16>(32768,0)
+    let n = Shell.final_path(file,mut buf[0..32768],32768,0)
+    assert n > 0 && n < 32768
+    std.utf16.utf16_to_utf8_lossy(buf[0..n.to_u64()])
+}
+
+priv fn check_file(folder: str) needs { Com, Shell, abdm.windows.Windows, std.sys.Fs } fails { std.sys.IoError } {
+    assert Com.start(0) >= 0
+    defer { Com.stop() }
+    let file = abdm.names.join(folder,"Ünïcode name (1).txt")
+    std.sys.Fs.write(file,[120])?
+    let obj = 0u64
+    assert file_data(file,mut obj) >= 0
+    let files = files_in(obj)
+    release(obj)
+    assert files.len() == 1
+    assert canonical(files[0]) == canonical(file)
+    assert file_data(abdm.names.join(folder,"missing.txt"),mut obj) < 0
+    assert file_data(file.replace("\\","/"),mut obj) >= 0
+    release(obj)
+}
+
+test "a dragged file arrives as that file" {
+    provide { std.Unsafe } { provide { Com, Shell, abdm.windows.Windows, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let result = try check_file(dir.path())
+        std.r#test.TempDir.close(move dir)?
+        result?
+    } }
+}
+
+test "no drag target still releases the left button" {
+    provide { std.Unsafe } { provide { Com, Shell, abdm.letters.Gdi } {
+        let p = abdm.pane.pane(40.0,40.0,1.0,abdm.theme.light())
+        p.begin(0.0)
+        p.region("file",abdm.paint.rect(0.0,0.0,40.0,40.0))
+        p.happen(.MouseDown { button: .Left, x: 10.0, y: 10.0, double: false, held: abdm.pane.Held {} })
+        assert p.held("file")
+        assert out(0,"",mut p) == 0
+        assert !p.held("file") && !p.hover("file") && !p.clicked("file")
+    } }
+}

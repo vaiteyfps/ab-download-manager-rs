@@ -1,0 +1,242 @@
+/// "Add downloads": many links at once, for the user to pick from.
+namespace abdm.adding
+
+pub const BATCH_WIDTH: f64 = 640.0
+pub const BATCH_HEIGHT: f64 = 552.0
+/// So many problems fit into the window.
+const MAX_PROBLEMS: u64 = 3
+const ROW: f64 = 44.0
+
+/// A link in the list.
+@derive(Eq, std.Show)
+pub struct Row { pub name: str, pub link: str, pub kind: abdm.state.FileKind, pub chosen: bool, pub known: bool }
+
+/// Something that others do for the window.
+pub enum BatchWish {
+    Browse { start: str }
+    /// Add these downloads, if the folder that was chosen for all of them can be used.
+    Add { requests: Vec<abdm.manager.NewDownload>, folder: Option<str> }
+}
+
+pub struct Batch {
+    pub wishes: Vec<BatchWish> = []
+    links: Vec<Link> = []
+    /// One for each of the links.
+    rows: Vec<Row> = []
+    left_out: abdm.extension.LeftOut = abdm.extension.LeftOut {}
+    /// The settings have folders for the types of files.
+    can_sort: bool
+    by_type: bool = true
+    folder: str
+    queues: Vec<(u64, str)>
+    queue: u64 = 0
+    problem: str = ""
+    can_add: bool = true
+    /// Which links are being added, and how many were shown then.
+    adding: Vec<u64> = []
+    shown: u64 = 0
+    pub can_read_videos: bool
+    above: abdm.compact.Above = abdm.compact.Above {}
+}
+
+pub fn batch(settings: abdm.settings.Settings, queues: Vec<(u64, str)>, can_read_videos: bool) -> Batch {
+    Batch { can_sort: settings.category_subfolders, folder: settings.default_folder.clone(), queues: queues.clone(), can_read_videos }
+}
+
+/// Add links to the list, as far as there is room, each with whether it was downloaded before. One that is there already does
+/// not come a second time. `left_out` says how many did not even get here.
+pub fn Batch.take_in(mut b: Batch, links: Vec<(Link, bool)>, left_out: abdm.extension.LeftOut) {
+    b.left_out.unusable += left_out.unusable
+    b.left_out.too_many += left_out.too_many
+    let there = Map.new<str, bool>()
+    for l in b.links { there.insert(l.link.clone(), true) }
+    for pair in links {
+        if there.contains(pair.0.link) { b.left_out.unusable += 1 }
+        else if b.links.len() >= MAX_LINKS { b.left_out.too_many += 1 }
+        else {
+            there.insert(pair.0.link.clone(), true)
+            b.rows.push(row_of(pair.0, pair.1))
+            b.links.push(pair.0.clone())
+        }
+    }
+}
+
+/// A folder was picked in the window for that.
+pub fn Batch.picked(mut b: Batch, folder: str) { b.folder = folder.clone() }
+
+fn Batch.chosen(b: Batch) -> u64 { let n = 0u64; for r in b.rows { if r.chosen { n += 1 } }; n }
+
+/// A request for each chosen link, with the number of its row.
+priv fn Batch.requests(b: Batch) -> (Vec<u64>, Vec<abdm.manager.NewDownload>, Option<str>) fails { Problem } {
+    let folder: Option<str> = if b.can_sort && b.by_type { .None } else { .Some(checked(b.folder.trim())?) }
+    let (indexes, requests): (Vec<u64>, Vec<abdm.manager.NewDownload>) = ([], [])
+    for i in 0..b.links.len() {
+        if !b.rows[i].chosen { continue }
+        let r = video_if_known(b.links[i].download(), b.can_read_videos)
+        r.folder = folder.clone()
+        r.queue_id = if b.queue < b.queues.len() { .Some(b.queues[b.queue].0) } else { .None }
+        indexes.push(i)
+        requests.push(r)
+    }
+    (indexes, requests, folder)
+}
+
+/// Put the chosen links on the list, and start them if that is wanted.
+fn Batch.add(mut b: Batch, start: bool) {
+    match try b.requests() {
+        .Err(e) => b.problem = e.why.clone()
+        .Ok(all) => {
+            b.can_add = false
+            b.problem = ""
+            b.adding = all.0.clone()
+            b.shown = b.rows.len()
+            let requests = all.1.clone()
+            for i in 0..requests.len() { requests[i].start = start }
+            b.wishes.push(.Add { requests, folder: all.2.clone() })
+        }
+    }
+}
+
+/// What came of adding them: for each one why it was not added, or nothing. Returns whether the window is done: everything
+/// was added, and no more links have come meanwhile.
+pub fn Batch.added(mut b: Batch, results: Vec<str>) -> bool {
+    let problems: Vec<str> = []
+    for i in 0..std.num.min(results.len(), b.adding.len()) {
+        let at = b.adding[i]
+        if results[i].is_empty() { b.rows[at].chosen = false; b.rows[at].known = true } else { problems.push("${b.rows[at].link}: ${results[i]}") }
+    }
+    if problems.is_empty() && b.rows.len() == b.shown { return true }
+    b.go_on(in_short(problems))
+    false
+}
+/// The user can choose again. `problem` says what went wrong, if something did.
+pub fn Batch.go_on(mut b: Batch, problem: str) { b.can_add = true; b.problem = problem.clone() }
+
+/// Links that were downloaded before are not chosen at first. The name is the one that the file would get: others can make a
+/// program look like a document.
+fn row_of(l: Link, is_known: bool) -> Row {
+    let name = abdm.names.safe(l.suggested_name ?? abdm.names.from_url(l.link) ?? "")
+    let link = match try std.url.parse(l.link) { .Ok(url) => abdm.request.without_sign_in(url).href(), .Err(_) => l.link.clone() }
+    Row { kind: abdm.state.of_name(name), name, link, chosen: !is_known, known: is_known }
+}
+
+/// What is not in the list, and why.
+fn in_words(l: abdm.extension.LeftOut) -> str {
+    let all = l.unusable + l.too_many
+    let links = "${abdm.words.count(all, "link")} ${if all == 1 { "was" } else { "were" }} left out"
+    if all == 0 { "" }
+    else if l.too_many == 0 { if all == 1 { "$links: it cannot be used or was there twice." } else { "$links: they cannot be used or were there twice." } }
+    else if l.unusable == 0 { "$links: the list has room for $MAX_LINKS." }
+    else { "$links: some cannot be used or were there twice, and the list has room for $MAX_LINKS." }
+}
+
+/// The first few problems, and how many more there are.
+fn in_short(problems: Vec<str>) -> str {
+    let lines = problems.slice(0, std.num.min(problems.len(), MAX_PROBLEMS))
+    if problems.len() > MAX_PROBLEMS { lines.push("… and ${problems.len() - MAX_PROBLEMS} more") }
+    std.text.join(lines, "\n")
+}
+
+// -------------------------------------------------------------- the window
+
+pub fn Batch.show(mut b: Batch, mut p: abdm.pane.Pane) -> abdm.small.Reply needs { abdm.letters.Gdi } {
+    b.above.begin(mut p)
+    let reply = abdm.compact.frame(mut p, "Add downloads", false, false)
+    let (c, body, small) = (abdm.compact.of(p), abdm.compact.body(), abdm.compact.small())
+    let (x, room, chosen) = (16.0f64, p.w - 32.0, b.chosen())
+    let y = 42.0
+
+    let none = p.w - 16.0 - abdm.compact.button_width(mut p, "Select none", 16.0)
+    let all = none - 8.0 - abdm.compact.button_width(mut p, "Select all", 16.0)
+    p.line("${b.rows.len()} links · $chosen selected", abdm.compact.heading().weighing(700), abdm.paint.rect(x, y, all - x - 8.0, 28.0), .Left, c.text)
+    if abdm.compact.button(mut p, "all", all, y, "Select all", abdm.compact.ButtonLook { side: 16.0 }) { b.choose_all(true); p.again(0.0) }
+    if abdm.compact.button(mut p, "none", none, y, "Select none", abdm.compact.ButtonLook { side: 16.0 }) { b.choose_all(false); p.again(0.0) }
+
+    // From the bottom up: the problem, the queue, the folder, and what is left out. The list has the rest.
+    let bottom = p.h - 45.0 - 12.0
+    if !b.problem.is_empty() {
+        let lines = p.letters.wrapped(b.problem, small, room)
+        let most = std.num.min(lines.len(), (56.0 / small.height()).to_u64())
+        bottom -= std.f64.min(lines.len().to_f64() * small.height(), 56.0)
+        for i in 0..most { p.line(if i + 1 == most && most < lines.len() { "${lines[i]}…" } else { lines[i].clone() }, small, abdm.paint.rect(x, bottom + i.to_f64() * small.height(), room, small.height()), .Left, c.bad) }
+        bottom -= 10.0
+    }
+    bottom -= 24.0
+    p.line("Queue", body, abdm.paint.rect(x, bottom, 64.0, 24.0), .Left, c.faded(0.75))
+    let names: Vec<str> = []
+    for q in b.queues { names.push(q.1.clone()) }
+    let queue_at = bottom
+    bottom -= 10.0 + 32.0
+    b.show_place(mut p, bottom, room)
+    if b.above.select(mut p, "queue", x + 72.0, queue_at, 130.0, names, b.queue) is .Some(i) { b.queue = i }
+    bottom -= 10.0
+    let note = in_words(b.left_out)
+    if !note.is_empty() {
+        let high = p.lines_height(note, small, room)
+        bottom -= high
+        let _ = p.lines(note, small, x, bottom, room, c.faded(0.75))
+        bottom -= 10.0
+    }
+    b.show_list(mut p, abdm.paint.rect(x, 80.0, room, bottom - 80.0))
+
+    let y = abdm.compact.footer(mut p)
+    let on = b.can_add && chosen > 0
+    let next = x + abdm.compact.button_width(mut p, "Add to list", 24.0) + 8.0
+    if abdm.compact.button(mut p, "add", x, y, "Add to list", abdm.compact.ButtonLook { disabled: !on }) { b.add(false); p.again(0.0) }
+    if abdm.compact.button(mut p, "download", next, y, "Download $chosen", abdm.compact.ButtonLook { primary: true, disabled: !on }) { b.add(true); p.again(0.0) }
+    if abdm.compact.button(mut p, "cancel", p.w - 16.0 - abdm.compact.button_width(mut p, "Cancel", 24.0), y, "Cancel", abdm.compact.ButtonLook {}) { reply = .No }
+    b.above.end(mut p)
+    if p.take(.Escape).is_some() { reply = .No }
+    reply
+}
+
+priv fn Batch.choose_all(mut b: Batch, chosen: bool) { for i in 0..b.rows.len() { b.rows[i].chosen = chosen } }
+
+/// Where the files go.
+priv fn Batch.show_place(mut b: Batch, mut p: abdm.pane.Pane, y: f64, room: f64) needs { abdm.letters.Gdi } {
+    let c = abdm.compact.of(p)
+    p.line("Save to", abdm.compact.body(), abdm.paint.rect(16.0, y, 64.0, 32.0), .Left, c.faded(0.75))
+    let x = 88.0
+    if b.can_sort {
+        if b.above.select(mut p, "place", x, y + 4.0, 130.0, ["Sort by type", "One folder"], if b.by_type { 0 } else { 1 }) is .Some(i) { b.by_type = i == 0 }
+        x += 138.0
+        if b.by_type {
+            p.line("Videos go to the Video folder, music to the Music folder, and so on.", abdm.compact.small(), abdm.paint.rect(x, y, 16.0 + room - x, 32.0), .Left, c.faded(0.75))
+            return
+        }
+    }
+    let a = abdm.compact.arriving(mut p, "folder")
+    let area = abdm.paint.rect(x + a.off(-8.0), y, 16.0 + room - x, 32.0)
+    let news = p.field("folder", area, b.folder, abdm.pane.FieldLook { buttons: 32.0 })
+    if news.edited { b.folder = news.text.clone() }
+    if abdm.compact.field_button(mut p, "browse", area.right() - 32.0, y, .CompactFolder) { b.wishes.push(.Browse { start: b.folder.trim().clone() }) }
+    p.hint("browse", "Choose a folder")
+    abdm.compact.arrived(mut p, a)
+}
+
+priv fn Batch.show_list(mut b: Batch, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi } {
+    let (c, body, small) = (abdm.compact.of(p), abdm.compact.body(), abdm.compact.small())
+    p.canvas.fill_plain(area, 6.0, c.field)
+    p.canvas.border(area, 6.0, 1.0, c.line)
+    let s = abdm.compact.scroll(mut p, "links", area.inset(1.0), b.rows.len().to_f64() * ROW, 0.0)
+    for i in 0..b.rows.len() {
+        let (id, row) = ("link/$i", abdm.paint.rect(s.area.x, s.y + i.to_f64() * ROW, s.area.w, ROW))
+        if p.canvas.is_hidden(row) { continue }
+        if p.press(id, row, true) { b.rows[i].chosen = !b.rows[i].chosen; p.again(0.0) }
+        let (r, focused) = (b.rows[i].clone(), abdm.compact.is_focused(p, id))
+        let (lit, deep) = (p.fade("$id/lit", p.hover(id) || focused, abdm.theme.QUICK), p.fade("$id/down", p.is_down(id), abdm.theme.QUICK))
+        p.canvas.fill_plain(row, 0.0, abdm.paint.mix(abdm.paint.mix(abdm.paint.with_alpha(c.text, 0.0), c.hover, lit), c.press, deep))
+        abdm.compact.tick_box(mut p, id, row.x + 12.0, row.y + 13.0, 18.0, r.chosen, p.hover(id), focused)
+        p.icon(abdm.compact.glyph(r.kind), 20.0, row.x + 42.0, row.y + 12.0, c.text)
+        let known = if r.known { p.letters.width("Already in your list", small) } else { 0.0 }
+        let (x, before) = (row.x + 74.0, p.canvas.opacity)
+        let wide = row.right() - 22.0 - x - if r.known { known + 12.0 } else { 0.0 }
+        let top = row.y + (ROW - body.height() - 1.0 - small.height()) / 2.0
+        p.canvas.opacity = before * (0.6 + 0.4 * p.fade("$id/words", r.chosen, abdm.theme.QUICK))
+        p.line(r.name, body, abdm.paint.rect(x, top, wide, body.height()), .Left, c.text)
+        p.line(r.link, small, abdm.paint.rect(x, top + body.height() + 1.0, wide, small.height()), .Left, c.faded(0.75))
+        p.canvas.opacity = before
+        if r.known { p.line("Already in your list", small, abdm.paint.rect(row.right() - 22.0 - known, row.y, known + 0.5, ROW), .Left, c.ink(.Caution)) }
+    }
+    abdm.compact.scrolled(mut p, "links", s, 12.0, 0.0)
+}

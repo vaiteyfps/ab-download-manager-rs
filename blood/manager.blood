@@ -1,0 +1,515 @@
+/// The download manager: it owns all downloads and queues, runs them and saves their state.
+///
+/// Where more than one of its locks is needed, they are taken in this order: `NAMING` first, then `SAVING` or
+/// `SAVING_PARTS`. Nothing waits for the disk or the network while it holds the state itself (`Store.change`),
+/// because the windows need that one to show anything.
+namespace abdm.manager
+
+/// Held while a free file name is chosen and given to a download.
+const NAMING: u64 = 0
+/// Held while the lists and settings are written, so that an older state never replaces a newer one.
+const SAVING: u64 = 1
+/// Held while a download's progress is written or deleted.
+const SAVING_PARTS: u64 = 2
+
+pub shareable service Store {
+    fn change(f: (mut World) -> ())
+    fn lock(which: u64)
+    fn unlock(which: u64)
+    /// Something is to be done: for the task that starts downloads, and for the one that saves.
+    fn ring()
+    fn ring_saver()
+    /// Get one of the places for a virus scan, if there is one within 50 ms.
+    fn enter_scan() -> bool
+    fn leave_scan()
+    /// Wait until it rings, or for this time.
+    fn wait(ns: u64)
+    fn wait_saver(ns: u64)
+    /// Wait for the next event, or for this time.
+    fn wait_event(ns: u64)
+}
+
+priv fn locks() -> Vec<std.sync.Semaphore> {
+    let out: Vec<std.sync.Semaphore> = []
+    for _ in 0..3u32 { out.push(std.sync.Semaphore.new(1)) }
+    out
+}
+
+pub layer Store.Live: Store {
+    let state: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(empty())
+    let locks: Vec<std.sync.Semaphore> = locks()
+    let bell: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let saver: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let scans: std.sync.Semaphore = std.sync.Semaphore.new(2)
+    let events: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    fn change(f: (mut World) -> ()) {
+        let is_news = std.sync.Shared.with_mutex<World, bool>(state) { mut w => let before = w.events_before + w.events.len(); f(mut w); w.events_before + w.events.len() != before }
+        if is_news { events.release(1) }
+    }
+    fn lock(which: u64) { locks[which].acquire(1) }
+    fn unlock(which: u64) { locks[which].release(1) }
+    fn enter_scan() -> bool { scans.acquire_timeout(1, std.time.millis(50)) }
+    fn leave_scan() { scans.release(1) }
+    fn ring() { bell.release(1) }
+    fn ring_saver() { saver.release(1) }
+    fn wait(ns: u64) { if bell.acquire_timeout(1, std.time.nanos(ns)) { while bell.try_acquire_one() {} } }
+    fn wait_saver(ns: u64) { if saver.acquire_timeout(1, std.time.nanos(ns)) { while saver.try_acquire_one() {} } }
+    fn wait_event(ns: u64) { if events.acquire_timeout(1, std.time.nanos(ns)) { while events.try_acquire_one() {} } }
+}
+
+/// Everything the manager uses.
+pub bundle Core = { Store, abdm.media.Kept, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post, abdm.windows.Windows, abdm.live.Jobs, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, abdm.process.Processes }
+
+/// Use another virus scanner; without one, files are reported as not scanned.
+pub fn set_virus_scanner(scanner: Option<abdm.scan.Scanner>) needs { Store } { Store.change { mut w => w.scanner = scanner.clone() } }
+
+// -------------------------------------------------------------- opening
+
+/// Read everything from the data folder and get ready. `run` then does the work.
+pub fn open(root: str) needs { Core } fails { abdm.failure.Error } {
+    let storage = abdm.storage.open(root)?
+    let settings = storage.load_settings()?
+    settings.sanitize()
+    let items = storage.load_downloads()?
+    let queues = storage.load_queues()?
+    let client = abdm.net.client(settings.proxy)?
+    let scanner = abdm.scan.defender()
+    abdm.media.open(root)
+    Store.change { mut w =>
+        w = empty()
+        w.load(items, queues)
+        w.settings = settings.clone()
+        w.scanner = scanner.clone()
+        w.storage = storage.clone()
+        w.client = .Some(client.clone())
+    }
+    for d in items {
+        if d.status == .Completed { continue }
+        if (storage.load_parts(d.id) ?? .None) is .Some(parts) { Store.change { mut w => { let _ = w.saved_parts.insert(d.id, parts.clone()) } } }
+    }
+    apply_speed_limit()
+    save_settings_or_log()
+    // The save after this one makes it the backup: no password stays there either.
+    if take_sign_ins_out_of_links() { save_lists_or_log() }
+    save_lists_or_log()
+}
+
+/// Until 0.10.0, the user name and password in a link like `https://me:secret@host/` stayed there, where everybody
+/// who gets hold of the list can read them. Returns whether there were any.
+priv fn take_sign_ins_out_of_links() -> bool needs { Store } {
+    let found = false
+    Store.change { mut w => for i in 0..w.items.len() { if take_sign_in_out(mut w.items[i]) { found = true } } }
+    found
+}
+
+/// Keep the sign-in in the link of a saved download apart from it. Returns whether there was one.
+priv fn take_sign_in_out(mut item: abdm.item.Item) -> bool {
+    let .Some(url) = (try std.url.parse(item.link)).ok() else { return false }
+    if url.userinfo.is_empty() { return false }
+    let pair = abdm.request.sign_in_of(url)
+    item.link = abdm.request.without_sign_in(url).href()
+    if item.username is .None && item.password is .None {
+        if !pair.0.is_empty() { item.username = .Some(pair.0.clone()) }
+        // Once a download has finished, nobody needs its password any more.
+        if item.status != .Completed && !pair.1.is_empty() { item.password = .Some(pair.1.clone()) }
+    }
+    true
+}
+
+/// Where downloads go if nothing has been chosen yet, which is only so before the first start.
+pub fn suggest_folder(folder: str) needs { Store } { Store.change { mut w => if w.settings.default_folder.is_empty() { w.settings.default_folder = folder.clone() } } }
+
+/// The one-time changes that settings from an older version, or from a first start, need: downloads are sorted into
+/// category folders, which are created if they do not exist, for example. The app calls this once, after `open`.
+pub fn upgrade() needs { Core } {
+    let (was_new, folders, changed): (bool, Vec<str>, bool) = (false, [], false)
+    Store.change { mut w =>
+        was_new = w.settings.version == 0
+        changed = w.settings.upgrade()
+        // They were created before otherwise. If one is not there, the user has deleted it.
+        if changed && was_new { folders = w.settings.folders() }
+    }
+    if !changed { return }
+    create_folders(folders)
+    save_settings_or_log()
+}
+
+/// Create the folders that do not exist yet.
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn create_folders(folders: Vec<str>) needs { std.sys.Fs } { for folder in folders { let _ = try std.sys.Fs.make_dir_all(folder) } }
+
+// -------------------------------------------------------------- events
+
+pub fn emit(e: Event) needs { Store } { Store.change { mut w => w.emit(e) } }
+
+/// What has happened since `seen` events, which becomes the new number. A slow receiver misses some.
+pub fn events_since(mut seen: u64) -> Vec<Event> needs { Store } {
+    let (from, to, out): (u64, u64, Vec<Event>) = (seen, 0, [])
+    Store.change { mut w =>
+        to = w.events_before + w.events.len()
+        for i in std.num.max(from, w.events_before)..to { out.push(w.events[i - w.events_before]) }
+    }
+    seen = to
+    out
+}
+
+pub fn event_count() -> u64 needs { Store } {
+    let n: u64 = 0
+    Store.change { mut w => n = w.events_before + w.events.len() }
+    n
+}
+
+/// Nothing is downloading, and no queue is waiting to start more.
+pub fn is_idle() -> bool needs { Store } {
+    let out = false
+    Store.change { mut w => out = w.is_idle() && w.starting == 0 }
+    out
+}
+
+// -------------------------------------------------------------- settings
+
+pub fn settings() -> abdm.settings.Settings needs { Store } {
+    let out = abdm.settings.Settings {}
+    Store.change { mut w => out = w.settings.clone() }
+    out
+}
+
+/// Change the settings. Returns them with every value in its allowed range.
+pub fn update_settings(new: abdm.settings.Settings) -> abdm.settings.Settings needs { Core } fails { abdm.failure.Error } {
+    let new = new.clone()
+    new.sanitize()
+    if !abdm.names.is_good_folder(new.default_folder) { fail .InvalidArgument { why: "the download folder must be a complete path" } }
+    let old = settings()
+    if new.proxy != old.proxy {
+        // A proxy that cannot be used is reported, and the old one stays. Its connections are still in use.
+        let client = abdm.net.client(new.proxy)?
+        Store.change { mut w => w.client = .Some(client.clone()) }
+    }
+    let known = old.folders()
+    let created: Vec<str> = []
+    for folder in new.folders() { if !known.contains(folder) { created.push(folder.clone()) } }
+    Store.change { mut w => w.settings = new.clone() }
+    create_folders(created)
+    apply_speed_limit()
+    save_settings_soon()
+    emit(.SettingsChanged)
+    new
+}
+
+/// Let the files of a category go to `folder` from now on.
+pub fn set_category_folder(category: str, folder: str) needs { Core } fails { abdm.failure.Error } {
+    if !abdm.names.is_good_folder(folder) { fail .InvalidArgument { why: "the folder must be a complete path" } }
+    let s = settings()
+    let standard = abdm.names.join(s.default_folder, category)
+    for i in 0..s.categories.len() {
+        if s.categories[i].name == category { s.categories[i].folder = if folder == standard { .None } else { .Some(folder.clone()) } }
+    }
+    let _ = update_settings(s)?
+}
+
+/// Bring the speed limit in line with the settings and the time.
+pub fn apply_speed_limit() needs { Store, abdm.live.Jobs, std.sys.Clock } {
+    let (now, limit): (abdm.clock.Minute, u64) = (abdm.clock.local_minute(), 0)
+    Store.change { mut w =>
+        let new = w.settings.limit_at(now.weekday(), now.of_day())
+        limit = new.0
+        if new != w.limit_now { w.limit_now = new; w.emit(.SpeedLimitChanged) }
+    }
+    abdm.live.Jobs.change { mut all => all.limiter.rate = limit }
+}
+
+/// The speed limit for all downloads together that is in force, and whether a rule of the schedule set it.
+pub fn speed_limit_now() -> (u64, bool) needs { Store } {
+    let out = no_limit()
+    Store.change { mut w => out = w.limit_now }
+    out
+}
+
+// -------------------------------------------------------------- looking
+
+/// The folder with the app's data.
+pub fn data_dir() -> str needs { Store } {
+    let out = ""
+    Store.change { mut w => out = w.storage.root.clone() }
+    out
+}
+
+/// One download, as it is saved.
+pub fn item(id: u64) -> Option<abdm.item.Item> needs { Store } {
+    let out: Option<abdm.item.Item> = .None
+    Store.change { mut w => out = w.item(id) }
+    out
+}
+
+pub fn queues() -> Vec<abdm.queue.Queue> needs { Store } {
+    let out: Vec<abdm.queue.Queue> = []
+    Store.change { mut w => out = w.queues.clone() }
+    out
+}
+
+priv fn client() -> abdm.net.Client needs { Store } fails { abdm.failure.Error } {
+    let out: Option<abdm.net.Client> = .None
+    Store.change { mut w => out = w.client.clone() }
+    let .Some(c) = out else { fail .Storage { why: "the app is not ready yet" } }
+    c
+}
+
+// -------------------------------------------------------------- names
+
+/// `name` or, if a file in `folder` or another download has it, `name (1)` and so on. Hold `NAMING` until the name
+/// is on the list, so that two downloads never get the same one.
+priv fn free_name(folder: str, name: str, own: Option<u64>) -> str needs { Store, std.sys.Fs, std.sys.Clock } {
+    let taken: Vec<str> = []
+    Store.change { mut w => taken = w.names_in(folder, own) }
+    abdm.names.free(folder, name, taken)
+}
+
+/// Give `file`, which has arrived completely, the final name of the download or, if such a file is there by now, the
+/// next free one. Nothing is ever replaced. `is_sound`: it is the sound of a stream, which has a name of its own.
+/// Returns whether another program holds the file for the moment.
+priv fn place(id: u64, file: str, is_sound: bool) -> bool needs { Core } fails { abdm.failure.Error } {
+    Store.lock(NAMING)
+    defer Store.unlock(NAMING)
+    let .Some(d) = item(id) else { fail .NotFound { id } }
+    let name = if is_sound { (d.sound ?? "").clone() } else { d.name.clone() }
+    // It got its name right before a crash.
+    if !exists(file) && exists(abdm.names.join(d.folder, name)) { return false }
+    let taken: Vec<str> = []
+    Store.change { mut w => taken = w.names_in(d.folder, .Some(id)) }
+    let free = if taken.contains(name.lower()) { free_name(d.folder, name, .Some(id)) } else { name.clone() }
+    for _ in 0..20u32 {
+        if free != name {
+            // Saved before the file gets it: after a crash, it is found there.
+            let new = free
+            Store.change { mut w => if w.place(id) is .Some(i) { if is_sound { w.items[i].sound = .Some(new.clone()) } else { w.items[i].name = new.clone() } } }
+            save_lists_or_log()
+        }
+        let code = abdm.windows.rename_new(file, abdm.names.join(d.folder, free))
+        if code == 0 { return false }
+        if abdm.windows.is_busy(code) { return true }
+        if !abdm.windows.is_taken(code) { fail .Io { why: "the finished file could not get its name (error $code)", full: false } }
+        free = free_name(d.folder, name, .Some(id))
+    }
+    fail .Io { why: "no free name was found for the finished file", full: false }
+}
+
+// -------------------------------------------------------------- saving
+
+/// Save the settings now. If that does not work, it is tried again soon.
+priv fn save_settings_or_log() needs { Core } {
+    Store.lock(SAVING)
+    defer Store.unlock(SAVING)
+    let (s, storage) = (abdm.settings.Settings {}, no_storage())
+    Store.change { mut w => { w.settings_due = false; s = w.settings.clone(); storage = w.storage.clone() } }
+    let saved = (try storage.save_settings(s)) is .Ok(_)
+    Store.change { mut w => { w.settings_failed = !saved; w.storage = storage.clone() } }
+}
+
+/// Save the settings in the background: the window that was just clicked in does not wait for the disk.
+priv fn save_settings_soon() needs { Store } {
+    Store.change { mut w => w.settings_due = true }
+    Store.ring_saver()
+}
+
+/// Save the lists now, and wait for the disk. If that does not work, it is tried again soon.
+priv fn save_lists() needs { Core } fails { abdm.failure.Error } {
+    Store.lock(SAVING)
+    defer Store.unlock(SAVING)
+    let (items, lists, storage): (Vec<abdm.item.Item>, Vec<abdm.queue.Queue>, abdm.storage.Storage) = ([], [], no_storage())
+    Store.change { mut w =>
+        // Before the lists are read: a later change asks for another save.
+        w.lists_due = .None
+        let under_way = w.before_closing ?? w.under_way()
+        for d in w.items {
+            let copy = d.clone()
+            copy.interrupted = under_way.get_cloned(d.id)
+            items.push(copy)
+        }
+        lists = w.queues.clone()
+        storage = w.storage.clone()
+    }
+    let saved = try { storage.save_downloads(items)?; storage.save_queues(lists)? }
+    let now = std.sys.Clock.now()
+    Store.change { mut w => { w.lists_failed = saved is .Err(_); w.last_saved = .Some(now); w.storage = storage.clone() } }
+    saved?
+}
+
+priv fn save_lists_or_log() needs { Core } { let _ = try save_lists() }
+
+/// Save the lists in the background: the caller (often the window that was just clicked in) does not wait for the
+/// disk. Changes that come soon after each other are saved together.
+priv fn save_soon() needs { Store, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    Store.change { mut w => w.save_soon(now) }
+    Store.ring_saver()
+}
+
+/// The task that saves in the background.
+priv fn save_when_due() needs { Core } {
+    let closed = false
+    while !closed {
+        let (now, lists, some_settings, parts, wait) = (std.sys.Clock.now(), false, false, false, 1_000_000_000u64)
+        Store.change { mut w =>
+            closed = w.closed
+            some_settings = w.settings_due
+            parts = w.parts_due
+            w.parts_due = false
+            if w.lists_due is .Some(due) { if due <= now { lists = true } else { wait = std.num.min(wait, due - now) } }
+        }
+        if closed { return }
+        if lists { save_lists_or_log() }
+        if some_settings { save_settings_or_log() }
+        if parts { save_progress() }
+        if !lists && !some_settings && !parts { Store.wait_saver(wait) }
+    }
+}
+
+/// Write a file's data from the system's cache to the disk.
+priv fn sync(file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(file, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Save how far the running downloads are.
+priv fn save_progress() needs { Core } {
+    let files: Vec<(u64, u64, str)> = []
+    Store.change { mut w =>
+        for r in w.running {
+            if w.place(r.id) is .Some(i) { if w.items[i].kind == .Http && !w.items[i].received { files.push((r.id, r.run, w.items[i].temp_path())) } }
+        }
+    }
+    for f in files {
+        let (id, run) = (f.0, f.1)
+        let parts = running_parts(id)
+        if parts.is_empty() { continue }
+        // The data first, then the record of it: after a power cut or a crash, the saved progress never claims bytes
+        // that are not on the disk.
+        if (try sync(f.2)) is .Err(_) { continue }
+        Store.lock(SAVING_PARTS)
+        // Only while the same run is going on: one that ended has saved newer progress itself.
+        let (current, storage) = (false, no_storage())
+        Store.change { mut w => { current = (match w.run_of(id) { .Some(r) => w.running[r].run == run, .None => false }); storage = w.storage.clone() } }
+        if current { let _ = try storage.save_parts(id, parts) }
+        Store.unlock(SAVING_PARTS)
+    }
+}
+
+priv fn running_parts(id: u64) -> Vec<abdm.parts.Part> needs { abdm.live.Jobs } {
+    let out: Vec<abdm.parts.Part> = []
+    abdm.live.change(id) { mut j => out = j.parts.list() }
+    out
+}
+
+// -------------------------------------------------------------- the work
+
+/// Does everything that goes on in the background, until `shutdown`.
+pub fn run() needs { Core } {
+    scope {
+        let post = fork { abdm.net.run() }
+        let clock = fork { tick() }
+        let saver = fork { save_when_due() }
+        let tasks = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let closed = false
+        while !closed {
+            let (next, tools_due): (Vec<(u64, u64)>, bool) = ([], false)
+            Store.change { mut w => { next = w.to_run.clone(); w.to_run = []; closed = w.closed; tools_due = w.tools_due; w.tools_due = false } }
+            if tools_due && !closed { std.Vec.push_linear(mut tasks, fork { update_media_tools() }) }
+            for pair in next { let (id, run) = pair; std.Vec.push_linear(mut tasks, fork { run_download(id, run) }) }
+            // Those that are done need not be kept.
+            tasks = still_running(move tasks)
+            if next.is_empty() && !closed { Store.wait(1_000_000_000) }
+        }
+        std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+        std.tasks.Task.join_ok(move clock)
+        std.tasks.Task.join_ok(move saver)
+        // Windows keeps connections for later as long as somebody might use them.
+        let last: Option<abdm.net.Client> = .None
+        Store.change { mut w => { last = w.client.clone(); w.client = .None } }
+        if last is .Some(c) { c.close() }
+        abdm.net.Post.finish()
+        std.tasks.Task.join_ok(move post)
+    }
+}
+
+/// Let go of the tasks that have ended. Returns the others.
+pub fn still_running(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+    let (tasks, going) = (move tasks, std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>())
+    for _ in 0..std.Vec.len_linear(tasks) {
+        match move (try std.Vec.pop_linear(mut tasks)) {
+            .Ok(t) => if std.tasks.Task.is_finished(t) { std.tasks.Task.join_ok(move t) } else { std.Vec.push_linear(mut going, move t) }
+            .Err(_) => ()
+        }
+    }
+    std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    move going
+}
+
+const TICK: u64 = 500_000_000
+/// Schedules that were missed for this many minutes still apply (a busy system can skip some). After a longer time,
+/// because the PC slept, only those of the present minute do.
+const CATCH_UP_MINUTES: i64 = 5
+
+/// What happens regularly: measuring speeds, saving progress, looking after the queues, and watching the clock.
+priv fn tick() needs { Core } {
+    let (last, count, closed) = (abdm.clock.local_minute(), 0u64, false)
+    while true {
+        let next = std.sys.Clock.now() + TICK
+        while !closed && std.sys.Clock.now() < next {
+            Store.change { mut w => closed = w.closed }
+            let _ = try std.tasks.sleep(std.time.nanos(100_000_000))
+        }
+        if closed { return }
+        count += 1
+        let now = abdm.clock.local_minute()
+        if now != last {
+            minute_passed(last, now)
+            last = now
+        }
+        advance_queues()
+        let running = measure_speeds()
+        if count % 4 == 0 {
+            // Try again what could not be saved (another program was reading the file, for example).
+            let (lists, some_settings, awake) = (false, false, false)
+            Store.change { mut w =>
+                lists = w.lists_failed
+                some_settings = w.settings_failed
+                w.lists_failed = false
+                w.settings_failed = false
+                awake = w.settings.prevent_sleep
+                w.parts_due = !running.is_empty()
+            }
+            if lists { save_soon() }
+            if some_settings { save_settings_soon() }
+            if !running.is_empty() {
+                if awake { abdm.windows.stay_awake() }
+                Store.ring_saver()
+            }
+        }
+        Store.change { mut w => for id in running { w.emit(.Changed { id }) } }
+    }
+}
+
+/// The clock went from `last` to `now`.
+priv fn minute_passed(last: abdm.clock.Minute, now: abdm.clock.Minute) needs { Core } {
+    // Backwards it can go, too: when summer time ends. What was done is not done again then.
+    let passed = std.num.max(now.count - last.count, 0)
+    let missed = if passed > CATCH_UP_MINUTES { 1 } else { passed }
+    for step in 0..missed {
+        let m = now.back(missed - 1 - step)
+        apply_schedule(m.weekday(), m.of_day())
+    }
+    apply_speed_limit()
+}
+
+/// Returns the downloads that are running.
+priv fn measure_speeds() -> Vec<u64> needs { Store, abdm.live.Jobs, std.sys.Clock } {
+    let (now, ids): (u64, Vec<u64>) = (std.sys.Clock.now(), [])
+    Store.change { mut w => for r in w.running { ids.push(r.id) } }
+    for id in ids {
+        let total = abdm.live.downloaded(id)
+        Store.change { mut w => if w.run_of(id) is .Some(r) { w.running[r].meter.add(now, total) } }
+    }
+    ids
+}

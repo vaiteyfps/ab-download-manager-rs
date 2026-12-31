@@ -1,0 +1,383 @@
+/// What all windows are drawn with. A window describes itself anew for each picture, from the top left to the bottom right; the
+/// pane remembers what the mouse and the keyboard do, what moves, and which part has the keyboard.
+///
+/// What somebody does is dealt with by the next description: `clicked("id")` is true once, in the one after the click. Then the
+/// window is described again, to show what came of it.
+namespace abdm.pane
+
+@derive(Copy, Eq, std.Show)
+pub enum Button { Left, Right }
+
+/// Keys that write nothing.
+@derive(Copy, Eq, std.Show)
+pub enum Key { Up, Down, Left, Right, PageUp, PageDown, Home, End, Delete, Backspace, Return, Escape, Tab, Space, Menu, Letter { code: u32 } }
+
+@derive(Copy)
+pub struct Held { pub control: bool = false, pub shift: bool = false, pub alt: bool = false }
+
+/// What happens to a window. Places are in logical pixels.
+pub enum Event {
+    MouseMoved { x: f64, y: f64 }
+    MouseLeft
+    MouseDown { button: Button, x: f64, y: f64, double: bool, held: Held }
+    MouseUp { button: Button, x: f64, y: f64 }
+    /// Up is above 0.
+    Wheel { x: f64, y: f64, by: f64, sideways: f64 }
+    KeyDown { key: Key, held: Held }
+    KeyUp { key: Key }
+    Typed { text: str }
+    Focused { on: bool }
+}
+
+/// A part of the window that the mouse can be on.
+struct Region { id: str, area: abdm.paint.Rect, cursor: Cursor, scrolls: bool }
+
+@derive(Copy, Eq, std.Show)
+pub enum Cursor { Arrow, Text, Hand, Grab }
+
+/// Something on its way to a value.
+@derive(Copy)
+struct Motion { from: f64, to: f64, start: f64, time: f64, ease: abdm.theme.Ease }
+
+pub struct Pane {
+    pub canvas: abdm.paint.Canvas
+    pub letters: abdm.letters.Letters
+    icons: Map<str, abdm.paint.Mask>
+    pub theme: abdm.theme.Theme
+    /// It is one of the small windows around a download, which look like the original app.
+    pub compact: bool = false
+    /// Windows' "Animation effects" are off: nothing moves on its own.
+    pub calm: bool
+    /// The size, in logical pixels.
+    pub w: f64
+    pub h: f64
+    /// Milliseconds since some moment.
+    pub now: f64
+    /// The window has the keyboard.
+    pub active: bool
+
+    // The mouse.
+    pub mouse: (f64, f64)
+    hot: str
+    held_on: str
+    click: str
+    press: str
+    pub press_at: (f64, f64)
+    pub press_held: Held
+    double: str
+    /// The last press was the second one of a double click, here.
+    double_from: str
+    right: str
+    wheel: (str, f64, f64)
+    /// Where the mouse has been for how long, for the tooltip.
+    rest_since: f64
+    /// The hint that shows, and where.
+    tip_shown: bool
+    tip_at: (f64, f64)
+    drag_from: (f64, f64)
+
+    // The keyboard.
+    pub focus: str
+    /// The keyboard came here with the Tab key, so it is shown.
+    ringed: bool
+    keys: Vec<(Key, Held)>
+    ups: Vec<Key>
+    typed: str
+    space_down: str
+    order: Vec<str>
+
+    regions: Vec<Region>
+    was: Vec<Region>
+    motions: Map<str, Motion>
+    seen: Map<str, bool>
+    /// The next picture is wanted in so many milliseconds. Below 0: only when something happens.
+    pub next: f64
+    pub cursor: Cursor
+    tip: str
+    fields: Map<str, Typing>
+    field_menu: FieldMenu
+    wants_selected: str
+    /// What was copied, for the clipboard of Windows.
+    pub copied: Option<str>
+    /// Somebody wants to have the text of the clipboard here: it should be typed.
+    pub wants_paste: bool
+    pub scrolls: Map<str, f64>
+}
+
+pub fn pane(w: f64, h: f64, scale: f64, theme: abdm.theme.Theme) -> Pane needs { abdm.letters.Gdi } {
+    let canvas = abdm.paint.canvas((w * scale + 0.5).to_u64(), (h * scale + 0.5).to_u64(), scale)
+    Pane {
+        canvas, letters: abdm.letters.letters(scale), icons: Map.new<str, abdm.paint.Mask>(), theme, calm: false, w, h, now: 0.0, active: true
+        mouse: (-1.0, -1.0), hot: "", held_on: "", click: "", press: "", press_at: (0.0, 0.0), press_held: Held {}, double: "", right: "", wheel: ("", 0.0, 0.0), rest_since: 0.0, tip_shown: false, tip_at: (0.0, 0.0), double_from: "", drag_from: (0.0, 0.0)
+        focus: "", ringed: false, keys: [], ups: [], typed: "", space_down: "", order: []
+        regions: [], was: [], motions: Map.new<str, Motion>(), seen: Map.new<str, bool>(), next: -1.0, cursor: .Arrow, tip: "", fields: Map.new<str, Typing>(), field_menu: FieldMenu {}, wants_selected: "", copied: .None, wants_paste: false, scrolls: Map.new<str, f64>()
+    }
+}
+
+/// The window has another size, or is on another screen.
+pub fn Pane.resize(mut p: Pane, w: f64, h: f64, scale: f64) needs { abdm.letters.Gdi } {
+    if p.canvas.scale != scale { p.letters.set_scale(scale); p.icons.clear() }
+    p.w = w
+    p.h = h
+    p.canvas.resize((w * scale + 0.5).to_u64(), (h * scale + 0.5).to_u64(), scale)
+}
+
+// ------------------------------------------------------------------ one picture
+
+/// Begin to describe the window.
+pub fn Pane.begin(mut p: Pane, now: f64) {
+    p.now = now
+    p.next = -1.0
+    p.cursor = .Arrow
+    p.tip = ""
+    p.was = std.mem.replace(mut p.regions, [])
+    p.order = []
+    p.seen.clear()
+}
+
+/// The window is described. What happened before it is over.
+pub fn Pane.end(mut p: Pane) needs { abdm.letters.Gdi } {
+    let chosen = p.show_field_menu()
+    let hot = p.hot.clone()
+    p.find_hot()
+    if p.hot != hot { p.again(0.0) }
+    if any_tab(p.keys) is .Some(back) { p.step_focus(back) }
+    // What happened may have changed what was described before it.
+    if p.click.len() + p.press.len() + p.right.len() + p.typed.len() > 0 || p.keys.len() + p.ups.len() > 0 || p.wheel.1 != 0.0 { p.again(0.0) }
+    if p.press.len() > 0 { p.double_from = p.double.clone() }
+    p.click = ""
+    p.press = ""
+    p.double = ""
+    p.right = ""
+    p.wheel = ("", 0.0, 0.0)
+    p.keys = []
+    p.ups = []
+    p.typed = ""
+    if chosen is .Some(code) { p.keys.push((.Letter { code }, Held { control: true })) }
+    // What is no longer there does not move, either.
+    let gone: Vec<str> = []
+    for id in p.motions.keys() { if !p.seen.contains_str(id) { gone.push(id.clone()) } }
+    for id in gone { let _ = p.motions.remove(id) }
+    p.show_tip()
+}
+
+/// The first Tab key among these, and whether it goes backwards.
+priv fn any_tab(keys: Vec<(Key, Held)>) -> Option<bool> { for k in keys { if k.0 == .Tab { return .Some(k.1.shift) } }; .None }
+
+/// Something happens to the window.
+pub fn Pane.happen(mut p: Pane, e: Event) {
+    match e {
+        .MouseMoved { x, y } => { p.mouse = (x, y); p.rest_since = p.now; p.find_hot() }
+        .MouseLeft => { p.mouse = (-1.0, -1.0); p.find_hot() }
+        .MouseDown { button, x, y, double, held } => {
+            p.mouse = (x, y)
+            p.find_hot()
+            p.press_at = (x, y)
+            p.press_held = held
+            let on = p.hot.clone()
+            if button == .Right { p.right = on; return }
+            p.held_on = on.clone()
+            p.drag_from = (x, y)
+            if double { p.double = on.clone() }
+            p.press = on.clone()
+            // Everything that is pressed takes the keyboard away from a field.
+            if p.fields.contains_str(p.focus) && on != p.focus && !on.starts_with("field menu") { p.focus = "" }
+            p.ringed = false
+        }
+        .MouseUp { button, x, y } => {
+            p.mouse = (x, y)
+            p.find_hot()
+            if button == .Left {
+                if p.held_on.len() > 0 && p.held_on == p.hot { p.click = p.held_on.clone() }
+                p.held_on = ""
+            }
+        }
+        .Wheel { x, y, by, sideways } => {
+            p.mouse = (x, y)
+            p.find_hot()
+            let i = p.regions.len()
+            while i > 0 {
+                i -= 1
+                if p.regions[i].scrolls && p.regions[i].area.has(x, y) { p.wheel = (p.regions[i].id.clone(), by, sideways); break }
+            }
+        }
+        .KeyDown { key, held } => p.keys.push((key, held))
+        .KeyUp { key } => p.ups.push(key)
+        .Typed { text } => p.typed = "${p.typed}$text"
+        .Focused { on } => { p.active = on; if !on { p.held_on = ""; p.space_down = "" } }
+    }
+}
+
+pub fn Pane.find_hot(mut p: Pane) {
+    let (x, y) = p.mouse
+    let hot = ""
+    let i = p.regions.len()
+    while i > 0 {
+        i -= 1
+        // What only scrolls lets the mouse through.
+        if !p.regions[i].scrolls && p.regions[i].area.has(x, y) { hot = p.regions[i].id.clone(); p.cursor = p.regions[i].cursor; break }
+    }
+    if hot != p.hot { p.rest_since = p.now; p.tip_shown = false }
+    p.hot = hot
+}
+
+/// Ask for another picture, so soon.
+pub fn Pane.again(mut p: Pane, millis: f64) { if p.next < 0.0 || millis < p.next { p.next = millis } }
+
+// ------------------------------------------------------------------ the mouse
+
+/// Say that a part of the window can be pressed. What comes later lies above it.
+pub fn Pane.region(mut p: Pane, id: str, area: abdm.paint.Rect) { p.region_with(id, area, .Arrow, false) }
+pub fn Pane.region_with(mut p: Pane, id: str, area: abdm.paint.Rect, cursor: Cursor, scrolls: bool) {
+    let area = p.canvas.seen_of(area)
+    if area.w > 0.0 && area.h > 0.0 { p.regions.push(Region { id: id.clone(), area, cursor, scrolls }) }
+}
+
+/// Where a part of the window that can be pressed is, for tests.
+pub fn Pane.area_of(p: Pane, id: str) -> abdm.paint.Rect { for r in p.regions { if r.id == id { return r.area } }; abdm.paint.rect(-1.0, -1.0, 0.0, 0.0) }
+
+pub fn Pane.hover(p: Pane, id: str) -> bool { p.hot == id && (p.held_on.len() == 0 || p.held_on == id) }
+pub fn Pane.held(p: Pane, id: str) -> bool { p.held_on == id }
+pub fn Pane.clicked(p: Pane, id: str) -> bool { p.click == id }
+/// The button of the mouse went down here.
+pub fn Pane.pressed(p: Pane, id: str) -> bool { p.press == id }
+pub fn Pane.double_clicked(p: Pane, id: str) -> bool { p.double == id }
+pub fn Pane.right_pressed(p: Pane, id: str) -> bool { p.right == id }
+/// How far the wheel was turned over this: down or up, and sideways.
+pub fn Pane.wheeled(p: Pane, id: str) -> (f64, f64) { if p.wheel.0 == id { (p.wheel.1, p.wheel.2) } else { (0.0, 0.0) } }
+/// How far the mouse was dragged since its button went down on this.
+pub fn Pane.dragged(p: Pane, id: str) -> (f64, f64) { if p.held_on == id { (p.mouse.0 - p.drag_from.0, p.mouse.1 - p.drag_from.1) } else { (0.0, 0.0) } }
+/// The button of the mouse came up, wherever.
+pub fn Pane.release(mut p: Pane) { p.held_on = "" }
+
+// ------------------------------------------------------------------ the keyboard
+
+/// Take the first of these keys, so that nobody else gets it.
+pub fn Pane.take(mut p: Pane, key: Key) -> Option<Held> {
+    for i in 0..p.keys.len() {
+        if p.keys[i].0 == key {
+            let held = p.keys[i].1
+            let rest: Vec<(Key, Held)> = []
+            for j in 0..p.keys.len() { if j != i { rest.push(p.keys[j]) } }
+            p.keys = rest
+            return .Some(held)
+        }
+    }
+    .None
+}
+
+/// A letter with the control key.
+pub fn Pane.shortcut(mut p: Pane, letter: u32) -> bool {
+    for k in p.keys { if k.0 == (Key.Letter { code: letter }) && k.1.control && !k.1.alt { return p.take(.Letter { code: letter }).is_some() } }
+    false
+}
+
+pub fn Pane.set_focus(mut p: Pane, id: str) { p.focus = id.clone(); p.ringed = false }
+pub fn Pane.has_focus(p: Pane, id: str) -> bool { p.focus == id }
+
+/// Whether the keyboard is on this. The Tab key goes to it, in the order of these calls.
+pub fn Pane.focusable(mut p: Pane, id: str) -> bool { p.order.push(id.clone()); p.focus == id }
+
+pub fn Pane.step_focus(mut p: Pane, back: bool) {
+    let n = p.order.len()
+    if n == 0 { return }
+    let to = if back { n - 1 } else { 0 }
+    for i in 0..n { if p.order[i] == p.focus { to = if back { (i + n - 1) % n } else { (i + 1) % n } } }
+    p.focus = p.order[to].clone()
+    p.ringed = true
+    p.again(0.0)
+}
+
+/// Space or Enter was pressed on this, and let go again.
+pub fn Pane.pressed_by_key(mut p: Pane, id: str) -> bool {
+    if p.focus != id { return false }
+    if p.take(.Space).is_some() || p.take(.Return).is_some() { p.space_down = id.clone(); p.again(0.0) }
+    let done = false
+    for k in p.ups { if (k == .Space || k == .Return) && p.space_down == id { done = true } }
+    if done { p.space_down = "" }
+    done
+}
+
+// ------------------------------------------------------------------ motion
+
+/// A value on its way to `to`. The first time it is there at once.
+pub fn Pane.go(mut p: Pane, id: str, to: f64, time: f64, ease: abdm.theme.Ease) -> f64 { p.go_from(id, to, to, time, ease) }
+
+/// The same, but it begins at `from`.
+pub fn Pane.go_from(mut p: Pane, id: str, from: f64, to: f64, time: f64, ease: abdm.theme.Ease) -> f64 {
+    p.seen.insert(id.clone(), true)
+    let m = p.motions.lookup_str(id) ?? Motion { from, to, start: if from == to { -1.0e12 } else { p.now }, time, ease }
+    let done = if m.time <= 0.0 { 99.0 } else { (p.now - m.start) / m.time }
+    let at = m.from + (m.to - m.from) * abdm.theme.eased(m.ease, done)
+    if m.to != to {
+        m = Motion { from: at, to, start: p.now, time, ease }
+        if time <= 0.0 { at = to }
+        done = if time <= 0.0 { 99.0 } else { 0.0 }
+    }
+    p.motions.insert(id.clone(), m)
+    if done < abdm.theme.length_of(m.ease) { p.again(0.0) }
+    at
+}
+
+/// 0 or 1, and between them on the way.
+pub fn Pane.fade(mut p: Pane, id: str, on: bool, time: f64) -> f64 { p.go(id, if on { 1.0 } else { 0.0 }, time, .Out) }
+
+/// 0 to 1 again and again, once every `period`. It takes about 30 steps a second, which is smooth enough for soft light.
+pub fn Pane.wave(mut p: Pane, period: f64) -> f64 {
+    if p.calm { return 0.0 }
+    p.again(32.0)
+    let t = std.f64.floor(p.now / 32.0) * 32.0 / period
+    t - std.f64.floor(t)
+}
+/// The same as a soft pulse that starts and ends at 0.
+pub fn Pane.pulse(mut p: Pane, period: f64) -> f64 { 0.5 - 0.5 * std.f64.cos(p.wave(period) * 2.0 * std.f64.PI) }
+
+// ------------------------------------------------------------------ painting
+
+pub fn Pane.write(mut p: Pane, text: str, f: abdm.letters.Font, x: f64, y: f64, colour: u32) needs { abdm.letters.Gdi } { p.letters.write(mut p.canvas, text, f, x, y, colour) }
+
+/// Where a text stands in its room.
+@derive(Copy, Eq, std.Show)
+pub enum Align { Left, Middle, Right }
+
+/// One line in the middle of the height of `room`, cut if it is too long.
+pub fn Pane.line(mut p: Pane, text: str, f: abdm.letters.Font, room: abdm.paint.Rect, align: Align, colour: u32) needs { abdm.letters.Gdi } {
+    if text.len() == 0 || room.w <= 0.0 { return }
+    let shown = p.letters.elided(text, f, room.w)
+    let w = p.letters.width(shown, f)
+    let x = match align { .Left => room.x, .Middle => room.x + (room.w - w) / 2.0, .Right => room.right() - w }
+    p.letters.write(mut p.canvas, shown, f, x, room.y + (room.h - f.height()) / 2.0, colour)
+}
+
+/// Lines below each other. Returns how high they are.
+pub fn Pane.lines(mut p: Pane, text: str, f: abdm.letters.Font, x: f64, y: f64, w: f64, colour: u32) -> f64 needs { abdm.letters.Gdi } {
+    let lines = p.letters.wrapped(text, f, w)
+    for i in 0..lines.len() { p.letters.write(mut p.canvas, lines[i], f, x, y + i.to_f64() * f.height(), colour) }
+    lines.len().to_f64() * f.height()
+}
+/// How high these lines would be.
+pub fn Pane.lines_height(mut p: Pane, text: str, f: abdm.letters.Font, w: f64) -> f64 needs { abdm.letters.Gdi } { p.letters.wrapped(text, f, w).len().to_f64() * f.height() }
+
+/// An icon with its top left corner here.
+pub fn Pane.icon(mut p: Pane, g: abdm.icons.Glyph, size: f64, x: f64, y: f64, colour: u32) {
+    if g == .None { return }
+    let pixels = std.f64.floor(size * p.canvas.scale + 0.5).to_u64()
+    let (left, top) = (std.f64.floor(x * p.canvas.scale + 0.5).to_i64(), std.f64.floor(y * p.canvas.scale + 0.5).to_i64())
+    let area = abdm.paint.rect(x, y, size, size)
+    if p.canvas.is_hidden(area) { return }
+    if g == .Logo {
+        p.canvas.fill(area, size * 9.0 / 32.0, .Linear { angle: 135.0, stops: [(0.0, 0xFF3B8CFF), (1.0, 0xFF7A5CFF)] })
+        let lines = abdm.vector.placed(abdm.vector.path("M16 8v12M10.5 15 16 20.5 21.5 15M10 24h12"), pixels.to_f64() / 32.0, 0.0, 0.0)
+        p.canvas.stamp(abdm.vector.mask(abdm.vector.stroked(lines, pixels, pixels, pixels.to_f64() * 2.6 / 32.0), pixels, pixels), left, top, 0xFFFFFFFF)
+        return
+    }
+    let key = "$g/$pixels"
+    if !p.icons.contains_str(key) { p.icons.insert(key.clone(), abdm.vector.icon(g, pixels)) }
+    if p.icons.get_view_str(key) is .Some(mask) { p.canvas.stamp(mask, left, top, colour) }
+}
+
+/// An icon in the middle of a room.
+pub fn Pane.icon_in(mut p: Pane, g: abdm.icons.Glyph, size: f64, room: abdm.paint.Rect, colour: u32) { p.icon(g, size, room.x + (room.w - size) / 2.0, room.y + (room.h - size) / 2.0, colour) }
+
+/// Only controls described after this point participate in Tab navigation.
+pub fn Pane.modal(mut p: Pane) { p.order = []; p.tip = "" }

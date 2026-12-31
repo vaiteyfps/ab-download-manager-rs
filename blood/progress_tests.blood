@@ -1,0 +1,216 @@
+/// Tests of the progress window.
+namespace abdm.progress
+
+priv fn part(from: f64, to: f64, current: f64, busy: bool) -> abdm.manager.PartProgress { abdm.manager.PartProgress { from, to, current, busy } }
+
+priv fn running() -> abdm.manager.Snapshot {
+    let d = abdm.state.sample()
+    d.name = "film.mp4"
+    d.status = .Downloading
+    d.content_length = .Some(4096)
+    d.downloaded = 1600
+    d.speed = 1024
+    d.eta_seconds = .Some(142)
+    d.resume_support = .Some(true)
+    d.parts = [part(0.0, 0.25, 0.25, false), part(0.25, 0.5, 0.375, true), part(0.5, 0.75, 0.5, true), part(0.75, 1.0, 0.75, false)]
+    d
+}
+
+priv fn text_of(d: abdm.manager.Snapshot, title: str) -> Option<(str, abdm.compact.Tone)> { for row in info(d) { if row.title == title { return .Some((row.text.clone(), row.tone)) } }; .None }
+priv fn is(d: abdm.manager.Snapshot, title: str, text: str, tone: abdm.compact.Tone) -> bool { text_of(d, title) == .Some((text.clone(), tone)) }
+
+test "the title tells the progress" {
+    assert caption(running()) == "39%-film.mp4"
+    let d = running()
+    d.content_length = .None
+    assert caption(d) == "film.mp4"
+}
+
+test "states have the words of the original" {
+    let d = running()
+    assert words(d) == "Downloading"
+    d.downloaded = 0
+    d.speed = 0
+    assert words(d) == "Resuming"
+    let all: Vec<(abdm.item.Status, abdm.live.Activity, str)> = [
+        (.Downloading, .Converting, "Converting"), (.Downloading, .Scanning, "Scanning for viruses"), (.Downloading, .Extracting, "Extracting")
+        (.Completed, .Extracting, "Extracting"), (.Completed, .Receiving, "Finished"), (.Error, .Receiving, "Error"), (.Paused, .Receiving, "Paused"), (.Added, .Receiving, "IDLE")
+    ]
+    for (status, activity, expected) in all { let d = running(); d.status = status; d.activity = activity; assert words(d) == expected }
+}
+
+test "facts about a running download" {
+    let titles: Vec<str> = []
+    for row in info(running()) { titles.push(row.title.clone()) }
+    assert titles == ["Name", "Status", "Size", "Downloaded", "Speed", "Remaining Time", "Resume Support"]
+    assert is(running(), "Size", "4 KB", .Plain) && is(running(), "Downloaded", "1.56 KB", .Plain) && is(running(), "Speed", "1 KB/s", .Plain)
+    assert is(running(), "Remaining Time", "2 m 22 s left", .Plain) && is(running(), "Resume Support", "Yes", .Good)
+    let stream = running()
+    stream.content_length = .None
+    stream.segments = .Some((3, 10))
+    assert is(stream, "Size", "unknown", .Plain) && is(stream, "Downloaded", "1.56 KB (3 of 10 pieces)", .Plain)
+}
+
+test "facts about a download that stopped" {
+    let failed = running()
+    failed.status = .Error
+    failed.failure = .Some(abdm.manager.Failure { kind: .Forbidden, message: "HTTP 403" })
+    failed.resume_support = .Some(false)
+    // Right after the status.
+    assert info(failed)[2].title == "Error" && is(failed, "Error", "HTTP 403", .Bad) && is(failed, "Speed", "0 B/s", .Plain) && is(failed, "Resume Support", "No", .Bad)
+    // They fit into the window without scrolling.
+    assert info(failed).len() == info(running()).len()
+    let checked = running()
+    checked.scan = .Some(abdm.item.Outcome { result: "threat", detail: "EICAR" })
+    checked.extracted = .Some(abdm.item.Outcome { result: "failed", detail: "it is damaged" })
+    checked.resume_support = .None
+    assert is(checked, "Virus Scan", "Threat found: EICAR", .Bad) && is(checked, "Extract", "Failed: it is damaged", .Bad) && is(checked, "Resume Support", "Unknown", .Plain)
+}
+
+priv fn states(is_receiving: bool) -> Vec<PieceState> { let all: Vec<PieceState> = []; for part in running().parts { all.push(state_of(part, is_receiving)) }; all }
+
+test "pieces have a state" {
+    let (going, stopped): (Vec<PieceState>, Vec<PieceState>) = ([.Finished, .Receiving, .Connecting, .Idle], [.Finished, .Disconnected, .Idle, .Idle])
+    assert states(true) == going && states(false) == stopped
+    // The table has only those that somebody works on.
+    let all = rows(running(), states(true))
+    assert all.len() == 2 && all[0] == Row { number: 2, state: .Receiving, received: "512 B", size: "1 KB" } && all[1].number == 3
+}
+
+test "a file of unknown size comes in one piece" {
+    let d = running()
+    d.content_length = .None
+    d.parts = []
+    assert no_pieces(d).contains("one piece")
+    d.status = .Paused
+    assert no_pieces(d).starts_with("Nothing")
+    d.status = .Downloading
+    d.downloaded = 0
+    assert no_pieces(d).starts_with("Nothing")
+}
+
+test "a limit is read as it is typed" {
+    assert limit_of(.None) == .Some(0) && limit_of(.Some("500")) == .Some(512_000)
+    for text in ["", "0", "fast"] { assert limit_of(.Some(text.clone())) is .None }
+}
+
+// -------------------------------------------------------------- the window
+
+priv fn once(mut p: abdm.pane.Pane, ms: f64, mut w: Progress) -> abdm.small.Reply needs { abdm.letters.Gdi } { p.begin(ms); let reply = w.show(mut p); p.end(); reply }
+/// Press it, let the window see that, and wait for what moves.
+priv fn click(mut p: abdm.pane.Pane, ms: f64, mut w: Progress, id: str) needs { abdm.letters.Gdi } {
+    let a = p.area_of(id)
+    assert a.w > 0.0
+    let (x, y) = (a.x + a.w / 2.0, a.y + a.h / 2.0)
+    p.happen(.MouseMoved { x, y })
+    p.happen(.MouseDown { button: .Left, x, y, double: false, held: abdm.pane.Held {} })
+    p.happen(.MouseUp { button: .Left, x, y })
+    p.happen(.MouseLeft)
+    for i in 0..3u32 { let _ = once(mut p, ms + i.to_f64() * 600.0, mut w) }
+}
+
+test "the window follows its download and says what is asked for" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.letters.Gdi } {
+        for dark in [true, false] {
+            let p = abdm.pane.pane(WIDTH, HEIGHT, 1.5, if dark { abdm.theme.dark() } else { abdm.theme.light() })
+            p.compact = true
+            defer { p.letters.end() }
+            let w = progress(running(), true, 0)
+            assert w.title() == "39%-film.mp4" && w.height() == HEIGHT && !w.limited
+            let _ = once(mut p, 0.0, mut w)
+            let _ = once(mut p, 1000.0, mut w)
+            abdm.bitmap.keep("progress-$dark", p)
+            click(mut p, 2000.0, mut w, "toggle")
+            assert w.wishes.len() == 1 && w.wishes[0] is .Toggle
+            w.wishes = []
+
+            // The pieces.
+            click(mut p, 5000.0, mut w, "pieces")
+            assert w.height() == HEIGHT + 150.0
+            p.resize(WIDTH, w.height(), 1.5)
+            let _ = once(mut p, 8000.0, mut w)
+            abdm.bitmap.keep("progress-pieces-$dark", p)
+            click(mut p, 9000.0, mut w, "pieces")
+            assert w.height() == HEIGHT
+
+            // A limit.
+            click(mut p, 12000.0, mut w, "tab/settings")
+            click(mut p, 15000.0, mut w, "limited")
+            assert w.wishes.len() == 1 && w.wishes[0] is .Limit { text: .Some("500") }
+            w.wishes = []
+            w.limit_set(512_000, "")
+            abdm.bitmap.keep("progress-settings-$dark", p)
+            click(mut p, 18000.0, mut w, "limit")
+            p.happen(.Typed { text: "x7" })
+            let _ = once(mut p, 21000.0, mut w)
+            assert w.wishes.is_empty()
+            let _ = once(mut p, 21100.0, mut w)
+            let _ = once(mut p, 21700.0, mut w)
+            assert w.wishes.len() == 1 && w.wishes[0] is .Limit { .. } && w.limit_text.contains("7") && !w.limit_text.contains("x")
+            w.wishes = []
+            w.limit_set(0, "Enter the speed in KB/s, for example 500.")
+            assert w.limit == 512_000
+            // It was changed in the main window.
+            w.follow_limit(512_000)
+            assert w.limit_text.contains("7")
+            w.follow_limit(1_048_576)
+            assert w.limit_text == "1024"
+            w.follow_limit(0)
+            assert !w.limited && w.limit_text == "500"
+
+            // What the PC does later: the list opens above the window.
+            for i in 0..3u32 { let _ = once(mut p, 22000.0 + i.to_f64() * 500.0, mut w) }
+            p.scroll_to("settings", 500.0, 0.0)
+            let _ = once(mut p, 24000.0, mut w)
+            click(mut p, 25000.0, mut w, "when done")
+            assert w.above.has_list()
+            abdm.bitmap.keep("progress-list-$dark", p)
+            click(mut p, 28000.0, mut w, "list/1")
+            assert !w.above.has_list() && w.when_done == 1 && w.wishes.len() == 1 && w.wishes[0] is .WhenDone { index: 1 }
+        }
+    }
+}
+
+test "pausing what cannot go on needs a second press" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.letters.Gdi } {
+        let p = abdm.pane.pane(WIDTH, HEIGHT, 1.5, abdm.theme.dark())
+        p.compact = true
+        defer { p.letters.end() }
+        let d = running()
+        d.resume_support = .Some(false)
+        let w = progress(d, true, 0)
+        let _ = once(mut p, 0.0, mut w)
+        click(mut p, 1000.0, mut w, "toggle")
+        assert w.is_warning && w.wishes.is_empty()
+        abdm.bitmap.keep("progress-warning", p)
+        // Escape closes only the warning.
+        p.happen(.KeyDown { key: .Escape, held: abdm.pane.Held {} })
+        assert once(mut p, 4000.0, mut w) == .None && !w.is_warning
+        let _ = once(mut p, 4100.0, mut w)
+        click(mut p, 5000.0, mut w, "toggle")
+        click(mut p, 8000.0, mut w, "stop")
+        assert !w.is_warning && w.wishes.len() == 1 && w.wishes[0] is .Toggle
+        p.happen(.KeyDown { key: .Escape, held: abdm.pane.Held {} })
+        assert once(mut p, 11000.0, mut w) == .No
+        // Why it failed.
+        d.status = .Error
+        d.failure = .Some(abdm.manager.Failure { kind: .Forbidden, message: "HTTP 403" })
+        w.take_in(d)
+        let _ = once(mut p, 12000.0, mut w)
+        let _ = once(mut p, 13000.0, mut w)
+        abdm.bitmap.keep("progress-failed", p)
+        w.wishes = []
+        click(mut p, 14000.0, mut w, "explain")
+        assert w.wishes.len() == 1 && w.wishes[0] is .Explain
+        d.status = .Downloading
+        d.failure = .None
+        d.content_length = .None
+        d.parts = []
+        w.take_in(d)
+        w.show_pieces = true
+        p.resize(WIDTH, w.height(), 1.5)
+        let _ = once(mut p, 16000.0, mut w)
+        let _ = once(mut p, 17000.0, mut w)
+        abdm.bitmap.keep("progress-unknown", p)
+    }
+}

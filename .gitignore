@@ -1,11 +1,3 @@
-# Ignore Gradle project-specific cache directory
-.gradle
-.kotlin
-
-# Ignore Gradle build output directory
-build
-.idea
-local.properties
-
-# Ignore android keystores
-*.jks
+# What a build leaves behind
+.blood/
+*.exe

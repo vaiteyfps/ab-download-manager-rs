@@ -1,0 +1,345 @@
+/// The API as the extension, scripts and web pages see it.
+namespace abdm.extension
+
+priv const KEY: str = "k3y-for-tests-0123456789abcdef"
+const BODY: str = "{\"items\":[{\"type\":\"http\",\"link\":\"https://example.com/a.zip\"}],\"requestId\":\"abc\"}"
+const TASK: str = "{\"downloadSource\":{\"link\":\"https://example.com/b.iso\"},\"startDownload\":true}"
+
+/// The app's side: remembers what it was asked to do.
+pub struct Record {
+    pub added: Vec<Request> = []
+    pub headless: Vec<Task> = []
+    /// Refuse the next request, like the app does with a bad link.
+    pub refuse_next: bool = false
+}
+
+pub shareable service Seen { fn look(f: (mut Record) -> ()) }
+pub layer Seen.Live: Seen {
+    let state: std.sync.Shared<std.sync.Mutex<Record>> = std.sync.Shared.new_mutex<Record>(Record {})
+    fn look(f: (mut Record) -> ()) { std.sync.Shared.with_mutex<Record, ()>(state) { mut r => f(mut r) } }
+}
+
+pub layer App.Recorded: App needs { Seen } {
+    fn add(request: Request) -> Option<str> {
+        let out: Option<str> = .None
+        Seen.look { mut r => if r.refuse_next { r.refuse_next = false; out = .Some("refused") } else { r.added.push(request.clone()) } }
+        out
+    }
+    fn queues() -> Vec<Queue> { [Queue { id: 0, name: "Main" }] }
+    fn add_download(task: Task) -> Option<str> {
+        let out: Option<str> = .None
+        Seen.look { mut r => if r.refuse_next { r.refuse_next = false; out = .Some("queue 9 not found") } else { r.headless.push(task.clone()) } }
+        out
+    }
+}
+
+pub bundle Testing = { Serving, Seen }
+
+priv fn check(what: str, is_so: bool) { if !is_so { let _ = dbg(what.clone()); assert what == "" } }
+priv fn added() -> u64 needs { Seen } { let out: u64 = 0; Seen.look { mut r => out = r.added.len() }; out }
+priv fn headless() -> u64 needs { Seen } { let out: u64 = 0; Seen.look { mut r => out = r.headless.len() }; out }
+
+/// Run `body` with the port of a server.
+pub fn with_server(api_key: str, enforced: bool, body: (u16) -> ()) needs { Testing } fails { std.sys.IoError } {
+    let server = open(0, api_key, enforced)?
+    let Server { guard, ipv4, ipv6, ipv6_is_taken } = move server
+    let (port, end) = (guard.port, ending())
+    check("both addresses", !ipv6_is_taken)
+    scope {
+        let running = fork { run(guard, ipv4, ipv6, end) }
+        body(port)
+        let before = std.sys.Clock.now()
+        end.stop(port)
+        std.tasks.Task.join_ok(move running)
+        check("it stops in time", std.sys.Clock.now() - before < 5_000_000_000)
+    }
+    close(move ipv4, move ipv6)
+}
+
+priv fn send_to(addr: std.sys.SocketAddr, text: str) -> str needs { std.sys.Net } {
+    let .Ok(fd) = try std.sys.Net.connect(addr, .None) else { return "no connection" }
+    // What is refused early is not read to its end.
+    let _ = try std.sys.Net.send(fd, text)
+    let got = std.bytes.Bytes.new()
+    while true { match try std.sys.Net.recv_upto(fd, mut got, 65536) { .Ok(count) => if count == 0 { break }, .Err(_) => break } }
+    std.sys.Net.close_quiet(move fd)
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// The whole answer to a request. `headers` has one per line; `Host` is added if it is missing.
+pub fn ask(port: u16, method: str, path: str, headers: str, body: str) -> str needs { std.sys.Net } {
+    let text = "$method $path HTTP/1.1\r\n"
+    if !headers.contains("Host:") { text.push("Host: 127.0.0.1:$port\r\n") }
+    for line in headers.split("\n") { if !line.is_empty() { text.push("$line\r\n") } }
+    if method == "POST" { text.push("Content-Length: ${body.len()}\r\n") }
+    send_to(std.sys.SocketAddr.localhost(port), "$text\r\n$body")
+}
+priv fn status_of(answer: str) -> str { (abdm.names.cut(answer, " ") ?? ("", "")).1[0..3].clone() }
+priv fn text_of(answer: str) -> str { (abdm.names.cut(answer, "\r\n\r\n") ?? ("", "")).1 }
+priv fn post(port: u16, path: str, headers: str, body: str) -> str needs { std.sys.Net } {
+    let answer = ask(port, "POST", path, headers, body)
+    if answer.starts_with("HTTP/1.1 ") { status_of(answer) } else { "none" }
+}
+
+test "the extension can add and ping" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Recent.Live, Seen.Live, App.Recorded } {
+        with_server("", false) { port =>
+            check("ping", text_of(ask(port, "POST", PING, "Origin: chrome-extension://abc", "")) == "pong")
+            let answer = ask(port, "POST", "/add", "Origin: moz-extension://x", BODY)
+            check(answer, status_of(answer) == "200" && text_of(answer) == "OK")
+            // CORS headers are never sent.
+            check(answer, !answer.contains("access-control") && answer.contains("cache-control: no-store") && answer.contains("x-content-type-options: nosniff"))
+            check("added", added() == 1)
+            let queues = ask(port, "GET", "/queues", "", "")
+            check(queues, queues.contains("content-type: application/json\r\n") && text_of(queues) == "[{\"id\":0,\"name\":\"Main\"}]")
+            check("other paths and methods", post(port, "/other", "", "") == "404" && post(port, "/queues", "", "") == "405" && status_of(ask(port, "GET", "/add", "", "")) == "405")
+        }?
+    }
+}
+
+test "a click in the browser" {
+    // Byte for byte what the `HttpApi` of ab-download-manager-browser-integration sends when the user clicks a download link: a
+    // POST to `http://localhost:<port>/add` without a content type (so the browser says text/plain), JSON with `description`
+    // and nulls, and an `X-Api-Key` only if one is set.
+    let payload = "{\"requestId\":\"6f1c2a9e-1111-4c4c-9f9f-123456789abc\",\"items\":[{\"link\":\"https://cdn.example.com/files/setup.exe?token=abc\",\"downloadPage\":\"https://example.com/download\",\"headers\":{\"Cookie\":\"sid=1\",\"User-Agent\":\"Mozilla/5.0\",\"Referer\":\"https://example.com/download\"},\"description\":null,\"suggestedName\":null,\"type\":\"http\"}],\"options\":{\"silentAdd\":false,\"silentStart\":false}}"
+    provide { std.sys.Host, std.tasks.PoolTasks, Recent.Live, Seen.Live, App.Recorded } {
+        with_server("", false) { port =>
+            let answer = ask(port, "POST", "/add", "Host: localhost:$port\nOrigin: chrome-extension://kjdkfmidmepdnfmbalndiofgbgnmhnfk\nContent-Type: text/plain;charset=UTF-8", payload)
+            check(answer, status_of(answer) == "200" && text_of(answer) == "OK")
+            check("ping", post(port, PING, "Host: localhost:$port\nOrigin: moz-extension://abc", "null") == "200")
+            Seen.look { mut r =>
+                let item = r.added[0].items[0].clone()
+                check("item", item.kind == "http" && (item.headers ?? Map.new<str, str>()).get_cloned("Cookie") == .Some("sid=1") && item.download_page == .Some("https://example.com/download"))
+            }
+        }?
+    }
+}
+
+test "web pages are refused, and so is DNS rebinding" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Recent.Live, Seen.Live, App.Recorded } {
+        with_server("", false) { port =>
+            for origin in ["https://evil.example", "http://localhost:8080", "null"] { check(origin, post(port, "/add", "Origin: $origin", BODY) == "403") }
+            check("forms on pages", post(port, "/add", "Sec-Fetch-Mode: navigate\nContent-Type: text/plain", BODY) == "403")
+            // `<script src="http://localhost:15151/queues">` has no origin, but is marked.
+            check("what pages load", status_of(ask(port, "GET", "/queues", "Sec-Fetch-Site: cross-site", "")) == "403")
+            check("nothing is added", added() == 0)
+            check("rebinding", post(port, PING, "Host: attacker.example", "") == "403")
+        }?
+    }
+}
+
+test "scripts need the key" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Recent.Live, Seen.Live, App.Recorded } {
+        with_server(KEY, false) { port =>
+            check("no key", post(port, HEADLESS, "", TASK) == "401" && post(port, HEADLESS, "X-Api-Key: wrong", TASK) == "401" && headless() == 0)
+            check("the key", post(port, HEADLESS, "X-Api-Key: $KEY", TASK) == "200" && headless() == 1)
+            // They are told what went wrong.
+            Seen.look { mut r => r.refuse_next = true }
+            let answer = ask(port, "POST", HEADLESS, "X-Api-Key: $KEY", TASK)
+            check(answer, status_of(answer) == "400" && text_of(answer) == "queue 9 not found")
+        }?
+        with_server("", false) { port => check("no key is set in the app", post(port, HEADLESS, "X-Api-Key: ", TASK) == "403") }?
+        with_server(KEY, true) { port => check("the key everywhere", post(port, PING, "", "") == "401" && post(port, PING, "X-Api-Key: $KEY", "") == "200") }?
+    }
+}
+
+test "only those the user trusts add without asking" {
+    // The official extension has a switch for it. Everybody else needs the key; without it, the links are not refused, but the
+    // app asks the user.
+    provide { std.sys.Host, std.tasks.PoolTasks, Recent.Live, Seen.Live, App.Recorded } {
+        with_server(KEY, false) { port =>
+            for (header, is_trusted) in [
+                ("Origin: chrome-extension://bbobopahenonfdgjgaleledndnnfhooj", true), ("X-Api-Key: $KEY", true)
+                ("Origin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false), ("Origin: moz-extension://6f1c2a9e-1111-4c4c-9f9f-123456789abc", false)
+                ("X-Api-Key: wrong", false), ("User-Agent: a program", false),
+            ] {
+                check(header, post(port, "/add", header, "{\"items\":[{\"link\":\"https://example.com/a.zip\"}],\"options\":{\"silentAdd\":true,\"silentStart\":true}}") == "200")
+                Seen.look { mut r => check(header, r.added[r.added.len() - 1].options == Options { silent_add: is_trusted, silent_start: is_trusted }) }
+            }
+        }?
+    }
+}
+
+test "both addresses of this PC lead to the app" {
+    // Browsers look for "localhost" on `[::1]` first. Whoever listens there gets the cookies.
+    provide { std.sys.Host, std.tasks.PoolTasks, Recent.Live, Seen.Live, App.Recorded } {
+        with_server("", false) { port =>
+            let answer = send_to(std.sys.SocketAddr.localhost_v6(port), "POST /ping HTTP/1.1\r\nHost: [::1]:$port\r\nContent-Length: 0\r\n\r\n")
+            check(answer, answer.starts_with("HTTP/1.1 200 "))
+        }?
+        let other = listen_on(std.sys.SocketAddr.localhost_v6(0))?
+        let port = std.sys.Net.local_port(other) ?? 0
+        let (server, status) = listen(on(port))
+        // The app goes on, and can tell the user.
+        assert status is .Failed { .. }
+        match move server { .Some(server) => { check("one address", server.ipv6_is_taken && server.ipv6 is .None && server.guard.port == port); Server.close(move server) }, .None => check("it goes on", false) }
+        std.sys.Net.close_quiet(move other)
+    }
+}
+
+test "a client that hangs does not hold up the app" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Recent.Live, Seen.Live, App.Recorded } {
+        let hanging: Vec<std.os.Fd> = []
+        let used: u16 = 0
+        let result = try with_server("", false) { port =>
+            used = port
+            match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) {
+                .Ok(fd) => { let _ = try std.sys.Net.send(fd, "POST /add HTTP/1.1\r\nHost: localhost\r\n"); hanging.push(move fd) }
+                .Err(_) => check("no connection", false)
+            }
+            check("others are served", post(port, PING, "", "") == "200")
+        }
+        Vec.drain_with(move hanging) { move fd => std.sys.Net.close_quiet(move fd) }
+        assert result is .Ok(_)
+        // The app stops and starts its server when the user changes a setting of it. The port is free again.
+        Server.close(move open(used, KEY, false)?)
+    }
+}
+
+test "only a few requests are taken at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Recent.Live, Seen.Live, App.Recorded } {
+        with_server("", false) { port =>
+            let visitors: Vec<std.os.Fd> = []
+            for _ in 0..AT_ONCE { match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) { .Ok(fd) => visitors.push(move fd), .Err(_) => check("no connection", false) } }
+            let _ = try std.tasks.sleep(std.time.millis(100))
+            let answered = std.sync.Atomic.new(false)
+            scope {
+                let waiting = fork { let status = post(port, PING, "", ""); answered.store(true, .SeqCst); status }
+                let _ = try std.tasks.sleep(std.time.millis(300))
+                check("there is no place left", !answered.load(.SeqCst))
+                Vec.drain_with(move visitors) { move fd => std.sys.Net.close_quiet(move fd) }
+                check("then there is", std.tasks.Task.join_ok(move waiting) == "200")
+            }
+        }?
+    }
+}
+
+test "a selection of many links" {
+    // "Download selected" on a page with many links, of a site with large cookies.
+    let (cookie, links): (str, Vec<str>) = ("c".repeat(3500), [])
+    for i in 0..600u64 { links.push("{\"link\":\"https://example.com/$i.zip\",\"headers\":{\"Cookie\":\"$cookie\"}}") }
+    let body = "{\"items\":[${std.text.join(links, ",")}]}"
+    provide { std.sys.Host, std.tasks.PoolTasks, Recent.Live, Seen.Live, App.Recorded } {
+        with_server("", false) { port =>
+            check("taken", post(port, "/add", "", body) == "200")
+            // As many as the window can show.
+            Seen.look { mut r => check("count", r.added[0].items.len() == 500) }
+        }?
+    }
+}
+
+test "bad requests, repeats and chunks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Recent.Live, Seen.Live, App.Recorded } {
+        with_server("", false) { port =>
+            check("no JSON", post(port, "/add", "", "{oops") == "400" && post(port, "/add", "", "{\"items\":[]}") == "400")
+            check("too large", post(port, "/add", "", "x".repeat(4 * 1024 * 1024 + 1)) == "413")
+            // The extension tries again with the same id: handled once.
+            check("twice", post(port, "/add", "", BODY) == "200" && post(port, "/add", "", BODY) == "200" && added() == 1)
+            let head = "POST /add HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+            let body = BODY.replace("abc", "in chunks")
+            let (a, b) = (body[0..16].clone(), body[16..body.len()].clone())
+            let last = "${hex_text([b.len().to_u8()][0..1])}\r\n$b\r\n0\r\n\r\n"
+            let answer = send_to(std.sys.SocketAddr.localhost(port), "${head}10;x=y\r\n$a\r\n$last")
+            check(answer, answer.starts_with("HTTP/1.1 200 ") && added() == 2)
+            for bad in ["zz\r\n", "ffffffff\r\n", "fffffffff\r\n"] { check(bad, !send_to(std.sys.SocketAddr.localhost(port), "$head$bad").starts_with("HTTP/1.1 200 ")) }
+        }?
+    }
+}
+
+test "the app proves that it knows the key" {
+    let challenge = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    provide { std.sys.Host, std.tasks.PoolTasks, Recent.Live, Seen.Live, App.Recorded } {
+        with_server(KEY, true) { port =>
+            // The proof needs no key, even where every request does.
+            let answer = ask(port, "POST", PING, "X-Abdm-Challenge: $challenge", "")
+            check(answer, status_of(answer) == "200" && answer.contains("$PROOF: ${key_proof(KEY, challenge)}\r\n") && !answer.contains(KEY) && text_of(answer) == "pong")
+            check("a short one", post(port, PING, "X-Abdm-Challenge: short", "") == "400")
+            check("without a challenge the key is asked for", post(port, PING, "", "") == "401")
+        }?
+    }
+}
+
+test "repeats are recognised across all ways in" {
+    // One click comes over several ways in with the same `requestId`: HTTP, native messaging (which posts to the same server) and
+    // an `abdm://` link that the app handles itself, with the same record. A request that failed is forgotten, so the next try is
+    // handled.
+    provide { std.sys.Host, std.tasks.PoolTasks, Recent.Live, Seen.Live, App.Recorded } {
+        with_server("", false) { port =>
+            Seen.look { mut r => r.refuse_next = true }
+            check("failed", post(port, "/add", "", BODY) == "400" && post(port, "/add", "", BODY) == "200" && added() == 1)
+            // The same click as an `abdm://` link afterwards is a repeat, another one is not. And the other way round.
+            check("links", !Recent.first_time(.Some("abc")) && Recent.first_time(.Some("def")))
+            check("the other way", post(port, "/add", "", BODY.replace("abc", "def")) == "200" && added() == 1)
+        }?
+    }
+}
+
+// ---- keeping it open
+
+priv fn on(port: u16) -> abdm.settings.Integration { abdm.settings.Integration { port } }
+priv fn close_server(move server: Option<Server>) needs { std.sys.Net } {
+    match move server { .Some(server) => Server.close(move server), .None => () }
+}
+
+test "the port is taken as soon as it is free" {
+    provide { std.sys.Host } {
+        let other = listen_on(std.sys.SocketAddr.localhost(0))?
+        let port = std.sys.Net.local_port(other) ?? 0
+        let (server, status) = listen(on(port))
+        assert server is .None && status == .Failed { port, why: "another program uses it" } && may_work_now(false, status)
+        close_server(move server)
+        std.sys.Net.close_quiet(move other)
+        let (server, status) = listen(on(port))
+        // There is nothing to improve.
+        assert server is .Some(_) && status == .Ready { port } && !may_work_now(true, status)
+        close_server(move server)
+        let (server, status) = listen(abdm.settings.Integration { enabled: false, port })
+        assert server is .None && status == .Off && !may_work_now(false, status)
+        close_server(move server)
+    }
+}
+
+test "a server with one address is left alone until it can have both" {
+    provide { std.sys.Host } {
+        let other = listen_on(std.sys.SocketAddr.localhost_v6(0))?
+        let port = std.sys.Net.local_port(other) ?? 0
+        let (server, status) = listen(on(port))
+        // It still listens.
+        assert server is .Some(_) && status == .Failed { port, why: TAKEN.clone() } && !may_work_now(true, status)
+        std.sys.Net.close_quiet(move other)
+        assert may_work_now(true, status)
+        close_server(move server)
+        let (server, status) = listen(on(port))
+        assert status == .Ready { port }
+        close_server(move server)
+    }
+}
+
+test "changed settings count right away" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Recent.Live, Seen.Live, App.Recorded, Door.Live } {
+        let free = listen_on(std.sys.SocketAddr.localhost(0))?
+        let port = std.sys.Net.local_port(free) ?? 0
+        std.sys.Net.close_quiet(move free)
+        let is_on = std.sync.Atomic.new(true)
+        scope {
+            let task = fork { keep_open({ => abdm.settings.Integration { enabled: is_on.load(.SeqCst), port } }, { status, tell => () }) }
+            wait_for(.Ready { port })
+            check("it answers", post(port, PING, "", "") == "200")
+            is_on.store(false, .SeqCst)
+            Door.restart()
+            wait_for(.Off)
+            check("closed", post(port, PING, "", "") == "none")
+            is_on.store(true, .SeqCst)
+            Door.restart()
+            wait_for(.Ready { port })
+            check("it answers again", post(port, PING, "", "") == "200")
+            Door.finish()
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+priv fn wait_for(status: Status) needs { Door, std.tasks.Tasks } {
+    for _ in 0..500u32 { if Door.status() == status { return }; let _ = try std.tasks.sleep(std.time.millis(10)) }
+    check("never $status", false)
+}

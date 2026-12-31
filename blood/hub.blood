@@ -1,0 +1,326 @@
+/// The hidden window of the app. It lives as long as the app does and hears everything that belongs to no other window: the
+/// icon in the notification area, a second start of the app, the clipboard, and that Windows shuts down.
+///
+/// Its window procedure only passes on what happened, to the task of the windows.
+namespace abdm.desktop
+
+pub shareable extern service Shelter {
+    @c_symbol("abdm_hub_proc")
+    fn proc() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i64>
+    @c_symbol("abdm_hub_loop")
+    fn loop_fn() -> std.ffi.CFn<fn(u64) -> u32>
+    fn notify(what: u32, @ptr data: [u16]) -> i32 = "Shell_NotifyIconW"
+    fn mutex(security: u64, owned: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
+    fn find(@ptr class: [u16], title: u64) -> u64 = "FindWindowW"
+    fn owner(window: u64, mut process: u32) -> u32 = "GetWindowThreadProcessId"
+    fn allow_front(process: u32) -> i32 = "AllowSetForegroundWindow"
+    fn message_named(@ptr name: [u16]) -> u32 = "RegisterWindowMessageW"
+    fn watch_clipboard(window: u64) -> i32 = "AddClipboardFormatListener"
+    fn new_menu() -> u64 = "CreatePopupMenu"
+    fn add_entry(menu: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW"
+    fn show_menu(menu: u64, flags: u32, x: i32, y: i32, reserved: i32, window: u64, area: u64) -> i32 = "TrackPopupMenu"
+    fn end_menu(menu: u64) -> i32 = "DestroyMenu"
+    fn new_event(security: u64, manual: i32, set: i32, name: u64) -> u64 = "CreateEventW"
+    fn set_event(event: u64) -> i32 = "SetEvent"
+    fn send_text(window: u64, msg: u32, from: u64, data: Parcel) -> i64 = "SendMessageW"
+    fn say(window: u64, @ptr text: [u16], @ptr title: [u16], kind: u32) -> i32 = "MessageBoxW"
+    fn word(mut into: u64, from: u64, size: u64) = "RtlMoveMemory"
+    fn copy(into: u64, from: u64, size: u64) = "RtlMoveMemory"
+    fn load(@ptr mut into: [u8], from: u64, size: u64) = "RtlMoveMemory"
+    fn start(mut into: HubStart, from: u64, size: u64) = "RtlMoveMemory"
+    fn keep_start(into: u64, from: HubStart, size: u64) = "RtlMoveMemory"
+}
+
+@repr(C)
+pub struct Parcel { kind: u64 = PARCEL, size: u32 = 0, at: u64 = 0 }
+
+@repr(C)
+struct HubStart { port: u64 = 0, done: u64 = 0, name: u64 = 0 }
+
+/// What the hidden window reports.
+pub const NEWS: u32 = 0x8101
+pub const HUB_OPEN: u32 = 0x8102
+pub const HUB_MENU: u32 = 0x8103
+pub const HUB_AGAIN: u32 = 0x8104
+pub const HUB_COPIED: u32 = 0x8105
+pub const HUB_END: u32 = 0x8106
+pub const HUB_TASKBAR: u32 = 0x8107
+/// The entries of the icon's menu.
+pub const TRAY_OPEN: u64 = 1
+pub const TRAY_ADD: u64 = 2
+pub const TRAY_PAUSE: u64 = 3
+pub const TRAY_EXIT: u64 = 4
+
+const TRAY: u32 = 0x8120
+const PARCEL: u64 = 0x41424C44
+/// More than any link (see `abdm.extension.read_deep_link`).
+const MOST_PARCEL: u64 = 1_048_576
+/// Windows ends every program that needs more than five seconds when it shuts down.
+const TIME_AT_SHUTDOWN_MS: u32 = 4000
+
+priv fn tray_menu(hwnd: u64) -> u64 needs { Shelter, Platform, Native } {
+    let menu = Shelter.new_menu()
+    if menu == 0 { return 0 }
+    defer { let _ = Shelter.end_menu(menu) }
+    let entries: Vec<(u64, str)> = [(TRAY_OPEN, "Open AB Download Manager"), (TRAY_ADD, "Add new download…"), (0u64, ""), (TRAY_PAUSE, "Pause all downloads"), (0u64, ""), (TRAY_EXIT, "Exit")]
+    for entry in entries {
+        let (id, text) = entry
+        let _ = Shelter.add_entry(menu, if id == 0 { 0x800 } else { 0 }, id, std.sys.utf8_to_utf16_nul(text).view_of())
+    }
+    let at = Point {}
+    let _ = Platform.cursor(mut at)
+    // Otherwise the menu stays open when the user clicks somewhere else.
+    let _ = Native.front(hwnd)
+    // TPM_RIGHTBUTTON, TPM_RETURNCMD and TPM_NONOTIFY.
+    let chosen = Shelter.show_menu(menu, 0x182, at.x, at.y, 0, hwnd, 0)
+    let _ = Native.async(hwnd, 0, 0, 0)
+    chosen.to_u64()
+}
+
+/// The text in a WM_COPYDATA as memory of our own, behind its length, or 0.
+priv fn parcel(l: u64) -> u64 needs { Shelter, Border } {
+    let (kind, size, at) = (0u64, 0u64, 0u64)
+    Shelter.word(mut kind, l, 8)
+    Shelter.word(mut size, l + 8, 4)
+    Shelter.word(mut at, l + 16, 8)
+    if kind != PARCEL || size > MOST_PARCEL || at == 0 { return 0 }
+    let own = Border.alloc(0, size + 8)
+    if own == 0 { return 0 }
+    Shelter.copy(own + 8, at, size)
+    let length: Vec<i32> = [size.to_i32(), 0]
+    Border.write(own, length.view_of(), 8)
+    own
+}
+
+@c_fn("abdm_hub_proc")
+fn hub_procedure(hwnd: u64, msg: u32, w: u64, l: u64) -> i64 needs { Native, Border, Port, Shelter, Platform } {
+    let port = Native.extra(hwnd, 0)
+    if port == 0 { return Native.default_proc(hwnd, msg, w, l) }
+    let e = Packet { hwnd, msg: 0 }
+    match msg {
+        0x4A => {
+            e.data = parcel(l)
+            if e.data == 0 { return 0 }
+            e.msg = HUB_AGAIN
+            if !post(port, e) { let _ = Border.free(e.data); return 0 }
+            return 1
+        }
+        0x8120 => match (l & 65535).to_u32() {
+            0x202 => e.msg = HUB_OPEN
+            0x205 => { e.msg = HUB_MENU; e.data = tray_menu(hwnd); if e.data == 0 { return 0 } }
+            _ => return 0
+        }
+        0x31D => e.msg = HUB_COPIED
+        0x10 => { e.msg = HUB_MENU; e.data = TRAY_EXIT }
+        0x11 => return 1
+        0x16 => {
+            if w == 0 { return 0 }
+            // The progress of the downloads is saved before this returns.
+            e.msg = HUB_END
+            let _ = post(port, e)
+            let _ = Native.wait(Native.extra(hwnd, 8), TIME_AT_SHUTDOWN_MS)
+            return 0
+        }
+        0x8031 => { let _ = Native.destroy(hwnd); return 0 }
+        2 => { Native.quit(0); return 0 }
+        _ => {
+            if msg.to_u64() != Native.extra(hwnd, 16) { return Native.default_proc(hwnd, msg, w, l) }
+            e.msg = HUB_TASKBAR
+        }
+    }
+    let _ = post(port, e)
+    0
+}
+
+@c_fn("abdm_hub_loop")
+fn hub_loop(arg: u64) -> u32 needs { Native, Border, Port, Shelter } {
+    let init = HubStart {}
+    Shelter.start(mut init, arg, 24)
+    let _ = Border.free(arg)
+    let code = hub_window(init)
+    let _ = Border.free(init.name)
+    if code != 0 { let _ = post(init.port, Packet { hwnd: 0, msg: FAILED, data: code.to_u64() }) }
+    code
+}
+
+priv fn hub_window(init: HubStart) -> u32 needs { Native, Border, Port, Shelter } {
+    let _ = Native.dpi_mode(0xFFFFFFFFFFFFFFFC)
+    let instance = Native.module(0)
+    let atom = Native.register(Class { proc: Shelter.proc().raw(), instance, cursor: Native.cursor(0, 32512), name: init.name })
+    if atom == 0 { return Port.error() }
+    defer { let _ = Native.unregister(init.name, instance) }
+    // A window for messages only would not hear that Windows shuts down.
+    let hwnd = Native.create(0x80, atom.to_u64(), std.sys.utf8_to_utf16_nul("AB Download Manager").view_of(), 0x80000000, 0, 0, 0, 0, 0, 0, instance, 0)
+    if hwnd == 0 { return Port.error() }
+    let _ = Native.store(hwnd, 8, init.done)
+    let _ = Native.store(hwnd, 16, Shelter.message_named(std.sys.utf8_to_utf16_nul("TaskbarCreated").view_of()).to_u64())
+    let _ = Native.store(hwnd, 0, init.port)
+    if !post(init.port, Packet { hwnd, msg: READY }) { let _ = Native.destroy(hwnd); return 6 }
+    let msg = Msg {}
+    while Native.get(mut msg, 0, 0, 0) > 0 {
+        let _ = Native.translate(msg)
+        let _ = Native.dispatch(msg)
+    }
+    0
+}
+
+/// The hidden window, seen from the app.
+@derive(Copy)
+pub struct Hub { pub hwnd: u64 = 0, thread: u64 = 0, done: u64 = 0, icon: u64 = 0 }
+
+pub bundle HubTools = { Native, Border, Port, Shelter, abdm.windows.Windows }
+
+/// `name` is that of the window's class, by which a second copy of the app finds it. Only while nothing else comes to `port`.
+pub fn open_hub(port: u64, name: str) -> Hub needs { HubTools } fails { Failure } {
+    let units = std.sys.utf8_to_utf16_nul(name)
+    let (text, start) = (Border.alloc(0, units.len() * 2), Border.alloc(0, 24))
+    let done = Shelter.new_event(0, 1, 0, 0)
+    if text == 0 || start == 0 || done == 0 { fail Failure { code: 8 } }
+    Native.put_text(text, units.view_of(), units.len() * 2)
+    Shelter.keep_start(start, HubStart { port, done, name: text }, 24)
+    let id = 0u32
+    let thread = Native.thread(0, 0, Shelter.loop_fn().raw(), start, 0, mut id)
+    if thread == 0 { fail Failure { code: Port.error() } }
+    loop {
+        let .Some(e) = wait_for(port, 5000)? else { fail Failure { code: 258 } }
+        if e.msg == FAILED { fail Failure { code: e.data.to_u32() } }
+        if e.msg != READY { continue }
+        let icon = window_icon(Border.metric(49, Border.dpi(e.hwnd)))
+        return Hub { hwnd: e.hwnd, thread, done, icon }
+    }
+}
+
+/// Close it. Windows, which may be waiting to shut down, goes on.
+pub fn Hub.close(h: Hub) needs { HubTools } {
+    if h.hwnd == 0 { return }
+    let _ = Shelter.notify(2, notice(h, 0, "", "", "").view_of())
+    let _ = Shelter.set_event(h.done)
+    let _ = Native.async(h.hwnd, 0x8031, 0, 0)
+    let _ = Native.wait(h.thread, 2000)
+    if h.icon != 0 { let _ = Native.drop_icon(h.icon) }
+}
+
+pub fn Hub.watch_clipboard(h: Hub) -> bool needs { Shelter } { Shelter.watch_clipboard(h.hwnd) != 0 }
+
+// -------------------------------------------------------------- the icon and notifications
+
+/// Windows' NOTIFYICONDATAW.
+priv fn notice(h: Hub, flags: u32, tip: str, title: str, text: str) -> Vec<u16> {
+    let out = Vec.filled<u16>(488, 0)
+    out[0] = 976
+    for i in 0..4u64 {
+        out[4 + i] = (h.hwnd >> (16 * i) & 65535).to_u16()
+        out[16 + i] = (h.icon >> (16 * i) & 65535).to_u16()
+        out[484 + i] = out[16 + i]
+    }
+    out[8] = 1
+    out[10] = flags.to_u16()
+    out[12] = TRAY.to_u16()
+    let texts: Vec<(u64, u64, str)> = [(20u64, 128u64, tip.clone()), (152u64, 256u64, text.clone()), (410u64, 64u64, title.clone())]
+    for part in texts {
+        let (at, room, words) = part
+        let units = std.sys.utf8_to_utf16_nul(words)
+        let count = std.num.min(units.len() - 1, room - 1)
+        // Not half of a character.
+        if count > 0 { if units[count - 1] >= 0xD800 && units[count - 1] <= 0xDBFF { count -= 1 } }
+        for i in 0..count { out[at + i] = units[i] }
+    }
+    // Its own icon, in the large size.
+    out[474] = 0x24
+    out
+}
+
+/// Put the icon into the notification area (again).
+pub fn Hub.show_icon(h: Hub, tip: str) needs { Shelter } { let _ = Shelter.notify(0, notice(h, 7, tip, "", "").view_of()) }
+/// What is shown when the mouse is on it.
+pub fn Hub.set_tip(h: Hub, tip: str) needs { Shelter } { let _ = Shelter.notify(1, notice(h, 7, tip, "", "").view_of()) }
+/// Show a notification of Windows.
+pub fn Hub.notify(h: Hub, tip: str, title: str, text: str) needs { Shelter } { let _ = Shelter.notify(1, notice(h, 0x17, tip, title, if text.is_empty() { " " } else { text }).view_of()) }
+
+/// Say something in a box of its own, and wait until the user has read it. For what is important while there are no windows.
+pub fn alert(text: str) needs { Shelter } {
+    let _ = Shelter.say(0, std.sys.utf8_to_utf16_nul(text).view_of(), std.sys.utf8_to_utf16_nul("AB Download Manager").view_of(), 0x10010)
+}
+
+// -------------------------------------------------------------- one copy at a time
+
+/// Whether this is the first copy of the app with this name. It stays that until it ends.
+pub fn is_first(name: str) -> bool needs { Shelter, Port } {
+    let mutex = Shelter.mutex(0, 1, std.sys.utf8_to_utf16_nul("$name.one").view_of())
+    mutex == 0 || Port.error() != 183
+}
+
+/// Give the command line to the copy that runs. `false` if it cannot be found: it may run as administrator, or be ending.
+pub fn hand_over(name: str, text: str) -> bool needs { HubTools } {
+    for _ in 0..20u32 {
+        let other = Shelter.find(std.sys.utf8_to_utf16_nul(name).view_of(), 0)
+        if other != 0 {
+            let process = 0u32
+            let _ = Shelter.owner(other, mut process)
+            // It may come to the front, because the user has just started this one.
+            let _ = Shelter.allow_front(process)
+            let bytes = std.bytes.of_str(text)
+            let at = Border.alloc(0, bytes.len() + 1)
+            if at == 0 { return false }
+            defer { let _ = Border.free(at) }
+            abdm.windows.Windows.put(at, bytes.view_of(), bytes.len())
+            return Shelter.send_text(other, 0x4A, 0, Parcel { size: bytes.len().to_u32(), at }) == 1
+        }
+        abdm.windows.Windows.sleep(50)
+    }
+    false
+}
+
+/// The text that came with HUB_AGAIN. Its memory is freed.
+pub fn handed_over(at: u64) -> str needs { Shelter, Border } {
+    if at == 0 { return "" }
+    defer { let _ = Border.free(at) }
+    let size = 0u64
+    Shelter.word(mut size, at, 8)
+    let bytes = Vec.filled<u8>(size, 0)
+    if size > 0 { Shelter.load(mut bytes[0..size], at + 8, size) }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+// -------------------------------------------------------------- tests
+
+test "a second start hands its command line over" {
+    provide { Native, Border, Port, Shelter, abdm.windows.Windows } {
+        let port = open_port()
+        defer { let _ = Port.close(port) }
+        let name = "ABDM.Blood.Test.${abdm.windows.Windows.process_id()}"
+        assert is_first(name) && !is_first(name)
+        let hub = open_hub(port, name)?
+        let line = abdm.launch.packed(["app.exe", "abdm://add?data=Ünïcode %20\""])
+        assert hand_over(name, line)
+        let e = wait_for(port, 2000)? ?? Packet { hwnd: 0, msg: 0 }
+        assert e.hwnd == hub.hwnd && e.msg == HUB_AGAIN && handed_over(e.data) == line
+        // Not every message with data is one of ours.
+        let at = Border.alloc(0, 8)
+        assert Shelter.send_text(hub.hwnd, 0x4A, 0, Parcel { kind: 7, size: 8, at }) == 0
+        assert Shelter.send_text(hub.hwnd, 0x4A, 0, Parcel { size: 1_048_577, at }) == 0
+        let _ = Border.free(at)
+        hub.close()
+        assert Shelter.find(std.sys.utf8_to_utf16_nul(name).view_of(), 0) == 0
+    }
+}
+
+test "Windows waits at its end until the app has saved everything" {
+    provide { Native, Border, Port, Shelter, abdm.windows.Windows } {
+        let port = open_port()
+        defer { let _ = Port.close(port) }
+        let hub = open_hub(port, "ABDM.Blood.End.${abdm.windows.Windows.process_id()}")?
+        assert Border.send(hub.hwnd, 0x11, 0, 0) == 1
+        assert Native.async(hub.hwnd, 0x16, 1, 0) != 0
+        let e = wait_for(port, 2000)? ?? Packet { hwnd: 0, msg: 0 }
+        assert e.msg == HUB_END && Native.wait(hub.thread, 50) != 0
+        hub.close()
+        assert Native.wait(hub.thread, 0) == 0
+    }
+}
+
+test "long texts fit into a notification" {
+    let n = notice(Hub { hwnd: 0x1_0002, icon: 3 }, 0x17, "tip", "x".repeat(100), "${"y".repeat(254)}😀")
+    assert n.len() == 488 && n[4] == 2 && n[5] == 1 && n[16] == 3 && n[20] == 't' && n[23] == 0
+    assert n[410 + 62] == 'x' && n[410 + 63] == 0 && n[152 + 253] == 'y' && n[152 + 254] == 0
+}

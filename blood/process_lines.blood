@@ -1,0 +1,139 @@
+/// Following what a helper program writes, and giving it something to read.
+namespace abdm.process
+
+/// The end of a pipe to read this text from. If nobody does, that is fine as well.
+priv fn filled_pipe(text: str) -> u64 needs { Processes, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let (read, write, written): (u64, u64, u32) = (0, 0, 0)
+    // All of it has to fit, because nobody reads yet.
+    if text.len() > 32768 || Processes.create_pipe(mut read, mut write, 0, 65536) == 0 { fail could_not_start() }
+    let bytes = std.bytes.of_str(text)
+    let is_done = abdm.windows.Windows.write_file(write, bytes.view_of(), bytes.len().to_u32(), mut written, 0) != 0
+    let _ = abdm.windows.Windows.close_handle(write)
+    if !is_done { let _ = abdm.windows.Windows.close_handle(read); fail could_not_start() }
+    read
+}
+
+/// The name of a variable, which Windows compares without regard to case.
+priv fn name_of(line: str) -> str { (abdm.names.cut(line, "=") ?? (line.clone(), "")).0.upper() }
+
+/// The environment of this app with some variables changed ("NAME=value").
+pub fn environment_with(changed: Vec<str>) -> Vec<str> needs { Processes, abdm.windows.Windows } {
+    let out: Vec<str> = []
+    let block = Processes.environment()
+    if block != 0 {
+        let (at, line, two): (u64, Vec<u16>, Vec<u8>) = (block, [], Vec.filled<u8>(2, 0))
+        loop {
+            abdm.windows.Windows.get(mut two[0..2], at, 2)
+            at += 2
+            let unit = two[0].to_u16() | two[1].to_u16() << 8
+            if unit != 0 { line.push(unit); continue }
+            if line.is_empty() { break }
+            let text = std.utf16.utf16_to_utf8_lossy(line.view_of())
+            if changed.find_index({ one => name_of(one) == name_of(text) }) is .None { out.push(text) }
+            line = []
+        }
+        let _ = Processes.free_environment(block)
+    }
+    for one in changed { out.push(one.clone()) }
+    out
+}
+
+/// Hand over the whole lines in `bytes`, and take them out.
+priv fn take_lines(mut bytes: Vec<u8>, on_line: (str) -> ()) {
+    let from: u64 = 0
+    for i in 0..bytes.len() { if bytes[i] == '\n' { on_line(line_in(bytes.view_of()[from..i])); from = i + 1 } }
+    if from > 0 { bytes = bytes.slice(from, bytes.len()) }
+}
+
+/// Without spaces and the like at its end. Text that is not UTF-8 (FFmpeg may write some) must not end the reading: the program
+/// could not go on without a reader.
+priv fn line_in(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes).trim_end().clone() }
+
+/// Run a program with `errors_apart` to its end, and hand over every line it writes, also its error messages, as it comes.
+/// Returns its exit code. When it is stopped, it has ended, with everything it has started, when this returns.
+pub fn follow(p: Program, stop: () -> bool, on_line: (str) -> ()) -> u32 needs { Tools } fails { abdm.failure.Error } {
+    let child = start(p)?
+    let (said, errors, is_open, is_stopped): (Vec<u8>, Vec<u8>, bool, bool) = ([], [], true, false)
+    while is_open && !is_stopped {
+        let (one, other) = (waiting_in(child.output), waiting_in(child.errors))
+        is_open = one is .Some(_) || other is .Some(_)
+        let count: u64 = 0
+        if one is .Some(bytes) { if !bytes.is_empty() { count += bytes.len(); said.append_copy(bytes); take_lines(mut said, on_line) } }
+        if other is .Some(bytes) { if !bytes.is_empty() { count += bytes.len(); errors.append_copy(bytes); take_lines(mut errors, on_line) } }
+        // Also while it says a lot.
+        is_stopped = stop()
+        if count == 0 && is_open && !is_stopped { abdm.windows.Windows.sleep(PAUSE) }
+    }
+    if !is_stopped { for rest in [said.clone(), errors.clone()] { if !rest.is_empty() { on_line(line_in(rest.view_of())) } } }
+    let code: std.Result<u32, abdm.failure.Error> = if is_stopped { .Err(.Cancelled) } else { try child.wait(stop) }
+    child.end()
+    code?
+}
+
+test "any kind of line is read" {
+    let (bytes, lines): (Vec<u8>, Vec<str>) = (std.bytes.of_str("one\r\ntwo\n\n"), [])
+    bytes.push(0xff)
+    bytes.push(0xfe)
+    for b in std.bytes.of_str("\nABDM-S 5\nlast") { bytes.push(b) }
+    take_lines(mut bytes, { line => lines.push(line.clone()) })
+    lines.push(line_in(bytes.view_of()))
+    let wanted: Vec<str> = ["one", "two", "", "\u{fffd}\u{fffd}", "ABDM-S 5", "last"]
+    assert lines == wanted
+}
+
+priv fn cmd(line: str) -> Program needs { Processes } {
+    Program { path: abdm.names.join(system_folder() ?? "", "cmd.exe"), args: ["/d", "/c", line.clone()], errors_apart: true }
+}
+
+priv fn trimmed(bytes: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(bytes.view_of()).trim().clone() }
+
+test "both outputs are read to the end" {
+    provide { std.sys.Host, Processes, abdm.windows.Windows } {
+        let lines: Vec<str> = []
+        let code = follow(cmd("echo one&echo two 1>&2&echo three&exit /b 3"), { => false }, { line => lines.push(line.clone()) })?
+        lines.sort()
+        let wanted: Vec<str> = ["one", "three", "two"]
+        assert code == 3 && lines == wanted
+        let (ended, said, errors) = run_apart(cmd("echo one&echo two 1>&2&exit /b 3"), 1000, 1000, { => false })?
+        assert ended == 3 && trimmed(said) == "one" && trimmed(errors) == "two"
+        let (_, _, cut) = run_apart(cmd("echo 12345 1>&2"), 1000, 3, { => false })?
+        assert trimmed(cut) == "123"
+    }
+}
+
+test "a program can get something to read" {
+    provide { std.sys.Host, Processes, abdm.windows.Windows } {
+        // `more` writes what it reads. `echo` ends without reading it, which is fine as well.
+        for (line, expected) in [("more", "a secret"), ("echo hello", "hello")] {
+            let p = cmd(line)
+            p.given = "a secret\n"
+            let (_, said, _) = run_apart(p, 1000, 1000, { => false })?
+            assert trimmed(said) == expected
+        }
+    }
+}
+
+test "a program gets a changed environment" {
+    provide { std.sys.Host, Processes, abdm.windows.Windows } {
+        let p = cmd("echo %temp%,%ABDM_NEW%,%SystemRoot%")
+        p.environment = .Some(environment_with(["TEMP=C:\\a folder", "ABDM_NEW=x=1"]))
+        let (_, said, _) = run_apart(p, 1000, 1000, { => false })?
+        assert trimmed(said) == "C:\\a folder,x=1,${variable("SystemRoot") ?? "?"}"
+    }
+}
+
+test "stopping ends every program" {
+    provide { std.sys.Host, Processes, abdm.windows.Windows } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        // A program that has started another one, which would write a file two seconds later.
+        std.sys.write_text(abdm.names.join(dir, "later.cmd"), "@echo started\r\n@ping -n 3 127.0.0.1 >nul\r\n@echo x> \"%~dp0written.txt\"\r\n")?
+        let (begun, is_started) = (std.sys.Clock.now(), std.sync.Atomic.new(false))
+        let p = cmd("cmd /d /c .\\later.cmd")
+        p.folder = dir.clone()
+        let stopped = try follow(p, { => is_started.load(.SeqCst) }, { line => if line == "started" { is_started.store(true, .SeqCst) } })
+        assert stopped is .Err(.Cancelled) && is_started.load(.SeqCst) && std.sys.Clock.now() - begun < 2_000_000_000
+        abdm.windows.Windows.sleep(3000)
+        assert !(std.sys.Fs.exists(abdm.names.join(dir, "written.txt")) ?? true)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

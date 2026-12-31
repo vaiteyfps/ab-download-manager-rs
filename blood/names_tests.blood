@@ -1,0 +1,122 @@
+namespace abdm.names
+
+priv fn safely(raw: str, expected: str) { let got = safe(raw); assert got == expected }
+priv fn said(header: str, expected: str) { let got = from_disposition(header) ?? "-"; assert got == expected }
+priv fn words(text: str, expected: str) { let got = decoded_words(text); assert got == expected }
+
+test "the best name wins" {
+    let (redirected, link) = ("https://cdn.example.com/x/real.zip?sig=1", "https://example.com/get/42")
+    assert choose(.Some("attachment; filename=\"given.zip\""), redirected, link) == "given.zip"
+    assert choose(.Some("inline"), redirected, link) == "real.zip"
+    assert choose(.None, "https://cdn.example.com/", link) == "42"
+    assert choose(.None, "https://a.example/", "https://b.example/") == "download"
+    assert choose(.Some("attachment; filename=\"..\\\\..\\\\evil.exe\""), redirected, link) == "evil.exe"
+}
+
+test "numbers go before the extension" {
+    assert numbered("a.txt", 2) == "a (2).txt"
+    assert numbered("a.tar.gz", 3) == "a.tar (3).gz"
+    assert numbered(".profile", 1) == ".profile (1)"
+    assert numbered("README", 1) == "README (1)"
+}
+
+test "a name never leads to another folder" {
+    safely("../../etc/passwd", "passwd")
+    safely("..\\..\\Windows\\win.ini", "win.ini")
+    safely("..", "download")
+    safely("...", "download")
+    safely(" . . ", "download")
+    safely("folder/", "download")
+    safely("C:evil.exe", "C_evil.exe")
+    safely("", "download")
+    safely("  spaced.txt.  ", "spaced.txt")
+}
+
+test "windows rules" {
+    safely("CON", "_CON")
+    safely("nul.txt", "_nul.txt")
+    safely("nul .txt", "_nul .txt")
+    safely("com1.log", "_com1.log")
+    safely("COM¹.txt", "_COM¹.txt")
+    safely("lpt³", "_lpt³")
+    safely("conin$$", "_conin$$")
+    safely("COM12.txt", "COM12.txt")
+    safely("console.txt", "console.txt")
+    safely("a<b>c:d\"e|f?g*h", "a_b_c_d_e_f_g_h")
+    safely("tab\there\n.txt", "tab_here_.txt")
+    safely("Desktop.ini", "_Desktop.ini")
+    safely("autorun.inf", "_autorun.inf")
+    safely(".abdm-media-7", "_.abdm-media-7")
+    safely(".ABDM-hls-7.zip", "_.ABDM-hls-7.zip")
+    safely(".abd", ".abd")
+}
+
+test "extensions cannot be disguised" {
+    safely("photo\u{202E}gpj.exe", "photo_gpj.exe")
+    safely("a\u{061C}b.txt", "a_b.txt")
+    safely("a\u{2067}b\u{200F}.txt", "a_b_.txt")
+    safely("photo.jpg\u{2028}.exe", "photo.jpg_.exe")
+    safely("photo.jpg\u{2029}.exe", "photo.jpg_.exe")
+    safely("a\u{200B}b\u{FEFF}.txt", "a_b_.txt")
+    safely("می\u{200C}خواهم.mp4", "می\u{200C}خواهم.mp4")
+}
+
+test "long names keep their extension" {
+    assert safe("${std.text.repeat("é", 300)}.mkv") == "${std.text.repeat("é", 98)}.mkv"
+    assert safe("${std.text.repeat("a", 150)}.${std.text.repeat("b", 150)}").len() == 200
+    // The cut leaves no space or dot at the end, and no special name either.
+    assert safe("${std.text.repeat("a", 199)} ${std.text.repeat("b", 50)}") == std.text.repeat("a", 199)
+    let name = safe("CON${std.text.repeat(" ", 300)}x.txt")
+    assert name.starts_with("_CON ") && name.ends_with(" .txt")
+}
+
+test "folders are complete" {
+    assert !is_good_folder("relative/dir") && !is_good_folder("C:here") && !is_good_folder("\\here")
+    assert is_good_folder("C:\\Users\\me\\Downloads") && is_good_folder("D:/x") && is_good_folder("\\\\server\\share\\x")
+    assert !is_good_folder("C:\\Users\\..\\x") && !is_good_folder("C:/a/..")
+}
+
+test "content disposition variants" {
+    said("attachment; filename=\"a b.zip\"", "a b.zip")
+    said("attachment; filename=plain.txt", "plain.txt")
+    said("attachment; filename=\"fallback.txt\"; filename*=UTF-8''%E2%82%AC%20rates.txt", "€ rates.txt")
+    said("attachment; filename*=iso-8859-1'en'%A3%20rates.txt", "£ rates.txt")
+    said("attachment; filename=\"semi;colon.txt\"", "semi;colon.txt")
+    said("attachment; filename=\"say \\\"hi\\\"; bye.txt\"", "say \"hi\"; bye.txt")
+    said("attachment; filename='single.txt'", "single.txt")
+    said("attachment; filename=\"percent%20encoded.txt\"", "percent encoded.txt")
+    said("attachment; filename=\"100%.txt\"", "100%.txt")
+    said("attachment; filename=\"=?UTF-8?B?w6TDtsO8LnR4dA==?=\"", "äöü.txt")
+    said("attachment; FILENAME = \"case.txt\"", "case.txt")
+    said("attachment; filename=\"\"", "-")
+    said("attachment; filename*=UTF-8''%FF%FE", "-")
+    said("inline", "-")
+    said("", "-")
+}
+
+test "a header has a reasonable length" {
+    assert (from_disposition("attachment; filename=\"${std.text.repeat("a", 4000)}\"") ?? "").len() == 4000
+    assert from_disposition("attachment; filename=\"${std.text.repeat("a", 4096)}\"") is .None
+}
+
+test "encoded words" {
+    words("=?utf-8?q?a_b=C3=A4.txt?=", "a bä.txt")
+    words("=?ISO-8859-1?Q?=A3.txt?=", "£.txt")
+    words("=?UTF-8?B?w6Q?= and =?UTF-8?B?w6Q=?=", "ä and ä")
+    words("=?UTF-8?B?_-8?=", "=?UTF-8?B?_-8?=")
+    words("=?UTF-8?X?abc?=", "=?UTF-8?X?abc?=")
+    words("=?UTF-8?Q?50=?=", "50=")
+    words("=?unfinished", "=?unfinished")
+    let link: Vec<u8> = [0xFF, 0xEF]
+    assert base64("_-8") == .Some(link)
+    assert base64("w6Q=") == base64("w6Q")
+    assert base64("w") is .None && base64("a*b=") is .None
+}
+
+test "names in links" {
+    assert (from_url("https://x.com/a/b/file%20name.iso?x=1") ?? "-") == "file name.iso"
+    assert (from_url("https://x.com/dir/") ?? "-") == "dir"
+    assert from_url("https://x.com/") is .None
+    assert from_url("not a link") is .None
+    assert percent_decoded("a%2").len() == 3 && percent_decoded("%41").len() == 1
+}

@@ -1,0 +1,267 @@
+/// The right-hand panel follows a single selection. Keep the last snapshot while it slides away.
+namespace abdm.home
+
+struct Details {
+    shown: Option<abdm.manager.Snapshot> = .None
+    wrong: bool = false
+    picking: bool = false
+}
+
+fn Home.open_details(mut h: Home, id: Option<u64>) {
+    h.detailed = id
+    h.details.wrong = false
+    h.details.picking = false
+    h.update_details()
+}
+
+fn Home.update_details(mut h: Home) {
+    let .Some(old) = h.detailed else { return }
+    let selected = h.list.selected()
+    let id = if selected.len() == 1 { selected[0] } else { old }
+    if h.list.get(id) is .Some(d) {
+        if id != old { h.details.wrong = false; h.details.picking = false }
+        h.detailed = .Some(id)
+        if h.list.queues.len() < 2 || d.status == .Completed { h.details.picking = false }
+        h.details.shown = .Some(d)
+    } else { h.open_details(.None) }
+}
+
+priv fn connections(d: abdm.manager.Snapshot) -> str {
+    if d.segments is .Some(pair) { return "${pair.0} of ${pair.1} pieces of the video" }
+    if d.status == .Downloading && d.kind == .Http && d.activity == .Receiving {
+        return "${d.active_connections} of ${d.connections} connections are receiving"
+    }
+    ""
+}
+
+struct Fact {
+    title: str, text: str, good: bool = false, bad: bool = false
+    glyph: abdm.icons.Glyph = .None, hint: str = "", command: abdm.menus.Command = .None
+}
+
+priv fn facts(d: abdm.manager.Snapshot) -> Vec<Fact> needs { std.sys.Clock } {
+    let rows: Vec<Fact> = [
+        Fact { title: "Address", text: abdm.words.middle(d.link,300), glyph: .Copy, hint: "Copy address", command: .CopyLink },
+        Fact { title: "Saved in", text: d.folder.clone(), glyph: .Folder, hint: "Show in folder", command: .ShowInFolder }
+    ]
+    let amount = abdm.state.amount(d)
+    if amount.len() > 0 { rows.push(Fact { title: "Size", text: amount }) }
+    if d.media_format is .Some(format) { rows.push(Fact { title: "Quality", text: abdm.words.quality(format) }) }
+    rows.push(Fact { title: "Added", text: abdm.words.date(d.date_added) })
+    if d.complete_time is .Some(time) { rows.push(Fact { title: "Finished", text: abdm.words.date(time) }) }
+    else if d.resume_support is .Some(ok) {
+        rows.push(Fact { title: "Can go on after a pause", text: if ok { "Yes" } else { "No, a pause means to begin again" }, good: ok, bad: !ok })
+    }
+    if d.scan is .Some(s) {
+        let text = match s.result { "clean" => "Nothing found by Microsoft Defender", "threat" => "Threat found: ${s.detail}", _ => "Not scanned: ${s.detail}" }
+        rows.push(Fact { title: "Virus scan", text, good: s.result == "clean", bad: s.result == "threat" })
+    }
+    if d.extracted is .Some(e) {
+        if e.result == "extracted" { rows.push(Fact { title: "Extracted to", text: e.detail.clone(), glyph: .BoxOpen, hint: "Show extracted files", command: .ShowExtracted }) }
+        else { rows.push(Fact { title: "Archive", text: "Not extracted: ${e.detail}", bad: true }) }
+    } else if d.extract { rows.push(Fact { title: "Archive", text: "Will be extracted when it is finished" }) }
+    rows
+}
+
+priv fn show_parts(mut p: abdm.pane.Pane, d: abdm.manager.Snapshot, x: f64, y: f64) {
+    let (area,th) = (abdm.paint.rect(x,y,336.0,14.0),p.theme)
+    p.canvas.fill_plain(area,4.0,th.surface_3)
+    for i in 0..d.parts.len() {
+        let part = d.parts[i].clone()
+        let w = std.f64.max(1.0,(part.to-part.from)*336.0-1.0)
+        let left = x+part.from*336.0
+        let ratio = if part.to > part.from { std.f64.clamp((part.current-part.from)/(part.to-part.from),0.0,1.0) } else { 0.0 }
+        if part.busy { p.canvas.fill_part(area,4.0,abdm.paint.rect(left,y,w,14.0),.Plain { colour: abdm.paint.with_alpha(th.accent,0.22) }) }
+        let shown = p.go("part/${d.id}/$i",w*ratio,480.0,.Out)
+        p.canvas.fill_part(area,4.0,abdm.paint.rect(left,y,shown,14.0),.Plain { colour: if part.busy { th.accent } else { abdm.paint.with_alpha(th.accent_2,0.75) } })
+    }
+}
+
+priv fn Home.detail_buttons(mut h: Home, mut p: abdm.pane.Pane, d: abdm.manager.Snapshot, x: f64, y: f64) needs { abdm.letters.Gdi, std.sys.Clock } {
+    p.canvas.fill_plain(abdm.paint.rect(x,y,372.0,1.0),0.0,p.theme.line)
+    let state = abdm.state.of(d)
+    let label = if state == .Failed { "Try again" } else if state == .Waiting { "Start" } else { "Resume" }
+    let buttons: Vec<(bool,str,abdm.icons.Glyph,abdm.menus.Command,abdm.pane.Kind)> = [
+        (d.status == .Completed && !abdm.state.is_threat(d),"Open",.Open,.Open,.Primary),
+        (abdm.state.can_start(d),label,.Play,.Resume,.Primary),(abdm.state.can_pause(d),"Pause",.Pause,.Pause,.Plain)
+    ]
+    for (on,text,glyph,command,kind) in buttons { if on {
+        let w = p.button_width(text,glyph,kind)
+        if p.button("details/$text",abdm.paint.rect(x+16.0,y+15.0,w,34.0),text,glyph,kind,true) { h.run_for([d.id],command,0) }
+    } }
+    let icons: Vec<(bool,str,abdm.icons.Glyph,abdm.menus.Command)> = [
+        (abdm.state.can_renew(d),"Get a new address",.Link,.Renew),(abdm.state.can_restart(d),"Start over",.Refresh,.Restart),
+        (true,"Show in folder",.Folder,.ShowInFolder),(true,"Delete",.Trash,.Delete)
+    ]
+    let left = x+366.0
+    for item in icons { if item.0 { left -= 42.0 } }
+    for (on,text,glyph,command) in icons { if on {
+        let look = abdm.pane.IconLook { hover_tint: if command == .Delete { p.theme.bad } else { 0 } }
+        if p.icon_button("details/$text",abdm.paint.rect(left,y+14.0,36.0,36.0),glyph,text,look) { h.run_for([d.id],command,0) }
+        left += 42.0
+    } }
+}
+
+priv fn Home.queue_popup(mut h: Home, mut p: abdm.pane.Pane, d: abdm.manager.Snapshot, x: f64, y: f64) needs { abdm.letters.Gdi } {
+    if !h.details.picking { return }
+    if p.pressed("picker/out") || p.right_pressed("picker/out") || p.take(.Escape).is_some() {
+        h.details.picking = false
+        p.set_focus("picker")
+        return
+    }
+    p.modal()
+    let th = p.theme
+    let screen = abdm.paint.rect(0.0,0.0,p.w,p.h)
+    p.region("picker/out",screen)
+    p.region_with("picker/out",screen,.Arrow,true)
+    let height = 10.0+34.0*h.list.queues.len().to_f64()
+    let panel = abdm.paint.rect(x,if y+height > p.h { std.f64.max(0.0,y-height-44.0) } else { y },150.0,std.f64.min(p.h,height))
+    p.canvas.fill_plain(panel,12.0,th.floating)
+    p.canvas.border(panel,12.0,1.0,th.line_2)
+    let s = p.scroll("queue choices",panel,height)
+    for i in 0..h.list.queues.len() {
+        let q = h.list.queues[i].clone()
+        let key = "pick/${q.id}"
+        let r = abdm.paint.rect(x+5.0,s.y+5.0+34.0*i.to_f64(),140.0,34.0)
+        if p.press(key,r,true) { h.asks.push(.SetQueue { id: d.id, queue: q.id }); h.details.picking = false; p.set_focus("picker") }
+        if p.hover(key) { p.canvas.fill_plain(r,8.0,th.hover) }
+        p.ring(key,r,8.0)
+        p.line(q.name,abdm.letters.body(),abdm.paint.rect(x+15.0,r.y,if q.id == d.queue_id { 104.0 } else { 120.0 },34.0),.Left,th.text)
+        if q.id == d.queue_id { p.icon(.Check,16.0,x+119.0,r.y+9.0,th.accent_ink) }
+    }
+    p.scrolled("queue choices",s)
+}
+
+priv fn Home.edit_details(mut h: Home, mut p: abdm.pane.Pane, d: abdm.manager.Snapshot, x: f64, y: f64) needs { abdm.letters.Gdi } {
+    let (th,id) = (p.theme,d.id)
+    let labels = ["Connections","Speed limit","Queue"]
+    for i in 0..labels.len() {
+        if i == 2 && h.list.queues.len() < 2 { break }
+        p.write(labels[i],abdm.letters.small(),x,y+10.0+i.to_f64()*44.0,th.muted)
+    }
+    if p.stepper("connections",x+220.0,y,d.connections,1,32,true) is .Some(count) { h.asks.push(.SetConnections { id,count }) }
+    let kb = d.speed_limit/1024
+    let look = abdm.pane.FieldLook { placeholder: "none", number: true, unit: "KB/s", wrong: h.details.wrong }
+    let news = p.field("limit/$id",abdm.paint.rect(x+186.0,y+44.0,150.0,36.0),if kb > 0 { "$kb" } else { "" },look)
+    if news.entered {
+        let parsed = abdm.words.parse_number(news.text)
+        h.details.wrong = parsed.is_none()
+        if parsed is .Some(limit) { h.asks.push(.SetLimit { id,limit }) }
+    }
+    if h.list.queues.len() > 1 {
+        let r = abdm.paint.rect(x+186.0,y+88.0,150.0,36.0)
+        if p.press("picker",r,true) { h.details.picking = true; p.set_focus("choices") }
+        p.canvas.fill_plain(r,10.0,th.surface_2)
+        p.canvas.border(r,10.0,1.0,if p.hover("picker") { abdm.paint.with_alpha(th.accent,0.5) } else { th.line_2 })
+        p.ring("picker",r,10.0)
+        let name = h.list.queues[0].name.clone()
+        for q in h.list.queues { if q.id == d.queue_id { name = q.name.clone() } }
+        p.line(name,abdm.letters.body(),abdm.paint.rect(r.x+12.0,r.y,104.0,36.0),.Left,th.text)
+        p.icon(.ChevronDown,16.0,r.x+124.0,r.y+10.0,th.muted)
+    }
+}
+
+fn Home.show_details(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi, std.sys.Clock } {
+    let here = p.go_from("details",0.0,if h.detailed.is_some() { 1.0 } else { 0.0 },340.0,.Glide)
+    if here <= 0.0 { if h.detailed.is_none() { h.details.shown = .None }; return }
+    let .Some(d) = h.details.shown.clone() else { return }
+    let (r,th,small) = (abdm.listing.row(d),p.theme,abdm.letters.small())
+    let (left,top,bottom) = (area.right()-386.0+(1.0-here)*416.0,area.y+10.0,area.bottom()-14.0)
+    let panel = abdm.paint.rect(left,top,372.0,bottom-top)
+    p.region("details",panel)
+    p.region_with("details",panel,.Arrow,true)
+    p.canvas.shadow(abdm.paint.rect(left-4.0,top+10.0,372.0,panel.h),36.0,th.shadow)
+    p.canvas.fill_plain(panel,20.0,th.floating)
+    p.canvas.border(panel,20.0,1.0,th.line_2)
+    let x = left+18.0
+    p.tile(r.kind,x,top+18.0,52.0,0.0)
+    let font = abdm.letters.strong().weighing(600)
+    let lines = p.letters.wrapped(r.name,font,230.0)
+    let two = lines.len() > 1
+    let y = top+if two { 18.0 } else { 25.0 }
+    if !lines.is_empty() { p.write(lines[0],font,x+66.0,y,th.text) }
+    if two { p.line(if lines.len() > 2 { "${lines[1]}…" } else { lines[1].clone() },font,abdm.paint.rect(x+66.0,y+18.0,230.0,18.0),.Left,th.text); y += 18.0 }
+    p.write(r.status,small.weighing(600),x+66.0,y+21.0,th.state(r.state))
+    if p.icon_button("details/close",abdm.paint.rect(left+328.0,top+28.0,32.0,32.0),.Close,"Close",abdm.pane.IconLook { glyph_size: 12.0 }) {
+        h.open_details(.None)
+        p.set_focus("list")
+    }
+    let rows = facts(d)
+    let text = connections(d)
+    let (problem,advice) = ("","")
+    if d.status == .Error { let e = abdm.explain.why(d); problem = e.what_happened; advice = e.what_to_do }
+    let error_h = if problem.len() > 0 { 30.0+p.lines_height(problem,small,312.0)+p.lines_height(advice,small,312.0) } else { 0.0 }
+    let height = 27.0+if error_h > 0.0 { error_h+12.0 } else { 0.0 }
+    if r.state != .Done { height += 62.0; if d.parts.len() > 1 { height += 23.0 }; if text.len() > 0 { height += 25.0 } }
+    if d.status != .Completed { height += if h.list.queues.len() > 1 { 136.0 } else { 92.0 } }
+    for f in rows { height += 30.0+p.lines_height(f.text,small,if f.command == .None { 336.0 } else { 298.0 }) }
+    let s = p.scroll("facts",abdm.paint.rect(left,top+82.0,372.0,panel.h-146.0),height)
+    y = s.y
+    if r.state != .Done {
+        let known = r.percent.len() > 0
+        p.write(if known { r.percent.clone() } else { "Size unknown" },abdm.letters.display(if known { 28.0 } else { 18.0 },700),x,y,th.text)
+        p.line(r.rate,abdm.letters.body().weighing(600),abdm.paint.rect(x+160.0,y,176.0,18.0),.Right,th.accent_2)
+        if d.eta_seconds is .Some(seconds) { p.line(abdm.words.left(seconds),small,abdm.paint.rect(x+160.0,y+18.0,176.0,16.0),.Right,th.muted) }
+        p.bar("details/bar",abdm.paint.rect(x,y+44.0,336.0,6.0),r.progress,r.state)
+        y += 50.0
+        if d.parts.len() > 1 { show_parts(mut p,d,x,y+9.0); y += 23.0 }
+        if text.len() > 0 { p.write(text,small,x,y+9.0,th.faint); y += 25.0 }
+        y += 12.0
+    }
+    if error_h > 0.0 {
+        let box = abdm.paint.rect(x,y,336.0,error_h)
+        p.canvas.fill_plain(box,12.0,abdm.paint.with_alpha(th.bad,0.1))
+        p.canvas.border(box,12.0,1.0,abdm.paint.with_alpha(th.bad,0.3))
+        let a = p.lines(problem,small,x+12.0,y+12.0,312.0,th.text)
+        let _ = p.lines(advice,small,x+12.0,y+18.0+a,312.0,th.muted)
+        y += error_h+12.0
+    }
+    let popup = y+128.0
+    if d.status != .Completed { h.edit_details(mut p,d,x,y); y += if h.list.queues.len() > 1 { 136.0 } else { 92.0 } }
+    p.canvas.fill_plain(abdm.paint.rect(x,y,336.0,1.0),0.0,th.line)
+    y += 13.0
+    for f in rows {
+        p.write(f.title,small.sized(11.0),x,y+7.0,th.faint)
+        let ink = if f.bad { th.bad } else if f.good { th.good } else { th.text }
+        let size = 30.0+p.lines(f.text,small,x,y+23.0,if f.command == .None { 336.0 } else { 298.0 },ink)
+        if f.command != .None && p.icon_button("fact/${f.title}",abdm.paint.rect(x+306.0,y+size/2.0-15.0,30.0,30.0),f.glyph,f.hint,abdm.pane.IconLook {}) {
+            h.run_for([d.id],f.command,0)
+        }
+        y += size
+    }
+    p.scrolled("facts",s)
+    h.detail_buttons(mut p,d,left,bottom-64.0)
+    h.queue_popup(mut p,d,x+186.0,popup)
+}
+
+priv fn fact_titles(d: abdm.manager.Snapshot) -> Vec<str> needs { std.sys.Clock } {
+    let titles: Vec<str> = []
+    for f in facts(d) { titles.push(f.title.clone()) }
+    titles
+}
+
+test "facts are only those that are known" {
+    provide { std.sys.Host } {
+        let d = abdm.state.sample()
+        assert fact_titles(d) == ["Address","Saved in","Added"]
+        d.status = .Completed
+        d.content_length = .Some(5)
+        d.complete_time = .Some(9)
+        d.resume_support = .Some(true)
+        d.scan = .Some(abdm.item.Outcome { result: "clean" })
+        d.extracted = .Some(abdm.item.Outcome { result: "extracted", detail: "C:\\x" })
+        assert fact_titles(d) == ["Address","Saved in","Size","Added","Finished","Virus scan","Extracted to"]
+    }
+}
+
+test "connections are told while they receive" {
+    let d = abdm.state.sample()
+    d.status = .Downloading
+    d.active_connections = 7
+    assert connections(d) == "7 of 8 connections are receiving"
+    d.activity = .Scanning
+    assert connections(d) == ""
+    d.activity = .Receiving
+    d.segments = .Some((2,9))
+    assert connections(d) == "2 of 9 pieces of the video"
+}

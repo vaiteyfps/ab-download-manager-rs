@@ -1,0 +1,140 @@
+/// Runs the real host program like a browser does, with the app's API on the other side.
+namespace abdm.host
+
+priv const KEY: str = "0123456789abcdef0123456789abcdef"
+
+priv fn check(what: str, is_so: bool) { if !is_so { let _ = dbg(what.clone()); assert what == "" } }
+
+test "answers" {
+    let a = Reply { text: "HTTP/1.1 400 Bad Request\r\ncontent-length: 14\r\nX-Proof : abc \r\n\r\ninvalid: item\n" }
+    assert a.status() == .Some(400) && a.header("x-proof") == .Some("abc") && a.header("invalid") is .None && a.body() == "invalid: item"
+    for text in ["", "SSH-2.0-OpenSSH_9.5\r\n", "HTTP/1.1 nonsense"] { let a = Reply { text: text.clone() }; assert a.status() is .None && a.header("x-proof") is .None && a.body() == "" }
+}
+
+test "replies have the form that the extension expects" {
+    assert reply("B_1", .Ok(())) == "{\"id\":\"B_1\",\"content\":{\"action\":null,\"isError\":false,\"payload\":\"true\"}}"
+    assert reply("B_1", .Err(Why { text: "no \"luck\"" })) == "{\"id\":\"B_1\",\"content\":{\"action\":null,\"isError\":true,\"payload\":\"{\\\"errorType\\\":null,\\\"message\\\":\\\"no \\\\\\\"luck\\\\\\\"\\\"}\"}}"
+}
+
+test "only objects are requests" { assert is_object("{\"a\":[1,\"\\ud83d\"]} ") && !is_object("[]") && !is_object("{") && !is_object("{} x") && !is_object("") }
+
+/// A message as browsers send it.
+priv fn frame(json: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..4u64 { out.push((json.len() >> (i * 8) & 255).to_u8()) }
+    out.push_bytes(std.bytes.of_str(json).view_of())
+    out
+}
+priv fn request(id: str, action: str, payload: str) -> Vec<u8> { frame(std.json.encode(Message { id: id.clone(), content: Content { action: .Some(action.clone()), payload: payload.clone() } })) }
+
+/// Run the program until it ends. Returns its exit code and its replies.
+priv fn run_host(folder: str, args: Vec<str>, input: Vec<u8>) -> (u32, Vec<Message>) needs { abdm.process.Tools, std.sys.Fs } {
+    let file = "$folder\\input"
+    let _ = try std.sys.Fs.write(file, input)
+    let environment: Vec<str> = ["ABDM_BLOOD_DATA_DIR=$folder", "SystemRoot=C:\\Windows"]
+    let p = abdm.process.Program { path: abdm.process.variable("ABDM_HOST_UNDER_TEST") ?? "", args: args.clone(), environment: .Some(environment), input: file }
+    let (code, out) = match try abdm.process.run(p, 1_000_000, { => false }) { .Ok(r) => r, .Err(e) => { check("the host does not start: ${e.text()}", false); (0u32, std.bytes.Bytes.new()) } }
+    let (replies, at): (Vec<Message>, u64) = ([], 0)
+    while at + 4 <= out.len() {
+        let size: u64 = 0
+        for i in 0..4u64 { size += out.view_of()[at + i].to_u64() << (i * 8) }
+        match try std.json.decode_bytes<Message>(out.view_range(at + 4, at + 4 + size)) { .Ok(m) => replies.push(m), .Err(_) => check("a reply that is no message", false) }
+        at += 4 + size
+    }
+    (code, replies)
+}
+
+/// Save settings like the app does (the key is encrypted).
+priv fn save_settings(folder: str, integration: abdm.settings.Integration) needs { std.sys.Fs, abdm.windows.Windows } {
+    let settings = abdm.settings.Settings { integration: integration.clone() }
+    let is_saved = match try abdm.storage.open(folder) { .Ok(s) => (try s.save_settings(settings)) is .Ok(_), .Err(_) => false }
+    check("settings", is_saved)
+}
+
+const DONE: Content = Content { payload: "true" }
+
+test "hosted: links reach the app with the API key" {
+    provide { std.sys.Host, std.tasks.PoolTasks, abdm.windows.Windows, abdm.process.Processes, abdm.extension.Recent.Live, abdm.extension.Seen.Live, abdm.extension.App.Recorded } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        // Without the key the app would not take them.
+        abdm.extension.with_server(KEY, true) { port =>
+            save_settings(folder, abdm.settings.Integration { port, api_key: KEY.clone(), api_key_enforced: true })
+            let links = "{\"requestId\":\"r1\",\"items\":[{\"link\":\"https://example.com/a.zip\",\"type\":\"http\",\"headers\":{\"Cookie\":\"x=1\"},\"description\":\"half an emoji \\ud83d\"}],\"options\":{\"silentAdd\":false,\"silentStart\":false}}"
+            let input = request("B_1", "ping", "")
+            input.push_bytes(request("B_2", "add", links).view_of())
+            input.push_bytes(request("B_3", "rm -rf", "").view_of())
+            let (code, replies) = run_host(folder, [abdm.extension.CHROME.clone()], input)
+            check("${replies.len()} replies, $code", code == 0 && replies.len() == 3)
+            check(replies[1].content.payload, replies[0] == Message { id: "B_1", content: DONE } && replies[1] == Message { id: "B_2", content: DONE } && replies[2].content.is_error)
+            abdm.extension.Seen.look { mut r =>
+                check("added", r.added.len() == 1 && r.added[0].items[0].link == "https://example.com/a.zip" && (r.added[0].items[0].headers ?? Map.new<str, str>()).get_cloned("Cookie") == .Some("x=1"))
+            }
+        }?
+        std.sys.Fs.remove_tree(folder)?
+    }
+}
+
+test "hosted: other callers and broken messages" {
+    provide { std.sys.Host, abdm.windows.Windows, abdm.process.Processes } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        let (code, replies) = run_host(folder, ["chrome-extension://someotherextension/"], [])
+        // Only the official extension.
+        assert code == 2 && replies.is_empty()
+        // The size is refused before any memory is set aside for it.
+        let (code, replies) = run_host(folder, [abdm.extension.CHROME.clone()], [255, 255, 255, 255])
+        assert code == 0 && replies.len() == 1 && replies[0].content.is_error && replies[0].content.payload.contains("invalid message size 4294967295")
+        let input = frame("{nope")
+        input.push_bytes(request("B_1", "ping", "").view_of())
+        let (_, replies) = run_host(folder, ["manifest.json", abdm.extension.FIREFOX.clone()], input)
+        // The next message is fine.
+        assert replies.len() == 2 && replies[0].content.is_error && replies[1].content.payload == "true"
+        // Cut off.
+        let (_, replies) = run_host(folder, [abdm.extension.CHROME.clone()], [9, 0, 0, 0, 123])
+        assert replies.len() == 1 && replies[0].content.is_error
+        std.sys.Fs.remove_tree(folder)?
+    }
+}
+
+test "hosted: nothing is added while the integration is off, or without the app" {
+    provide { std.sys.Host, abdm.windows.Windows, abdm.process.Processes } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        save_settings(folder, abdm.settings.Integration { enabled: false })
+        let (_, replies) = run_host(folder, [abdm.extension.CHROME.clone()], request("B_1", "add", "{\"items\":[]}"))
+        assert replies[0].content.is_error && replies[0].content.payload.contains("turned off")
+        // The app would be started, but in this test it is not next to the program.
+        save_settings(folder, abdm.settings.Integration {})
+        let (_, replies) = run_host(folder, [abdm.extension.CHROME.clone()], request("B_1", "add", "{\"items\":[]}"))
+        assert replies[0].content.payload.contains("not found at")
+        std.sys.Fs.remove_tree(folder)?
+    }
+}
+
+/// Answers like the app, but cannot prove that it knows the API key. Returns everything it was sent.
+priv fn pretend(listener: std.os.Fd) -> str needs { std.sys.Net } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return "" }
+    let got = std.bytes.Bytes.new()
+    // The request ends with "{}".
+    while !std.text.from_utf8_lossy(got.view_of()).ends_with("}") { if (std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0) == 0 { break } }
+    let _ = try std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong")
+    std.sys.Net.close_quiet(move fd)
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+test "hosted: a program on the app's port gets nothing" {
+    // Another program took the port while the app was closed. It must get neither the key nor the cookies.
+    provide { std.sys.Host, std.tasks.PoolTasks, abdm.windows.Windows, abdm.process.Processes } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        save_settings(folder, abdm.settings.Integration { port: std.sys.Net.local_port(listener) ?? 0, api_key: KEY.clone() })
+        scope {
+            let other = fork { pretend(listener) }
+            let links = "{\"items\":[{\"link\":\"https://example.com/a.zip\",\"type\":\"http\",\"headers\":{\"Cookie\":\"SECRET-COOKIE\"}}]}"
+            let (_, replies) = run_host(folder, [abdm.extension.CHROME.clone()], request("B_1", "add", links))
+            check(replies[0].content.payload, replies[0].content.is_error && replies[0].content.payload.contains("another program"))
+            let seen = std.tasks.Task.join_ok(move other)
+            check(seen, seen.contains("/ping") && !seen.contains(KEY) && !seen.contains("SECRET-COOKIE"))
+        }
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Fs.remove_tree(folder)?
+    }
+}

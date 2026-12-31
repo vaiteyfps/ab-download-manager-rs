@@ -1,0 +1,158 @@
+/// Downloading video streams (HLS) with the whole engine.
+namespace abdm.manager
+
+const FIRST_NUMBER: u64 = 5
+const SEGMENTS: u64 = 24
+/// From this segment on, its number is the start value.
+const NUMBERED: u64 = 12
+/// From this segment on, nothing is encrypted.
+const PLAIN: u64 = 22
+const START: (u64, u64) = (0x3031_3233_3435_3637, 0x3839_6162_6364_6566)
+const MASTER: str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=640x360\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080\nhigh.m3u8\n"
+
+/// The best quality. Every second segment is on "another server", which is this one under another name.
+priv fn high(port: str) -> str {
+    let list = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:$FIRST_NUMBER\n"
+    for i in 0..SEGMENTS {
+        if i == 0 { list.push("#EXT-X-KEY:METHOD=AES-128,URI=\"/stream/key.bin\",IV=0x30313233343536373839616263646566\n") }
+        if i == NUMBERED { list.push("#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n") }
+        if i == PLAIN { list.push("#EXT-X-KEY:METHOD=NONE\n") }
+        list.push("#EXTINF:4.0,\n${if i % 2 == 0 { "" } else { "http://localhost:$port/stream/" }}seg-$i.ts\n")
+    }
+    "$list#EXT-X-ENDLIST\n"
+}
+
+priv fn plain_segment(i: u64) -> Vec<u8> {
+    let out = abdm.site.bytes(40_000 + i * 997)
+    for k in 0..out.len() { out[k] = out[k] ^ i.to_u8() }
+    out
+}
+
+priv fn whole_video() -> Vec<u8> { let out: Vec<u8> = []; for i in 0..SEGMENTS { all_of(mut out, plain_segment(i)) }; out }
+priv fn low_video() -> Vec<u8> { let out = std.bytes.of_str("INIT"); all_of(mut out, plain_segment(100)); all_of(mut out, plain_segment(101)); out }
+
+/// The server with streams, "stream/<name>". It counts the segments in `gone` and playlists with changing addresses in
+/// `value`; `flag` says that the other server was sent a cookie, and `site.recorded` how often this one was; the
+/// milliseconds before a segment is sent are in `delay`.
+pub fn answer_stream(raw: abdm.raw.Raw, asked: abdm.raw.Asked, path: str) needs { std.sys.Net, std.tasks.Tasks, abdm.crypt.Cng } {
+    let name = path[0..path.find("?") ?? path.len()].clone()
+    let (host, port) = abdm.names.cut(asked.request.header("host") ?? "", ":") ?? ("", "")
+    if asked.request.header("cookie") is .Some(_) { if host == "127.0.0.1" { let _ = raw.site.recorded.fetch_add(1, .SeqCst) } else { raw.flag.store(true, .SeqCst) } }
+    if name.starts_with("seg-") {
+        let _ = raw.gone.fetch_add(1, .SeqCst)
+        let _ = try std.tasks.sleep(std.time.millis(raw.delay.load(.SeqCst).to_i64()))
+        let i = std.num.parse_u64(name[4..index_of_dot(name)]) ?? 0
+        let file = plain_segment(i)
+        if i < PLAIN { file = abdm.crypt.encrypt(Vec.filled<u8>(16, 9).view_of(), if i < NUMBERED { START } else { (0, FIRST_NUMBER + i) }, file.view_of()) }
+        asked.whole(raw, file, "")
+        return
+    }
+    let text = match name {
+        // The second one can only be recognised by its content type.
+        "master.m3u8" | "watch" => MASTER.clone()
+        "tokens.m3u8" => MASTER.replace(".m3u8", ".m3u8?token=${raw.value.fetch_add(1, .SeqCst)}")
+        "high.m3u8" => high(port)
+        "low.m3u8" => "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\nseg-100.m4s\n#EXTINF:4,\nseg-101.m4s\n#EXT-X-ENDLIST\n"
+        "live.m3u8" => "#EXTM3U\n#EXTINF:4,\nseg-0.ts\n"
+        "drm.m3u8" => "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://k\"\n#EXTINF:4,\nseg-0.ts\n#EXT-X-ENDLIST\n"
+        "key.bin" => { asked.whole(raw, Vec.filled<u8>(16, 9), ""); return }
+        "init.mp4" => "INIT"
+        _ => { asked.head("404 Not Found", "Content-Length: 0\n"); return }
+    }
+    asked.whole(raw, std.bytes.of_str(text), "Content-Type: application/vnd.apple.mpegurl\n")
+}
+
+priv fn index_of_dot(name: str) -> u64 { (try name.rfind(".")).ok() ?? name.len() }
+
+/// A request with a cookie.
+priv fn want_stream(app: App, name: str) -> NewDownload {
+    let r = app.want(app.link("stream/$name"))
+    let _ = r.headers.insert("Cookie", "session=secret")
+    r.connections = .Some(4)
+    r
+}
+priv fn asked_about(r: NewDownload) -> abdm.probe.Info needs { Core } { match try probe(r) { .Ok(info) => info, .Err(e) => { panic(e.text()); abdm.probe.Info { final_url: "", suggested_name: "" } } } }
+
+test "an encrypted stream in the best quality" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let info = asked_about(want_stream(app, "master.m3u8"))
+            let stream = info.stream ?? abdm.hls.Stream {}
+            check(info.suggested_name, info.suggested_name == "master.ts" && stream.qualities.len() == 2 && stream.qualities[0].label == "1080p (3000 kbps)" && stream.qualities[1].label == "360p (400 kbps)")
+            check("described", stream.encrypted && stream.duration == .Some(96.0f64))
+            let id = added(want_stream(app, "master.m3u8"))
+            check("recognised by the link", (match item(id) { .Some(d) => d.kind == .Hls, .None => false }))
+            let d = finished(id)
+            let video = app.read("master.ts")
+            check("${video.len()} bytes", video == whole_video())
+            check("size", d.name == "master.ts" && d.content_length == .Some(video.len()))
+            check("no temporary folder is left", app.names() == ["master.ts"])
+            check("only the playlist's server gets the cookie", raw.site.recorded.load(.SeqCst) > 0 && !raw.flag.load(.SeqCst))
+            check("and it does not stay on the disk", !app.saved_as_finished().contains("Cookie"))
+        }?
+    }
+}
+
+test "a chosen quality" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let r = want_stream(app, "master.m3u8")
+            r.hls_variant = .Some(app.link("stream/low.m3u8"))
+            check("name", finished(added(r)).name == "master.mp4" && app.read("master.mp4") == low_video())
+            // Many sites change the address every time.
+            let r = want_stream(app, "tokens.m3u8")
+            let low = (asked_about(r).stream ?? abdm.hls.Stream {}).qualities[1].uri.clone()
+            check(low, low.contains("/low.m3u8?token=0"))
+            r.hls_variant = .Some(low)
+            r.name = .Some("Dr. Strange")
+            check("name", finished(added(r)).name == "Dr. Strange.mp4" && app.read("Dr. Strange.mp4") == low_video())
+        }?
+    }
+}
+
+test "streams go to the folder for videos, and need no usual name" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let r = want_stream(app, "master.m3u8")
+            r.folder = .None
+            check("folder", finished(added(r)).folder == app.path("Video") && app.is_there("Video\\master.ts"))
+            let info = asked_about(want_stream(app, "watch"))
+            check(info.suggested_name, info.suggested_name == "watch.ts" && (info.stream ?? abdm.hls.Stream {}).qualities.len() == 2)
+        }?
+    }
+}
+
+test "finished segments are kept" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            raw.delay.store(150, .SeqCst)
+            let id = added(want_stream(app, "high.m3u8"))
+            wait_until("six segments are there", { => (match get(id) { .Some(d) => (match d.segments { .Some(s) => s.0 >= 6, .None => false }), .None => false }) })
+            let p = paused(id)
+            let (done, total) = p.segments ?? (0, 0)
+            check("$done of $total, ${p.downloaded} bytes", done >= 6 && total.to_u64() == SEGMENTS && p.downloaded > 0)
+            let before = raw.gone.load(.SeqCst)
+            raw.delay.store(0, .SeqCst)
+            ok(try start(id))
+            let _ = finished(id)
+            let again = raw.gone.load(.SeqCst) - before
+            check("$again segments were asked for", again <= SEGMENTS - done.to_u64() + 4)
+            check("content", app.read("high.ts") == whole_video())
+        }?
+    }
+}
+
+test "streams that cannot be downloaded" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let id = added(want_stream(app, "live.m3u8"))
+            check("live", failed(id) == .Other && message(id).contains("live"))
+            let why = match try probe(want_stream(app, "drm.m3u8")) { .Ok(_) => "", .Err(e) => e.text() }
+            check(why, why.contains("DRM"))
+            // The publisher's checksum is never that of the joined video.
+            let r = want_stream(app, "high.m3u8")
+            r.checksum = .Some("sha256:${"0".repeat(64)}")
+            check("refused", (try add(r)) is .Err(_))
+        }?
+    }
+}

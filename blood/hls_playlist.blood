@@ -1,0 +1,383 @@
+/// Video streams (HLS, "HTTP Live Streaming"): videos that come as a playlist of segments. This file reads playlists
+/// (RFC 8216).
+///
+/// * A master playlist lists several qualities. The best one with sound is taken, or the one the user picked. If its sound
+///   comes separately, that is downloaded too and saved next to the video.
+/// * A media playlist lists the segments of one quality: MPEG-TS or fragmented MP4, as whole files or byte ranges, plain or
+///   encrypted with AES-128. DRM and live streams (playlists without an end) are refused with a clear message.
+/// * The segments are downloaded side by side and kept as one file each, so a stream that was paused goes on with the
+///   segments that are missing. At the end they are joined in order.
+///
+/// Playlists come from anyone's server and are not trusted: their size and every count in them is limited, every address must
+/// lead to a web server, keys must be exactly 16 bytes, and cookies and passwords only go to the server the link leads to.
+namespace abdm.hls
+
+const MAX_VARIANTS: u64 = 500
+const MAX_SEGMENTS: u64 = 200_000
+/// How the names of codecs for sound begin.
+const SOUND_CODECS: [str; 8] = ["mp4a", "ac-3", "ec-3", "ac-4", "opus", "flac", "alac", "mp3"]
+/// All addresses together. Each line can be a short one relative to that of the playlist, so a small playlist can become a
+/// lot of memory.
+const MAX_ADDRESS_BYTES: u64 = 33_554_432
+/// The last position a file can have.
+const MOST: u64 = 0x7FFF_FFFF_FFFF_FFFF
+
+/// A playlist is one of two kinds.
+@derive(Eq, std.Show)
+enum Playlist {
+    /// The qualities on offer (at least one), and sound that comes separately from them.
+    Master { variants: Vec<Variant>, audio: Vec<Rendition> }
+    /// The segments of one quality.
+    Media(MediaPlaylist)
+}
+
+/// One quality of a stream.
+@derive(Eq, std.Show)
+struct Variant {
+    /// Its media playlist.
+    url: str
+    /// Bits per second.
+    bandwidth: u64 = 0
+    /// Like "1920x1080".
+    resolution: Option<str> = .None
+    /// The group its sound is in; none = in the video itself.
+    audio_group: Option<str> = .None
+    /// Some streams also offer their sound alone.
+    has_picture: bool = true
+}
+
+/// The sound for some of the qualities, for example in one language.
+@derive(Eq, std.Show)
+struct Rendition {
+    /// The group it belongs to, which variants name.
+    group: str
+    /// Its media playlist; none = it is in the video itself.
+    url: Option<str> = .None
+    /// To be taken unless the user prefers another one, like another language.
+    default: bool = false
+}
+
+/// The segments of one quality, in order (at least one).
+@derive(Eq, std.Show)
+struct MediaPlaylist {
+    segments: Vec<Segment> = []
+    /// What players must read before they understand the segments (`EXT-X-MAP`).
+    maps: Vec<Source> = []
+    /// Where the keys are.
+    keys: Vec<str> = []
+    /// No segments will be added any more: this is not a live stream.
+    ended: bool = false
+}
+
+/// A few seconds of video.
+@derive(Eq, std.Show)
+struct Segment {
+    source: Source
+    /// Its length in seconds.
+    duration: f64
+    /// Which of the maps goes before it.
+    map: Option<u64>
+}
+
+/// Bytes on a server.
+@derive(Eq, std.Show)
+struct Source {
+    /// The address of the file they are in.
+    url: str
+    /// Where in the file they are; none = all of it.
+    range: Option<ByteRange> = .None
+    /// How to decrypt them, if they are encrypted.
+    encryption: Option<Encryption> = .None
+}
+
+/// How a segment is encrypted (with AES-128; anything else is refused).
+@derive(Copy, Eq, std.Show)
+struct Encryption {
+    /// Which of the keys.
+    key: u64
+    /// The value that encryption starts with: its first and its second half.
+    iv: (u64, u64)
+}
+
+/// Some of the bytes of a file.
+@derive(Copy, Eq, std.Show)
+struct ByteRange { start: u64, length: u64 }
+
+/// A failure, with its text for the user.
+priv fn error(why: str) -> abdm.failure.Error { .Hls { why: why.clone() } }
+
+/// Its end has to be a position that a file can have, too.
+priv fn byte_range(start: u64, length: u64) -> ByteRange fails { abdm.failure.Error } {
+    if start > MOST || length > MOST - start { fail error("invalid byte range") }
+    ByteRange { start, length }
+}
+
+/// The position after the last byte.
+pub fn ByteRange.end(r: ByteRange) -> u64 { r.start + r.length }
+/// The last byte, to ask a server for (it cannot be asked for nothing).
+pub fn ByteRange.last(r: ByteRange) -> u64 { r.start + std.num.max(r.length, 1) - 1 }
+/// What of `size` bytes, which begin at `position` of the file, is in this range.
+pub fn ByteRange.cut(r: ByteRange, size: u64, position: u64) -> (u64, u64) {
+    (std.num.min(r.start.saturating_sub(position), size), std.num.min(r.end().saturating_sub(position), size))
+}
+
+/// Its length in seconds.
+pub fn MediaPlaylist.duration(m: MediaPlaylist) -> f64 {
+    let sum = 0.0f64
+    for s in m.segments { sum += s.duration }
+    sum
+}
+
+/// Whether any segment is encrypted.
+pub fn MediaPlaylist.is_encrypted(m: MediaPlaylist) -> bool { m.segments.find_index({ s => s.source.encryption is .Some(_) }) is .Some(_) }
+
+/// The extension of the joined file: "mp4" for fragmented MP4, "aac" or "mp3" for sound without a container, else "ts"
+/// (MPEG-TS).
+pub fn MediaPlaylist.container(m: MediaPlaylist) -> str {
+    if !m.maps.is_empty() { return "mp4" }
+    match if m.segments.is_empty() { "" } else { extension(m.segments[0].source.url) } {
+        "m4s" | "mp4" | "cmfv" => "mp4"
+        "aac" => "aac"
+        "mp3" => "mp3"
+        _ => "ts"
+    }
+}
+
+/// An address without what comes after its path.
+priv fn without_query(url: str) -> str {
+    for i in 0..url.len() { if url.byte(i) == '?' || url.byte(i) == '#' { return url[0..i].clone() } }
+    url.clone()
+}
+
+/// The extension of the file an address leads to, in small letters.
+priv fn extension(url: str) -> str {
+    let path = without_query(url)
+    match (try path.rfind(".")).ok() { .Some(at) => path[at + 1..path.len()].lower(), .None => "" }
+}
+
+/// Read a playlist that came from `base`; the addresses in it are relative to that.
+priv fn parse(text: str, base: std.url.Url) -> Playlist fails { abdm.failure.Error } {
+    let (p, is_first) = (Parser { base: base.clone(), range_ends: Map.new<str, u64>() }, true)
+    let from: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let all = text[from..text.len()].clone()
+    for line in all.split("\n") {
+        let line = line.trim()
+        if line.is_empty() { continue }
+        if is_first {
+            if line != "#EXTM3U" { fail error("not an HLS playlist") }
+            is_first = false
+            continue
+        }
+        if line.starts_with("#") {
+            let at = index_of(line, ':', 1)
+            p.tag(line[1..at].clone(), if at < line.len() { line[at + 1..line.len()].clone() } else { "" })?
+        } else { p.address(line.clone())? }
+        if p.address_bytes > MAX_ADDRESS_BYTES { fail error("the addresses in the playlist are too long") }
+    }
+    if is_first { fail error("not an HLS playlist") }
+    if !p.variants.is_empty() { return .Master { variants: p.variants.clone(), audio: p.audio.clone() } }
+    if p.media.segments.is_empty() { fail error("the playlist has no segments") }
+    .Media(p.media.clone())
+}
+
+/// Where the next of these letters is, or the end.
+priv fn index_of(text: str, letter: u8, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && text.byte(i) != letter { i += 1 }
+    i
+}
+
+/// What has been read of a playlist so far.
+struct Parser {
+    base: std.url.Url
+    variants: Vec<Variant> = []
+    audio: Vec<Rendition> = []
+    media: MediaPlaylist = MediaPlaylist { segments: [], maps: [], keys: [], ended: false }
+
+    // Tags for the next address.
+    variant: Option<str> = .None
+    duration: f64 = 0.0f64
+    range: Option<RangeTag> = .None
+    /// The server does not have the segment.
+    gap: bool = false
+
+    // Tags for every address after them.
+    /// The number of the first segment.
+    sequence: u64 = 0
+    key: Option<Key> = .None
+    map: Option<u64> = .None
+
+    /// Where the last range in each file ended: one without a start goes on from there.
+    range_ends: Map<str, u64>
+    /// The length of all addresses so far.
+    address_bytes: u64 = 0
+}
+
+/// The key for the segments that follow. Without a start value, that is the number of the segment.
+@derive(Copy)
+struct Key { index: u64, iv: Option<(u64, u64)> }
+
+priv fn Key.encryption(k: Key, sequence: u64) -> Encryption { Encryption { key: k.index, iv: k.iv ?? (0, sequence) } }
+
+/// The full address of a link, which has to lead to a web server (never to a file on this PC).
+priv fn Parser.resolve(mut p: Parser, link: str) -> str fails { abdm.failure.Error } {
+    let url = p.base.resolve(link.trim()) catch { _ => fail error("bad URL \"$link\"") }
+    if (try abdm.request.valid_link(url.href())) is .Err(_) { fail error("unsupported URL in playlist: ${url.scheme}") }
+    p.address_bytes += url.href().len()
+    url.href()
+}
+
+priv fn Parser.tag(mut p: Parser, name: str, value: str) fails { abdm.failure.Error } {
+    match name {
+        "EXT-X-STREAM-INF" => { p.variant = .Some(value.clone()) }
+        "EXT-X-MEDIA" => p.add_rendition(attributes(value))?
+        "EXT-X-MEDIA-SEQUENCE" => { p.sequence = std.num.parse_u64(value.trim()) ?? 0 }
+        "EXT-X-KEY" => { p.key = p.read_key(attributes(value))? }
+        "EXT-X-MAP" => p.add_map(attributes(value))?
+        "EXTINF" => { p.duration = duration_of(value) }
+        "EXT-X-BYTERANGE" => { p.range = range_tag(value) }
+        "EXT-X-GAP" => { p.gap = true }
+        "EXT-X-ENDLIST" => { p.media.ended = true }
+        // Such a list never changes, even if it does not say that it has ended.
+        "EXT-X-PLAYLIST-TYPE" => if value.trim() == "VOD" { p.media.ended = true }
+        // Tags that do not matter here, and comments.
+        _ => ()
+    }
+}
+
+/// A line that is not a tag is the address of a variant or a segment.
+priv fn Parser.address(mut p: Parser, link: str) fails { abdm.failure.Error } {
+    if p.variant is .Some(tag) {
+        let list = attributes(tag)
+        p.variant = .None
+        p.add_variant(link, list)?
+    } else { p.add_segment(link)? }
+}
+
+priv fn Parser.add_variant(mut p: Parser, link: str, list: Map<str, str>) fails { abdm.failure.Error } {
+    if p.variants.len() >= MAX_VARIANTS { fail error("too many variants") }
+    let url = p.resolve(link)?
+    let resolution = list.get_cloned("RESOLUTION")
+    let has_picture = resolution is .Some(_) || !(match list.get_cloned("CODECS") { .Some(codecs) => is_sound(codecs), .None => false })
+    p.variants.push(Variant { url, bandwidth: std.num.parse_u64(list.get_cloned("BANDWIDTH") ?? "") ?? 0, resolution, audio_group: list.get_cloned("AUDIO"), has_picture })
+}
+
+priv fn Parser.add_rendition(mut p: Parser, list: Map<str, str>) fails { abdm.failure.Error } {
+    if list.get_cloned("TYPE") != .Some("AUDIO") { return }
+    if p.audio.len() >= MAX_VARIANTS { fail error("too many variants") }
+    let url: Option<str> = .None
+    if list.get_cloned("URI") is .Some(link) { url = .Some(p.resolve(link)?) }
+    p.audio.push(Rendition { group: list.get_cloned("GROUP-ID") ?? "", url, default: list.get_cloned("DEFAULT") == .Some("YES") })
+}
+
+priv fn Parser.add_map(mut p: Parser, list: Map<str, str>) fails { abdm.failure.Error } {
+    if p.media.maps.len() >= MAX_SEGMENTS { fail error("too many segments") }
+    let .Some(link) = list.get_cloned("URI") else { fail error("EXT-X-MAP without URI") }
+    let url = p.resolve(link)?
+    let range: Option<ByteRange> = .None
+    if range_tag(list.get_cloned("BYTERANGE") ?? "") is .Some(tag) { range = .Some(byte_range(tag.start ?? 0, tag.length)?) }
+    p.map = .Some(p.media.maps.len())
+    p.media.maps.push(Source { url, range, encryption: match p.key { .Some(k) => .Some(k.encryption(0)), .None => .None } })
+}
+
+priv fn Parser.add_segment(mut p: Parser, link: str) fails { abdm.failure.Error } {
+    if p.media.segments.len() >= MAX_SEGMENTS { fail error("too many segments") }
+    if p.gap {
+        // There is nothing to fetch, but it has a number like the others.
+        p.gap = false
+        p.sequence = p.sequence.wrapping_add(1)
+        p.duration = 0.0f64
+        p.range = .None
+        return
+    }
+    let url = p.resolve(link)?
+    let range: Option<ByteRange> = .None
+    if p.range is .Some(tag) {
+        let r = byte_range(tag.start ?? p.range_ends.get_cloned(url) ?? 0, tag.length)?
+        p.range_ends.insert(url.clone(), r.end())
+        range = .Some(r)
+        p.range = .None
+    }
+    let sequence = p.sequence.wrapping_add(p.media.segments.len())
+    let encryption: Option<Encryption> = match p.key { .Some(k) => .Some(k.encryption(sequence)), .None => .None }
+    p.media.segments.push(Segment { source: Source { url, range, encryption }, duration: p.duration, map: p.map })
+    p.duration = 0.0f64
+}
+
+/// Nothing = the segments that follow are not encrypted.
+priv fn Parser.read_key(mut p: Parser, list: Map<str, str>) -> Option<Key> fails { abdm.failure.Error } {
+    let method = list.get_cloned("METHOD") ?? "NONE"
+    if method == "NONE" { return .None }
+    if method != "AES-128" { fail error("this stream is DRM-protected (SAMPLE-AES) and cannot be downloaded") }
+    if (list.get_cloned("KEYFORMAT") ?? "identity") != "identity" { fail error("this stream is DRM-protected and cannot be downloaded") }
+    let .Some(link) = list.get_cloned("URI") else { fail error("encryption key has no URI") }
+    let url = p.resolve(link) catch { _ => fail error("this stream is DRM-protected and cannot be downloaded") }
+    let iv: Option<(u64, u64)> = .None
+    if list.get_cloned("IV") is .Some(text) { iv = .Some(parse_iv(text)?) }
+    // Often one key is named again and again.
+    if p.media.keys.is_empty() || p.media.keys[p.media.keys.len() - 1] != url { p.media.keys.push(url) }
+    .Some(Key { index: p.media.keys.len() - 1, iv })
+}
+
+/// "0x" and up to 32 hexadecimal digits.
+priv fn parse_iv(text: str) -> (u64, u64) fails { abdm.failure.Error } {
+    let digits = text.trim().clone()
+    for start in ["0x", "0X"] { while digits.starts_with(start) { digits = digits[2..digits.len()].clone() } }
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { fail error("invalid key IV") }
+    }
+    if digits.len() > 32 { fail error(if digits.len() % 2 == 1 { "invalid key IV" } else { "invalid key IV length" }) }
+    let halves: (u64, u64) = (0, 0)
+    for i in 0..digits.len() { halves = (halves.0 << 4 | halves.1 >> 60, halves.1 << 4 | abdm.names.hex(digits.byte(i)).to_u64()) }
+    halves
+}
+
+/// Whether codecs, like "avc1.4d401e,mp4a.40.2", are only for sound.
+priv fn is_sound(codecs: str) -> bool {
+    for codec in codecs.lower().split(",") {
+        let is_known = false
+        for sound in SOUND_CODECS { if codec.trim().starts_with(sound) { is_known = true } }
+        if !is_known { return false }
+    }
+    true
+}
+
+/// The values of a tag: `KEY=VALUE,KEY="quoted, value"`.
+priv fn attributes(list: str) -> Map<str, str> {
+    let (out, i) = (Map.new<str, str>(), 0u64)
+    loop {
+        let equals = index_of(list, '=', i)
+        if equals == list.len() { return out }
+        let name = list[i..equals].trim().upper()
+        i = equals + 1
+        if i < list.len() && list.byte(i) == '"' {
+            let end = index_of(list, '"', i + 1)
+            out.insert(name, list[i + 1..end].clone())
+            i = std.num.min(end + 1, list.len())
+            while i < list.len() && list.byte(i) == ',' { i += 1 }
+        } else {
+            let end = index_of(list, ',', i)
+            out.insert(name, list[i..end].trim().clone())
+            i = std.num.min(end + 1, list.len())
+        }
+    }
+}
+
+/// "<length>" or "<length>@<start>".
+@derive(Copy)
+struct RangeTag { length: u64, start: Option<u64> }
+
+priv fn range_tag(text: str) -> Option<RangeTag> {
+    let pair = abdm.names.cut(text, "@")
+    let start: Option<u64> = .None
+    if pair is .Some(p) { start = .Some((try std.num.parse_u64(p.1.trim())).ok()?) }
+    let length = (try std.num.parse_u64((match pair { .Some(p) => p.0.clone(), .None => text.clone() }).trim())).ok()?
+    .Some(RangeTag { length, start })
+}
+
+/// "<seconds>" or "<seconds>,<title>".
+priv fn duration_of(text: str) -> f64 {
+    let seconds = std.num.parse_f64(text[0..index_of(text, ',', 0)].trim()) ?? 0.0f64
+    if seconds.is_finite() && seconds >= 0.0f64 { seconds } else { 0.0f64 }
+}

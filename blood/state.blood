@@ -1,0 +1,220 @@
+/// Where a download stands, in the words and numbers of the windows, and which kind of file it is.
+namespace abdm.state
+
+/// What the windows tell apart.
+@derive(Copy, Eq, std.Show)
+pub enum State {
+    /// Added, but never started.
+    Waiting
+    Paused
+    /// In a queue that is running.
+    Queued
+    Running
+    /// Received; it is being converted, scanned or extracted.
+    Busy
+    Done
+    Failed
+}
+
+pub fn of(d: abdm.manager.Snapshot) -> State {
+    match d.status {
+        .Downloading => if d.activity == .Receiving { .Running } else { .Busy }
+        // An archive is extracted when its download is complete already.
+        .Completed => if d.activity == .Extracting { .Busy } else { .Done }
+        .Error => .Failed
+        .Added => if d.queued { .Queued } else { .Waiting }
+        .Paused => if d.queued { .Queued } else { .Paused }
+    }
+}
+
+/// How much of it is there, from 0 to 1. Nothing while nobody knows how much there will be.
+pub fn progress(d: abdm.manager.Snapshot) -> Option<f64> {
+    if d.status == .Completed { return .Some(1.0) }
+    if d.segments is .Some((done, total)) && total > 0 { return .Some(done.to_f64() / total.to_f64()) }
+    if d.content_length is .Some(size) && size > 0 { return .Some(std.f64.min(d.downloaded.to_f64() / size.to_f64(), 1.0)) }
+    .None
+}
+
+/// How much of it is there: "42.5%". It is not complete before everything is there, so 100% is never said too early.
+pub fn percent(d: abdm.manager.Snapshot) -> str {
+    match progress(d) { .Some(p) => "${abdm.words.fixed(if p < 1.0 { std.f64.min(p * 100.0, 99.9) } else { 100.0 }, 1)}%", .None => "" }
+}
+
+/// One or two words for where it stands.
+pub fn words(d: abdm.manager.Snapshot) -> str {
+    match of(d) {
+        .Running => if d.downloaded == 0 && d.speed == 0 { "Connecting" } else { "Downloading" }
+        .Busy => match d.activity { .Receiving => "Downloading", .Converting => "Converting", .Scanning => "Scanning for viruses", .Extracting => "Extracting" }
+        .Done => "Complete"
+        .Failed => if is_threat(d) { "Threat found" } else { "Failed" }
+        .Queued => "In queue"
+        .Waiting => "Not started"
+        .Paused => "Paused"
+    }
+}
+
+/// How much was received, and of how much: "1.2 GB of 4.5 GB".
+pub fn amount(d: abdm.manager.Snapshot) -> str {
+    match d.content_length {
+        .Some(size) => if d.status != .Completed && d.downloaded > 0 { "${abdm.words.size(std.num.min(d.downloaded, size))} of ${abdm.words.size(size)}" } else { abdm.words.size(size) }
+        .None => if d.downloaded > 0 { abdm.words.size(d.downloaded) } else { "" }
+    }
+}
+
+/// Where it comes from, or what is special about it.
+pub fn origin(d: abdm.manager.Snapshot) -> str {
+    let host = abdm.words.host(d.link)
+    if d.media_format is .Some(format) { return "$host, ${abdm.words.quality(format)}" }
+    if d.kind == .Hls { "$host, video stream" } else { host }
+}
+
+/// What a scan or an extraction came to.
+priv fn came_to(outcome: Option<abdm.item.Outcome>, result: str) -> bool { match outcome { .Some(o) => o.result == result, .None => false } }
+
+pub fn is_threat(d: abdm.manager.Snapshot) -> bool {
+    came_to(d.scan, "threat") || (match d.failure { .Some(f) => f.kind == .Threat, .None => false })
+}
+pub fn is_extracted(d: abdm.manager.Snapshot) -> bool { came_to(d.extracted, "extracted") }
+
+/// Whether the user can start it, or go on with it.
+pub fn can_start(d: abdm.manager.Snapshot) -> bool { !d.queued && (d.status == .Added || d.status == .Paused || d.status == .Error) }
+/// Whether it runs, or waits for its turn, and can be paused.
+pub fn can_pause(d: abdm.manager.Snapshot) -> bool { d.queued || d.status == .Downloading }
+/// Whether starting again from the beginning makes a difference.
+pub fn can_restart(d: abdm.manager.Snapshot) -> bool { d.status == .Error || (d.status != .Completed && d.downloaded > 0) }
+/// Whether it can get a new address.
+pub fn can_renew(d: abdm.manager.Snapshot) -> bool { d.kind == .Http && d.status != .Completed && d.status != .Downloading }
+
+// ------------------------------------------------------------------ kinds of files
+
+@derive(Copy, Eq, std.Show)
+pub enum FileKind { Other, Archive, Program, Video, Music, Picture, Document }
+
+priv fn known() -> Vec<(FileKind, str)> {
+    let all: Vec<(FileKind, str)> = [
+        (.Archive, "zip rar 7z tar gz tgz bz2 xz zst iso cab img")
+        (.Program, "exe msi msix appx apk jar dmg pkg deb rpm appimage")
+        (.Video, "mp4 mkv avi mov wmv webm flv m4v mpg mpeg ts 3gp m3u8")
+        (.Music, "mp3 flac wav aac ogg opus m4a wma aiff")
+        (.Picture, "jpg jpeg png gif webp bmp svg tif tiff heic avif ico psd")
+        (.Document, "pdf doc docx xls xlsx ppt pptx odt ods odp txt rtf csv epub md")
+    ]
+    all
+}
+
+/// What comes after the last dot, in small letters.
+pub fn extension(name: str) -> Option<str> {
+    let bytes = std.bytes.of_str(name)
+    let i = bytes.len()
+    while i > 0 { i -= 1; if bytes[i] == 46 { let ending = name[i + 1..name.len()].clone(); return .Some(std.text.ascii_lower_str(ending)) } }
+    .None
+}
+
+priv fn of_extension(extension: str) -> FileKind {
+    if extension.len() == 0 { return .Other }
+    for (kind, extensions) in known() { if " $extensions ".contains(" $extension ") { return kind } }
+    .Other
+}
+
+pub fn of_name(name: str) -> FileKind { match extension(name) { .Some(e) => of_extension(e), .None => .Other } }
+
+pub fn of_download(d: abdm.manager.Snapshot) -> FileKind {
+    if d.media_format is .Some(format) { return if abdm.media.is_audio(format) { .Music } else { .Video } }
+    if d.kind == .Http { of_name(d.name) } else { .Video }
+}
+
+/// The kind that most files of a category are.
+pub fn of_category(extensions: Vec<str>) -> FileKind {
+    let (best, most): (FileKind, u64) = (.Other, 0)
+    for (kind, _) in known() {
+        let count = 0u64
+        for e in extensions { if of_extension(std.text.ascii_lower_str(e)) == kind { count += 1 } }
+        if count > 0 && count >= most { best = kind; most = count }
+    }
+    best
+}
+
+pub fn glyph(kind: FileKind) -> abdm.icons.Glyph {
+    match kind { .Archive => .Archive, .Program => .Program, .Video => .Film, .Music => .Music, .Picture => .Picture, .Document => .Document, .Other => .File }
+}
+
+// ------------------------------------------------------------------ tests
+
+/// A file that was added and never started, to test the windows' code with.
+pub fn sample() -> abdm.manager.Snapshot {
+    abdm.manager.Snapshot {
+        id: 1, name: "setup.exe", folder: "C:\\Downloads", link: "https://example.com/setup.exe", kind: .Http, status: .Added, activity: .Receiving
+        failure: .None, queued: false, by_queue: false, queue_id: 0, content_length: .None, downloaded: 0, speed: 0, eta_seconds: .None, parts: []
+        segments: .None, resume_support: .None, connections: 8, active_connections: 0, speed_limit: 0, date_added: 1, last_try: 1
+        complete_time: .None, scan: .None, extract: false, extracted: .None, media_format: .None
+    }
+}
+
+test "states" {
+    let check = 0u32
+    for (status, activity, queued, state, text) in every_state() {
+        let d = sample()
+        d.status = status
+        d.activity = activity
+        d.queued = queued
+        assert of(d) == state && words(d) == text
+        check += 1
+    }
+    assert check == 8
+}
+
+priv fn every_state() -> Vec<(abdm.item.Status, abdm.live.Activity, bool, State, str)> {
+    let all: Vec<(abdm.item.Status, abdm.live.Activity, bool, State, str)> = [
+        (.Added, .Receiving, false, .Waiting, "Not started"), (.Downloading, .Receiving, false, .Running, "Connecting")
+        (.Paused, .Receiving, false, .Paused, "Paused"), (.Error, .Receiving, false, .Failed, "Failed")
+        (.Completed, .Receiving, false, .Done, "Complete"), (.Paused, .Receiving, true, .Queued, "In queue")
+        (.Downloading, .Scanning, false, .Busy, "Scanning for viruses"), (.Completed, .Extracting, false, .Busy, "Extracting")
+    ]
+    all
+}
+
+test "progress is known from the size or the segments" {
+    let d = sample()
+    d.status = .Downloading
+    d.downloaded = 250
+    assert progress(d).is_none() && percent(d) == "" && amount(d) == "250 B"
+    d.content_length = .Some(1000)
+    assert progress(d) == .Some(0.25) && amount(d) == "250 B of 1000 B"
+    d.downloaded = 1000
+    d.content_length = .Some(1001)
+    assert percent(d) == "99.9%"
+    d.segments = .Some((1, 2))
+    assert progress(d) == .Some(0.5)
+    d.status = .Completed
+    assert percent(d) == "100.0%" && amount(d) == "1001 B"
+}
+
+test "names have a kind" {
+    assert of_name("Firefox Installer.exe") == .Program && of_name("a.MP4") == .Video && of_name("song.tar.gz") == .Archive
+    assert of_name("no extension") == .Other && of_name("notes.xyz") == .Other && of_name("dot.") == .Other
+}
+
+test "videos are known before they have a name" {
+    let d = sample()
+    d.name = "A talk. Part 1"
+    d.kind = .Media
+    d.media_format = .Some("best")
+    assert of_download(d) == .Video
+    d.media_format = .Some("mp3")
+    assert of_download(d) == .Music
+}
+
+test "every standard category has a kind" {
+    for c in abdm.settings.default_categories() { assert of_category(c.extensions) != .Other }
+    assert of_category(["xyz"]) == .Other
+}
+
+test "only unfinished files can get a new address" {
+    let d = sample()
+    for (status, can) in [(abdm.item.Status.Error, true), (abdm.item.Status.Paused, true), (abdm.item.Status.Completed, false), (abdm.item.Status.Downloading, false)] { d.status = status; assert can_renew(d) == can }
+    d.status = .Error
+    d.kind = .Media
+    assert !can_renew(d)
+    d.kind = .Hls
+    assert !can_renew(d)
+}

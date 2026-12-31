@@ -1,0 +1,87 @@
+/// Speed limits, and measuring the speed. Times are in nanoseconds.
+namespace abdm.speed
+
+/// Even a very low limit lets this much through at once.
+const MIN_BURST: f64 = 16384.0
+/// The longest wait before the rate is looked up again, so changes apply quickly.
+const MAX_WAIT: f64 = 0.25
+
+/// Lets a number of bytes per second through, for all callers together. It holds at most a quarter of a second,
+/// so bursts stay small. A rate of 0 means no limit.
+@derive(Copy)
+pub struct Limiter { pub rate: u64 = 0, tokens: f64 = 0.0, filled: u64 = 0 }
+
+pub fn limiter(rate: u64, now: u64) -> Limiter { Limiter { rate, filled: now } }
+
+/// Take what there is of the missing bytes. Returns how long to wait for more, if any are missing.
+pub fn Limiter.take(mut l: Limiter, mut missing: f64, now: u64) -> Option<u64> {
+    if l.rate == 0 { return .None }
+    let rate = l.rate.to_f64()
+    let capacity = larger(rate / 4.0, MIN_BURST)
+    let gained = (if now > l.filled { now - l.filled } else { 0 }).to_f64() / 1e9 * rate
+    l.tokens = smaller(l.tokens + gained, capacity)
+    l.filled = now
+    let taken = smaller(missing, larger(l.tokens, 0.0))
+    l.tokens = l.tokens - taken
+    missing = missing - taken
+    if missing <= 0.0 { return .None }
+    let wait = smaller(smaller(missing, capacity) / rate, MAX_WAIT)
+    .Some(std.num.max((wait * 1e9).to_u64(), 1_000_000))
+}
+
+priv fn larger(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+priv fn smaller(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+/// Measures the speed of a download over the last few seconds.
+pub struct Meter { seen: Vec<(u64, u64)> = [] }
+
+const WINDOW: u64 = 4_000_000_000
+
+/// By now, `total` bytes have arrived.
+pub fn Meter.add(mut m: Meter, now: u64, total: u64) {
+    // How much was there before is not known yet; it must not count as just arrived.
+    if total == 0 && m.seen.is_empty() { return }
+    m.seen.push((now, total))
+    let old: u64 = 0
+    while old < m.seen.len() && now - m.seen[old].0 > WINDOW { old += 1 }
+    if old > 0 { m.seen.drop_front(old) }
+}
+
+/// Bytes per second.
+pub fn Meter.speed(m: Meter) -> u64 {
+    let n = m.seen.len()
+    if n < 2 { return 0 }
+    let (first, last) = (m.seen[0], m.seen[n - 1])
+    if last.0 <= first.0 || last.1 <= first.1 { return 0 }
+    ((last.1 - first.1).to_f64() / ((last.0 - first.0).to_f64() / 1e9)).to_u64()
+}
+
+test "without a limit nothing waits" {
+    let (l, missing) = (limiter(0, 0), 1e9f64)
+    assert l.take(mut missing, 5) is .None
+}
+
+test "the rate is kept" {
+    // 200 KB at 200 KB/s is about a second (minus the first burst).
+    let (l, now) = (limiter(200_000, 0), 0u64)
+    for _ in 0..10u64 {
+        let missing = 20_000.0f64
+        while l.take(mut missing, now) is .Some(wait) { now += wait }
+    }
+    assert now > 600_000_000 && now < 1_600_000_000
+}
+
+test "speed is that of the last seconds" {
+    let m = Meter {}
+    assert m.speed() == 0
+    for second in 0..=10u64 { m.add(second * 1_000_000_000, if second < 5 { second } else { (second - 5) * 1000 }) }
+    assert m.speed() == 1000
+    // It goes on with what was there before: that did not arrive in this second.
+    let resumed = Meter {}
+    let totals: Vec<u64> = [0, 0, 30_000_000, 30_000_500]
+    for second in 0..4u64 { resumed.add(second * 1_000_000_000, totals[second]) }
+    assert resumed.speed() == 500
+    // The file began again: no nonsense.
+    m.add(11_000_000_000, 0)
+    assert m.speed() == 0
+}

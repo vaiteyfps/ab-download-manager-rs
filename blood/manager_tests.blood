@@ -1,0 +1,206 @@
+namespace abdm.manager
+
+const TIMEOUT: u64 = 20_000_000_000
+
+/// An app with folders of its own, and what the tests do with it.
+pub struct App { dir: str, port: u16 }
+
+pub fn App.link(a: App, path: str) -> str { "http://127.0.0.1:${a.port}/$path" }
+pub fn App.path(a: App, name: str) -> str { abdm.names.join(abdm.names.join(a.dir, "files"), name) }
+pub fn App.request(a: App, path: str) -> NewDownload {
+    NewDownload { link: a.link(path), folder: .Some(abdm.names.join(a.dir, "files")), start: true, connections: .Some(6) }
+}
+pub fn App.begin(a: App, path: str) -> u64 needs { Core } { add(a.request(path)) ?? 0 }
+pub fn App.read(a: App, name: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read(a.path(name)) ?? [] }
+
+/// End the test with a message.
+priv fn panic(problem: str) { let _ = dbg(problem.clone()); assert problem == "" }
+
+/// Wait until a download has this status. Returns how it looks then.
+priv fn until(id: u64, status: abdm.item.Status) -> Snapshot needs { Core } {
+    let end = std.sys.Clock.now() + TIMEOUT
+    loop {
+        let .Some(d) = get(id) else { panic("download $id is gone"); continue }
+        if d.status == status { return d }
+        let ended = d.status == .Completed || d.status == .Error
+        if ended || std.sys.Clock.now() > end { panic("${d.name} is ${d.status} instead of $status: ${d.failure}") }
+        let _ = try std.tasks.sleep(std.time.millis(5))
+    }
+}
+
+priv fn finished(id: u64) -> Snapshot needs { Core } { until(id, .Completed) }
+priv fn failed(id: u64) -> abdm.failure.Kind needs { Core } { match until(id, .Error).failure { .Some(f) => f.kind, .None => .Other } }
+priv fn paused(id: u64) -> Snapshot needs { Core } { let _ = try pause(id); until(id, .Paused) }
+priv fn wait_until(what: str, done: () -> bool) needs { std.sys.Clock, std.tasks.Tasks } {
+    let end = std.sys.Clock.now() + TIMEOUT
+    while !done() {
+        if std.sys.Clock.now() > end { panic("waited too long until $what") }
+        let _ = try std.tasks.sleep(std.time.millis(5))
+    }
+}
+
+/// Everything a test with the whole engine needs.
+pub bundle Bench = { Core, std.sys.Net, std.sys.Env }
+
+/// Run a test with a server and a new app.
+priv fn with_app(body: (App, abdm.raw.Raw) -> ()) needs { Bench } fails { std.sys.IoError } { with_settings("", body)? }
+
+/// The same with more in its saved settings, which another version may have written.
+priv fn with_settings(more: str, body: (App, abdm.raw.Raw) -> ()) needs { Bench } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+    let raw = abdm.raw.new()
+    // Before the first start, so that nothing can ever get into the real Downloads folder.
+    std.sys.Fs.make_dir_all(abdm.names.join(dir, "data"))?
+    std.sys.Fs.make_dir_all(abdm.names.join(dir, "files"))?
+    let folder = abdm.names.join(dir, "files").replace("\\", "\\\\")
+    std.sys.write_text(abdm.names.join(dir, "data\\settings.json"), "{\"default_folder\":\"$folder\",\"min_part_size\":65536$more}")?
+    abdm.raw.with_server(raw) { port =>
+        open_at(dir)
+        scope {
+            let work = fork { keep_running(raw) }
+            body(App { dir: dir.clone(), port }, raw)
+            shutdown()
+            raw.done.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move work)
+        }
+    }?
+    std.sys.Fs.remove_tree(dir)?
+}
+
+priv fn open_at(dir: str) needs { Core } {
+    if (try open(abdm.names.join(dir, "data"))) is .Err(e) { panic(e.text()) }
+    // Tests must not depend on the antivirus of the PC they run on.
+    set_virus_scanner(.None)
+}
+
+/// The work of the app, also after it was closed and opened again.
+priv fn keep_running(raw: abdm.raw.Raw) needs { Core } {
+    while true {
+        run()
+        raw.closed.store(true, .SeqCst)
+        while !raw.again.swap(false, .SeqCst) { if raw.done.load(.SeqCst) { return }; sleep(5) }
+    }
+}
+
+/// Close the app, change its files if need be, and open it again.
+pub fn App.reopen(a: App, raw: abdm.raw.Raw, change: () -> ()) needs { Core } {
+    shutdown()
+    while !raw.closed.swap(false, .SeqCst) { sleep(5) }
+    change()
+    open_at(a.dir)
+    raw.again.store(true, .SeqCst)
+}
+
+/// Unlike `assert`, this can also be used in a closure.
+priv fn check(what: str, is_so: bool) { if !is_so { panic(what) } }
+
+/// The names in the download folder.
+pub fn App.names(a: App) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(abdm.names.join(a.dir, "files")) ?? [] { out.push(entry.name.clone()) }
+    out.sort_by_key { n => n.clone() }
+    out
+}
+
+/// Change the settings of the app.
+priv fn set(f: (mut abdm.settings.Settings) -> ()) needs { Core } {
+    let s = settings()
+    f(mut s)
+    if (try update_settings(s)) is .Err(e) { panic(e.text()) }
+}
+
+/// A download that has more than this many bytes, and is paused then.
+pub fn App.begun(a: App, path: str, bytes: u64) -> u64 needs { Core } {
+    let request = a.request(path)
+    request.speed_limit = 4 * 1024 * 1024
+    let id = add(request) ?? 0
+    wait_until("a part of it arrives", { => (match get(id) { .Some(d) => d.downloaded, .None => 0 }) > bytes })
+    let _ = paused(id)
+    let _ = try set_speed_limit(id, 0)
+    id
+}
+
+/// Put a download on the list that waits in its queue.
+pub fn App.waiting(a: App, path: str) -> u64 needs { Core } {
+    let request = a.request(path)
+    request.start = false
+    add(request) ?? 0
+}
+priv fn downloaded(id: u64) -> u64 needs { Core } { match get(id) { .Some(d) => d.downloaded, .None => 0 } }
+priv fn sleep(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+
+test "a file arrives with its name, and nothing else stays" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let d = finished(app.begin("named/get.php"))
+            check("name", d.name == "nice.bin" && d.downloaded == 3_000_000)
+            check("content", app.read("nice.bin") == abdm.site.bytes(3_000_000))
+            check("mark", (abdm.windows.read_stream(app.path("nice.bin"), "Zone.Identifier") ?? "") == "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=${app.link("named/get.php")}\r\n")
+            check("nothing else ${app.names()}", app.names() == ["nice.bin"])
+        }?
+    }
+}
+
+// ------------------------------------------------ what the other tests use
+
+/// Close the app, change the first download on the saved list, and open it again: as if a crash had come at another
+/// moment. (Closed in the right way, it saves less often.)
+pub fn App.reopen_with(a: App, raw: abdm.raw.Raw, change: (mut abdm.item.Item) -> ()) needs { Core } {
+    a.reopen(raw) { =>
+        let items: Vec<abdm.item.Item> = std.json.decode<Vec<abdm.item.Item>>(a.saved("downloads.json")) ?? []
+        if items.is_empty() { panic("nothing is saved") }
+        change(mut items[0])
+        a.save("downloads.json", std.json.encode(items))
+    }
+}
+
+/// A saved file of the app, and another content for it.
+pub fn App.saved(a: App, name: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(a.data(name)) ?? "" }
+pub fn App.save(a: App, name: str, text: str) needs { std.sys.Fs } { if (try std.sys.write_text(a.data(name), text)) is .Err(e) { panic("$e") } }
+pub fn App.data(a: App, name: str) -> str { abdm.names.join(abdm.names.join(a.dir, "data"), name) }
+pub fn App.write(a: App, name: str, text: str) needs { std.sys.Fs } {
+    let path = a.path(name)
+    let _ = try std.sys.Fs.make_dir_all(abdm.names.folder_of(path))
+    if (try std.sys.write_text(path, text)) is .Err(e) { panic("$e") }
+}
+pub fn App.is_there(a: App, name: str) -> bool needs { std.sys.Fs } { exists(a.path(name)) }
+
+/// A link to the file with this many bytes, with any name, and with what the server does after a "?".
+pub fn App.file(a: App, size: u64, name: str) -> str { a.link("files/$size/$name") }
+pub fn App.want(a: App, link: str) -> NewDownload { NewDownload { link: link.clone(), folder: .Some(abdm.names.join(a.dir, "files")), start: true, connections: .Some(6) } }
+
+priv fn added(request: NewDownload) -> u64 needs { Core } { match try add(request) { .Ok(id) => id, .Err(e) => { panic(e.text()); 0 } } }
+/// Add a download that starts at once.
+pub fn App.go(a: App, link: str) -> u64 needs { Core } { added(a.want(link)) }
+/// The same, but it takes a second or more for each megabyte.
+pub fn App.slowly(a: App, link: str) -> u64 needs { Core } { let r = a.want(link); r.speed_limit = 1024 * 1024; added(r) }
+pub fn App.get_all(a: App, link: str) -> Snapshot needs { Core } { finished(a.go(link)) }
+
+priv fn status(id: u64) -> abdm.item.Status needs { Core } { match get(id) { .Some(d) => d.status, .None => { panic("download $id is gone"); .Error } } }
+priv fn receiving(id: u64) needs { Core } { wait_until("something arrives", { => downloaded(id) > 0 }) }
+priv fn ok<T>(result: std.Result<T, abdm.failure.Error>) { if result is .Err(e) { panic(e.text()) } }
+priv fn seconds_since(start: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - start).to_f64() / 1e9f64 }
+priv fn message(id: u64) -> str needs { Core } { match get(id) { .Some(d) => (match d.failure { .Some(f) => f.message.clone(), .None => "" }), .None => "" } }
+
+/// Wait until it is saved as finished. Returns the whole saved list.
+pub fn App.saved_as_finished(a: App) -> str needs { Core } {
+    wait_until("the finished state is saved", { => a.saved("downloads.json").contains("\"Completed\"") })
+    a.saved("downloads.json")
+}
+
+/// How often "everything is finished" was announced since `seen`.
+priv fn all_done(mut seen: u64) -> u64 needs { Core } {
+    sleep(200)
+    let count: u64 = 0
+    for e in events_since(mut seen) { if e == .AllDone { count += 1 } }
+    count
+}
+
+/// Stands for Microsoft Defender. The name of the file is appended to `command`.
+priv fn fake_scanner(command: str) needs { Core } {
+    let args: Vec<str> = ["/d", "/c"]
+    for word in command.split(" ") { args.push(word.clone()) }
+    args.push("&rem")
+    set_virus_scanner(.Some(abdm.scan.Scanner { program: abdm.names.join(abdm.process.system_folder() ?? "", "cmd.exe"), args }))
+}
+priv fn id_of(result: std.Result<u64, abdm.failure.Error>) -> u64 { match result { .Ok(id) => id, .Err(e) => { panic(e.text()); 0 } } }

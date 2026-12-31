@@ -1,0 +1,163 @@
+/// Floating menus, questions and short news.
+namespace abdm.home
+
+fn Home.open_menu(mut h: Home, mut p: abdm.pane.Pane, kind: abdm.menus.Menu, x: f64, y: f64) {
+    let m = OpenMenu { kind, at: (x,y), opened: p.now }
+    match kind {
+        .None => ()
+        .Download => {
+            let selected: Vec<abdm.manager.Snapshot> = []
+            for id in h.list.selected() { if h.list.get(id) is .Some(d) { selected.push(d) } }
+            m.entries = abdm.menus.download_menu(selected, h.list.queues.len() > 1)
+        }
+        .More => {
+            let (running, finished) = (false, false)
+            for id in h.list.all() { if h.list.view_of(id) is .Some(d) {
+                running = running || abdm.state.can_pause(d)
+                finished = finished || d.status == .Completed
+            } }
+            m.entries = abdm.menus.more_menu(running, finished)
+        }
+        .Sort => { m.title = "Sort by"; m.entries = abdm.menus.sort_menu(h.list.view.sort, h.list.view.ascending) }
+        .MoveToQueue => {
+            m.title = "Move to queue"
+            let ids = h.list.selected()
+            let current: Option<u64> = .None
+            if !ids.is_empty() { if h.list.view_of(ids[0]) is .Some(d) { current = .Some(d.queue_id) } }
+            for q in h.list.queues { m.entries.push(abdm.menus.choice(.Layers, q.name, .MoveToQueue, m.entries.len(), current == .Some(q.id))) }
+        }
+        .WhenDone | .Theme => {
+            let power = kind == .WhenDone
+            m.title = if power { "When all downloads finish" } else { "Theme" }
+            let items: Vec<(str, abdm.icons.Glyph)> = if power { [("Do nothing", .Monitor), ("Sleep", .Moon), ("Hibernate", .Clock), ("Shut down", .Power)] } else { [("Same as Windows", .Monitor), ("Light", .Sun), ("Dark", .Moon)] }
+            for i in 0..items.len() { m.entries.push(abdm.menus.choice(items[i].1, items[i].0, if power { .WhenDone } else { .Theme }, i, i == (if power { h.when_done } else { h.theme_choice }))) }
+        }
+    }
+    h.menu = m
+    p.set_focus(if kind != .None { "menu" } else if h.page == .Downloads { "list" } else { "" })
+    p.again(0.0)
+}
+
+fn Home.show_menu(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, std.sys.Clock } {
+    if h.menu.kind == .None || h.is_asking { return }
+    p.modal()
+    if p.pressed("outside") || p.right_pressed("outside") || p.take(.Escape).is_some() || p.take(.Left).is_some() {
+        h.open_menu(mut p, .None, 0.0, 0.0)
+        return
+    }
+    let (th, body, small) = (p.theme, abdm.letters.body(), abdm.letters.small())
+    let header: f64 = if h.menu.title.len() > 0 { 30.0 } else { 0.0 }
+    let (w, height) = (std.f64.max(236.0, 24.0 + p.letters.width(h.menu.title, small.weighing(600))), 12.0 + header)
+    for e in h.menu.entries {
+        height += if e.apart { 45.0 } else { 36.0 }
+        let extra: f64 = if e.checked { 28.0 } else if e.opens != .None { 24.0 } else if e.shortcut.len() > 0 { 12.0 + p.letters.width(e.shortcut, small) } else { 0.0 }
+        w = std.f64.max(w, 64.0 + extra + p.letters.width(e.title, body.weighing(if e.checked { 600 } else { 400 })))
+    }
+    let here = p.go_from("menu/${h.menu.kind}", 0.0, 1.0, 170.0, .Glide)
+    let x = std.f64.max(8.0, std.f64.min(h.menu.at.0 - if h.menu.kind == .Sort { w } else { 0.0 }, p.w - w - 8.0))
+    let y = std.f64.max(8.0, std.f64.min(h.menu.at.1, p.h - height - 8.0)) - (1.0 - here) * 8.0
+    p.region("outside",abdm.paint.rect(0.0,0.0,p.w,p.h))
+    p.region_with("outside", abdm.paint.rect(0.0,0.0,p.w,p.h), .Arrow, true)
+    let panel = abdm.paint.rect(x,y,w,height)
+    p.region("menu", panel)
+    let old = p.canvas.opacity
+    p.canvas.opacity = old * here
+    p.canvas.shadow(abdm.paint.rect(x,y+12.0,w,height),34.0,th.shadow)
+    p.canvas.fill_plain(panel,14.0,th.floating)
+    p.canvas.border(panel,14.0,1.0,th.line_2)
+    if header > 0.0 { p.write(h.menu.title,small.weighing(600),x+18.0,y+13.0,th.faint) }
+    let step = if p.take(.Down).is_some() { 1i64 } else if p.take(.Up).is_some() { -1 } else { 0 }
+    if p.take(.Tab) is .Some(k) { step = if k.shift { -1 } else { 1 } }
+    if step != 0 { h.menu.current = abdm.menus.next_entry(h.menu.entries,h.menu.current,step) }
+    let choose = p.take(.Return).is_some() || p.take(.Space).is_some() || p.take(.Right).is_some()
+    let top = y + 6.0 + header
+    for i in 0..h.menu.entries.len() {
+        let e = h.menu.entries[i].clone()
+        if e.apart { p.canvas.fill_plain(abdm.paint.rect(x+16.0,top+4.0,w-32.0,1.0),0.0,th.line); top += 9.0 }
+        let area = abdm.paint.rect(x+6.0,top,w-12.0,36.0)
+        let key = "entry/${h.menu.kind}/$i"
+        if !e.disabled {
+            p.region(key,area)
+            if p.hover(key) && h.menu.hover != i.to_i64() { h.menu.current = i.to_i64(); h.menu.hover = i.to_i64() }
+            if !p.hover(key) && h.menu.hover == i.to_i64() { h.menu.hover = -1; if h.menu.current == i.to_i64() && step == 0 { h.menu.current = -1 } }
+            if p.clicked(key) || (choose && h.menu.current == i.to_i64()) {
+                h.open_menu(mut p,e.opens,h.menu.at.0,h.menu.at.1)
+                if e.command == .SortBy {
+                    let sorts = abdm.listing.sorts()
+                    if e.argument < sorts.len() { h.list.sort_by(sorts[e.argument]); h.list_changed() }
+                } else if e.opens == .None { h.ask_for(e.command,e.argument) }
+                break
+            }
+            if h.menu.current == i.to_i64() { p.canvas.fill_plain(area,9.0,if p.is_down(key) { th.press } else if e.danger { abdm.paint.with_alpha(th.bad,0.14) } else { th.hover }) }
+        }
+        let ink = if e.disabled { abdm.paint.with_alpha(th.faint,0.7) } else if e.danger { th.bad } else { th.text }
+        p.icon(e.glyph,16.0,x+18.0,top+10.0,if e.disabled || e.danger { ink } else if e.checked { th.accent_ink } else { th.muted })
+        p.write(e.title,body.weighing(if e.checked { 600 } else { 400 }),x+46.0,top+9.0,ink)
+        if e.checked { p.icon(.Check,16.0,x+w-34.0,top+10.0,th.accent_ink) }
+        if e.opens != .None { p.icon(.ChevronRight,12.0,x+w-30.0,top+12.0,th.faint) }
+        if e.shortcut.len() > 0 { p.line(e.shortcut,small,abdm.paint.rect(x,top,w-18.0,36.0),.Right,th.faint) }
+        top += 36.0
+    }
+    p.canvas.opacity = old
+}
+
+fn Home.show_question(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi } {
+    let here = p.go_from("question",0.0,if h.is_asking { 1.0 } else { 0.0 },if h.is_asking { 260.0 } else { 130.0 },.Glide)
+    if h.is_asking { p.modal(); p.region("scrim",abdm.paint.rect(0.0,0.0,p.w,p.h)); p.region_with("scrim",abdm.paint.rect(0.0,0.0,p.w,p.h),.Arrow,true) }
+    if here <= 0.0 && !h.is_asking { return }
+    let (q,th,old) = (h.question.clone(),p.theme,p.canvas.opacity)
+    let title = abdm.letters.body().sized(17.0).weighing(600)
+    let a = p.lines_height(q.title,title,326.0)
+    let b = p.lines_height(q.text,abdm.letters.body(),326.0)
+    let extra = if q.option.len() > 0 { 16.0 + p.tick_height(q.option,326.0) } else { 0.0 }
+    let height = 102.0 + std.f64.max(48.0,a+6.0+b+extra)
+    let (x,y) = ((p.w-440.0)/2.0,(p.h-height)*0.42+(1.0-here)*18.0)
+    p.canvas.opacity = old * here
+    p.canvas.fill_plain(abdm.paint.rect(0.0,0.0,p.w,p.h),0.0,th.scrim)
+    p.canvas.shadow(abdm.paint.rect(x,y+18.0,440.0,height),48.0,th.shadow)
+    let panel = abdm.paint.rect(x,y,440.0,height)
+    p.canvas.fill_plain(panel,20.0,th.floating)
+    p.canvas.border(panel,20.0,1.0,th.line_2)
+    p.canvas.fill_plain(abdm.paint.rect(x+24.0,y+24.0,48.0,48.0),15.0,abdm.paint.with_alpha(if q.danger { th.bad } else { th.accent },0.15))
+    p.icon(q.glyph,24.0,x+36.0,y+36.0,if q.danger { th.bad } else { th.accent_ink })
+    let _ = p.lines(q.title,title,x+90.0,y+24.0,326.0,th.text)
+    let _ = p.lines(q.text,abdm.letters.body(),x+90.0,y+30.0+a,326.0,th.muted)
+    let yes = h.is_asking && p.take(.Return).is_some()
+    let no = h.is_asking && p.take(.Escape).is_some()
+    if extra > 0.0 && p.tick("question/tick",x+90.0,y+46.0+a+b,326.0,q.option,h.option,h.is_asking) { h.option = !h.option }
+    let kind: abdm.pane.Kind = if q.danger { .Danger } else { .Primary }
+    let w = p.button_width(q.yes,.None,kind)
+    if q.no.len() > 0 {
+        let v = p.button_width(q.no,.None,.Plain)
+        if p.button("question/no",abdm.paint.rect(x+406.0-w-v,y+height-58.0,v,34.0),q.no,.None,.Plain,h.is_asking) { no = true }
+    }
+    if p.button("question/yes",abdm.paint.rect(x+416.0-w,y+height-58.0,w,34.0),q.yes,.None,kind,h.is_asking) { yes = true }
+    if h.is_asking && (yes || no) {
+        h.is_asking = false
+        p.set_focus(if h.page == .Downloads { "list" } else { "" })
+        p.again(0.0)
+        if h.deleting is .Some(id) { if yes { h.asks.push(.Queue { id, change: .Delete }) }; h.deleting = .None }
+        else if h.rekey { if yes { h.asks.push(.NewKey) }; h.rekey = false }
+        else { h.asks.push(.Answer { yes, option: h.option }) }
+    }
+    p.canvas.opacity = old
+}
+
+fn Home.show_toast(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi } {
+    if h.toast.until < 0.0 { return }
+    if h.toast.until == 0.0 { h.toast.until = p.now + if h.toast.bad { 6000.0 } else { 2800.0 } }
+    let shown = p.now < h.toast.until
+    if shown { p.again(h.toast.until-p.now) }
+    let up = p.go_from("toast",0.0,if shown { 1.0 } else { 0.0 },400.0,.Spring { bounce: 15 })
+    if up <= 0.01 { return }
+    let font = abdm.letters.body().weighing(500)
+    let w = std.f64.min(p.w-80.0,62.0+p.letters.width(h.toast.text,font))
+    let (x,y) = ((p.w-w)/2.0,p.h-66.0*up)
+    let area = abdm.paint.rect(x,y,w,46.0)
+    if p.press_by_mouse("toast",area) { h.toast.until = p.now; p.again(0.0) }
+    p.canvas.shadow(abdm.paint.rect(x,y+10.0,w,46.0),28.0,p.theme.shadow)
+    p.canvas.fill_plain(area,23.0,if p.theme.dark { 0xFF262C3D } else { 0xFF1C2136 })
+    p.canvas.border(area,23.0,1.0,0x22FFFFFF)
+    p.icon(h.toast.glyph,16.0,x+16.0,y+15.0,if h.toast.bad { 0xFFFB7185 } else { 0xFF34D399 })
+    p.line(h.toast.text,font,abdm.paint.rect(x+42.0,y,w-62.0,46.0),.Left,0xFFF4F5FA)
+}

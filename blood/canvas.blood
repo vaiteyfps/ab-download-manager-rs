@@ -1,0 +1,428 @@
+/// Painting on the CPU: smooth shapes, gradients, soft light, and pictures of one colour (text and icons). All lengths are in
+/// logical pixels; the canvas knows how many physical ones each has.
+namespace abdm.paint
+
+/// A colour: opacity, red, green and blue, one byte each.
+pub fn argb(a: u32, rgb: u32) -> u32 { a << 24 | (rgb & 0xFF_FFFF) }
+/// The same colour with another opacity, from 0 to 1.
+pub fn with_alpha(c: u32, alpha: f64) -> u32 { argb((std.f64.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5).to_u32(), c) }
+pub fn alpha_of(c: u32) -> f64 { (c >> 24).to_f64() / 255.0 }
+
+/// Between two colours; `t` from 0 to 1. Colours that are not opaque count by their opacity.
+pub fn mix(a: u32, b: u32, t: f64) -> u32 {
+    if a == b || t <= 0.0 { return a }
+    if t >= 1.0 { return b }
+    let (from, to) = (alpha_of(a), alpha_of(b))
+    let alpha = from + (to - from) * t
+    if alpha <= 0.0 { return 0 }
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let (x, y) = ((a >> shift & 255).to_f64() * from, (b >> shift & 255).to_f64() * to)
+        out = out << 8 | (std.f64.clamp((x + (y - x) * t) / alpha, 0.0, 255.0) + 0.5).to_u32()
+    }
+    argb((alpha * 255.0 + 0.5).to_u32(), out)
+}
+
+@derive(Copy, Eq, std.Show)
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+pub fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect { Rect { x, y, w, h } }
+pub fn Rect.right(r: Rect) -> f64 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> f64 { r.y + r.h }
+pub fn Rect.has(r: Rect, x: f64, y: f64) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+/// Smaller by so much on every side.
+pub fn Rect.inset(r: Rect, by: f64) -> Rect { Rect { x: r.x + by, y: r.y + by, w: std.f64.max(r.w - by * 2.0, 0.0), h: std.f64.max(r.h - by * 2.0, 0.0) } }
+/// What both have in common.
+pub fn Rect.meet(r: Rect, o: Rect) -> Rect {
+    let (x, y) = (std.f64.max(r.x, o.x), std.f64.max(r.y, o.y))
+    Rect { x, y, w: std.f64.max(std.f64.min(r.right(), o.right()) - x, 0.0), h: std.f64.max(std.f64.min(r.bottom(), o.bottom()) - y, 0.0) }
+}
+
+/// What a shape is filled with. Places in a gradient go from 0 to 1.
+pub enum Brush {
+    Plain { colour: u32 }
+    /// `angle` in degrees: 0 goes up, 90 to the right.
+    Linear { angle: f64, stops: Vec<(f64, u32)> }
+    /// Around the middle, beginning at the top.
+    Conic { stops: Vec<(f64, u32)> }
+}
+
+pub fn plain(colour: u32) -> Brush { .Plain { colour } }
+
+/// The colour at a place of a gradient.
+pub fn colour_at(stops: Vec<(f64, u32)>, t: f64) -> u32 {
+    let last = stops.len() - 1
+    if t <= stops[0].0 { return stops[0].1 }
+    for i in 0..last {
+        let (from, to) = (stops[i], stops[i + 1])
+        if t < to.0 { return mix(from.1, to.1, (t - from.0) / std.f64.max(to.0 - from.0, 1e-9)) }
+    }
+    stops[last].1
+}
+
+/// A picture that only says how much of each pixel is covered (0 to 255). The tag says which one it is: another mask has another tag.
+pub struct Mask { pub w: u64, pub h: u64, pub cover: Vec<u8>, pub tag: u64 = 0 }
+
+/// A picture with colours that are multiplied with their opacity already. It has a tag, too.
+pub struct Picture { pub w: u64, pub h: u64, pub px: Vec<u32>, pub tag: u64 = 0 }
+
+/// Something that was painted, or would be: where, and a number that is another one if it looks different.
+@derive(Copy)
+struct Mark { area: (i64, i64, i64, i64), tag: u64 }
+
+pub struct Canvas {
+    pub w: u64
+    pub h: u64
+    /// Opaque: 0xFFRRGGBB.
+    pub px: Vec<u32>
+    pub scale: f64
+    /// Nothing is painted outside of this (physical pixels: left, top, right, bottom).
+    clip: (i64, i64, i64, i64)
+    /// Everything is painted with this opacity.
+    pub opacity: f64 = 1.0
+    /// Nothing is painted, only noted. So a window finds out what has changed since its last picture.
+    is_dry: bool = false
+    marks: Vec<Mark> = []
+    shown: Vec<Mark> = []
+    /// Only these places are painted.
+    pub places: Vec<(i64, i64, i64, i64)>
+}
+
+pub fn canvas(w: u64, h: u64, scale: f64) -> Canvas { Canvas { w, h, px: Vec.filled<u32>(w * h, 0xFF00_0000), scale, clip: (0, 0, w.to_i64(), h.to_i64()), places: [(0, 0, w.to_i64(), h.to_i64())] } }
+
+/// Get another size. What was painted is lost.
+pub fn Canvas.resize(mut c: Canvas, w: u64, h: u64, scale: f64) {
+    if c.w != w || c.h != h { c.px = Vec.filled<u32>(w * h, 0xFF00_0000) }
+    c.w = w
+    c.h = h
+    c.scale = scale
+    c.clip = (0, 0, w.to_i64(), h.to_i64())
+    c.shown = []
+    c.places = [c.clip]
+}
+
+// ------------------------------------------------------------------ only what has changed
+
+/// Begin to note what would be painted.
+pub fn Canvas.look(mut c: Canvas) { c.is_dry = true; c.marks = [] }
+
+/// Everything was noted. From now on it is painted, but only where something is different from the last picture. Returns whether
+/// anything is.
+pub fn Canvas.looked(mut c: Canvas) -> bool {
+    c.is_dry = false
+    let all = (0i64, 0i64, c.w.to_i64(), c.h.to_i64())
+    let marks = std.mem.replace(mut c.marks, [])
+    let changed: Vec<(i64, i64, i64, i64)> = []
+    if c.shown.is_empty() { changed.push(all) } else {
+        // Most of it is the same, and in the same order. What is left in the middle is compared with each other.
+        let (n, m, first, end) = (c.shown.len(), marks.len(), 0u64, 0u64)
+        while first < n && first < m && c.shown[first].same(marks[first]) { first += 1 }
+        while end < n - first && end < m - first && c.shown[n - 1 - end].same(marks[m - 1 - end]) { end += 1 }
+        let count = Map.new<u64, i64>()
+        for i in first..n - end { let t = c.shown[i].tag; count.insert(t, (count.lookup(t) ?? 0) + 1) }
+        for i in first..m - end { let t = marks[i].tag; count.insert(t, (count.lookup(t) ?? 0) - 1) }
+        for i in first..n - end { if (count.lookup(c.shown[i].tag) ?? 0) > 0 { add_place(mut changed, c.shown[i].area) } }
+        for i in first..m - end { if (count.lookup(marks[i].tag) ?? 0) < 0 { add_place(mut changed, marks[i].area) } }
+    }
+    c.shown = marks
+    c.places = changed
+    !c.places.is_empty()
+}
+/// The next picture is painted all over.
+pub fn Canvas.forget_picture(mut c: Canvas) { c.shown = [] }
+/// Whether things are only noted at the moment.
+pub fn Canvas.is_looking(c: Canvas) -> bool { c.is_dry }
+
+priv fn Mark.same(a: Mark, b: Mark) -> bool { a.tag == b.tag }
+
+/// Add a place to these. Those that touch each other become one, so that nothing is painted twice, and there are never many.
+priv fn add_place(mut all: Vec<(i64, i64, i64, i64)>, r: (i64, i64, i64, i64)) {
+    let r = r
+    let i = 0u64
+    while i < all.len() {
+        let o = all[i]
+        let apart = o.2 < r.0 || r.2 < o.0 || o.3 < r.1 || r.3 < o.1
+        if apart && all.len() < 12 { i += 1; continue }
+        r = (std.num.min(o.0, r.0), std.num.min(o.1, r.1), std.num.max(o.2, r.2), std.num.max(o.3, r.3))
+        let last = all.len() - 1
+        all[i] = all[last]
+        let _ = try all.pop()
+        i = 0
+    }
+    all.push(r)
+}
+
+/// Mix another number into a tag.
+pub fn tagged(tag: u64, n: u64) -> u64 { let h = std.u64.wrapping_mul(tag ^ n, 0x9E37_79B9_7F4A_7C15); h ^ (h >> 29) }
+pub fn tag_of_text(tag: u64, text: str) -> u64 {
+    let t = tagged(tag, text.len())
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() { t = tagged(t, bytes[i].to_u64()) }
+    t
+}
+priv fn Brush.tag(b: Brush) -> u64 {
+    match b {
+        .Plain { colour } => colour.to_u64()
+        .Linear { angle, stops } => { let t = std.f64.to_bits(angle); for s in stops { t = tagged(tagged(t, std.f64.to_bits(s.0)), s.1.to_u64()) }; t }
+        .Conic { stops } => { let t = 7u64; for s in stops { t = tagged(tagged(t, std.f64.to_bits(s.0)), s.1.to_u64()) }; t }
+    }
+}
+
+/// Where something is painted now, of these physical pixels. `tag` says what it is.
+fn Canvas.parts(mut c: Canvas, r: (i64, i64, i64, i64), tag: u64) -> Vec<(i64, i64, i64, i64)> {
+    let area = (std.num.max(r.0, c.clip.0), std.num.max(r.1, c.clip.1), std.num.min(r.2, c.clip.2), std.num.min(r.3, c.clip.3))
+    if area.0 >= area.2 || area.1 >= area.3 { return [] }
+    if c.is_dry {
+        let t = tagged(tag, std.f64.to_bits(c.opacity))
+        for n in [r.0, r.1, r.2, r.3, area.0, area.1, area.2, area.3] { t = tagged(t, (n + 1_000_000).to_u64()) }
+        c.marks.push(Mark { area, tag: t })
+        return []
+    }
+    let parts: Vec<(i64, i64, i64, i64)> = []
+    for p in c.places {
+        let part = (std.num.max(p.0, area.0), std.num.max(p.1, area.1), std.num.min(p.2, area.2), std.num.min(p.3, area.3))
+        if part.0 < part.2 && part.1 < part.3 { parts.push(part) }
+    }
+    parts
+}
+/// The same for something that others know how to paint: whether it has to be painted now.
+pub fn Canvas.notes(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, tag: u64) -> bool { !c.parts((x, y, x + w, y + h), tag).is_empty() }
+
+priv fn snap(x: f64) -> i64 { std.f64.floor(x + 0.5).to_i64() }
+
+/// A rectangle in physical pixels, with its edges between two of them.
+pub fn Canvas.snapped(c: Canvas, r: Rect) -> (i64, i64, i64, i64) { (snap(r.x * c.scale), snap(r.y * c.scale), snap(r.right() * c.scale), snap(r.bottom() * c.scale)) }
+
+/// Paint only inside of this from now on, until `unclip` gets what this returns.
+pub fn Canvas.clip_to(mut c: Canvas, r: Rect) -> (i64, i64, i64, i64) {
+    let old = c.clip
+    let s = c.snapped(r)
+    c.clip = (std.num.max(s.0, old.0), std.num.max(s.1, old.1), std.num.min(s.2, old.2), std.num.min(s.3, old.3))
+    old
+}
+/// The part of a rectangle that can be seen.
+pub fn Canvas.seen_of(c: Canvas, r: Rect) -> Rect {
+    let k = c.clip
+    r.meet(Rect { x: k.0.to_f64() / c.scale, y: k.1.to_f64() / c.scale, w: std.num.max(k.2 - k.0, 0).to_f64() / c.scale, h: std.num.max(k.3 - k.1, 0).to_f64() / c.scale })
+}
+pub fn Canvas.unclip(mut c: Canvas, old: (i64, i64, i64, i64)) { c.clip = old }
+/// Whether nothing of this can be seen.
+pub fn Canvas.is_hidden(c: Canvas, r: Rect) -> bool {
+    let s = c.snapped(r)
+    s.2 <= c.clip.0 || s.3 <= c.clip.1 || s.0 >= c.clip.2 || s.1 >= c.clip.3
+}
+
+/// `over` with this opacity (0 to 256) on an opaque colour.
+priv fn blend(under: u32, over: u32, a: u32) -> u32 {
+    let b = 256 - a
+    let red_blue = ((under & 0xFF_00FF) * b + (over & 0xFF_00FF) * a + 0x80_0080) >> 8 & 0xFF_00FF
+    let green = ((under & 0xFF00) * b + (over & 0xFF00) * a + 0x8000) >> 8 & 0xFF00
+    0xFF00_0000 | red_blue | green
+}
+
+fn Canvas.dot(mut c: Canvas, at: u64, colour: u32, cover: f64) {
+    let a = (cover * (colour >> 24).to_f64() * 256.0 / 255.0 + 0.5).to_u32()
+    if a > 0 { c.px[at] = if a >= 256 { 0xFF00_0000 | colour } else { blend(c.px[at], colour, a) } }
+}
+
+/// How far a point is outside of a rectangle with round corners (inside, it is below 0). `x` and `y` from its middle.
+priv fn distance(x: f64, y: f64, half_w: f64, half_h: f64, radius: f64) -> f64 {
+    let (dx, dy) = (std.f64.abs(x) - half_w + radius, std.f64.abs(y) - half_h + radius)
+    if dx > 0.0 && dy > 0.0 { std.f64.sqrt(dx * dx + dy * dy) - radius } else { std.f64.max(dx, dy) - radius }
+}
+
+pub fn Canvas.fill(mut c: Canvas, r: Rect, radius: f64, brush: Brush) { c.shape(r, r, radius, 0.0, brush) }
+pub fn Canvas.fill_plain(mut c: Canvas, r: Rect, radius: f64, colour: u32) { if colour >> 24 != 0 { c.shape(r, r, radius, 0.0, .Plain { colour }) } }
+/// A line of this width along the inside of a rectangle.
+pub fn Canvas.border(mut c: Canvas, r: Rect, radius: f64, width: f64, colour: u32) { if width > 0.0 && colour >> 24 != 0 { c.shape(r, r, radius, width, .Plain { colour }) } }
+
+/// What of `part` lies in a rectangle with round corners. The brush goes over `part`.
+pub fn Canvas.fill_part(mut c: Canvas, r: Rect, radius: f64, part: Rect, brush: Brush) {
+    let old = c.clip_to(part)
+    c.shape(r, part, radius, 0.0, brush)
+    c.unclip(old)
+}
+
+/// A rectangle with round corners, or only its border if that has a width.
+priv fn Canvas.shape(mut c: Canvas, r: Rect, over: Rect, radius: f64, border: f64, brush: Brush) {
+    let s = c.snapped(r)
+    let (w, h) = ((s.2 - s.0).to_f64(), (s.3 - s.1).to_f64())
+    if w <= 0.0 || h <= 0.0 || c.opacity <= 0.0 { return }
+    let o = c.snapped(over)
+    let tag = tagged(tagged(brush.tag(), std.f64.to_bits(radius)), std.f64.to_bits(border))
+    for n in [o.0, o.1, o.2, o.3] { tag = tagged(tag, (n + 1_000_000).to_u64()) }
+    let parts = c.parts(s, tag)
+    if parts.is_empty() { return }
+    let radius = std.f64.min(radius * c.scale, std.f64.min(w, h) / 2.0)
+    let line = if border > 0.0 { std.f64.max(std.f64.floor(border * c.scale + 0.5), 1.0) } else { 0.0 }
+    let (half_w, half_h) = (w / 2.0, h / 2.0)
+    // The room of the brush, and how far its middle is from the middle of the shape.
+    let (brush_w, brush_h) = ((o.2 - o.0).to_f64(), (o.3 - o.1).to_f64())
+    let (off_x, off_y) = ((o.0 - s.0).to_f64() + brush_w / 2.0 - half_w, (o.1 - s.1).to_f64() + brush_h / 2.0 - half_h)
+    // Along a gradient: how much each step to the right and down moves on.
+    let (kind, step_x, step_y, colour): (u8, f64, f64, u32) = match brush {
+        .Plain { colour } => (0u8, 0.0, 0.0, colour)
+        .Linear { angle, .. } => {
+            let turn = angle * std.f64.PI / 180.0
+            let (sin, cos) = (std.f64.sin(turn), std.f64.cos(turn))
+            let length = std.f64.max(std.f64.abs(brush_w * sin) + std.f64.abs(brush_h * cos), 0.001)
+            (1u8, sin / length, -cos / length, 0u32)
+        }
+        .Conic { .. } => (2u8, 0.0, 0.0, 0u32)
+    }
+    // A gradient is worked out once, in fine steps.
+    let shades: Vec<u32> = []
+    match brush { .Plain { .. } => (), .Linear { stops, .. } | .Conic { stops } => for i in 0..=1024u32 { shades.push(colour_at(stops, i.to_f64() / 1024.0)) } }
+    let edge = std.num.max(std.f64.ceil(std.f64.max(radius, line)).to_i64() + 1, 1)
+    for k in parts { for y in k.1..k.3 {
+        let dy = (y - s.1).to_f64() + 0.5 - half_h
+        let is_middle = y - s.1 >= edge && s.3 - 1 - y >= edge
+        let row = y.to_u64() * c.w
+        let x = k.0
+        while x < k.2 {
+            // Between the left and right edge, a row in the middle is all covered, or not at all.
+            let is_inside = is_middle && x - s.0 >= edge && s.2 - 1 - x >= edge
+            if is_inside && line > 0.0 { x = std.num.max(s.2 - edge, x + 1); continue }
+            let dx = (x - s.0).to_f64() + 0.5 - half_w
+            let cover = 1.0
+            if !is_inside {
+                cover = std.f64.clamp(0.5 - distance(dx, dy, half_w, half_h, radius), 0.0, 1.0)
+                if line > 0.0 { cover -= std.f64.clamp(0.5 - distance(dx, dy, half_w - line, half_h - line, std.f64.max(radius - line, 0.0)), 0.0, 1.0) }
+            }
+            if cover > 0.0 {
+                let shade = colour
+                if kind == 1 { shade = shades[(std.f64.clamp(0.5 + (dx - off_x) * step_x + (dy - off_y) * step_y, 0.0, 1.0) * 1024.0).to_u64()] }
+                else if kind == 2 {
+                    let turn = std.f64.atan2(dx, -dy) / (2.0 * std.f64.PI)
+                    shade = shades[((if turn < 0.0 { turn + 1.0 } else { turn }) * 1024.0).to_u64()]
+                }
+                c.dot(row + x.to_u64(), shade, cover * c.opacity)
+            }
+            x += 1
+        }
+    } }
+}
+
+/// The part of a bell curve (with the width `sigma`) that lies below `x`.
+priv fn below(x: f64, sigma: f64) -> f64 { 0.5 + 0.5 * std.f64.erf(x / (sigma * 1.4142135623730951)) }
+
+/// The soft light or shadow of a rectangle: what it looks like when it is blurred over `blur`.
+pub fn Canvas.shadow(mut c: Canvas, r: Rect, blur: f64, colour: u32) {
+    if colour >> 24 == 0 { return }
+    let s = c.snapped(r)
+    let sigma = std.f64.max(blur * c.scale / 2.0, 0.5)
+    let reach = std.f64.ceil(sigma * 3.0).to_i64()
+    let parts = c.parts((s.0 - reach, s.1 - reach, s.2 + reach, s.3 + reach), tagged(tagged(99, std.f64.to_bits(blur)), colour.to_u64()))
+    for k in parts {
+    let (left, right) = (k.0, k.2)
+    let across: Vec<f64> = []
+    for x in left..right { across.push(below((s.2 - x).to_f64() - 0.5, sigma) - below((s.0 - x).to_f64() - 0.5, sigma)) }
+    for y in k.1..k.3 {
+        let down = (below((s.3 - y).to_f64() - 0.5, sigma) - below((s.1 - y).to_f64() - 0.5, sigma)) * c.opacity
+        if down < 0.002 { continue }
+        let row = y.to_u64() * c.w
+        for x in left..right { c.dot(row + x.to_u64(), colour, across[(x - left).to_u64()] * down) }
+    }
+    }
+}
+
+/// Paint a mask in one colour. `x` and `y` are physical pixels.
+pub fn Canvas.stamp(mut c: Canvas, m: Mask, x: i64, y: i64, colour: u32) {
+    if colour >> 24 == 0 || c.opacity <= 0.0 { return }
+    let strength = (colour >> 24).to_f64() / 255.0 * c.opacity * 256.0 / 255.0
+    for k in c.parts((x, y, x + m.w.to_i64(), y + m.h.to_i64()), tagged(m.tag, colour.to_u64())) { for row in k.1..k.3 {
+        let (from, to) = ((row - y).to_u64() * m.w, row.to_u64() * c.w)
+        for column in k.0..k.2 {
+            let cover = m.cover[from + (column - x).to_u64()]
+            if cover == 0 { continue }
+            let (at, a) = (to + column.to_u64(), (cover.to_f64() * strength + 0.5).to_u32())
+            c.px[at] = blend(c.px[at], colour, std.num.min(a, 256))
+        }
+    } }
+}
+
+/// Paint a picture as it is. `x` and `y` are physical pixels.
+pub fn Canvas.show(mut c: Canvas, p: Picture, x: i64, y: i64) {
+    for k in c.parts((x, y, x + p.w.to_i64(), y + p.h.to_i64()), p.tag) { for row in k.1..k.3 {
+        let (from, to) = ((row - y).to_u64() * p.w, row.to_u64() * c.w)
+        for column in k.0..k.2 {
+            let (over, at) = (p.px[from + (column - x).to_u64()], to + column.to_u64())
+            let a = over >> 24
+            if a == 255 && c.opacity >= 1.0 { c.px[at] = over; continue }
+            if a == 0 { continue }
+            let (part, out) = ((c.opacity * 256.0 + 0.5).to_u32(), 0u32)
+            let left = 256 - (a * part / 255)
+            for shift in [16u32, 8, 0] { out = out << 8 | std.num.min(((over >> shift & 255) * part + (c.px[at] >> shift & 255) * left + 128) >> 8, 255) }
+            c.px[at] = 0xFF00_0000 | out
+        }
+    } }
+}
+
+// ------------------------------------------------------------------ tests
+
+test "colours mix" {
+    assert mix(0xFF000000, 0xFFFFFFFF, 0.5) == 0xFF808080 && mix(0xFF102030, 0xFF405060, 0.0) == 0xFF102030 && mix(0xFF102030, 0xFF405060, 1.0) == 0xFF405060
+    // What cannot be seen gives no colour.
+    assert mix(0x00FF0000, 0xFF0000FF, 0.5) == 0x800000FF
+    assert with_alpha(0xFF123456, 0.5) == 0x80123456
+    assert blend(0xFF000000, 0xFFFFFFFF, 256) == 0xFFFFFFFF && blend(0xFF0B0C12, 0xFFFFFFFF, 0) == 0xFF0B0C12
+}
+
+test "shapes have smooth corners" {
+    let c = canvas(20, 20, 1.0)
+    c.fill_plain(rect(2.0, 2.0, 16.0, 16.0), 8.0, 0xFFFFFFFF)
+    assert (c.px[10 * 20 + 10] & 255) == 255 && (c.px[2 * 20 + 2] & 255) == 0 && (c.px[20 + 10] & 255) == 0 && (c.px[2 * 20 + 9] & 255) > 200
+    // Some pixels are covered only partly, and it is the same on all sides.
+    let partly = 0u32
+    for i in 0..400u64 { let v = c.px[i] & 255; if v > 0 && v < 255 { partly += 1 }; assert v == c.px[399 - i] & 255 }
+    assert partly > 8
+    // A border leaves the middle alone.
+    let b = canvas(20, 20, 1.0)
+    b.border(rect(2.0, 2.0, 16.0, 16.0), 4.0, 1.0, 0xFFFFFFFF)
+    assert (b.px[10 * 20 + 2] & 255) == 255 && (b.px[10 * 20 + 3] & 255) == 0 && (b.px[10 * 20 + 10] & 255) == 0 && (b.px[10 * 20 + 17] & 255) == 255
+}
+
+test "nothing is painted outside" {
+    let c = canvas(10, 10, 1.0)
+    let old = c.clip_to(rect(2.0, 2.0, 3.0, 3.0))
+    c.fill_plain(rect(-5.0, -5.0, 30.0, 30.0), 0.0, 0xFFFFFFFF)
+    c.shadow(rect(-5.0, -5.0, 30.0, 30.0), 6.0, 0xFFFFFFFF)
+    c.unclip(old)
+    let painted = 0u32
+    for p in c.px { if p != 0xFF000000 { painted += 1 } }
+    assert painted == 9
+    c.fill_plain(rect(-5.0, -5.0, 30.0, 30.0), 3.0, 0xFFFFFFFF)
+    c.fill_plain(rect(5.0, 5.0, 0.0, 3.0), 3.0, 0xFFFFFFFF)
+    c.stamp(Mask { w: 3, h: 3, cover: Vec.filled<u8>(9, 255) }, 8, -1, 0xFF000000)
+    assert c.px[8] == 0xFF000000 && c.px[7] == 0xFFFFFFFF
+}
+
+test "gradients go where they should" {
+    let c = canvas(100, 10, 1.0)
+    c.fill(rect(0.0, 0.0, 100.0, 10.0), 0.0, .Linear { angle: 90.0, stops: [(0.0, 0xFF000000), (1.0, 0xFFFFFFFF)] })
+    assert (c.px[0] & 255) < 4 && (c.px[99] & 255) > 250 && (c.px[50] & 255) > 120 && (c.px[50] & 255) < 136 && c.px[50] == c.px[950]
+    let d = canvas(21, 21, 1.0)
+    d.fill(rect(0.0, 0.0, 21.0, 21.0), 0.0, .Conic { stops: [(0.0, 0xFF0000FF), (0.5, 0xFF0000FF), (0.5, 0xFF00FF00), (1.0, 0xFF00FF00)] })
+    assert d.px[10 * 21 + 18] == 0xFF0000FF && d.px[10 * 21 + 2] == 0xFF00FF00
+}
+
+test "only what has changed is painted" {
+    let c = canvas(100, 100, 1.0)
+    let play = 0u32
+    // The first picture is all new, the second one the same, then something moves, and then something is gone.
+    for (x, others, count, places) in [(10.0f64, true, 10_000u32, 1u64), (10.0, true, 0, 0), (12.0, true, 120, 1), (12.0, false, 100, 1)] {
+        for p in 0..10_000u64 { c.px[p] = 0 }
+        for is_dry in [true, false] {
+            if is_dry { c.look() }
+            c.fill_plain(rect(0.0, 0.0, 100.0, 100.0), 0.0, 0xFF202020)
+            c.fill_plain(rect(x, 10.0, 10.0, 10.0), 0.0, 0xFFFFFFFF)
+            if others { c.fill_plain(rect(60.0, 60.0, 10.0, 10.0), 0.0, 0xFF00FF00) }
+            if is_dry { let any = c.looked(); assert any == (places > 0) && c.places.len() == places }
+        }
+        let painted = 0u32
+        for p in c.px { if p != 0 { painted += 1 } }
+        assert painted == count
+        play += 1
+    }
+    assert play == 4
+}

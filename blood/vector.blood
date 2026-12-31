@@ -1,0 +1,295 @@
+/// Drawings made of lines and curves: reads SVG paths, and paints them as a mask with smooth edges.
+namespace abdm.vector
+
+/// Lines from point to point.
+pub struct Line { pub points: Vec<(f64, f64)>, pub closed: bool }
+
+struct Pen { lines: Vec<Line>, x: f64, y: f64, start: (f64, f64), control: (f64, f64) }
+
+priv fn Pen.move_to(mut p: Pen, x: f64, y: f64) {
+    p.lines.push(Line { points: [(x, y)], closed: false })
+    p.x = x
+    p.y = y
+    p.start = (x, y)
+    p.control = (x, y)
+}
+
+priv fn Pen.line_to(mut p: Pen, x: f64, y: f64) {
+    let last = p.lines.len()
+    // After "z", a path goes on where it began.
+    if last == 0 || p.lines[last - 1].closed { p.lines.push(Line { points: [(p.x, p.y)], closed: false }) }
+    let at = p.lines.len() - 1
+    p.lines[at].points.push((x, y))
+    p.x = x
+    p.y = y
+    p.control = (x, y)
+}
+
+priv fn Pen.curve_to(mut p: Pen, a: (f64, f64), b: (f64, f64), c: (f64, f64)) {
+    let (x, y) = (p.x, p.y)
+    for i in 1..=16u32 {
+        let t = i.to_f64() / 16.0
+        let u = 1.0 - t
+        let (k0, k1, k2, k3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+        p.line_to(k0 * x + k1 * a.0 + k2 * b.0 + k3 * c.0, k0 * y + k1 * a.1 + k2 * b.1 + k3 * c.1)
+    }
+    p.control = b
+}
+
+/// Part of a circle or an ellipse, as SVG describes it.
+priv fn Pen.arc_to(mut p: Pen, rx: f64, ry: f64, turn: f64, large: bool, sweep: bool, x: f64, y: f64) {
+    let (rx, ry) = (std.f64.abs(rx), std.f64.abs(ry))
+    if rx == 0.0 || ry == 0.0 || (p.x == x && p.y == y) { p.line_to(x, y); return }
+    let phi = turn * std.f64.PI / 180.0
+    let (cos, sin) = (std.f64.cos(phi), std.f64.sin(phi))
+    let (dx, dy) = ((p.x - x) / 2.0, (p.y - y) / 2.0)
+    let (px, py) = (cos * dx + sin * dy, cos * dy - sin * dx)
+    let grow = std.f64.sqrt(std.f64.max(px * px / (rx * rx) + py * py / (ry * ry), 1.0))
+    let (rx, ry) = (rx * grow, ry * grow)
+    let below = rx * rx * py * py + ry * ry * px * px
+    let root = std.f64.sqrt(std.f64.max(rx * rx * ry * ry - below, 0.0) / below)
+    let k = if large == sweep { -root } else { root }
+    let (cx, cy) = (k * rx * py / ry, -k * ry * px / rx)
+    let (mx, my) = (cos * cx - sin * cy + (p.x + x) / 2.0, sin * cx + cos * cy + (p.y + y) / 2.0)
+    let from = std.f64.atan2((py - cy) / ry, (px - cx) / rx)
+    let to = std.f64.atan2((-py - cy) / ry, (-px - cx) / rx)
+    let by = to - from
+    if sweep && by < 0.0 { by += 2.0 * std.f64.PI }
+    if !sweep && by > 0.0 { by -= 2.0 * std.f64.PI }
+    let steps = std.f64.ceil(std.f64.abs(by) / 0.13).to_u32() + 1
+    for i in 1..steps {
+        let at = from + by * i.to_f64() / steps.to_f64()
+        let (a, b) = (rx * std.f64.cos(at), ry * std.f64.sin(at))
+        p.line_to(cos * a - sin * b + mx, sin * a + cos * b + my)
+    }
+    p.line_to(x, y)
+}
+
+/// Reads the numbers and letters of a path.
+struct Reader { bytes: Vec<u8>, at: u64 }
+
+priv fn Reader.skip(mut r: Reader) { while r.at < r.bytes.len() && (r.bytes[r.at] == 32 || r.bytes[r.at] == 44) { r.at += 1 } }
+
+priv fn Reader.number(mut r: Reader) -> f64 {
+    r.skip()
+    let sign: f64 = 1.0
+    if r.at < r.bytes.len() && (r.bytes[r.at] == 45 || r.bytes[r.at] == 43) { if r.bytes[r.at] == 45 { sign = -1.0 }; r.at += 1 }
+    let (value, place, has_dot): (f64, f64, bool) = (0.0, 1.0, false)
+    while r.at < r.bytes.len() {
+        let b = r.bytes[r.at]
+        if b == 46 && !has_dot { has_dot = true }
+        else if b >= 48 && b <= 57 {
+            if has_dot { place /= 10.0; value += (b - 48).to_f64() * place } else { value = value * 10.0 + (b - 48).to_f64() }
+        } else { break }
+        r.at += 1
+    }
+    sign * value
+}
+
+/// 0 or 1. The next number may follow without a space.
+priv fn Reader.flag(mut r: Reader) -> bool {
+    r.skip()
+    let on = r.at < r.bytes.len() && r.bytes[r.at] == 49
+    r.at += 1
+    on
+}
+
+/// The lines of an SVG path. What it cannot read ends it.
+pub fn path(d: str) -> Vec<Line> {
+    let r = Reader { bytes: std.slice.to_vec(std.bytes.of_str(d)), at: 0 }
+    let p = Pen { lines: [], x: 0.0, y: 0.0, start: (0.0, 0.0), control: (0.0, 0.0) }
+    let step = 0u8
+    loop {
+        r.skip()
+        if r.at >= r.bytes.len() { break }
+        let b = r.bytes[r.at]
+        if b >= 65 { step = b; r.at += 1 } else if step == 0 || step == 90 || step == 122 { break }
+        let small = step >= 97
+        let (ox, oy): (f64, f64) = if small { (p.x, p.y) } else { (0.0, 0.0) }
+        match if small { step - 32 } else { step } {
+            77 => { let (x, y) = (ox + r.number(), oy + r.number()); p.move_to(x, y); step = if small { 108 } else { 76 } }
+            76 => { let (x, y) = (ox + r.number(), oy + r.number()); p.line_to(x, y) }
+            72 => { let (x, y) = (ox + r.number(), p.y); p.line_to(x, y) }
+            86 => { let (x, y) = (p.x, oy + r.number()); p.line_to(x, y) }
+            67 => {
+                let (a, b) = ((ox + r.number(), oy + r.number()), (ox + r.number(), oy + r.number()))
+                let c = (ox + r.number(), oy + r.number())
+                p.curve_to(a, b, c)
+            }
+            83 => {
+                let a = (2.0 * p.x - p.control.0, 2.0 * p.y - p.control.1)
+                let (b, c) = ((ox + r.number(), oy + r.number()), (ox + r.number(), oy + r.number()))
+                p.curve_to(a, b, c)
+            }
+            65 => {
+                let (rx, ry, turn, large, sweep) = (r.number(), r.number(), r.number(), r.flag(), r.flag())
+                let (x, y) = (ox + r.number(), oy + r.number())
+                p.arc_to(rx, ry, turn, large, sweep, x, y)
+            }
+            90 => {
+                let last = p.lines.len()
+                if last > 0 { p.lines[last - 1].closed = true }
+                let start = p.start
+                p.x = start.0
+                p.y = start.1
+                p.control = start
+            }
+            _ => break
+        }
+    }
+    p.lines
+}
+
+/// Everything `by` times as large, and moved.
+pub fn placed(lines: Vec<Line>, by: f64, dx: f64, dy: f64) -> Vec<Line> {
+    let all: Vec<Line> = []
+    for line in lines {
+        let points: Vec<(f64, f64)> = []
+        for q in line.points { points.push((q.0 * by + dx, q.1 * by + dy)) }
+        all.push(Line { points, closed: line.closed })
+    }
+    all
+}
+
+/// Each row of pixels is looked at this often.
+const ROWS: u32 = 8
+
+/// How much of each pixel lies inside of these lines (0 to 1).
+pub fn filled(lines: Vec<Line>, w: u64, h: u64, even_odd: bool) -> Vec<f64> {
+    let cover = Vec.filled<f64>(w * h, 0.0)
+    for row in 0..h * ROWS.to_u64() {
+        let y = (row.to_f64() + 0.5) / ROWS.to_f64()
+        let crossings: Vec<(f64, i32)> = []
+        for line in lines {
+            let n = line.points.len()
+            for i in 0..n {
+                let (a, b) = (line.points[i], line.points[if i + 1 == n { 0 } else { i + 1 }])
+                if (a.1 <= y) == (b.1 <= y) { continue }
+                crossings.push((a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0), if a.1 <= y { 1i32 } else { -1 }))
+            }
+        }
+        // There are only a few of them.
+        for i in 1..std.num.max(crossings.len(), 1) {
+            let j = i
+            while j > 0 && crossings[j].0 < crossings[j - 1].0 { let (a, b) = (crossings[j], crossings[j - 1]); crossings[j] = b; crossings[j - 1] = a; j -= 1 }
+        }
+        let (winding, from): (i32, f64) = (0, 0.0)
+        for c in crossings {
+            let was = if even_odd { winding % 2 != 0 } else { winding != 0 }
+            winding += c.1
+            let is = if even_odd { winding % 2 != 0 } else { winding != 0 }
+            if !was && is { from = c.0 } else if was && !is { span(mut cover, row / ROWS.to_u64() * w, w, from, c.0) }
+        }
+    }
+    cover
+}
+
+/// Add one row of a filled shape, from `a` to `b`.
+priv fn span(mut cover: Vec<f64>, row: u64, w: u64, a: f64, b: f64) {
+    let (a, b) = (std.f64.clamp(a, 0.0, w.to_f64()), std.f64.clamp(b, 0.0, w.to_f64()))
+    if b <= a { return }
+    let x = std.f64.floor(a).to_u64()
+    while x < w && x.to_f64() < b {
+        let part = std.f64.min(b, x.to_f64() + 1.0) - std.f64.max(a, x.to_f64())
+        cover[row + x] += part / ROWS.to_f64()
+        x += 1
+    }
+}
+
+/// How much of each pixel is covered by a pen of this width that goes along the lines. Its ends and corners are round.
+pub fn stroked(lines: Vec<Line>, w: u64, h: u64, width: f64) -> Vec<f64> {
+    let half = width / 2.0
+    // First how near each pixel is to a line.
+    let near = Vec.filled<f64>(w * h, 1.0e9)
+    for line in lines {
+        let n = line.points.len()
+        let count = if line.closed || n == 1 { n } else { n - 1 }
+        for i in 0..count {
+            let (a, b) = (line.points[i], line.points[if i + 1 == n { 0 } else { i + 1 }])
+            let (left, right) = reach(a.0, b.0, half, w)
+            let (top, bottom) = reach(a.1, b.1, half, h)
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+            let length = dx * dx + dy * dy
+            for y in top..bottom {
+                for x in left..right {
+                    let (px, py) = (x.to_f64() + 0.5 - a.0, y.to_f64() + 0.5 - a.1)
+                    let t = if length > 0.0 { std.f64.clamp((px * dx + py * dy) / length, 0.0, 1.0) } else { 0.0 }
+                    let (ex, ey) = (px - t * dx, py - t * dy)
+                    let d = ex * ex + ey * ey
+                    if d < near[y * w + x] { near[y * w + x] = d }
+                }
+            }
+        }
+    }
+    for i in 0..near.len() {
+        let d = near[i]
+        near[i] = if d > 1.0e8 { 0.0 } else { std.f64.clamp(half + 0.5 - std.f64.sqrt(d), 0.0, std.f64.min(width, 1.0)) }
+    }
+    near
+}
+
+/// The pixels that a line from `a` to `b` can touch.
+priv fn reach(a: f64, b: f64, half: f64, size: u64) -> (u64, u64) {
+    let top = size.to_f64()
+    (std.f64.clamp(std.f64.floor(std.f64.min(a, b) - half - 1.0), 0.0, top).to_u64(), std.f64.clamp(std.f64.ceil(std.f64.max(a, b) + half + 1.0), 0.0, top).to_u64())
+}
+
+/// An icon, `size` physical pixels wide and high.
+pub fn icon(g: abdm.icons.Glyph, size: u64) -> abdm.paint.Mask {
+    let total = Vec.filled<f64>(size * size, 0.0)
+    let by = size.to_f64() / 24.0
+    for shape in abdm.icons.shapes(g).split("\n") {
+        let parts: Vec<str> = []
+        for part in shape.split("|") { parts.push(part.clone()) }
+        if parts.len() != 4 { continue }
+        let (alpha, width) = (std.num.parse_f64(parts[1]) ?? 1.0, std.num.parse_f64(parts[2]) ?? 1.0)
+        let lines = placed(path(parts[3]), by, 0.0, 0.0)
+        let cover = if parts[0] == "S" { stroked(lines, size, size, width * by) } else { filled(lines, size, size, parts[0] == "E") }
+        for i in 0..total.len() { total[i] += std.f64.min(cover[i], 1.0) * alpha * (1.0 - total[i]) }
+    }
+    mask(total, size, size)
+}
+
+pub fn mask(cover: Vec<f64>, w: u64, h: u64) -> abdm.paint.Mask {
+    let bytes = Vec.with_capacity<u8>(cover.len())
+    let tag = w
+    for c in cover { let b = (std.f64.clamp(c, 0.0, 1.0) * 255.0 + 0.5).to_u8(); tag = abdm.paint.tagged(tag, b.to_u64()); bytes.push(b) }
+    abdm.paint.Mask { w, h, cover: bytes, tag }
+}
+
+// ------------------------------------------------------------------ tests
+
+test "paths are read" {
+    let lines = path("M1 2h3v4l-1-1.5z m1,1L10 10")
+    assert lines.len() == 2 && lines[0].closed && !lines[1].closed
+    assert lines[0].points == [(1.0, 2.0), (4.0, 2.0), (4.0, 6.0), (3.0, 4.5)]
+    assert lines[1].points == [(2.0, 3.0), (10.0, 10.0)]
+    // The flags of an arc may stand without a space, and it ends exactly where it should.
+    let arc = path("M0 5a5 5 0 0110 0")
+    let points = arc[0].points.clone()
+    assert points[points.len() - 1] == (10.0, 5.0)
+    for q in points { let d = std.f64.sqrt((q.0 - 5.0) * (q.0 - 5.0) + (q.1 - 5.0) * (q.1 - 5.0)); assert std.f64.abs(d - 5.0) < 0.001 && q.1 <= 5.001 }
+}
+
+test "shapes are filled" {
+    let square = path("M2 2h4v4h-4z")
+    let cover = filled(square, 8, 8, false)
+    let sum = 0.0
+    for c in cover { sum += c }
+    assert std.f64.abs(sum - 16.0) < 0.001 && cover[3 * 8 + 3] > 0.99 && cover[8 + 1] == 0.0
+    // A hole, by the even-odd rule only.
+    let ring = path("M0 0h8v8h-8z M2 2h4v4h-4z")
+    assert filled(ring, 8, 8, true)[4 * 8 + 4] < 0.01 && filled(ring, 8, 8, false)[4 * 8 + 4] > 0.99
+    let line = stroked(path("M1 4h6"), 8, 8, 2.0)
+    assert line[3 * 8 + 4] > 0.99 && line[4 * 8 + 4] > 0.99 && line[8 + 4] < 0.01
+}
+
+test "every icon can be drawn" {
+    for g in abdm.icons.all() {
+        let m = icon(g, 24)
+        let (painted, w) = (0u32, m.w)
+        for c in m.cover { if c > 0 { painted += 1 } }
+        assert w == 24 && painted > 8 && painted < 560
+    }
+    assert icon(.None, 0).cover.len() == 0
+}

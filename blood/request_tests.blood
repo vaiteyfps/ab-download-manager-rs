@@ -1,0 +1,90 @@
+namespace abdm.request
+
+priv fn h(name: str, value: str) -> Header { Header { name: name.clone(), value: value.clone() } }
+priv fn is_bad(link: str) { assert (try valid_link(link)).ok() is .None }
+
+test "links are checked" {
+    assert valid_link("https://example.com/a.zip")?.host == "example.com"
+    assert valid_link(" http://127.0.0.1:8080/x ")?.port == .Some(8080)
+    is_bad("file:///etc/passwd")
+    is_bad("javascript:alert(1)")
+    is_bad("ftp://x/y")
+    is_bad("not a url")
+    is_bad("")
+}
+
+test "headers are checked" {
+    let r = new("https://x.com/", [h("Cookie", "city=Zürich"), h("Range", "bytes=5-"), h("If-None-Match", "\"1\""), h("Host", "evil")])?
+    assert r.headers.len() == 2 && r.header("cookie") == .Some("city=Zürich") && r.header("accept-encoding") == .Some("identity")
+    assert (try new("https://x.com/", [h("X-Test", "a\r\nInjected: 1")])).ok() is .None
+    assert (try new("https://x.com/", [h("Bad Name", "1")])).ok() is .None
+}
+
+test "secrets stay on their server" {
+    let r = new("https://cdn.example.com/v/a.m3u8", [h("Cookie", "session=1"), h("X-Custom", "ok")])?
+    r.set_sign_in(.Some("user"), .Some("hunter2"))
+    let same = r.for_url(std.url.parse("https://cdn.example.com:443/v/1.ts")?)
+    assert same.sign_in is .Some(_) && same.header("cookie") is .Some(_)
+    let other = r.for_url(std.url.parse("https://evil.example.net/1.ts")?)
+    assert other.sign_in is .None && other.header("cookie") is .None && other.header("x-custom") is .Some(_)
+    let readable = r.for_url(std.url.parse("http://cdn.example.com:443/v/1.ts")?)
+    assert readable.sign_in is .None && readable.header("cookie") is .None
+}
+
+priv fn left(from: str, to: str) -> u64 fails { abdm.failure.Error } {
+    let r = new(from, [h("Cookie", "a"), h("X-Auth-Token", "b"), h("Accept", "c")])?
+    // Without "accept-encoding".
+    match r.redirected(to)? { .Some(next) => next.headers.len() - 1, .None => 99 }
+}
+
+test "redirects are checked" {
+    assert left("https://x.com/a?b=c", "https://x.com/b")? == 3 && left("https://x.com/a?b=c", "/b")? == 3
+    assert left("https://x.com/a", "https://cdn.x.com/a")? == 1 && left("https://x.com/a", "https://x.com:8443/a")? == 1
+    assert left("http://x.com/a", "https://x.com/a")? == 1
+    assert left("https://x.com/a", "file:///c:/x")? == 99
+    assert (try left("https://x.com/a", "http://x.com/a")) is .Err(.Redirect { .. })
+}
+
+test "a sign-in is taken out of the link" {
+    let r = new("https://me:s%C3%A9cret@x.com/a", [])?
+    assert r.url.href() == "https://x.com/a" && r.lines().contains("authorization: Basic bWU6c8OpY3JldA==\r\n")
+    let other = new("https://me:old@x.com/a", [])?
+    other.set_sign_in(.Some("you"), .Some("new"))
+    assert other.lines().contains("Basic eW91Om5ldw==")
+    assert new("https://x.com/a", [])?.sign_in is .None
+    assert without_sign_in(std.url.parse("https://me:secret@x.com/a?b=c")?).href() == "https://x.com/a?b=c"
+}
+
+priv fn tells(link: str, page: str) -> str fails { abdm.failure.Error } {
+    let r = new(link, [])?
+    r.set_page(.Some(page.clone()))
+    r.header("referer") ?? "-"
+}
+
+test "other sites only learn which site a link was on" {
+    let page = "https://me:pw@x.com/page?id=5#part"
+    assert tells("https://x.com/a.zip", page)? == "https://x.com/page?id=5"
+    assert tells("https://cdn.x.com/a.zip", page)? == "https://x.com/"
+    assert tells("http://x.com/a.zip", page)? == "-"
+    assert tells("https://x.com/", "file:///c:/page.html")? == "-"
+}
+
+test "own headers win" {
+    let r = new("https://x.com/", [h("User-Agent", "Mine"), h("Referer", "https://mine.example/")])?
+    r.set_agent(.Some("Other"))?
+    r.set_page(.Some("https://other.example/"))
+    assert r.header("user-agent") == .Some("Mine") && r.header("referer") == .Some("https://mine.example/")
+}
+
+test "content ranges" {
+    assert content_range("bytes 0-99/1000") == .Some(Range { bytes: .Some((0, 99)), total: .Some(1000) })
+    assert content_range("bytes 5-9/*") == .Some(Range { bytes: .Some((5, 9)), total: .None })
+    assert content_range("bytes */0") == .Some(Range { bytes: .None, total: .Some(0) })
+    assert content_range("bytes 9-5/10") is .None && content_range("items 0-1/2") is .None && content_range("bytes 0-1") is .None
+    assert content_range("bytes a-b/c") is .None && content_range("") is .None
+}
+
+test "addresses are shown without secrets" {
+    assert redacted("https://me:pw@x.com/a?token=1#x") == .Some("https://x.com/a")
+    assert is_secret("Cookie") && is_secret("X-Auth-Token") && is_secret("x-API-key") && !is_secret("Accept")
+}

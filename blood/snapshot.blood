@@ -1,0 +1,171 @@
+/// Downloads as the windows show them.
+namespace abdm.manager
+
+/// Why a download failed.
+@derive(Eq, std.Show)
+pub struct Failure { pub kind: abdm.failure.Kind, pub message: str }
+
+/// One part of a file, as fractions (0 to 1) of the whole.
+@derive(Copy, std.Show)
+pub struct PartProgress { pub from: f64, pub to: f64, pub current: f64, pub busy: bool }
+
+pub struct Snapshot {
+    pub id: u64
+    pub name: str
+    pub folder: str
+    pub link: str
+    pub kind: abdm.item.Kind
+    pub status: abdm.item.Status
+    pub activity: abdm.live.Activity
+    pub failure: Option<Failure>
+    /// It waits for its turn in a running queue.
+    pub queued: bool
+    pub by_queue: bool
+    pub queue_id: u64
+    pub content_length: Option<u64>
+    pub downloaded: u64
+    /// Bytes per second.
+    pub speed: u64
+    pub eta_seconds: Option<u64>
+    pub parts: Vec<PartProgress>
+    /// Video streams: segments that are there, and all of them.
+    pub segments: Option<(u32, u32)>
+    pub resume_support: Option<bool>
+    pub connections: u32
+    pub active_connections: u32
+    pub speed_limit: u64
+    pub date_added: i64
+    pub last_try: i64
+    pub complete_time: Option<i64>
+    pub scan: Option<abdm.item.Outcome>
+    /// It will be extracted when it is done.
+    pub extract: bool
+    pub extracted: Option<abdm.item.Outcome>
+    pub media_format: Option<str>
+}
+
+/// How far a download is.
+pub struct Position {
+    downloaded: u64 = 0
+    /// The size, if it is known.
+    size: Option<u64> = .None
+    parts: Vec<(abdm.parts.Part, bool)> = []
+    segments: Option<(u32, u32)> = .None
+    speed: u64 = 0
+    connections: u32 = 0
+    activity: abdm.live.Activity = .Receiving
+}
+
+/// What is needed of a running job.
+pub struct Seen { id: u64, position: Position }
+
+priv fn jobs() -> Vec<Seen> needs { abdm.live.Jobs } {
+    let out: Vec<Seen> = []
+    abdm.live.Jobs.change { mut all => for j in all.jobs {
+        out.push(Seen { id: j.id, position: Position {
+            downloaded: j.downloaded(), size: j.site_total, parts: j.parts.list_busy(), connections: j.connections, activity: j.activity
+            segments: if j.segments > 0 { .Some((j.segments_done, j.segments)) } else { .None }
+        } })
+    } }
+    out
+}
+
+/// Every download, as it is right now.
+pub fn list() -> Vec<Snapshot> needs { Store, abdm.live.Jobs } {
+    let (seen, out): (Vec<Seen>, Vec<Snapshot>) = (jobs(), [])
+    Store.change { mut w => for d in w.items { out.push(w.snapshot_of(d, seen)) } }
+    out
+}
+
+/// One download, as it is right now.
+pub fn get(id: u64) -> Option<Snapshot> needs { Store, abdm.live.Jobs } {
+    let (seen, out): (Vec<Seen>, Option<Snapshot>) = (jobs(), .None)
+    Store.change { mut w => if w.place(id) is .Some(i) { out = .Some(w.snapshot_of(w.items[i], seen)) } }
+    out
+}
+
+pub fn World.snapshot_of(w: World, d: abdm.item.Item, seen: Vec<Seen>) -> Snapshot {
+    let p = w.position(d, seen)
+    Snapshot {
+        id: d.id, name: d.name.clone(), folder: d.folder.clone(), link: d.link.clone(), kind: d.kind, status: d.status, activity: p.activity
+        failure: match d.error { .Some(message) => .Some(Failure { kind: abdm.failure.kind_named(d.error_code ?? "other"), message: message.clone() }), .None => .None }
+        queued: w.can_wait(d.id) && w.is_active(d.queue_id), by_queue: w.by_queue.contains(d.id), queue_id: d.queue_id
+        content_length: p.size, downloaded: p.downloaded, speed: p.speed, eta_seconds: p.seconds_left(), parts: p.fractions(), segments: p.segments
+        resume_support: d.resume_support, connections: d.connections ?? w.settings.default_connections, active_connections: p.connections
+        speed_limit: d.speed_limit, date_added: d.date_added, last_try: d.last_try ?? d.start_time ?? d.date_added, complete_time: d.complete_time
+        scan: d.scan.clone(), extract: d.kind == .Http && w.settings.extracts(d.extract, d.name), extracted: d.extracted.clone()
+        media_format: match d.media { .Some(m) => .Some(m.format.clone()), .None => .None }
+    }
+}
+
+pub fn World.position(w: World, d: abdm.item.Item, seen: Vec<Seen>) -> Position {
+    let job: Option<Position> = .None
+    let run = w.run_of(d.id)
+    if run is .Some(_) { for s in seen { if s.id == d.id { job = .Some(s.position.clone()) } } }
+    // What was there before is shown until a run knows its own progress.
+    let has_progress = match job { .Some(p) => p.downloaded > 0, .None => false }
+    let activity = match job { .Some(p) => p.activity, .None => abdm.live.Activity.Receiving }
+    if d.status == .Completed || (d.received && !has_progress) { return Position { downloaded: d.content_length ?? 0, size: d.content_length, activity } }
+    let saved_segments: Option<(u32, u32)> = match d.hls_progress { .Some(p) if is_progress(p) => .Some((p[0].to_u32(), p[1].to_u32())), _ => .None }
+    let has_saved = w.saved_parts.contains(d.id) || saved_segments is .Some(_)
+    if job is .Some(live) { if has_progress || !has_saved {
+        let p = live.clone()
+        if p.size is .None { p.size = d.content_length }
+        if p.segments is .None { p.segments = saved_segments }
+        if run is .Some(r) { p.speed = w.running[r].meter.speed() }
+        return p
+    } }
+    let p = Position { size: d.content_length, segments: saved_segments, activity }
+    for part in w.saved_parts.get_cloned(d.id) ?? [] { p.downloaded += part.downloaded(); p.parts.push((part, false)) }
+    if d.hls_progress is .Some(progress) { if is_progress(progress) { p.downloaded += progress[2] } }
+    if d.media is .Some(m) { p.downloaded += m.downloaded; p.size = m.total }
+    p
+}
+
+priv fn Position.seconds_left(p: Position) -> Option<u64> {
+    let size = p.size
+    if size is .None {
+        // The size of a stream is estimated from the segments that are there.
+        let .Some(s) = p.segments else { return .None }
+        if s.0 == 0 || s.0 >= s.1 { return .None }
+        size = .Some(p.downloaded / s.0.to_u64() * s.1.to_u64())
+    }
+    if p.speed == 0 { return .None }
+    .Some((size ?? 0).saturating_sub(p.downloaded) / p.speed)
+}
+
+priv fn Position.fractions(p: Position) -> Vec<PartProgress> {
+    let (size, out): (u64, Vec<PartProgress>) = (p.size ?? 0, [])
+    if size == 0 { return out }
+    for pair in p.parts {
+        let part = pair.0
+        // Without ranges the size is only what the server said before, and the end is not known.
+        let to = match part.to { .Some(to) => to + 1, .None => size }
+        out.push(PartProgress { from: fraction(part.from, size), to: fraction(to, size), current: fraction(part.current, size), busy: pair.1 })
+    }
+    out
+}
+
+priv fn fraction(position: u64, size: u64) -> f64 { std.num.min(position, size).to_f64() / size.to_f64() }
+
+test "time left" {
+    assert Position { downloaded: 400, size: .Some(1000), speed: 100 }.seconds_left() == .Some(6)
+    assert Position { downloaded: 400, size: .Some(1000) }.seconds_left() is .None
+    assert Position { downloaded: 400, speed: 100 }.seconds_left() is .None
+    // Larger than announced.
+    assert Position { downloaded: 1200, size: .Some(1000), speed: 100 }.seconds_left() == .Some(0)
+    assert Position { downloaded: 400, speed: 100, segments: .Some((4, 10)) }.seconds_left() == .Some(6)
+    assert Position { downloaded: 1000, speed: 100, segments: .Some((10, 10)) }.seconds_left() is .None
+}
+
+test "parts as fractions" {
+    let first = abdm.parts.Part { from: 0, to: .Some(49), current: 25 }
+    let p = Position { size: .Some(100), parts: [(first, true), (abdm.parts.part(50, .Some(99)), false)] }.fractions()
+    assert p.len() == 2 && p[0].to == 0.5f64 && p[0].current == 0.25f64 && p[0].busy && p[1].from == 0.5f64 && p[1].to == 1.0f64 && !p[1].busy
+    assert Position {}.fractions().is_empty()
+    let longer = Position { size: .Some(100), parts: [(abdm.parts.Part { from: 0, current: 110 }, true)] }.fractions()
+    assert longer[0].to == 1.0f64 && longer[0].current == 1.0f64
+}
+
+/// Whether these can be the segments, all of them, and the bytes of a stream.
+priv fn is_progress(p: Vec<u64>) -> bool { p.len() == 3 && p[0] <= p[1] && p[1] < 1 << 32 && p[2] < 1 << 60 }

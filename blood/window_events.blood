@@ -1,0 +1,125 @@
+/// Native input arrives by value on the completion port. No borrowed message pointers cross threads.
+namespace abdm.desktop
+
+pub struct Packet { pub hwnd: u64, pub msg: u32, pub data: u64 = 0, pub mods: u32 = 0 }
+
+pub shareable extern service Port {
+    fn create(file: u64, port: u64, key: u64, threads: u32) -> u64 = "CreateIoCompletionPort"
+    fn post(port: u64, bytes: u32, key: u64, value: u64) -> i32 = "PostQueuedCompletionStatus"
+    fn wait(port: u64, mut bytes: u32, mut key: u64, mut value: u64, ms: u32) -> i32 = "GetQueuedCompletionStatus"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn error() -> u32 = "GetLastError"
+    fn now() -> u64 = "GetTickCount64"
+}
+
+pub fn open_port() -> u64 needs { Port } { Port.create(0xFFFFFFFFFFFFFFFF,0,0,1) }
+
+fn post(port: u64, packet: Packet) -> bool needs { Port } {
+    Port.post(port,packet.msg | (packet.mods << 16),packet.hwnd,packet.data) != 0
+}
+
+@derive(std.Show)
+pub struct Failure { pub code: u32 }
+
+/// Blood runs as many tasks at once as there are cores, and one that waits in Windows counts too. The app always has two of
+/// those: for the windows, and for the network. On a PC with only a few cores, nothing else would run, so there they wait in
+/// short steps, and another task has its turn in between.
+pub fn has_few_cores() -> bool needs { std.tasks.Tasks } { std.tasks.Tasks.width() < 4 }
+
+/// How long such a step is, in ms.
+pub const STEP: i64 = 8
+
+/// Wait like `wait_for`, and let the other tasks of the app run meanwhile, also on such a PC.
+pub fn wait_in_turn(port: u64, ms: u32) -> Option<Packet> needs { Port, std.tasks.Tasks } fails { Failure } {
+    if !has_few_cores() { return wait_for(port, ms)? }
+    let end = Port.now() + ms.to_u64()
+    loop {
+        if wait_for(port, 0)? is .Some(e) { return .Some(e) }
+        // Without an end, this waits until something comes.
+        if ms != 0xFFFFFFFF && Port.now() >= end { return .None }
+        let _ = try std.tasks.sleep(std.time.millis(STEP))
+    }
+}
+
+pub fn wait_for(port: u64, ms: u32) -> Option<Packet> needs { Port } fails { Failure } {
+    let (bytes,hwnd,data) = (0u32,0u64,0u64)
+    if Port.wait(port,mut bytes,mut hwnd,mut data,ms) == 0 {
+        let code = Port.error()
+        if code == 258 { return .None }
+        fail Failure { code }
+    }
+    .Some(Packet { hwnd, msg: bytes & 65535, mods: bytes >> 16, data })
+}
+
+priv fn key(v: u32) -> abdm.pane.Key {
+    match v {
+        8 => .Backspace, 9 => .Tab, 13 => .Return, 27 => .Escape, 32 => .Space
+        33 => .PageUp, 34 => .PageDown, 35 => .End, 36 => .Home
+        37 => .Left, 38 => .Up, 39 => .Right, 40 => .Down, 46 => .Delete, 93 => .Menu
+        _ => .Letter { code: v }
+    }
+}
+
+pub struct Input { high: u16 = 0 }
+
+pub fn Input.deliver(mut input: Input, e: Packet, mut p: abdm.pane.Pane) -> bool {
+    let scale = p.canvas.scale
+    let x = signed_half(e.data).to_f64()/scale
+    let y = signed_half(e.data >> 16).to_f64()/scale
+    let held = abdm.pane.Held { control: e.mods & 1 != 0, shift: e.mods & 2 != 0, alt: e.mods & 4 != 0 }
+    let code = (e.data & 65535).to_u32()
+    match e.msg {
+        7 | 8 => { input.high = 0; p.happen(.Focused { on: e.msg == 7 }) }
+        0x200 => p.happen(.MouseMoved { x,y })
+        0x2A3 => p.happen(.MouseLeft)
+        0x201 | 0x203 | 0x204 | 0x206 => p.happen(.MouseDown { button: if e.msg < 0x204 { .Left } else { .Right }, x,y,double: e.msg == 0x203 || e.msg == 0x206,held })
+        0x202 | 0x205 => p.happen(.MouseUp { button: if e.msg == 0x202 { .Left } else { .Right }, x,y })
+        0x20A | 0x20E => {
+            let delta = signed_half(e.data >> 32).to_f64()/120.0
+            p.happen(.Wheel { x,y,by: if e.msg == 0x20A { delta } else { 0.0 },sideways: if e.msg == 0x20E { -delta } else { 0.0 } })
+        }
+        0x100 | 0x104 => p.happen(.KeyDown { key: key(code),held })
+        0x101 | 0x105 => p.happen(.KeyUp { key: key(code) })
+        0x102 => {
+            if code >= 0xD800 && code <= 0xDBFF { input.high = code.to_u16(); return true }
+            if code >= 32 && code != 127 && (!held.control || held.alt) {
+                let units: Vec<u16> = if input.high != 0 { [input.high,code.to_u16()] } else { [code.to_u16()] }
+                p.happen(.Typed { text: std.utf16.utf16_to_utf8_lossy(units.view_of()) })
+            }
+            input.high = 0
+        }
+        _ => return false
+    }
+    true
+}
+
+test "completion packets preserve modifiers signed coordinates and wheel data" {
+    provide { Port, abdm.letters.Gdi } {
+        let port = open_port()
+        assert port != 0
+        defer { let _ = Port.close(port) }
+        assert wait_for(port,0)?.is_none()
+        assert post(port,Packet { hwnd: 42, msg: 0x20A, data: 0xFF88000FFFFD, mods: 3 })
+        let p = abdm.pane.pane(100.0,100.0,1.5,abdm.theme.light())
+        defer { p.letters.end() }
+        let input = Input {}
+        let e = wait_for(port,500)? ?? Packet { hwnd: 0, msg: 0 }
+        assert e.hwnd == 42 && e.mods == 3 && e.data == 0xFF88000FFFFD
+        assert input.deliver(e,mut p) && p.mouse == (-2.0,10.0)
+        assert input.deliver(Packet { hwnd: 42,msg: 0x100, data: 70, mods: 1 },mut p)
+        assert p.shortcut(70)
+    }
+}
+
+test "surrogate pairs become one typed character" {
+    provide { abdm.letters.Gdi } {
+        let p = abdm.pane.pane(200.0,50.0,1.0,abdm.theme.light())
+        defer { p.letters.end() }
+        let input = Input {}
+        p.begin(0.0)
+        p.set_focus("name")
+        for unit in [0xD83Du64,0xDE00u64] { assert input.deliver(Packet { hwnd: 1,msg: 0x102,data: unit },mut p) }
+        let news = p.field("name",abdm.paint.rect(0.0,0.0,150.0,36.0),"",abdm.pane.FieldLook {})
+        assert news.edited && news.text == std.text.from_scalar(0x1F600)
+    }
+}

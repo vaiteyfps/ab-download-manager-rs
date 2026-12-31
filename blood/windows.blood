@@ -1,0 +1,290 @@
+/// What the engine needs from Windows and Blood's library does not have: the free space, moving a file without
+/// ever replacing one, sparse files, and encrypting secrets for the user.
+namespace abdm.windows
+
+pub shareable extern service Windows {
+    fn last_error() -> u32 = "GetLastError"
+    fn sleep(ms: u32) = "Sleep"
+    fn process_id() -> u32 = "GetCurrentProcessId"
+    fn module_name(module: u64, @ptr mut into: [u16], size: u32) -> u32 = "GetModuleFileNameW"
+    fn allocate(flags: u32, size: u64) -> u64 = "LocalAlloc"
+    fn free(at: u64) -> u64 = "LocalFree"
+    fn put(into: u64, @ptr bytes: [u8], size: u64) = "RtlMoveMemory"
+    fn get(@ptr mut into: [u8], bytes: u64, size: u64) = "RtlMoveMemory"
+    fn free_space(@ptr folder: [u16], mut available: u64, total: u64, free: u64) -> i32 = "GetDiskFreeSpaceExW"
+    fn compressed_size(@ptr file: [u16], mut high: u32) -> u32 = "GetCompressedFileSizeW"
+    fn move_file(@ptr old: [u16], @ptr new: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn attributes(@ptr file: [u16]) -> u32 = "GetFileAttributesW"
+    fn set_attributes(@ptr file: [u16], attributes: u32) -> i32 = "SetFileAttributesW"
+    fn create_file(@ptr file: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn control(file: u64, code: u32, @ptr input: [u8], input_size: u32, output: u64, output_size: u32, mut returned: u32, overlapped: u64) -> i32 = "DeviceIoControl"
+    fn write_file(file: u64, @ptr bytes: [u8], size: u32, mut written: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn read_file(file: u64, @ptr mut into: [u8], size: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn find_first(@ptr pattern: [u16], @ptr mut found: [u32]) -> u64 = "FindFirstFileW"
+    fn find_next(search: u64, @ptr mut found: [u32]) -> i32 = "FindNextFileW"
+    fn find_close(search: u64) -> i32 = "FindClose"
+    fn delete_file(@ptr file: [u16]) -> i32 = "DeleteFileW"
+    fn remove_folder(@ptr folder: [u16]) -> i32 = "RemoveDirectoryW"
+    fn create_folder(@ptr folder: [u16], security: u64) -> i32 = "CreateDirectoryW"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn encrypt(plain: Blob, description: u64, entropy: Blob, reserved: u64, prompt: u64, flags: u32, mut out: Blob) -> i32 = "CryptProtectData"
+    fn decrypt(secret: Blob, description: u64, entropy: Blob, reserved: u64, prompt: u64, flags: u32, mut out: Blob) -> i32 = "CryptUnprotectData"
+    fn keep_awake(flags: u32) -> u32 = "SetThreadExecutionState"
+    fn this_process() -> u64 = "GetCurrentProcess"
+    fn memory_limits(process: u64, least: u64, most: u64) -> i32 = "SetProcessWorkingSetSize"
+    fn set_heap(heap: u64, what: u32, @ptr how: [u32], size: u64) -> i32 = "HeapSetInformation"
+}
+
+@repr(C) @derive(Copy)
+pub struct Blob { pub length: u32 = 0, pub at: u64 = 0 }
+
+const INVALID: u32 = 0xFFFF_FFFF
+const HIDDEN: u32 = 2
+const NO_WINDOWS: u32 = 1
+const SET_SPARSE: u32 = 0x0009_00C4
+const PREFIX: str = "dpapi:"
+/// Mixed into the encryption, so that the values belong to this app. The same as in the Rust version, which can
+/// then read what this one has saved.
+const ENTROPY: str = "ab-download-manager-rs/secrets/v1"
+
+/// A path as Windows wants it, which may be longer than 260 characters.
+priv fn long(path: str) -> Vec<u16> {
+    let path = path.replace("/", "\\")
+    if path.len() > 2 && path.byte(1) == ':' && path.byte(2) == '\\' { path = "\\\\?\\$path" }
+    else if path.starts_with("\\\\") && !path.starts_with("\\\\?\\") && !path.starts_with("\\\\.\\") { path = "\\\\?\\UNC\\${path[2..path.len()]}" }
+    std.sys.utf8_to_utf16_nul(path)
+}
+
+/// Where this program is.
+pub fn own_path() -> Option<str> needs { Windows } {
+    let into = Vec.filled<u16>(32768, 0)
+    let length = Windows.module_name(0, mut into[0..32768], 32768).to_u64()
+    if length == 0 || length >= 32768 { .None } else { .Some(std.utf16.utf16_to_utf8_lossy(into[0..length])) }
+}
+
+/// Bytes available to this user on the disk with this folder (which must exist).
+pub fn free_space(folder: str) -> Option<u64> needs { Windows } {
+    let available: u64 = 0
+    if Windows.free_space(long(folder).view_of(), mut available, 0, 0) == 0 { .None } else { .Some(available) }
+}
+
+/// The space a file takes on the disk. For a sparse file, that is less than its size.
+pub fn allocated_size(file: str) -> Option<u64> needs { Windows } {
+    let high: u32 = 0
+    let low = Windows.compressed_size(long(file).view_of(), mut high)
+    if low == INVALID { .None } else { .Some(high.to_u64() << 32 | low.to_u64()) }
+}
+
+/// Hide a file or folder (the work folders next to downloads).
+pub fn hide(path: str) needs { Windows } { let _ = Windows.set_attributes(long(path).view_of(), HIDDEN) }
+
+/// Explorer obeys a `desktop.ini` only in folders that are read-only or belong to the system. It can point the folder's icon at
+/// a foreign server, which then gets the user's login hash.
+pub fn make_ordinary(folder: Vec<u16>) needs { Windows } {
+    let path = with_zero(folder)
+    let now = Windows.attributes(path.view_of())
+    if now != 0xFFFF_FFFF && now & 5 != 0 { let _ = Windows.set_attributes(path.view_of(), now & 0xFFFF_FFFA) }
+}
+
+/// Give a file another name in a single step, and never replace anything. Returns the error of Windows, or 0.
+pub fn rename_new(old: str, new: str) -> u32 needs { Windows } {
+    if Windows.move_file(long(old).view_of(), long(new).view_of(), 0) != 0 { 0 } else { Windows.last_error() }
+}
+
+/// Whether an error says that something has the name already.
+pub fn is_taken(code: u32) -> bool { code == 80 || code == 183 }
+/// Whether another program keeps us from a file: a virus scanner or a backup reads it. That is soon over.
+pub fn is_busy(code: u32) -> bool { code == 5 || code == 32 || code == 33 }
+
+/// Say that what is not written of a file takes no space, or that this is over. NTFS can do it, FAT32 cannot.
+pub fn set_sparse(file: str, sparse: bool) -> bool needs { Windows } {
+    let handle = Windows.create_file(long(file).view_of(), 0x4000_0000, 7, 0, 3, 0x80, 0)
+    if handle == std.u64.MAX { return false }
+    let input: [u8; 1] = [if sparse { 1 } else { 0 }]
+    let returned: u32 = 0
+    let done = Windows.control(handle, SET_SPARSE, input, 1, 0, 0, mut returned, 0) != 0
+    let _ = Windows.close_handle(handle)
+    done
+}
+
+/// Give back what the app does not need while it only waits: everything in the main memory, and `heaps`: their free parts.
+/// Windows brings back what is used again, mostly without the disk. It goes on with the heaps later, which needs memory again.
+pub fn give_back_memory(heaps: bool) needs { Windows } {
+    // HeapOptimizeResources, version 1, for all heaps.
+    if heaps { let _ = Windows.set_heap(0, 3, [1, 0], 8) }
+    // These two say "as little as possible", and set no limit.
+    let _ = Windows.memory_limits(Windows.this_process(), std.u64.MAX, std.u64.MAX)
+}
+
+/// Keep the PC awake for a while longer. It is asked for again and again, so it ends by itself.
+pub fn stay_awake() needs { Windows } { let _ = Windows.keep_awake(1) }
+
+// ------------------------------------------------------------------ secrets
+
+/// Memory that Windows reads, or that it has given us.
+priv fn lend(bytes: [u8]) -> Blob needs { Windows } {
+    let at = Windows.allocate(0, bytes.len + 1)
+    if at == 0 { return Blob {} }
+    Windows.put(at, bytes, bytes.len)
+    Blob { length: bytes.len.to_u32(), at }
+}
+
+priv fn take(blob: Blob) -> Vec<u8> needs { Windows } {
+    let bytes = Vec.filled<u8>(blob.length.to_u64(), 0)
+    if blob.length > 0 { Windows.get(mut bytes.items.slice_mut(0, blob.length.to_u64()), blob.at, blob.length.to_u64()) }
+    let _ = Windows.free(blob.at)
+    bytes
+}
+
+/// Encrypt a secret for the disk: only the same user on the same PC can read it (DPAPI). Unlike an empty text,
+/// nothing readable is ever returned: without encryption, the secret is not kept.
+pub fn protect(plain: str) -> str needs { Windows } {
+    if plain.is_empty() || plain.starts_with(PREFIX) { return plain.clone() }
+    let (input, entropy, out) = (lend(plain), lend(ENTROPY), Blob {})
+    let done = Windows.encrypt(input, 0, entropy, 0, 0, NO_WINDOWS, mut out) != 0
+    let _ = Windows.free(input.at)
+    let _ = Windows.free(entropy.at)
+    if !done || out.at == 0 { return "" }
+    let text = PREFIX.clone()
+    for byte in take(out) {
+        text.push(DIGITS[byte.to_u64() / 16..byte.to_u64() / 16 + 1])
+        text.push(DIGITS[byte.to_u64() % 16..byte.to_u64() % 16 + 1])
+    }
+    text
+}
+const DIGITS: str = "0123456789abcdef"
+
+/// The reverse. What was saved before there was encryption is returned as it is; what cannot be decrypted
+/// (another user or PC) becomes empty.
+pub fn unprotect(stored: str) -> str needs { Windows } {
+    if !stored.starts_with(PREFIX) { return stored.clone() }
+    let digits = stored[PREFIX.len()..stored.len()]
+    if digits.len() % 2 != 0 || digits.is_empty() { return "" }
+    let secret: Vec<u8> = []
+    for i in 0..digits.len() / 2 {
+        let (high, low) = (abdm.names.hex(digits.byte(2 * i)), abdm.names.hex(digits.byte(2 * i + 1)))
+        if high > 15 || low > 15 { return "" }
+        secret.push(high * 16 + low)
+    }
+    let (input, entropy, out) = (lend(secret.view_of()), lend(ENTROPY), Blob {})
+    let done = Windows.decrypt(input, 0, entropy, 0, 0, NO_WINDOWS, mut out) != 0
+    let _ = Windows.free(input.at)
+    let _ = Windows.free(entropy.at)
+    if !done || out.at == 0 { return "" }
+    (try std.text.from_utf8_slice(take(out).view_of())).ok() ?? ""
+}
+
+/// Fail early instead of filling the disk: `needed` more bytes plus a safety margin must fit.
+pub fn ensure_space(folder: str, needed: u64, margin: u64) needs { Windows } fails { abdm.failure.Error } {
+    let needed = needed.saturating_add(margin)
+    if free_space(folder) is .Some(available) { if available < needed { fail .DiskFull { needed, available } } }
+}
+
+/// Write a second stream of a file, like the mark of files from the internet. (The library refuses names with ":".)
+/// Returns whether it is there: FAT32 and exFAT have no such streams.
+pub fn write_stream(file: str, stream: str, text: str) -> bool needs { Windows } { write_stream_at(units(file), stream, text) }
+
+/// The same with the exact name of the file.
+pub fn write_stream_at(file: Vec<u16>, stream: str, text: str) -> bool needs { Windows } {
+    let name = file.clone()
+    for unit in std.sys.utf8_to_utf16_nul(":$stream") { name.push(unit) }
+    let handle = Windows.create_file(name.view_of(), 0x4000_0000, 0, 0, 2, 0x80, 0)
+    if handle == std.u64.MAX { return false }
+    let written: u32 = 0
+    let bytes = std.bytes.of_str(text)
+    let result = Windows.write_file(handle, bytes.view_of(), bytes.len().to_u32(), mut written, 0)
+    let _ = Windows.close_handle(handle)
+    result != 0 && written.to_u64() == bytes.len()
+}
+
+/// The text of a second stream, if the file has it (up to 64 KB).
+pub fn read_stream(file: str, stream: str) -> Option<str> needs { Windows } {
+    let handle = Windows.create_file(long("$file:$stream").view_of(), 0x8000_0000, 7, 0, 3, 0x80, 0)
+    if handle == std.u64.MAX { return .None }
+    let (got, into): (u32, Vec<u8>) = (0, Vec.filled<u8>(65536, 0))
+    let result = Windows.read_file(handle, mut into[0..65536], 65536, mut got, 0)
+    let _ = Windows.close_handle(handle)
+    if result == 0 { return .None }
+    .Some(std.text.from_utf8_lossy(into[0..got.to_u64()]))
+}
+
+/// The attributes of a file, or nothing if it is not there.
+pub fn attributes(file: str) -> Option<u32> needs { Windows } {
+    let found = Windows.attributes(long(file).view_of())
+    if found == INVALID { .None } else { .Some(found) }
+}
+
+/// Open a file as another program might, for the tests: `share` is what the others may still do.
+pub fn hold(file: str, share: u32) -> u64 needs { Windows } { Windows.create_file(long(file).view_of(), 0x8000_0000, share, 0, 3, 0x80, 0) }
+
+const FOLDER: u32 = 0x10
+const REPARSE_POINT: u32 = 0x400
+
+/// A path in the letters of Windows, without a zero at its end. Unlike a `str`, it can hold every name there is.
+pub fn units(path: str) -> Vec<u16> { let all = long(path); all.truncate(all.len() - 1); all }
+
+/// Something in a folder.
+pub struct Found { pub path: Vec<u16>, pub name: str, pub attributes: u32, pub tag: u32, pub size: u64 = 0 }
+
+pub fn Found.is_folder(f: Found) -> bool { f.attributes & FOLDER != 0 }
+/// Links stand for something elsewhere, junctions too. Other files with a "reparse point" do not: OneDrive, for example,
+/// gives one to every file that it keeps in sync.
+pub fn Found.is_link(f: Found) -> bool { f.attributes & REPARSE_POINT != 0 && f.tag & 0x2000_0000 != 0 }
+
+priv fn with_zero(path: Vec<u16>) -> Vec<u16> { let all = path.clone(); all.push(0); all }
+
+/// Everything in a folder. Fails with the error of Windows.
+pub fn found_in(folder: Vec<u16>) -> Vec<Found> needs { Windows } fails { abdm.failure.Error } {
+    let pattern = folder.clone()
+    pattern.push(0x5C)
+    let inside = pattern.clone()
+    pattern.push(0x2A)
+    // WIN32_FIND_DATAW: the attributes, three times, the size, the tag, 4 unused bytes, and two names.
+    let data = Vec.filled<u32>(148, 0)
+    let search = Windows.find_first(with_zero(pattern).view_of(), mut data[0..148])
+    if search == std.u64.MAX { let code = Windows.last_error(); if code == 2 { return [] }; fail .Io { why: "Windows error $code", full: false } }
+    let out: Vec<Found> = []
+    loop {
+        let name: Vec<u16> = []
+        for i in 0..260u64 {
+            let unit = (data[11 + i / 2] >> (if i % 2 == 0 { 0u32 } else { 16u32 }) & 0xFFFF).to_u16()
+            if unit == 0 { break }
+            name.push(unit)
+        }
+        let shown = std.utf16.utf16_to_utf8_lossy(name.view_of())
+        if shown != "." && shown != ".." {
+            let path = inside.clone()
+            for unit in name { path.push(unit) }
+            out.push(Found { path, name: shown, attributes: data[0], tag: data[9], size: data[7].to_u64() << 32 | data[8].to_u64() })
+        }
+        if Windows.find_next(search, mut data[0..148]) == 0 { break }
+    }
+    let code = Windows.last_error()
+    let _ = Windows.find_close(search)
+    // Not "no more files": some would be missing.
+    if code != 18 { fail .Io { why: "Windows error $code", full: false } }
+    out
+}
+
+/// Delete a file, a folder with everything in it, or a link but not what it leads to.
+pub fn delete_found(f: Found) needs { Windows } fails { abdm.failure.Error } {
+    let path = with_zero(f.path)
+    if f.attributes & 1 != 0 { let _ = Windows.set_attributes(path.view_of(), 0x80) }
+    if f.is_folder() && !f.is_link() { for inner in found_in(f.path)? { delete_found(inner)? } }
+    let done = if f.is_folder() { Windows.remove_folder(path.view_of()) } else { Windows.delete_file(path.view_of()) }
+    if done == 0 { let code = Windows.last_error(); if code != 2 && code != 3 { fail .Io { why: "\"${f.name}\" could not be deleted: Windows error $code", full: false } } }
+}
+
+/// Delete a folder with everything in it, whatever the names in it are. Links in it are not followed.
+pub fn delete_folder(folder: str) needs { Windows } fails { abdm.failure.Error } {
+    let path = units(folder)
+    let attributes = Windows.attributes(with_zero(path).view_of())
+    if attributes == INVALID { return }
+    // If it is a link itself, only that is deleted (its tag is not known here).
+    delete_found(Found { path, name: folder.clone(), attributes, tag: if attributes & REPARSE_POINT != 0 { std.u32.MAX } else { 0 } })?
+}
+
+/// Make a new folder. Fails if something has its name.
+pub fn create_folder(folder: str) needs { Windows } fails { abdm.failure.Error } {
+    if Windows.create_folder(long(folder).view_of(), 0) == 0 { fail .Io { why: "Windows error ${Windows.last_error()}", full: false } }
+}

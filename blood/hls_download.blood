@@ -1,0 +1,291 @@
+/// Downloading the pieces of a stream, and joining them.
+///
+/// Until they are joined, each piece has a file of its own in the work folder. The names of the files and of the note about
+/// the plan must not change: a stream that another version of the app has begun goes on with the pieces that are there.
+namespace abdm.hls
+
+/// More would not make a stream faster.
+const MAX_CONNECTIONS: u32 = 16
+/// A piece is held in memory until it is decrypted, and so are those of all the other connections. Usual ones have a few
+/// megabytes.
+const MAX_PIECE_BYTES: u64 = 67_108_864
+/// Of a server that ignores ranges, this much is received to find a piece in the whole file.
+const MAX_RECEIVED_BYTES: u64 = 536_870_912
+/// Says which stream the pieces belong to.
+const PLAN_FILE: str = "plan.txt"
+
+/// The download of a stream. How far it is, is in the live state of the download.
+pub struct Job {
+    pub id: u64
+    pub client: abdm.net.Client
+    /// The request for the stream's link. Its cookies and sign-in only go to that server.
+    pub request: abdm.request.Request
+    /// Where the pieces are until they are joined.
+    pub work_dir: str
+    /// How many pieces are downloaded side by side.
+    pub connections: u32
+    /// How often a piece is tried again after passing errors.
+    pub max_retries: u32
+    /// Stop when the free disk space would drop below this many bytes.
+    pub min_free_space: u64
+}
+
+/// Everything a stream uses.
+pub bundle Tools = { Web, abdm.crypt.Cng, abdm.live.Jobs, std.tasks.Tasks, std.sys.Clock, std.sys.Fs }
+
+/// Something to download into a file of its own: a segment, or what goes before segments (a map).
+@derive(Copy, Eq, std.Show)
+struct Piece { is_map: bool, track: u64, index: u64 }
+
+/// Its file, which exists only when the piece is complete.
+pub fn Piece.name(p: Piece) -> str {
+    if p.is_map { return "t${p.track}-map${p.index}.seg" }
+    let digits = "${p.index}"
+    "t${p.track}-${"0".repeat(7u64.saturating_sub(digits.len()))}$digits.seg"
+}
+
+/// Where it comes from. `tracks` are the ones it was made for.
+pub fn Piece.source(p: Piece, tracks: Vec<Track>) -> Source {
+    if p.is_map { tracks[p.track].playlist.maps[p.index].clone() } else { tracks[p.track].playlist.segments[p.index].source.clone() }
+}
+
+/// Every piece of the stream.
+priv fn all_pieces(tracks: Vec<Track>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for track in 0..tracks.len() {
+        for index in 0..tracks[track].playlist.maps.len() { out.push(Piece { is_map: true, track, index }) }
+        for index in 0..tracks[track].playlist.segments.len() { out.push(Piece { is_map: false, track, index }) }
+    }
+    out
+}
+
+/// The pieces of one track in the order they are joined in: a map goes before the first of the segments that need it.
+priv fn in_order(track: u64, m: MediaPlaylist) -> Vec<Piece> {
+    let (out, current): (Vec<Piece>, Option<u64>) = ([], .None)
+    for index in 0..m.segments.len() {
+        if m.segments[index].map is .Some(map) { if current != .Some(map) { out.push(Piece { is_map: true, track, index: map }); current = .Some(map) } }
+        out.push(Piece { is_map: false, track, index })
+    }
+    out
+}
+
+/// The address (without its query, which often is a token that changes) and the number of pieces of every track.
+priv fn describe_plan(tracks: Vec<Track>) -> str {
+    let out = ""
+    for t in tracks {
+        let mark = match mark_in(t.url) { .Some(mark) => "#$mark", .None => "" }
+        out.push("${without_query(t.url)}$mark ${t.playlist.segments.len()} ${t.playlist.maps.len()}\n")
+    }
+    out
+}
+
+/// Get the work folder ready for these tracks. Returns the pieces that are not there yet, and how many there are, and how
+/// many bytes, of those that are.
+priv fn open(folder: str, tracks: Vec<Track>) -> (Vec<Piece>, u32, u64) needs { std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    std.sys.Fs.make_dir_all(folder) catch { e => fail abdm.failure.of_file(e) }
+    let (file, plan) = (abdm.names.join(folder, PLAN_FILE), describe_plan(tracks))
+    let known: Option<str> = try std.sys.Fs.read_text(file)
+    if known != .Some(plan.clone()) {
+        // Another stream, or its playlist has changed: start over. A piece that stays would end up in the middle of the wrong
+        // video.
+        for one in abdm.windows.found_in(abdm.windows.units(folder))? { abdm.windows.delete_found(one)? }
+        std.sys.write_text(file, plan) catch { e => fail abdm.failure.of_file(e) }
+    }
+    let sizes = Map.new<str, u64>()
+    for one in abdm.windows.found_in(abdm.windows.units(folder))? { if !one.is_folder() { sizes.insert(one.name.clone(), one.size) } }
+    let (missing, done, bytes): (Vec<Piece>, u32, u64) = ([], 0, 0)
+    for piece in all_pieces(tracks) { match sizes.get_cloned(piece.name()) { .Some(size) => { done += 1; bytes += size }, .None => missing.push(piece) } }
+    (missing, done, bytes)
+}
+
+/// What the connections of a job share.
+struct Shared {
+    /// How many of the missing pieces somebody has begun with.
+    next: u64 = 0
+    /// The keys by their address, or nothing while one of the connections loads it.
+    keys: Map<str, Option<Vec<u8>>>
+}
+
+/// Whether all connections are to stop: because the user pauses, or because one of them has failed.
+priv fn Job.is_over(job: Job) -> bool needs { abdm.live.Jobs } {
+    let out = true
+    abdm.live.change(job.id) { mut j => out = j.stopping || j.failure is .Some(_) }
+    out
+}
+
+/// Download every piece that is missing in the work folder. Fails with `Cancelled` when the user pauses.
+pub fn Job.download(job: Job, tracks: Vec<Track>) needs { Tools } fails { abdm.failure.Error } {
+    for t in tracks { if !t.playlist.ended { fail error("live streams are not supported (the playlist has no end)") } }
+    let (missing, done, bytes) = open(job.work_dir, tracks)?
+    abdm.live.change(job.id) { mut j => { j.segments_done = done; j.segments = done + missing.len().to_u32(); j.stream_bytes = bytes; j.failure = .None } }
+    let shared = std.sync.Shared.new_mutex<Shared>(Shared { keys: Map.new<str, Option<Vec<u8>>>() })
+    let count = std.num.clamp(job.connections, 1, MAX_CONNECTIONS).to_u64()
+    std.tasks.for_n_unordered(count, count) { _ =>
+        match try job.fetch_all(tracks, missing, shared) {
+            .Ok(_) | .Err(.Cancelled) => ()
+            .Err(e) => abdm.live.change(job.id) { mut j => if j.failure is .None { j.failure = .Some(e.clone()) } }
+        }
+    }
+    std.sync.Shared.release_mutex(move shared)
+    let failure: Option<abdm.failure.Error> = .None
+    abdm.live.change(job.id) { mut j => failure = j.failure.clone() }
+    if failure is .Some(e) { fail e.clone() }
+    if abdm.live.is_stopped(job.id) { fail .Cancelled }
+}
+
+/// What one connection does: get one piece after the other until none is left.
+priv fn Job.fetch_all(job: Job, tracks: Vec<Track>, missing: Vec<Piece>, shared: std.sync.Shared<std.sync.Mutex<Shared>>) needs { Tools } fails { abdm.failure.Error } {
+    loop {
+        if job.is_over() { fail .Cancelled }
+        let at = std.sync.Shared.with_mutex<Shared, u64>(shared) { mut s => { s.next += 1; s.next - 1 } }
+        if at >= missing.len() { return }
+        job.fetch(missing[at], tracks, shared)?
+    }
+}
+
+/// Get one piece into its file. Pausing stops the transfer; what is there completely is still written.
+priv fn Job.fetch(job: Job, piece: Piece, tracks: Vec<Track>, shared: std.sync.Shared<std.sync.Mutex<Shared>>) needs { Tools } fails { abdm.failure.Error } {
+    let source = piece.source(tracks)
+    let key: Vec<u8> = []
+    if source.encryption is .Some(e) { key = job.key(tracks[piece.track].playlist.keys[e.key], shared)? }
+    let data = abdm.live.persistently(job.max_retries, { => job.is_over() }, { => try job.receive(source) })?
+    // These bytes count already. If the piece does not get finished, they do not count any more.
+    let counted = data.len()
+    match try job.store(data, source, key, piece.name()) {
+        .Ok(size) => abdm.live.change(job.id) { mut j => { j.stream_bytes = j.stream_bytes.saturating_sub(counted) + size; j.segments_done += 1 } }
+        .Err(e) => { job.uncount(counted); fail e }
+    }
+}
+
+priv fn Job.uncount(job: Job, bytes: u64) needs { abdm.live.Jobs } { abdm.live.change(job.id) { mut j => j.stream_bytes = j.stream_bytes.saturating_sub(bytes) } }
+
+/// The key at an address. The first one who needs it loads it, the others wait for it; if loading fails, the next one tries
+/// again.
+priv fn Job.key(job: Job, url: str, shared: std.sync.Shared<std.sync.Mutex<Shared>>) -> Vec<u8> needs { Tools } fails { abdm.failure.Error } {
+    loop {
+        let (known, is_mine): (Option<Vec<u8>>, bool) = (.None, false)
+        std.sync.Shared.with_mutex<Shared, ()>(shared) { mut s =>
+            match s.keys.get_cloned(url) {
+                .Some(key) => { known = key.clone() }
+                .None => { s.keys.insert(url.clone(), .None); is_mine = true }
+            }
+        }
+        if known is .Some(key) { return key.clone() }
+        if is_mine {
+            let result = try abdm.live.persistently(job.max_retries, { => job.is_over() }, { => try job.load_key(url) })
+            std.sync.Shared.with_mutex<Shared, ()>(shared) { mut s =>
+                match result { .Ok(key) => { s.keys.insert(url.clone(), .Some(key.clone())); () }, .Err(_) => { let _ = s.keys.shift_remove(url) } }
+            }
+            return result?
+        }
+        abdm.live.pause(20_000_000) { => job.is_over() }?
+    }
+}
+
+priv fn Job.load_key(job: Job, url: str) -> Vec<u8> needs { Tools } fails { abdm.failure.Error } {
+    let answer = abdm.net.send(job.client, job.request.for_url(abdm.request.valid_link(url)?), abdm.net.Ask {}, { => job.is_over() })?
+    let status = answer.status
+    let body: std.Result<Option<std.bytes.Bytes>, abdm.failure.Error> = if status >= 200 && status < 300 { try answer.read_all(16, { => job.is_over() }) } else { .Err(.HttpStatus { status }) }
+    answer.close()
+    let .Some(key) = body? else { fail error("invalid encryption key (expected 16 bytes)") }
+    if key.len() != 16 { fail error("invalid encryption key (expected 16 bytes)") }
+    let out: Vec<u8> = []
+    out.push_bytes(key.view_of())
+    out
+}
+
+/// Receive the bytes of a piece, which count while they arrive. After a failure, they do not any more.
+priv fn Job.receive(job: Job, source: Source) -> std.bytes.Bytes needs { Tools } fails { abdm.failure.Error } {
+    abdm.live.change(job.id) { mut j => j.connections += 1 }
+    defer abdm.live.change(job.id) { mut j => j.connections = j.connections.saturating_sub(1) }
+    let ask = abdm.net.Ask { range: match source.range { .Some(r) => .Some((r.start, .Some(r.last()))), .None => .None } }
+    let answer = abdm.net.send(job.client, job.request.for_url(abdm.request.valid_link(source.url)?), ask, { => job.is_over() })?
+    let data = std.bytes.Bytes.new()
+    let result = try job.fill(mut answer, source, mut data)
+    answer.close()
+    if result is .Err(e) { job.uncount(data.len()); fail e }
+    data
+}
+
+priv fn Job.fill(job: Job, mut answer: abdm.net.Response, source: Source, mut data: std.bytes.Bytes) needs { Tools } fails { abdm.failure.Error } {
+    if answer.status < 200 || answer.status >= 300 { fail .HttpStatus { status: answer.status } }
+    // A server that ignores the range sends the whole file: only our part of it is kept.
+    let wanted: Option<ByteRange> = if answer.status == 200 { source.range } else { .None }
+    let (chunk, position) = (std.bytes.Bytes.new(), 0u64)
+    loop {
+        chunk.clear()
+        let got = answer.read(mut chunk, { => job.is_over() })?
+        if got == 0 { break }
+        abdm.live.acquire(job.id, got, { => job.is_over() })?
+        let (from, to) = match wanted { .Some(r) => r.cut(got, position), .None => (0u64, got) }
+        data.push_bytes(chunk.view_of()[from..to])
+        abdm.live.change(job.id) { mut j => j.stream_bytes += to - from }
+        position += got
+        if data.len() > MAX_PIECE_BYTES || position > MAX_RECEIVED_BYTES { fail error("segment too large") }
+        if wanted is .Some(r) { if position >= r.end() { break } }
+    }
+    if wanted is .Some(r) { if position < r.end() { fail .RangeMismatch } }
+    // It may also send less of a range than it was asked for. A hole in the video is not wanted.
+    if source.range is .Some(r) { if r.length != data.len() { fail .CutOff } }
+}
+
+/// Some sites answer with a page ("your session has expired") as if it was what was asked for. It must not end up in the
+/// middle of the video.
+priv fn is_web_page(data: [u8]) -> bool {
+    let from: u64 = 0
+    while from < data.len && (data[from] == ' ' || (data[from] >= 9 && data[from] <= 13 && data[from] != 11)) { from += 1 }
+    let start = std.text.from_utf8_lossy(data[from..std.num.min(data.len, from + 16)]).lower()
+    start.starts_with("<!doctype html") || start.starts_with("<html")
+}
+
+/// Decrypt a piece and write it to its file. Returns the size of the file.
+priv fn Job.store(job: Job, data: std.bytes.Bytes, source: Source, key: Vec<u8>, name: str) -> u64 needs { Tools } fails { abdm.failure.Error } {
+    if is_web_page(data.view_of()) { fail error("the server sent a web page instead of a part of the video; the link may have expired") }
+    let plain: Option<Vec<u8>> = .None
+    if source.encryption is .Some(e) {
+        plain = abdm.crypt.decrypt(key.view_of(), e.iv, data.view_of())
+        if plain is .None { fail error("could not decrypt a segment (wrong key?)") }
+    }
+    let size = match plain { .Some(bytes) => bytes.len(), .None => data.len() }
+    abdm.windows.ensure_space(job.work_dir, size, job.min_free_space)?
+    // The file only gets its name when it is complete and on the disk, so even after a power cut a piece that has a file can be
+    // trusted.
+    let unfinished = abdm.names.join(job.work_dir, "${name[0..name.len() - 4]}.part")
+    let result: std.Result<(), std.sys.IoError> = match plain { .Some(bytes) => try write_file(unfinished, bytes.view_of()), .None => try write_file(unfinished, data.view_of()) }
+    if result is .Err(e) { fail abdm.failure.of_file(e) }
+    std.sys.Fs.rename(unfinished, abdm.names.join(job.work_dir, name)) catch { e => fail abdm.failure.of_file(e) }
+    size
+}
+
+priv fn write_file(file: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.remove(file)
+    let fd: std.os.Fd = std.sys.Fs.open(file, .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Join the pieces of `track`, the one with this index, into the temp file `to`, replacing what a crash may have left there.
+/// Returns the size of the file; after a failure, there is none.
+pub fn Job.join(job: Job, index: u64, track: Track, to: str) -> u64 needs { std.sys.Fs } fails { abdm.failure.Error } {
+    let _ = try std.sys.Fs.remove(to)
+    match try append(in_order(index, track.playlist), job.work_dir, to) {
+        .Ok(size) => size
+        .Err(e) => { let _ = try std.sys.Fs.remove(to); fail abdm.failure.of_file(e) }
+    }
+}
+
+/// Write the files of these pieces, one after the other. Returns the number of bytes.
+priv fn append(pieces: Vec<Piece>, folder: str, to: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(to, .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let (size, bytes) = (0u64, std.bytes.Bytes.new())
+    for piece in pieces {
+        bytes.clear()
+        std.sys.Fs.read_into(abdm.names.join(folder, piece.name()), mut bytes)?
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        size += bytes.len()
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+    size
+}

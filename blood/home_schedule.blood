@@ -1,0 +1,173 @@
+/// Queue selection and local-time schedules. The app applies changes and returns the updated queues.
+namespace abdm.home
+
+pub struct Schedule { pub current: u64 = 0, pub problem: str = "" }
+
+pub fn Schedule.choose(mut s: Schedule, id: u64) { s.current = id; s.problem = "" }
+
+fn toggled(days: Vec<u8>, day: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for d in 0..7u8 { if days.contains(d) != (d.to_u32() == day) { out.push(d) } }
+    out
+}
+
+fn day_mask(days: Vec<u8>) -> u8 {
+    let bits: u8 = 0
+    for d in 0..7u8 { if days.contains(d) { bits = bits | (1u8 << d) } }
+    bits
+}
+
+priv fn free_name(names: Vec<str>) -> str {
+    let n = names.len() + 1
+    while names.contains("Queue $n") { n += 1 }
+    "Queue $n"
+}
+
+priv fn days_in_words(days: Vec<u8>) -> str {
+    let names = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]
+    match day_mask(days) {
+        127 => "every day"
+        31 => "weekdays"
+        96 => "weekends"
+        _ => {
+            let chosen: Vec<str> = []
+            for d in abdm.week.sorted(days) { chosen.push(names[d.to_u64()].clone()) }
+            std.text.join(chosen," ")
+        }
+    }
+}
+
+priv fn plan_in_words(plan: abdm.queue.Schedule) -> str {
+    let (start,stop) = (abdm.words.time(plan.start_minute),abdm.words.time(plan.stop_minute))
+    let times = match (plan.start_enabled,plan.stop_enabled) {
+        (false,false) => return "by hand"
+        (true,true) => "$start to $stop"
+        (true,false) => "from $start"
+        (false,true) => "until $stop"
+    }
+    "${days_in_words(plan.days)}, $times"
+}
+
+priv fn Home.change_queue(mut h: Home, move change: QueueChange) {
+    h.schedule.problem = ""
+    h.asks.push(.Queue { id: h.schedule.current, change })
+}
+
+priv fn Home.edit_plan(mut h: Home, mut p: abdm.pane.Pane, q: abdm.queue.Queue, x: f64, y: f64, w: f64) needs { abdm.letters.Gdi } {
+    let (th,plan) = (p.theme,q.schedule.clone())
+    let visible = plan.start_enabled || plan.stop_enabled
+    p.panel(abdm.paint.rect(x,y,w,if visible { 188.0 } else { 124.0 }))
+    for start in [true,false] {
+        let top = y + if start { 0.0 } else { 62.0 }
+        if !start { p.canvas.fill_plain(abdm.paint.rect(x,top,w,1.0),0.0,th.line) }
+        let on = if start { plan.start_enabled } else { plan.stop_enabled }
+        let title = if start { "Start by itself" } else { "Stop by itself" }
+        let hint = if start { "The queue starts at this time on the days below." } else { "A time earlier than the start means the next morning." }
+        p.write(title,abdm.letters.body().weighing(500),x+18.0,top+13.0,th.text)
+        let _ = p.lines(hint,abdm.letters.small(),x+18.0,top+33.0,w-if on { 190.0 } else { 92.0 },th.faint)
+        if on {
+            let time = abdm.words.time(if start { plan.start_minute } else { plan.stop_minute })
+            let news = p.field("time/${q.id}/$title",abdm.paint.rect(x+w-158.0,top+13.0,84.0,36.0),time,abdm.pane.FieldLook {})
+            if news.entered {
+                if abdm.words.parse_time(news.text) is .Some(minute) {
+                    if start { plan.start_minute = minute } else { plan.stop_minute = minute }
+                    h.change_queue(.Plan { plan: plan.clone() })
+                } else { h.schedule.problem = "This is not a time. Write it like 09:30." }
+            }
+        }
+        if p.switch(title,x+w-60.0,top+19.0,on,true) {
+            if start { plan.start_enabled = !on } else { plan.stop_enabled = !on }
+            h.change_queue(.Plan { plan: plan.clone() })
+        }
+    }
+    if visible {
+        p.canvas.fill_plain(abdm.paint.rect(x,y+124.0,w,1.0),0.0,th.line)
+        if p.days("days",x+18.0,y+140.0,day_mask(plan.days),true) is .Some(day) {
+            plan.days = toggled(plan.days,day)
+            if plan.days.is_empty() { h.schedule.problem = "At least one day is needed." }
+            else { h.change_queue(.Plan { plan }) }
+        }
+    }
+}
+
+fn Home.show_schedule(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi } {
+    let (th,left,n) = (p.theme,area.x+24.0,h.list.queues.len())
+    let side = p.scroll("queues",abdm.paint.rect(left,area.y,288.0,area.h),74.0*n.to_f64()+40.0)
+    let at = 0u64
+    let names: Vec<str> = []
+    for i in 0..n {
+        let q = h.list.queues[i].clone()
+        names.push(q.name.clone())
+        if q.id == h.schedule.current { at = i }
+    }
+    for i in 0..n {
+        let q = h.list.queues[i].clone()
+        let (key,y) = ("queue/${q.id}",side.y+i.to_f64()*74.0)
+        let box = abdm.paint.rect(left,y,276.0,66.0)
+        if p.press(key,box,true) { at = i; h.schedule.choose(q.id) }
+        let lit = p.fade("$key/lit",p.hover(key),abdm.theme.QUICK)
+        let selected = p.fade("$key/on",at == i,abdm.theme.QUICK)
+        p.canvas.fill_plain(box,16.0,abdm.paint.mix(abdm.paint.mix(th.surface,th.surface_2,lit),abdm.paint.mix(th.surface,th.accent,if th.dark { 0.2 } else { 0.1 }),selected))
+        p.canvas.border(box,16.0,1.0,abdm.paint.mix(abdm.paint.mix(th.line,th.line_2,lit),abdm.paint.with_alpha(th.accent_ink,0.8),selected))
+        p.ring(key,box,16.0)
+        p.canvas.fill_plain(abdm.paint.rect(left+14.0,y+14.0,38.0,38.0),12.0,abdm.paint.with_alpha(if q.active { th.good } else { th.accent },0.15))
+        p.icon(if q.active { .ListPlay } else { .Layers },20.0,left+23.0,y+23.0,if q.active { th.good } else { th.accent_ink })
+        p.line(q.name,abdm.letters.strong().weighing(600),abdm.paint.rect(left+65.0,y+14.0,197.0,20.0),.Left,th.text)
+        let files = abdm.words.count(q.items.len(),"file")
+        p.line("$files  ·  ${plan_in_words(q.schedule)}",abdm.letters.small(),abdm.paint.rect(left+65.0,y+36.0,197.0,16.0),.Left,th.muted)
+    }
+    if p.button("new queue",abdm.paint.rect(left,side.y+74.0*n.to_f64()+6.0,p.button_width("New queue",.Plus,.Plain),34.0),"New queue",.Plus,.Plain,true) {
+        h.asks.push(.AddQueue { name: free_name(names) })
+    }
+    p.scrolled("queues",side)
+    if n == 0 { return }
+    let q = h.list.queues[at].clone()
+    h.schedule.current = q.id
+    let (x,w) = (left+310.0,area.w-358.0)
+    let days: f64 = if q.schedule.start_enabled || q.schedule.stop_enabled { 64.0 } else { 0.0 }
+    let extra = if h.schedule.problem.len() > 0 { p.notice_height(h.schedule.problem,.Bad,w)+14.0 } else { 0.0 }
+    let s = p.scroll("plan",abdm.paint.rect(left+296.0,area.y,w+38.0,area.h),338.0+days+extra)
+    let y = s.y
+    p.panel(abdm.paint.rect(x,y,w,124.0))
+    p.canvas.fill_plain(abdm.paint.rect(x,y+62.0,w,1.0),0.0,th.line)
+    let font = abdm.letters.body().weighing(500)
+    p.write("Name",font,x+18.0,y+22.0,th.text)
+    let name = p.field("name/${q.id}",abdm.paint.rect(x+w-308.0,y+13.0,290.0,36.0),q.name,abdm.pane.FieldLook {})
+    if name.entered { h.change_queue(.Rename { name: name.text }) }
+    p.write("Downloads at the same time",font,x+18.0,y+84.0,th.text)
+    if p.stepper("concurrent",x+w-134.0,y+75.0,q.max_concurrent,1,32,true) is .Some(count) { h.change_queue(.AtOnce { count }) }
+    h.edit_plan(mut p,q,x,y+138.0,w)
+    let bottom = y+276.0+days
+    if h.schedule.problem.len() > 0 { bottom += p.notice(h.schedule.problem,.Bad,x,bottom,w)+14.0 }
+    let text = if q.active { "Stop now" } else { "Start now" }
+    let glyph: abdm.icons.Glyph = if q.active { .ListStop } else { .ListPlay }
+    let kind: abdm.pane.Kind = if q.active { .Plain } else { .Primary }
+    let width = p.button_width(text,glyph,kind)
+    if p.button("run queue",abdm.paint.rect(x,bottom,width,34.0),text,glyph,kind,true) { h.change_queue(if q.active { .Stop } else { .Start }) }
+    let del = p.button_width("Delete queue",.Trash,.Quiet)
+    if q.id != abdm.queue.MAIN && p.button("delete queue",abdm.paint.rect(x+w-del,bottom,del,34.0),"Delete queue",.Trash,.Quiet,true) {
+        h.put_question(Question { glyph: .Trash, title: "Delete the queue \"${abdm.words.middle(q.name,40)}\"?", text: "Its downloads stay, and go to the main queue.", yes: "Delete", no: "Cancel", danger: true })
+        h.deleting = .Some(q.id)
+    }
+    p.scrolled("plan",s)
+}
+
+test "plans in words" {
+    assert plan_in_words(abdm.queue.Schedule { days: [1] }) == "by hand"
+    assert plan_in_words(abdm.queue.Schedule { start_enabled: true, stop_enabled: true, days: [0,1,2,3,4] }) == "weekdays, 02:30 to 07:30"
+    assert plan_in_words(abdm.queue.Schedule { start_enabled: true, days: [5,6] }) == "weekends, from 02:30"
+    assert plan_in_words(abdm.queue.Schedule { stop_enabled: true }) == "every day, until 07:30"
+    assert plan_in_words(abdm.queue.Schedule { start_enabled: true, days: [2,6] }) == "Wed Sun, from 02:30"
+}
+
+test "days are turned on and off" {
+    let days: Vec<u8> = [0,3]
+    assert toggled(days,3) == [0]
+    assert toggled(days,6) == [0,3,6]
+    assert toggled(days,9) == days
+}
+
+test "new queues get a free name" {
+    assert free_name(["Main"]) == "Queue 2"
+    assert free_name(["Main","Queue 3"]) == "Queue 4"
+}

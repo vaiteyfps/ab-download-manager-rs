@@ -1,0 +1,519 @@
+/// The windows of the app, and the loop that all of them live in. Each window has a thread for its messages; what happens there
+/// comes here over one port, with the news of the other tasks. While nothing happens and nothing moves, the loop only waits.
+namespace abdm.app
+
+/// What is done when a question was answered with yes.
+enum Then {
+    /// It was only a message.
+    Nothing
+    Restart { ids: Vec<u64> }
+    Delete { ids: Vec<u64> }
+    /// Use the copied address for the download, or look for another one.
+    UseCopied { id: u64, link: str }
+    Look { id: u64, page: Option<str> }
+}
+
+struct MainWindow {
+    win: abdm.desktop.Window
+    pane: abdm.pane.Pane
+    home: abdm.home.Home
+    then: Then = .Nothing
+}
+
+enum Body {
+    Message { m: abdm.small.Message, then: Then }
+    Power { c: abdm.small.Countdown }
+    Clip { c: abdm.small.Clip }
+    Add { w: abdm.adding.Adding }
+    Batch { w: abdm.adding.Batch }
+    Progress { w: abdm.progress.Progress }
+    Completed { w: abdm.ended.Completed }
+    Failed { w: abdm.ended.Failed }
+    /// Only while its contents are changed.
+    Gone
+}
+
+struct SmallWindow {
+    win: abdm.desktop.Window
+    pane: abdm.pane.Pane
+    body: Body
+    reply: abdm.small.Reply = .None
+    /// Other tasks know the window by this. No two ever have the same.
+    number: u64
+    title: str
+    /// The height that its contents have asked for.
+    high: f64
+    /// The file that the user is pulling out of it.
+    dragged: str = ""
+}
+
+/// What stays the same when the main window is closed and opened again.
+struct Kept { view: abdm.listing.View = abdm.listing.View {}, size: Option<(f64, f64)> = .None, maximized: bool = false, dismissed: str = "" }
+
+pub struct Windows {
+    port: u64
+    hub: abdm.desktop.Hub
+    is_test: bool
+    /// The main window, if it is open.
+    mains: Vec<MainWindow> = []
+    small: Vec<SmallWindow> = []
+    kept: Kept = Kept {}
+    browser: abdm.extension.Status = abdm.extension.Status.Off
+    /// Of the programs for video sites, while they change.
+    changing: str = ""
+    /// When the PC does what the user chose.
+    ends: Option<(f64, abdm.power.Action)> = .None
+    running: (u64, u64)
+    rest: abdm.rest.Rest = abdm.rest.Rest {}
+    /// Of the last window that was opened.
+    last: u64 = 0
+    pub leaving: bool = false
+}
+
+pub bundle Screen = { Tools, abdm.desktop.Host, abdm.desktop.Shelter }
+
+pub fn windows(port: u64, hub: abdm.desktop.Hub, is_test: bool) -> Windows { Windows { port, hub, is_test, running: (0, 0) } }
+
+priv fn now_ms() -> f64 needs { abdm.desktop.Port } { abdm.desktop.Port.now().to_f64() }
+priv fn theme_of(dark: bool) -> abdm.theme.Theme { if dark { abdm.theme.dark() } else { abdm.theme.light() } }
+priv fn is_dark_now() -> bool needs { Screen } { abdm.desktop.is_dark(abdm.manager.settings().app.theme) }
+
+/// Runs until the user leaves the app, or Windows ends it.
+pub fn Windows.run(mut ui: Windows) needs { Screen } {
+    while !ui.leaving {
+        let packet = abdm.desktop.wait_in_turn(ui.port, ui.timeout(now_ms())) catch { _ => break }
+        let hwnd = 0u64
+        if packet is .Some(e) { ui.hear(e); if e.msg != 15 { hwnd = e.hwnd } }
+        ui.draw(hwnd)
+        ui.follow()
+        let is_quiet = ui.mains.is_empty() && ui.small.is_empty() && ui.running.0 == 0
+        if ui.rest.is_time(now_ms(), is_quiet, packet is .Some(_)) { abdm.windows.give_back_memory(ui.rest.is_first) }
+    }
+    while !ui.mains.is_empty() { ui.close_main() }
+    for i in 0..ui.small.len() { ui.close_small(i, false) }
+    ui.small = []
+}
+
+/// How long nothing has to be done.
+fn Windows.timeout(ui: Windows, now: f64) -> u32 {
+    let out: u32 = 0xFFFFFFFF
+    for m in ui.mains { out = std.num.min(out, m.win.timeout(now)) }
+    for s in ui.small { out = std.num.min(out, s.win.timeout(now)) }
+    out = std.num.min(out, ui.rest.timeout(now))
+    if ui.ends is .Some(end) { out = std.num.min(out, std.f64.clamp(std.f64.ceil(end.0 - now), 0.0, 120_000.0).to_u32()) }
+    out
+}
+
+// -------------------------------------------------------------- what happens
+
+fn Windows.hear(mut ui: Windows, e: abdm.desktop.Packet) needs { Screen } {
+    match e.msg {
+        0x8101 => for news in move Office.collect() { ui.take_in(news) }
+        0x8102 => ui.show_main()
+        0x8103 => match e.data {
+            1 => ui.show_main()
+            2 => ui.add_new()
+            3 => abdm.manager.pause_all()
+            _ => ui.leaving = true
+        }
+        0x8104 => {
+            // Perhaps the browser did it, because the extension cannot reach the app.
+            if ui.browser is .Failed { .. } { abdm.extension.Door.restart() }
+            started(abdm.launch.read(abdm.launch.unpacked(abdm.desktop.handed_over(e.data))))
+        }
+        0x8105 => Office.give(.Copied)
+        0x8106 => ui.leaving = true
+        0x8107 => ui.hub.show_icon(ui.tip())
+        _ => {
+            let (now, theme) = (now_ms(), abdm.manager.settings().app.theme)
+            for i in 0..ui.mains.len() { if ui.mains[i].win.hwnd == e.hwnd { ui.mains[i].hear(e, now) } }
+            if ui.small.find_index({ s => s.win.hwnd == e.hwnd }) is .Some(i) {
+                ui.small[i].hear(e, theme, now)
+                if e.msg == abdm.desktop.DRAGGED { ui.dropped(i) }
+            }
+        }
+    }
+}
+
+fn MainWindow.hear(mut m: MainWindow, e: abdm.desktop.Packet, now: f64) needs { abdm.desktop.Host } { let _ = m.win.listen(e, mut m.pane, mut m.home, now) }
+fn SmallWindow.hear(mut s: SmallWindow, e: abdm.desktop.Packet, theme: abdm.settings.Theme, now: f64) needs { abdm.desktop.Host } { let _ = s.win.hear(e, mut s.pane, theme, now) }
+
+fn Windows.take_in(mut ui: Windows, news: News) needs { Screen } {
+    match news {
+        .Show => ui.show_main()
+        .Links { links, left_out } => {
+            let all: Vec<abdm.adding.Link> = []
+            for link in links { if abdm.adding.from_browser(link) is .Some(l) { all.push(l) } }
+            ui.ask_about(all, left_out, true, true)
+        }
+        .Many { links, left_out, on_top } => ui.show_many(links, left_out, on_top)
+        .Preview { window, of, picture } => for i in 0..ui.mains.len() { if ui.mains[i].win.hwnd == window { ui.mains[i].preview(of, picture) } }
+        .ForWindow { window, answer } => ui.take_answer(window, answer)
+        .Downloads { changed, removed, ended, running } => {
+            if running != ui.running { ui.running = running; ui.hub.set_tip(ui.tip()) }
+            let now = now_ms()
+            ui.follow_downloads(changed, removed)
+            for i in 0..ui.mains.len() { ui.mains[i].downloads(changed, removed, now) }
+            for d in ended { ui.tell_of(d) }
+        }
+        .Queues => for i in 0..ui.mains.len() { ui.mains[i].queues() }
+        .Settings => ui.settings_changed()
+        .SpeedLimit => ui.show_note()
+        .AllDone => ui.all_done()
+        .Browser { status } => {
+            ui.browser = status.clone()
+            for i in 0..ui.mains.len() { ui.mains[i].browser(status, ui.is_test) }
+        }
+        .Message { title, text } => ui.say(title, text)
+        .Notice { title, text } => ui.notify(title, text)
+        .Tools { what, received, size } => for i in 0..ui.mains.len() { ui.mains[i].tools(what, received, size) }
+        .ToolsDone { removed, why } => {
+            ui.changing = ""
+            let status = abdm.manager.media_tools_status()
+            for i in 0..ui.mains.len() { ui.mains[i].home.tools_changed(status.clone(), removed, why); ui.mains[i].win.dirty = true }
+            ui.videos_changed()
+        }
+        .Saved { why } => for i in 0..ui.mains.len() {
+            ui.mains[i].home.prefs.keep(abdm.manager.settings())
+            if !why.is_empty() { ui.mains[i].home.complain(why) }
+            ui.mains[i].win.dirty = true
+        }
+        .Offer { offer } => ui.show_offer(offer)
+        .Ready { ids, running } => if running { ui.show_started(ids) } else { ui.start(ids) }
+        .Folder { category, folder } => {
+            let edit: abdm.home.Edit = match category { .Some(index) => .Folder { index, folder: .Some(folder.clone()) }, .None => .Value { key: .Folder, value: 0, text: folder.clone() } }
+            for i in 0..ui.mains.len() { edit.apply(mut ui.mains[i].home.prefs.settings); ui.mains[i].win.dirty = true }
+            change(.Edit { edit })
+        }
+        .Update { update } => for i in 0..ui.mains.len() { ui.mains[i].home.show_update(update.clone()); ui.mains[i].win.dirty = true }
+        .Quit => ui.leaving = true
+    }
+}
+
+fn MainWindow.downloads(mut m: MainWindow, changed: Vec<abdm.manager.Snapshot>, removed: Vec<u64>, now: f64) needs { std.sys.Clock } {
+    m.home.downloads_changed(changed.clone(), removed, now, m.pane.calm)
+    m.win.dirty = true
+}
+
+fn MainWindow.queues(mut m: MainWindow) needs { abdm.manager.Store, std.sys.Clock } {
+    m.home.list.queues_changed(abdm.manager.queues())
+    m.home.list_changed()
+    m.win.dirty = true
+}
+
+fn MainWindow.browser(mut m: MainWindow, status: abdm.extension.Status, is_test: bool) {
+    match status {
+        .Off => m.home.prefs.browser_status(.None, "", is_test)
+        .Ready { port } => m.home.prefs.browser_status(.Some(port), "", is_test)
+        .Failed { port, why } => m.home.prefs.browser_status(.Some(port), why, is_test)
+    }
+    m.win.dirty = true
+}
+
+fn MainWindow.tools(mut m: MainWindow, what: str, received: u64, size: Option<u64>) { m.home.prefs.downloading(what, received, size); m.win.dirty = true }
+
+fn Windows.settings_changed(mut ui: Windows) needs { Screen } {
+    let s = abdm.manager.settings()
+    let dark = abdm.desktop.is_dark(s.app.theme)
+    for i in 0..ui.mains.len() { ui.mains[i].settings(s, dark) }
+    for i in 0..ui.small.len() { ui.small[i].dress(dark); ui.small[i].body.settings_changed(s) }
+    ui.tell_progress(.Some(s.app.complete_window), .None)
+    if !s.app.clipboard_watch { ui.hide_offer() }
+}
+
+fn MainWindow.settings(mut m: MainWindow, s: abdm.settings.Settings, dark: bool) needs { Screen } {
+    dress(m.win, mut m.pane, dark)
+    m.home.theme_choice = theme_index(s.app.theme)
+    m.home.list.categories_changed(s.categories)
+    m.home.list_changed()
+    m.home.prefs.keep(s.clone())
+    m.win.dirty = true
+}
+
+fn SmallWindow.dress(mut s: SmallWindow, dark: bool) needs { Screen } { dress(s.win, mut s.pane, dark); s.win.dirty = true }
+
+priv fn dress(win: abdm.desktop.Window, mut p: abdm.pane.Pane, dark: bool) needs { Screen } {
+    if p.theme.dark == dark { return }
+    win.dress(dark)
+    p.theme = theme_of(dark)
+    p.canvas.forget_picture()
+}
+
+priv fn theme_index(t: abdm.settings.Theme) -> u64 { match t { .System => 0, .Light => 1, .Dark => 2 } }
+
+// -------------------------------------------------------------- drawing
+
+/// `hwnd` is the window that something has just happened to.
+fn Windows.draw(mut ui: Windows, hwnd: u64) needs { Screen } {
+    let now = now_ms()
+    for i in 0..ui.mains.len() { ui.mains[i].draw(now, hwnd) }
+    for i in 0..ui.small.len() { ui.small[i].draw(now, hwnd) }
+}
+
+fn MainWindow.draw(mut m: MainWindow, now: f64, hwnd: u64) needs { Screen } {
+    let _ = m.win.draw(mut m.home, mut m.pane, now, hwnd == m.win.hwnd)
+    m.win.commands(mut m.home)
+    exchange(mut m.win, mut m.pane)
+    m.next_preview()
+}
+
+/// Let another task load the next small picture that the list needs.
+fn MainWindow.next_preview(mut m: MainWindow) needs { Office } {
+    while m.home.previews.next() is .Some(of) {
+        if m.home.list.get(of.id) is .Some(d) { Office.give(.Preview { window: m.win.hwnd, of, file: abdm.names.join(d.folder, d.name) }); return }
+        let _ = m.home.previews.came(of, .None)
+    }
+}
+
+fn MainWindow.preview(mut m: MainWindow, of: abdm.previews.Of, picture: Option<abdm.paint.Picture>) needs { Office } {
+    if m.home.previews.came(of, picture.clone()) { m.win.dirty = true } else { m.next_preview() }
+}
+
+fn SmallWindow.draw(mut s: SmallWindow, now: f64, hwnd: u64) needs { Screen } {
+    let reply = paint_small(mut s.win, mut s.pane, mut s.body, now, hwnd == s.win.hwnd)
+    if reply != .None { s.reply = reply }
+    if s.win.asked_close { s.reply = .No }
+    exchange(mut s.win, mut s.pane)
+    s.keep_up()
+}
+
+priv fn paint_small(mut win: abdm.desktop.Window, mut p: abdm.pane.Pane, mut body: Body, now: f64, input: bool) -> abdm.small.Reply needs { Screen } {
+    let (reply, maximized): (abdm.small.Reply, bool) = (.None, win.maximized)
+    let _ = win.paint(mut p, now, input, { mut p => let new = body.show(mut p, maximized); if new != .None { reply = new } })
+    reply
+}
+
+fn Body.show(mut b: Body, mut p: abdm.pane.Pane, maximized: bool) -> abdm.small.Reply needs { abdm.letters.Gdi } {
+    let reply: abdm.small.Reply = .None
+    let next: Body = match move b.takes_out() {
+        .Message { m, then } => { let m = m; reply = m.show(mut p); .Message { m, then } }
+        .Power { c } => { let c = c; reply = c.show(mut p); .Power { c } }
+        .Clip { c } => { let c = c; reply = c.show(mut p); .Clip { c } }
+        .Add { w } => { let w = w; reply = w.show(mut p, maximized); .Add { w } }
+        .Batch { w } => { let w = w; reply = w.show(mut p); .Batch { w } }
+        .Progress { w } => { let w = w; reply = w.show(mut p); .Progress { w } }
+        .Completed { w } => { let w = w; reply = w.show(mut p); .Completed { w } }
+        .Failed { w } => { let w = w; reply = w.show(mut p); .Failed { w } }
+        .Gone => Body.Gone
+    }
+    b = next
+    reply
+}
+
+/// What the text fields of a window have copied, or want from the clipboard.
+priv fn exchange(mut win: abdm.desktop.Window, mut p: abdm.pane.Pane) needs { Screen } {
+    if p.copied is .Some(text) { copy(text); p.copied = .None }
+    if p.wants_paste {
+        p.wants_paste = false
+        let text = (abdm.clipboard.text() ?? "").replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+        if !text.is_empty() { p.happen(.Typed { text }); win.dirty = true }
+    }
+}
+
+// -------------------------------------------------------------- the main window
+
+fn Windows.show_main(mut ui: Windows) needs { Screen } {
+    if !ui.mains.is_empty() { let _ = ui.mains[0].win.bring_to_front(); return }
+    let s = abdm.manager.settings()
+    let o = abdm.desktop.main_options(abdm.desktop.is_dark(s.app.theme), ui.is_test)
+    o.port = ui.port
+    if ui.kept.size is .Some(size) { o.width = size.0; o.height = size.1 }
+    let win = abdm.desktop.create(o, []) catch { _ => return }
+    let home = abdm.home.home(abdm.listing.new(ui.kept.view.clone(), abdm.manager.list(), abdm.manager.queues(), s.categories))
+    home.theme_choice = theme_index(s.app.theme)
+    home.dismissed = ui.kept.dismissed.clone()
+    home.show_update(update_state())
+    home.prefs.keep(s)
+    home.prefs.tools = abdm.manager.media_tools_status()
+    home.prefs.changing = ui.changing.clone()
+    let pane = abdm.pane.pane(1.0, 1.0, 1.0, theme_of(o.dark))
+    pane.calm = !abdm.desktop.animations_are_on()
+    win.resize(mut pane)
+    pane.set_focus("list")
+    let m = MainWindow { win, pane, home }
+    m.browser(ui.browser, ui.is_test)
+    let _ = m.win.show()
+    if ui.kept.maximized { m.win.toggle_size() }
+    ui.mains.push(m)
+    ui.show_note()
+}
+
+fn Windows.close_main(mut ui: Windows) needs { Screen } {
+    let Ok(m) = try ui.mains.remove(0) else { return }
+    let m = m
+    ui.kept.view = m.home.list.view.clone()
+    ui.kept.maximized = m.win.maximized
+    ui.kept.dismissed = m.home.dismissed.clone()
+    if !m.win.maximized && !m.win.minimized { ui.kept.size = .Some((m.pane.w, m.pane.h)) }
+    let _ = m.win.close()
+    m.pane.letters.end()
+}
+
+/// What is special right now: a speed limit, or what the PC does later.
+fn Windows.show_note(mut ui: Windows) needs { Screen } {
+    let action: abdm.power.Action = .Nothing
+    Office.state { mut s => action = s.when_done }
+    let note = note_of(abdm.manager.speed_limit_now(), action)
+    for i in 0..ui.mains.len() {
+        ui.mains[i].home.note = note.clone()
+        ui.mains[i].home.when_done = action.index()
+        ui.mains[i].win.dirty = true
+    }
+}
+
+fn note_of(limit: (u64, bool), action: abdm.power.Action) -> str {
+    let parts: Vec<str> = []
+    if limit.0 > 0 { parts.push("Limited to ${abdm.words.rate(limit.0)}${if limit.1 { " by schedule" } else { "" }}") }
+    if action != .Nothing { parts.push(action.note()) }
+    std.text.join(parts, "  ·  ")
+}
+
+/// What is shown when the mouse is on the icon.
+fn Windows.tip(ui: Windows) -> str {
+    let name = if ui.is_test { "AB Download Manager (test copy)" } else { "AB Download Manager" }
+    if ui.running.0 == 0 { name } else { "$name\n${ui.running.0} downloading, ${abdm.words.rate(ui.running.1)}" }
+}
+
+// -------------------------------------------------------------- small windows
+
+fn Windows.open_small(mut ui: Windows, kind: abdm.desktop.Kind, width: f64, height: f64, move body: Body) needs { Screen } {
+    let offers = kind == .Clip
+    let _ = ui.open_compact(abdm.desktop.Options {
+        kind, entrance: if offers { .Offer } else { .InFront }, place: if offers { .Corner } else { .Centre { after: ui.small.len() } }
+        width, height, title: "AB Download Manager", dark: false, on_top: true
+    }, move body)
+}
+
+/// Open a window. The theme and the place for its events are filled in here. Whether it is there now.
+fn Windows.open_compact(mut ui: Windows, move o: abdm.desktop.Options, move body: Body) -> bool needs { Screen } {
+    let (o, body) = (move o, move body)
+    o.dark = is_dark_now()
+    o.port = ui.port
+    let pane = abdm.pane.pane(o.width, o.height, 1.0, theme_of(o.dark))
+    pane.calm = !abdm.desktop.animations_are_on()
+    pane.compact = o.kind.look() == .Compact
+    pane.active = o.entrance == .InFront
+    if body is .Message { m, .. } { o.height = m.height(mut pane) }
+    let taken: Vec<(i32, i32)> = []
+    for m in ui.mains { if m.win.place() is .Some(at) { taken.push(at) } }
+    for s in ui.small { if s.win.place() is .Some(at) { taken.push(at) } }
+    let (title, high) = (o.title.clone(), o.height)
+    let win = abdm.desktop.create(o, taken) catch { _ => { pane.letters.end(); return false } }
+    win.resize(mut pane)
+    let _ = win.show()
+    ui.last += 1
+    ui.small.push(SmallWindow { win, pane, body, number: ui.last, title, high })
+    true
+}
+
+/// Close a small window, which stays in the list. `gone` takes it out.
+fn Windows.close_small(mut ui: Windows, i: u64, gone: bool) needs { Screen } {
+    look_only_at(ui.small[i].number, .None)
+    let _ = ui.small[i].win.close()
+    ui.small[i].pane.letters.end()
+    if gone { let _ = try ui.small.remove(i) }
+}
+
+/// Say what went wrong.
+fn Windows.say(mut ui: Windows, title: str, text: str) needs { Screen } {
+    ui.ask(abdm.home.Question { glyph: .Alert, title: title.clone(), text: text.clone(), yes: "OK" }, .Nothing)
+}
+
+/// Ask in the main window if the user is in it, and in a small one if not.
+fn Windows.ask(mut ui: Windows, move q: abdm.home.Question, move then: Then) needs { Screen } {
+    let (q, then) = (move q, move then)
+    if !ui.mains.is_empty() {
+        if ui.mains[0].pane.active && !ui.mains[0].win.minimized && !ui.mains[0].home.has_question() {
+            ui.mains[0].home.put_question(q)
+            ui.mains[0].then = then
+            ui.mains[0].win.dirty = true
+            return
+        }
+    }
+    ui.open_small(.Message, 440.0, 200.0, .Message { m: abdm.small.Message { question: q }, then })
+}
+
+fn Windows.notify(ui: Windows, title: str, text: str) needs { Screen } { ui.hub.notify(ui.tip(), title, text) }
+
+/// Offer a link, instead of the one that is offered already.
+fn Windows.show_offer(mut ui: Windows, offer: abdm.clipboard.Offer) needs { Screen } {
+    for i in 0..ui.small.len() {
+        if ui.small[i].body is .Clip { .. } { ui.small[i].body = .Clip { c: abdm.small.Clip { offer: offer.clone() } }; ui.small[i].win.dirty = true; return }
+    }
+    ui.open_small(.Clip, abdm.small.CLIP_WIDTH, abdm.small.CLIP_HEIGHT, .Clip { c: abdm.small.Clip { offer: offer.clone() } })
+}
+
+fn Windows.hide_offer(mut ui: Windows) needs { Screen } { if ui.small.find_index({ s => s.body is .Clip { .. } }) is .Some(i) { ui.close_small(i, true) } }
+
+// -------------------------------------------------------------- when all downloads are finished
+
+fn Windows.set_when_done(mut ui: Windows, action: abdm.power.Action) needs { Screen } {
+    Office.state { mut s => s.when_done = action }
+    ui.show_note()
+    ui.tell_progress(.None, .Some(action.index()))
+}
+
+/// Play the sound, and begin the countdown to what the user chose.
+fn Windows.all_done(mut ui: Windows) needs { Screen } {
+    if abdm.manager.settings().app.sound_when_done { abdm.power.sound() }
+    let action: abdm.power.Action = .Nothing
+    Office.state { mut s => action = s.when_done }
+    if action == .Nothing { return }
+    // The choice is good for one time only.
+    ui.set_when_done(.Nothing)
+    let seconds = abdm.power.COUNTDOWN_SECONDS
+    ui.notify("All downloads are finished", "${action.announcement()} in $seconds seconds unless you cancel.")
+    ui.hide_countdown()
+    ui.ends = .Some((now_ms() + seconds.to_f64() * 1000.0, action))
+    ui.open_small(.Power, abdm.small.POWER_WIDTH, abdm.small.POWER_HEIGHT, .Power { c: abdm.small.Countdown { heading: action.announcement() } })
+}
+
+fn Windows.hide_countdown(mut ui: Windows) needs { Screen } {
+    ui.ends = .None
+    if ui.small.find_index({ s => s.body is .Power { .. } }) is .Some(i) { ui.close_small(i, true) }
+}
+
+// -------------------------------------------------------------- what follows
+
+/// Do what the user has asked for in the windows.
+fn Windows.follow(mut ui: Windows) needs { Screen } {
+    if ui.ends is .Some(end) { if now_ms() >= end.0 { ui.hide_countdown(); Office.give(.TurnOff { action: end.1 }) } }
+    ui.follow_requests()
+    let i = 0u64
+    while i < ui.small.len() {
+        if ui.small[i].win.closed && ui.small[i].reply == .None { ui.small[i].reply = .No }
+        match ui.small[i].reply {
+            .None => { i += 1 }
+            .Move => { ui.small[i].win.move_with_mouse(); ui.small[i].reply = .None; i += 1 }
+            .Minimize => { ui.small[i].win.minimize(); ui.small[i].reply = .None; i += 1 }
+            .ToggleSize => { ui.small[i].win.toggle_size(); ui.small[i].reply = .None; i += 1 }
+            _ => {
+                let (reply, body) = (ui.small[i].reply, ui.small[i].body.takes_out())
+                ui.close_small(i, true)
+                ui.replied(reply, body)
+                // That may have opened and closed others.
+                i = 0
+            }
+        }
+    }
+    if ui.mains.is_empty() { return }
+    let asks = std.mem.replace(mut ui.mains[0].home.asks, [])
+    for ask in move asks { ui.carry_out(ask) }
+    if ui.mains.is_empty() { return }
+    // Without this setting, closing the window ends the app.
+    if ui.mains[0].win.asked_close || ui.mains[0].win.closed { if abdm.manager.settings().app.close_to_tray { ui.close_main() } else { ui.leaving = true } }
+}
+
+fn Windows.replied(mut ui: Windows, reply: abdm.small.Reply, body: Body) needs { Screen } {
+    match body {
+        .Message { m, then } => ui.answered(then, reply == .Yes, m.option)
+        // The user wants the PC to stay on.
+        .Power { .. } => ui.ends = .None
+        .Clip { c } => {
+            if reply == .Yes { ui.open_add(abdm.adding.just(c.offer.link), false, true) }
+            if reply == .Never { change(.NoOffers) }
+        }
+        // Closing it is all there is to do.
+        .Add { .. } | .Batch { .. } | .Progress { .. } | .Completed { .. } | .Failed { .. } | .Gone => ()
+    }
+}

@@ -1,0 +1,89 @@
+/// Asking a server about a link.
+namespace abdm.probe
+
+/// What the server says about a link before anything is downloaded.
+pub struct Info {
+    /// The address after all redirects.
+    pub final_url: str
+    /// A safe file name.
+    pub suggested_name: str
+    /// The size in bytes, when the server told.
+    pub content_length: Option<u64> = .None
+    /// Whether the server can continue a stopped download.
+    pub resume_support: bool = false
+    pub etag: Option<str> = .None
+    pub last_modified: Option<str> = .None
+    pub content_type: Option<str> = .None
+    /// Set when the link is a video stream.
+    pub stream: Option<abdm.hls.Stream> = .None
+}
+
+/// Ask the server about a link (size, name, whether it can continue a download) without downloading the file.
+///
+/// Some servers refuse every request for a part of a file. With `or_whole` they are asked for all of it then, as
+/// browsers do.
+pub fn probe(client: abdm.net.Client, request: abdm.request.Request, or_whole: bool, stop: () -> bool) -> Info needs { abdm.net.WinHttp, abdm.net.Post, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let first = try look(client, request, abdm.net.Ask { range: .Some((0, .None)) }, stop)
+    let answer = if or_whole && may_dislike_ranges(first) { look(client, request, abdm.net.Ask {}, stop)? } else { first? }
+    let range: Option<abdm.request.Range> = match answer.header("content-range") { .Some(text) => abdm.request.content_range(text), .None => .None }
+    let info = Info {
+        final_url: answer.url.href()
+        suggested_name: abdm.names.choose(answer.header("content-disposition"), answer.url.href(), request.url.href())
+        etag: answer.header("etag"), last_modified: answer.header("last-modified"), content_type: answer.header("content-type")
+    }
+    if answer.status == 206 {
+        let .Some(sent) = range else { fail .RangeMismatch }
+        info.content_length = sent.total
+        info.resume_support = sent.total is .Some(_) && (sent.bytes ?? (1, 1)).0 == 0
+    } else if answer.status == 416 && is_empty(range) {
+        // An empty file has no byte 0 to send.
+        info.content_length = .Some(0)
+        info.resume_support = true
+    } else if answer.status >= 200 && answer.status < 300 {
+        info.content_length = (try std.num.parse_u64(answer.header("content-length") ?? "")).ok()
+    } else {
+        fail .HttpStatus { status: answer.status }
+    }
+    info
+}
+
+/// The head of an answer.
+struct Head { url: std.url.Url, status: u64, headers: Vec<abdm.request.Header> }
+
+priv fn Head.header(h: Head, name: str) -> Option<str> { abdm.net.find_header(h.headers, name) }
+
+priv fn look(client: abdm.net.Client, request: abdm.request.Request, ask: abdm.net.Ask, stop: () -> bool) -> Head needs { abdm.net.WinHttp, abdm.net.Post, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let r = abdm.net.send(client, request, ask, stop)?
+    let head = Head { url: r.url.clone(), status: r.status, headers: r.headers.clone() }
+    r.close()
+    head
+}
+
+priv fn is_empty(range: Option<abdm.request.Range>) -> bool { match range { .Some(r) => r.total == .Some(0), .None => false } }
+
+/// Whether a server may have refused a request only because it was for a part of a file. Some just hang up then.
+priv fn may_dislike_ranges(answer: std.Result<Head, abdm.failure.Error>) -> bool {
+    match answer {
+        .Ok(head) => {
+            if head.status == 416 { return !is_empty(match head.header("content-range") { .Some(text) => abdm.request.content_range(text), .None => .None }) }
+            head.status == 400 || head.status == 403 || head.status == 405 || head.status == 406 || head.status == 500 || head.status == 501
+        }
+        .Err(error) => error.kind() == .ConnectionReset
+    }
+}
+
+/// What to send in `If-Range`, so that every connection gets the same version of the file: the version mark, or
+/// the time of the last change (weak marks are not allowed there).
+pub fn Info.validator(i: Info) -> Option<str> {
+    if i.etag is .Some(mark) { if mark.starts_with("\"") { return .Some(mark.clone()) } }
+    i.last_modified.clone()
+}
+
+test "only strong marks guard a range" {
+    let info = Info { final_url: "", suggested_name: "", last_modified: .Some("Mon") }
+    assert info.validator() == .Some("Mon")
+    info.etag = .Some("W/\"1\"")
+    assert info.validator() == .Some("Mon")
+    info.etag = .Some("\"1\"")
+    assert info.validator() == .Some("\"1\"")
+}

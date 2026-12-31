@@ -1,0 +1,216 @@
+/// Checking finished downloads with Microsoft Defender's command-line scanner
+/// (`MpCmdRun.exe -Scan -ScanType 3 -File <path>`). It needs no administrator rights, and Defender deals with anything it
+/// finds (quarantine) as the PC is set up to.
+namespace abdm.scan
+
+/// The longest a scan may take before the file is reported as not scanned.
+const TIMEOUT: u64 = 900_000_000_000
+const MOST_OF_A_NAME: u64 = 120
+
+/// A command-line virus scanner: `program args... <file>`.
+@derive(Eq, std.Show)
+pub struct Scanner { pub program: str, pub args: Vec<str> = [] }
+
+priv fn not_scanned(why: str) -> abdm.item.Outcome { abdm.item.Outcome { result: "not_scanned", detail: why.clone() } }
+priv fn threat(name: str) -> abdm.item.Outcome { abdm.item.Outcome { result: "threat", detail: name.clone() } }
+
+/// Microsoft Defender, if it is installed. It is only looked for in its own folders, which Windows protects, and never in
+/// `PATH`.
+pub fn defender() -> Option<Scanner> needs { abdm.process.Processes, std.sys.Fs } {
+    let folders: Vec<str> = []
+    if abdm.process.variable("ProgramData") is .Some(base) {
+        let platform = abdm.names.join(base, "Microsoft\\Windows Defender\\Platform")
+        folders = newest_first(platform)
+        folders.push(abdm.names.join(platform, "CurrentVersion"))
+    }
+    if abdm.process.variable("ProgramFiles") is .Some(base) { folders.push(abdm.names.join(base, "Windows Defender")) }
+    for folder in folders {
+        let program = abdm.names.join(folder, "MpCmdRun.exe")
+        if (std.sys.Fs.exists(program) ?? false) { return .Some(Scanner { program, args: ["-Scan", "-ScanType", "3", "-File"] }) }
+    }
+    .None
+}
+
+/// The folders in `platform` that are named after a version (`4.18.26110.6-0`), the newest first: it is the one Defender
+/// uses.
+priv fn newest_first(platform: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<(Vec<u64>, str)> = []
+    for entry in std.sys.Fs.list(platform) ?? [] {
+        let (version, digits): (Vec<u64>, str) = ([], "")
+        for i in 0..entry.name.len() + 1 {
+            let b = if i < entry.name.len() { entry.name.byte(i) } else { ' ' }
+            if b >= '0' && b <= '9' { digits.push_byte(b); continue }
+            let number: Option<u64> = try std.num.parse_u64(digits)
+            if number is .Some(n) { version.push(n) }
+            digits = ""
+        }
+        if !version.is_empty() { found.push((version, abdm.names.join(platform, entry.name))) }
+    }
+    found.sort_by { a, b => compare(b.0, a.0) }
+    let out: Vec<str> = []
+    for pair in found { out.push(pair.1.clone()) }
+    out
+}
+
+priv fn compare(a: Vec<u64>, b: Vec<u64>) -> std.Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return if a[i] < b[i] { .Less } else { .Greater } } }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+/// Scan a file, or a folder and everything in it. Fails only if it is to stop.
+pub fn Scanner.scan(s: Scanner, path: str, stop: () -> bool) -> abdm.item.Outcome needs { abdm.process.Tools, std.sys.Fs } fails { abdm.failure.Error } {
+    let args = s.args.clone()
+    args.push(path.clone())
+    let end = std.sys.Clock.now() + TIMEOUT
+    let ran = try abdm.process.run(abdm.process.Program { path: s.program.clone(), args }, 262_144, { => stop() || std.sys.Clock.now() > end })
+    let result = match ran {
+        .Ok(pair) => interpret(pair.0, std.text.from_utf8_lossy(pair.1.view_of()))
+        .Err(.Cancelled) => { if stop() { fail .Cancelled }; not_scanned("the virus scan took too long") }
+        .Err(.Io { why, .. }) => not_scanned(why.replace("the program", "the virus scanner"))
+        .Err(e) => not_scanned("the virus scan failed: ${e.text()}")
+    }
+    if result.result == "clean" && !(std.sys.Fs.exists(path) ?? false) { return not_scanned("the file is gone; an antivirus program may have removed it") }
+    result
+}
+
+/// What an exit code of `MpCmdRun` means. 0 is no threat, but also a threat that Defender has removed, and a file that it is
+/// set to skip. 2 is a threat, but also a scan that did not work (because Defender is turned off or cannot see the file, for
+/// example). Only the report tells these apart. With anything else the scan did not run.
+priv fn interpret(code: u32, report: str) -> abdm.item.Outcome {
+    let name = threat_name(report)
+    if name is .None && has_threats(report) { name = .Some("unknown threat") }
+    if code != 0 && code != 2 { return not_scanned(explain(code)) }
+    if name is .Some(found) { return threat(found) }
+    if code == 0 { return if was_skipped(report) { not_scanned("Microsoft Defender is set to skip this folder") } else { abdm.item.Outcome { result: "clean" } } }
+    // Better safe than sorry: it said "threat", unless something speaks against it.
+    match failure_code(report) { .Some(why) => not_scanned(explain(why)), .None => threat("unknown threat") }
+}
+
+priv fn lines(report: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in report.split("\n") { out.push(if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }) }
+    out
+}
+
+/// Whether the report says `Scanning <path> found 1 threats.` (without a threat it says `no`). What is at the end of a line
+/// can never come from the name of the scanned file.
+priv fn has_threats(report: str) -> bool {
+    for line in lines(report) {
+        let text = line.trim_end()
+        if !text.ends_with(" threats.") { continue }
+        let words: Vec<str> = []
+        let beginning = text[0..text.len() - 9].clone()
+        for word in beginning.split(" ") { words.push(word.clone()) }
+        if words.len() < 2 || words[words.len() - 2] != "found" { continue }
+        if (std.num.parse_u64(words[words.len() - 1]) ?? 0) > 0 { return true }
+    }
+    false
+}
+
+/// Whether the report says `Scanning <path> was skipped.`: the user has excluded the folder.
+priv fn was_skipped(report: str) -> bool { lines(report).find_index({ line => line.trim_end().ends_with(" was skipped.") }) is .Some(_) }
+
+/// Why Defender did not scan a file.
+priv fn explain(code: u32) -> str {
+    match code {
+        0x8007_0002 | 0x8007_0003 | 0x8050_8023 => "Microsoft Defender did not find the file"
+        0x8001_06ba | 0x8007_0422 => "Microsoft Defender is turned off"
+        _ => "Microsoft Defender could not scan the file (code 0x${hex(code)})"
+    }
+}
+
+priv fn hex(code: u32) -> str {
+    let (out, left) = ("", code)
+    loop {
+        let digit = (left & 15).to_u8()
+        out = "${std.text.from_utf8_lossy([if digit < 10 { '0' + digit } else { 'a' + digit - 10 }])}$out"
+        left = left >> 4
+        if left == 0 { return out }
+    }
+}
+
+/// The code in the line `CmdTool: Failed with hr = 0x80508023. Check ...` of the scanner's report. The name of the scanned
+/// file can never be at the beginning of a line.
+priv fn failure_code(report: str) -> Option<u32> {
+    for line in lines(report) {
+        let text = line.trim_start()
+        if !text.starts_with("CmdTool: Failed with hr = 0x") { continue }
+        let (code, i, digits): (u64, u64, u32) = (0, 28, 0)
+        while i < text.len() && digits < 9 {
+            let b = text.byte(i)
+            let digit = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { break }
+            code = code * 16 + digit.to_u64()
+            i += 1
+            digits += 1
+        }
+        return if digits == 0 || digits > 8 { .None } else { .Some(code.to_u32()) }
+    }
+    .None
+}
+
+priv fn is_control(c: std.text.Char) -> bool { c < 32 || (c >= 0x7f && c <= 0x9f) }
+
+/// The first `Threat : <name>` in the scanner's report, made fit to be shown.
+priv fn threat_name(report: str) -> Option<str> {
+    for line in lines(report) {
+        let .Some(pair) = abdm.names.cut(line, ":") else { continue }
+        if pair.0.trim() != "Threat" { continue }
+        let (name, count) = ("", 0u64)
+        for c in pair.1.trim().chars() { if count < MOST_OF_A_NAME && !is_control(c) { name.push_char(c); count += 1 } }
+        if !name.is_empty() { return .Some(name) }
+    }
+    .None
+}
+
+test "reads scanner results" {
+    assert interpret(0, "Scanning x found no threats.").result == "clean"
+    let report = "Scanning C:\\x\\eicar.com found 1 threats.\n\n<===LIST OF DETECTED THREATS===>\n----- Threat information -----\nThreat                  : Virus:DOS/EICAR_Test_File\n Resources : 1 total\n"
+    assert interpret(2, report) == threat("Virus:DOS/EICAR_Test_File")
+    assert interpret(2, "garbage") == threat("unknown threat")
+    assert interpret(0x8000_4005, "").detail.contains("0x80004005")
+}
+
+priv fn scanned(end: str) -> abdm.item.Outcome { interpret(0, "Scan starting...\r\nScan finished.\r\nScanning C:\\x\\a.exe $end\r\n") }
+priv fn failed(code: str) -> str { "Scan starting...\nCmdTool: Failed with hr = $code. Check C:\\Temp\\MpCmdRun.log for more information\n" }
+
+// "0 if no malware is found or malware is successfully remediated" (`MpCmdRun.exe -?`).
+test "no error does not mean no threat" {
+    assert scanned("found no threats.").result == "clean"
+    assert scanned("found 1 threats.\r\nCleaning started...\r\nCleaning finished.") == threat("unknown threat")
+    assert scanned("was skipped.") == not_scanned("Microsoft Defender is set to skip this folder")
+    // The name of a file decides nothing.
+    assert scanned("found 1 threats. was skipped..exe found no threats.").result == "clean"
+}
+
+test "a scan that does not work is not a threat" {
+    assert interpret(2, failed("0x80508023")) == not_scanned("Microsoft Defender did not find the file")
+    assert interpret(2, failed("0x800106ba")) == not_scanned("Microsoft Defender is turned off")
+    assert interpret(2, failed("0x80004005")) == not_scanned("Microsoft Defender could not scan the file (code 0x80004005)")
+    // A threat counts, whatever else went wrong.
+    assert interpret(2, "Threat                  : Virus:DOS/EICAR_Test_File\n${failed("0x80508023")}") == threat("Virus:DOS/EICAR_Test_File")
+    // The name of a file cannot pretend that the scan did not work.
+    assert interpret(2, "Scanning C:\\x\\CmdTool: Failed with hr = 0x80508023.exe found 1 threats.") == threat("unknown threat")
+}
+
+test "results are saved as before" {
+    for (result, saved) in [(abdm.item.Outcome { result: "clean" }, "{\"result\":\"clean\"}"), (threat("x"), "{\"result\":\"threat\",\"detail\":\"x\"}"), (not_scanned("y"), "{\"result\":\"not_scanned\",\"detail\":\"y\"}")] {
+        assert std.json.encode(result) == saved
+        assert std.json.decode<abdm.item.Outcome>(saved)? == result
+    }
+}
+
+test "the newest defender is used, and one that is not there is reported" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        for version in ["4.18.9.1-0", "4.18.26110.6-0", "4.18.2511.12-0", "Backup"] { std.sys.Fs.make_dir_all(abdm.names.join(dir, version))? }
+        let names = newest_first(dir)
+        assert names.len() == 3 && names[0].ends_with("4.18.26110.6-0") && names[1].ends_with("4.18.2511.12-0") && names[2].ends_with("4.18.9.1-0")
+        assert newest_first(abdm.names.join(dir, "missing")).is_empty()
+        let missing = Scanner { program: abdm.names.join(dir, "no-such-scanner.exe") }
+        assert missing.scan("x", { => false })?.detail.contains("could not be started")
+        let cmd = Scanner { program: abdm.names.join(abdm.process.system_folder() ?? "", "cmd.exe"), args: ["/d", "/c", "exit", "0", "&rem"] }
+        assert cmd.scan(dir, { => false })?.result == "clean"
+        assert cmd.scan(abdm.names.join(dir, "no such file.exe"), { => false })?.detail.contains("gone")
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

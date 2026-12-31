@@ -1,0 +1,368 @@
+/// HTTP and HTTPS through WinHTTP, which belongs to Windows. So the encryption, the check of certificates and
+/// the list of trusted authorities are those of Windows, and not Blood's own (which nobody has audited yet).
+///
+/// WinHTTP works in the background here, and reports what it has done to one completion port. A single task passes
+/// that on to the request it is for. So a request can be given up at any moment, and waiting takes no thread.
+namespace abdm.net
+
+pub shareable extern service WinHttp {
+    fn open(@ptr agent: [u16], access: u32, @ptr proxy: Option<[u16]>, bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    fn connect(session: u64, @ptr host: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect"
+    fn open_request(connection: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referrer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest"
+    fn callback(handle: u64, f: std.ffi.CFn<fn(u64, u64, u32, u64, u32) -> ()>, flags: u32, reserved: u64) -> i64 = "WinHttpSetStatusCallback"
+    fn add_headers(request: u64, @ptr headers: [u16], length: u32, how: u32) -> i32 = "WinHttpAddRequestHeaders"
+    fn send(request: u64, headers: u64, headers_length: u32, body: u64, body_length: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest"
+    fn receive(request: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    fn query(request: u64, what: u32, name: u64, @ptr mut into: [u8], mut bytes: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
+    fn read(request: u64, into: u64, length: u32, got: u64) -> i32 = "WinHttpReadData"
+    fn set_number(handle: u64, option: u32, mut value: u32, length: u32) -> i32 = "WinHttpSetOption"
+    fn set_context(handle: u64, option: u32, mut value: u64, length: u32) -> i32 = "WinHttpSetOption"
+    fn set_credentials(request: u64, target: u32, scheme: u32, @ptr name: [u16], @ptr password: [u16], params: u64) -> i32 = "WinHttpSetCredentials"
+    fn set_timeouts(handle: u64, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts"
+    fn close(handle: u64) -> i32 = "WinHttpCloseHandle"
+    fn new_port(file: u64, port: u64, key: u64, threads: u32) -> u64 = "CreateIoCompletionPort"
+    fn post(port: u64, bytes: u32, key: u64, overlapped: u64) -> i32 = "PostQueuedCompletionStatus"
+    fn wait(port: u64, mut bytes: u32, mut key: u64, mut overlapped: u64, ms: u32) -> i32 = "GetQueuedCompletionStatus"
+    fn look(@ptr mut into: [u8], from: u64, size: u64) = "RtlMoveMemory"
+    @c_symbol("abdm_http_status")
+    fn status_symbol() -> std.ffi.CFn<fn(u64, u64, u32, u64, u32) -> ()>
+}
+
+/// How the app introduces itself, unless a browser's name is to be sent.
+const AGENT: str = "ABDownloadManager-rs/0.12.1"
+const MOST_REDIRECTS: u32 = 10
+/// WinHTTP writes what arrives into a buffer of this size.
+const BUFFER: u64 = 65536
+/// How often it is looked whether a request is still wanted.
+const SLICE_NS: u64 = 100_000_000
+
+const SENT: u32 = 0x0040_0000
+const HEADERS: u32 = 0x0002_0000
+const READ: u32 = 0x0008_0000
+const FAILED: u32 = 0x0020_0000
+const CLOSING: u32 = 0x0000_0800
+const ASYNC: u32 = 0x1000_0000
+const SECURE: u32 = 0x0080_0000
+const ADD: u32 = 0x2000_0000
+const RAW_HEADERS: u32 = 22 | 0x0100_0000
+const PENDING: u32 = 997
+const OPTION_CONTEXT: u32 = 45
+const OPTION_FEATURES: u32 = 63
+const OPTION_LOGON: u32 = 77
+const OPTION_SECURE_PROTOCOLS: u32 = 84
+const TLS_1_2_AND_1_3: u32 = 0x0000_2800
+
+/// WinHTTP calls this from its own threads. It only passes on what happened: which step is done, and how many
+/// bytes there are or which error came.
+@c_fn("abdm_http_status")
+fn status(_handle: u64, context: u64, what: u32, info: u64, length: u32) needs { WinHttp } {
+    if context == 0 || (what != SENT && what != HEADERS && what != READ && what != FAILED && what != CLOSING) { return }
+    let value = length.to_u64()
+    if what == FAILED && info != 0 {
+        // The error is behind a number of eight bytes.
+        let bytes: [u8; 4] = [0, 0, 0, 0]
+        WinHttp.look(mut bytes, info + 8, 4)
+        value = bytes[0].to_u64() | bytes[1].to_u64() << 8 | bytes[2].to_u64() << 16 | bytes[3].to_u64() << 24
+    }
+    let _ = WinHttp.post(context & 0xFFFF_FFFF, what, value, context >> 32)
+}
+
+/// Where the requests of the whole app wait for what WinHTTP reports. Each has a box of its own.
+pub shareable service Post {
+    /// The completion port that WinHTTP reports to.
+    fn port() -> u64
+    /// A free box, if fewer than 512 requests are open.
+    fn open_box() -> Option<u64>
+    fn close_box(slot: u64)
+    fn deliver(slot: u64, what: u32, value: u64)
+    /// What has come, if something does within a moment.
+    fn collect(slot: u64) -> Option<(u32, u64)>
+    /// Let `run` end. No request may be open any more.
+    /// Begin (again).
+    fn begin()
+    fn finish()
+    fn is_over() -> bool
+}
+
+const BOXES: u64 = 512
+
+struct Boxes { mail: Vec<Vec<(u32, u64)>>, free: Vec<u64> }
+
+priv fn new_boxes() -> Boxes {
+    let free: Vec<u64> = []
+    for i in 0..BOXES { free.push(BOXES - 1 - i) }
+    Boxes { mail: Vec.filled<Vec<(u32, u64)>>(BOXES, []), free }
+}
+
+priv fn new_bells() -> Vec<std.sync.Semaphore> {
+    let out: Vec<std.sync.Semaphore> = []
+    for _ in 0..BOXES { out.push(std.sync.Semaphore.new(0)) }
+    out
+}
+
+priv fn new_main_port() -> u64 needs { WinHttp } { WinHttp.new_port(std.u64.MAX, 0, 0, 0) }
+
+pub layer Post.Live: Post needs { WinHttp } {
+    let main_port: u64 = new_main_port()
+    let state: std.sync.Shared<std.sync.Mutex<Boxes>> = std.sync.Shared.new_mutex<Boxes>(new_boxes())
+    /// Rung once for everything in a box.
+    let bells: Vec<std.sync.Semaphore> = new_bells()
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn port() -> u64 { main_port }
+    fn open_box() -> Option<u64> { std.sync.Shared.with_mutex<Boxes, Option<u64>>(state) { mut b => (try b.free.pop()).ok() } }
+    fn close_box(slot: u64) {
+        while bells[slot].try_acquire_one() {}
+        std.sync.Shared.with_mutex<Boxes, ()>(state) { mut b => { b.mail[slot] = []; b.free.push(slot) } }
+    }
+    fn deliver(slot: u64, what: u32, value: u64) {
+        if slot >= BOXES { return }
+        std.sync.Shared.with_mutex<Boxes, ()>(state) { mut b => b.mail[slot].push((what, value)) }
+        bells[slot].release(1)
+    }
+    fn collect(slot: u64) -> Option<(u32, u64)> {
+        if !bells[slot].acquire_timeout(1, std.time.nanos(SLICE_NS)) { return .None }
+        std.sync.Shared.with_mutex<Boxes, Option<(u32, u64)>>(state) { mut b => (try b.mail[slot].remove(0)).ok() }
+    }
+    fn begin() { over.store(false, .SeqCst) }
+    fn finish() { over.store(true, .SeqCst) }
+    fn is_over() -> bool { over.load(.SeqCst) }
+}
+
+/// Pass on what WinHTTP reports, until `Post.finish` is called. This is a task of its own.
+pub fn run() needs { WinHttp, Post, std.tasks.Tasks } {
+    Post.begin()
+    let few = abdm.desktop.has_few_cores()
+    while !Post.is_over() {
+        let (what, value, slot) = (0u32, 0u64, 0u64)
+        if WinHttp.wait(Post.port(), mut what, mut value, mut slot, if few { 0 } else { 100 }) != 0 { Post.deliver(slot, what, value) }
+        else if few { let _ = try std.tasks.sleep(std.time.millis(abdm.desktop.STEP)) }
+    }
+}
+
+/// Makes all requests, through one proxy.
+pub struct Client {
+    session: u64
+    /// For the proxy.
+    username: str = ""
+    password: str = ""
+}
+
+/// The client for these settings. Close it when no request needs it any more.
+pub fn client(proxy: abdm.settings.Proxy) -> Client needs { WinHttp, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let agent = std.sys.utf8_to_utf16_nul(AGENT)
+    let session = match proxy.mode {
+        .System => WinHttp.open(agent.view_of(), 4, .None, 0, ASYNC)
+        .None => WinHttp.open(agent.view_of(), 1, .None, 0, ASYNC)
+        .Manual => {
+            let address = std.sys.utf8_to_utf16_nul(proxy_address(proxy.url)?)
+            // If this proxy cannot be reached, the request fails. Only this PC itself is then asked directly.
+            WinHttp.open(agent.view_of(), 3, .Some(address.view_of()), 0, ASYNC)
+        }
+    }
+    if session == 0 { fail windows_error() }
+    errdefer close_handle(session)
+    // Old kinds of encryption are never used, whatever Windows would still allow.
+    let protocols = TLS_1_2_AND_1_3
+    if WinHttp.set_number(session, OPTION_SECURE_PROTOCOLS, mut protocols, 4) == 0 { fail windows_error() }
+    let _ = WinHttp.set_timeouts(session, 20_000, 20_000, 60_000, 60_000)
+    if WinHttp.callback(session, WinHttp.status_symbol(), 0x007E_0800, 0) == -1 { fail windows_error() }
+    if proxy.mode == .Manual { Client { session, username: proxy.username.clone(), password: proxy.password.clone() } } else { Client { session } }
+}
+
+pub fn Client.close(c: Client) needs { WinHttp } { close_handle(c.session) }
+
+/// What Windows wants to know of "http://host:port".
+priv fn proxy_address(text: str) -> str fails { abdm.failure.Error } {
+    let url = std.url.parse(text.trim()) catch { _ => fail .InvalidProxy { why: "this is not a complete address" } }
+    if url.scheme != "http" && url.scheme != "https" || url.host.is_empty() { fail .InvalidProxy { why: "use http:// or https:// with a host" } }
+    if !url.userinfo.is_empty() { fail .InvalidProxy { why: "put the user name and password in their own fields" } }
+    "${url.host}:${url.port ?? (if url.scheme == "https" { 443 } else { 80 })}"
+}
+
+priv fn close_handle(handle: u64) needs { WinHttp } { let _ = WinHttp.close(handle) }
+priv fn windows_error() -> abdm.failure.Error needs { WinHttp, abdm.windows.Windows } { .Network { code: abdm.windows.Windows.last_error() } }
+
+/// An answer whose content can be read now.
+pub linear struct Response {
+    /// Where it came from, after all redirects.
+    pub url: std.url.Url
+    pub status: u64
+    pub headers: Vec<abdm.request.Header>
+    priv request: u64
+    priv connection: u64
+    priv slot: u64
+    /// Memory that belongs to WinHTTP while it reads.
+    priv buffer: u64
+    /// How much of the announced length is still to come.
+    priv missing: Option<u64> = .None
+}
+
+/// What a request asks for besides the address.
+pub struct Ask {
+    /// The first byte, and the last one if not all of the rest is wanted.
+    pub range: Option<(u64, Option<u64>)> = .None
+    /// Only this version of the file; otherwise all of the new one.
+    pub if_range: Option<str> = .None
+    /// Only the head of the answer.
+    pub head_only: bool = false
+}
+
+/// Send a request, and follow a few redirects. `stop` says that nobody wants the answer any more.
+pub fn send(client: Client, request: abdm.request.Request, ask: Ask, stop: () -> bool) -> Response needs { WinHttp, Post, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let next = request.clone()
+    for _ in 0..=MOST_REDIRECTS {
+        let r = exchange(client, next, ask, stop)?
+        let is_redirect = r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308
+        let location = r.header("location")
+        if !is_redirect || location is .None { return r }
+        match try next.redirected(location ?? "") {
+            // What makes no sense is no redirect: its status is reported like that of any other answer.
+            .Ok(.None) => return r
+            .Ok(.Some(target)) => { r.close(); next = target }
+            .Err(e) => { r.close(); fail e }
+        }
+    }
+    fail .Redirect { why: "too many redirects" }
+}
+
+/// One request, and the head of its answer.
+priv fn exchange(client: Client, request: abdm.request.Request, ask: Ask, stop: () -> bool) -> Response needs { WinHttp, Post, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let url = request.url
+    let secure = url.scheme == "https"
+    let path = if url.path.is_empty() { "/" } else { url.path.clone() }
+    if url.query is .Some(query) { path = "$path?$query" }
+    let host = if url.host.starts_with("[") { url.host[1..url.host.len() - 1].clone() } else { url.host.clone() }
+    let connection = WinHttp.connect(client.session, std.sys.utf8_to_utf16_nul(host).view_of(), url.port ?? (if secure { 443 } else { 80 }), 0)
+    if connection == 0 { fail windows_error() }
+    let handle = WinHttp.open_request(connection, std.sys.utf8_to_utf16_nul(if ask.head_only { "HEAD" } else { "GET" }).view_of(), std.sys.utf8_to_utf16_nul(path).view_of(), 0, 0, 0, if secure { SECURE } else { 0 })
+    if handle == 0 { let e = windows_error(); close_handle(connection); fail e }
+    let .Some(slot) = Post.open_box() else { close_handle(handle); close_handle(connection); fail .Io { why: "too many connections at the same time", full: false } }
+    let buffer = abdm.windows.Windows.allocate(0, BUFFER)
+    let r = Response { url: url.clone(), status: 0, headers: [], request: handle, connection, slot, buffer }
+    match try r.begin(client, request, ask, stop) {
+        .Ok(_) => r
+        .Err(e) => { r.close(); fail e }
+    }
+}
+
+priv fn Response.begin(mut r: Response, client: Client, request: abdm.request.Request, ask: Ask, stop: () -> bool) needs { WinHttp, Post, abdm.windows.Windows } fails { abdm.failure.Error } {
+    if Post.port() == 0 || r.buffer == 0 { fail .Io { why: "Windows has no memory left", full: false } }
+    let context = r.slot << 32 | Post.port()
+    if WinHttp.set_context(r.request, OPTION_CONTEXT, mut context, 8) == 0 { fail windows_error() }
+    // No cookies of its own, no redirects by itself, and no signing in with the Windows account.
+    let features: u32 = if !client.username.is_empty() { 3 } else { 7 }
+    if WinHttp.set_number(r.request, OPTION_FEATURES, mut features, 4) == 0 { fail windows_error() }
+    let logon: u32 = 2
+    if WinHttp.set_number(r.request, OPTION_LOGON, mut logon, 4) == 0 { fail windows_error() }
+    let lines = request.lines()
+    if ask.range is .Some(range) { lines.push("range: bytes=${range.0}-${match range.1 { .Some(to) => "$to", .None => "" }}\r\n") }
+    if ask.if_range is .Some(mark) { lines.push("if-range: $mark\r\n") }
+    if WinHttp.add_headers(r.request, std.sys.utf8_to_utf16_nul(lines).view_of(), std.u32.MAX, ADD) == 0 { fail windows_error() }
+    for attempt in 0..2u32 {
+        if WinHttp.send(r.request, 0, 0, 0, 0, 0, context) == 0 { fail windows_error() }
+        let _ = r.wait(SENT, stop)?
+        if WinHttp.receive(r.request, 0) == 0 { fail windows_error() }
+        let _ = r.wait(HEADERS, stop)?
+        r.read_head()
+        r.missing = (try std.num.parse_u64(r.header("content-length") ?? "")).ok()
+        if r.status != 407 || attempt > 0 || client.username.is_empty() { return }
+        if WinHttp.set_credentials(r.request, 1, 1, std.sys.utf8_to_utf16_nul(client.username).view_of(), std.sys.utf8_to_utf16_nul(client.password).view_of(), 0) == 0 { return }
+    }
+}
+
+/// Wait until a step is done. Returns how many bytes it brought.
+priv fn Response.wait(r: Response, step: u32, stop: () -> bool) -> u64 needs { WinHttp, Post } fails { abdm.failure.Error } {
+    loop {
+        if stop() { fail .Cancelled }
+        let .Some(event) = Post.collect(r.slot) else { continue }
+        if event.0 == step { return event.1 }
+        if event.0 == FAILED { fail .Network { code: event.1.to_u32() } }
+        if event.0 == CLOSING { fail .Cancelled }
+    }
+}
+
+
+/// The status and the headers. Their bytes are taken as they were sent: in UTF-8, or else in ISO 8859-1.
+priv fn Response.read_head(mut r: Response) needs { WinHttp } {
+    r.status = 0
+    r.headers = []
+    let size: u32 = 0
+    let none: [u8; 1] = [0]
+    let _ = WinHttp.query(r.request, RAW_HEADERS, 0, mut none, mut size, 0)
+    if size == 0 || size > 1_048_576 { return }
+    let bytes = Vec.filled<u8>(size.to_u64() + 2, 0)
+    if WinHttp.query(r.request, RAW_HEADERS, 0, mut bytes.items.slice_mut(0, size.to_u64()), mut size, 0) == 0 { return }
+    let from: u64 = 0
+    for i in 0..size.to_u64() {
+        if bytes[i] != '\n' { continue }
+        let line = any_text(bytes.view_of()[from..i]).trim().clone()
+        from = i + 1
+        if r.status == 0 {
+            // "HTTP/1.1 206 Partial Content"
+            let words = line.split(" ")
+            if words.len() > 1 { r.status = std.num.parse_u64(words[1]) ?? 0 }
+        } else if abdm.names.cut(line, ":") is .Some(pair) {
+            r.headers.push(abdm.request.Header { name: pair.0.trim().lower(), value: pair.1.trim().clone() })
+        }
+    }
+}
+
+priv fn any_text(bytes: [u8]) -> str {
+    match try std.text.from_utf8_slice(bytes) {
+        .Ok(text) => text.clone()
+        .Err(_) => { let out = ""; for b in bytes { std.text.push_scalar(mut out, b.to_u32()) }; out }
+    }
+}
+
+/// The text of a header, if the answer has it.
+pub fn Response.header(r: Response, name: str) -> Option<str> { find_header(r.headers, name) }
+
+pub fn find_header(headers: Vec<abdm.request.Header>, name: str) -> Option<str> {
+    for h in headers { if h.name == name && !h.value.is_empty() { return .Some(h.value.clone()) } }
+    .None
+}
+
+/// Add what has arrived. Returns how much; 0 means that the answer is over.
+pub fn Response.read(mut r: Response, mut into: std.bytes.Bytes, stop: () -> bool) -> u64 needs { WinHttp, Post, abdm.windows.Windows } fails { abdm.failure.Error } {
+    if WinHttp.read(r.request, r.buffer, BUFFER.to_u32(), 0) == 0 {
+        let code = abdm.windows.Windows.last_error()
+        if code != PENDING { fail .Network { code, late: true } }
+    }
+    let got = r.wait(READ, stop) catch { abdm.failure.Error.Network { code, .. } => fail .Network { code, late: true }, e => fail e }
+    got = std.num.min(got, BUFFER)
+    if r.missing is .Some(missing) {
+        if got == 0 && missing > 0 { fail .Network { code: 12030, late: true } }
+        r.missing = .Some(missing.saturating_sub(got))
+    }
+    if got > 0 {
+        let at = into.len()
+        into.resize(at + got, 0)
+        abdm.windows.Windows.get(mut into.slice_mut(at, at + got), r.buffer, got)
+    }
+    got
+}
+
+/// Read a whole answer; nothing if it is larger than `most` bytes.
+pub fn Response.read_all(mut r: Response, most: u64, stop: () -> bool) -> Option<std.bytes.Bytes> needs { WinHttp, Post, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let body = std.bytes.Bytes.new()
+    while r.read(mut body, stop)? > 0 { if body.len() > most { return .None } }
+    .Some(body)
+}
+
+/// Hang up. The memory is only given back when WinHTTP does not use it any more.
+pub fn Response.close(move r: Response) needs { WinHttp, Post, abdm.windows.Windows } {
+    let Response { request, connection, slot, buffer, .. } = move r
+    close_handle(request)
+    close_handle(connection)
+    for _ in 0..100u32 {
+        if Post.collect(slot) is .Some(event) {
+            if event.0 == CLOSING {
+                let _ = abdm.windows.Windows.free(buffer)
+                Post.close_box(slot)
+                return
+            }
+        }
+    }
+    // It never let go: rather lose this memory than let it write into that of somebody else.
+}

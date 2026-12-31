@@ -1,0 +1,211 @@
+/// The app's own data: settings, downloads, queues and progress, as JSON files that survive a crash. The same
+/// files as those of the Rust version.
+///
+/// Every file is written under another name first, flushed to the disk and then renamed over the old one, so a
+/// crash leaves either the old or the new version, never half a file. The previous version stays as
+/// "<name>.bak": a file that cannot be read is set aside and its backup is used, so the app always starts.
+namespace abdm.storage
+
+
+const TRIES: u32 = 15
+const PAUSE_MS: u32 = 100
+
+/// The folder with the app's data.
+pub struct Storage {
+    pub root: str
+    /// Secrets, with the encrypted form they are saved in: what has not changed is not encrypted again.
+    known: Map<str, str> = Map.new<str, str>()
+    /// Makes the names of unfinished files different.
+    number: u64 = 0
+}
+
+/// Use (and create, if needed) this data folder.
+pub fn open(root: str) -> Storage needs { std.sys.Fs } fails { abdm.failure.Error } {
+    let parts = abdm.names.join(root, "parts")
+    std.sys.Fs.make_dir_all(parts) catch { e => fail abdm.failure.of_file(e) }
+    remove_unfinished(root)
+    remove_unfinished(parts)
+    // The app's own torrent data from before 0.7.0.
+    let _ = try std.sys.Fs.remove_tree(abdm.names.join(root, "torrents"))
+    let _ = try std.sys.Fs.remove_tree(abdm.names.join(root, "torrent-tmp"))
+    let _ = try std.sys.Fs.remove(abdm.names.join(root, "torrent-dht.json"))
+    Storage { root: root.clone() }
+}
+
+/// Delete what a crash left of files that were being written.
+priv fn remove_unfinished(folder: str) needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        if entry.name.starts_with(".") && entry.name.ends_with(".tmp") { let _ = try std.sys.Fs.remove(abdm.names.join(folder, entry.name)) }
+    }
+}
+
+priv fn Storage.file(s: Storage, name: str) -> str { abdm.names.join(s.root, name) }
+priv fn Storage.parts_file(s: Storage, id: u64) -> str { abdm.names.join(abdm.names.join(s.root, "parts"), "$id.json") }
+
+pub fn Storage.load_settings(s: Storage) -> abdm.settings.Settings needs { std.sys.Fs, std.sys.Clock, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let settings = read<abdm.settings.Settings>(s.file("settings.json"))? ?? abdm.settings.Settings {}
+    settings.integration.api_key = abdm.windows.unprotect(settings.integration.api_key)
+    settings.proxy.password = abdm.windows.unprotect(settings.proxy.password)
+    settings.updates.token = abdm.windows.unprotect(settings.updates.token)
+    settings
+}
+
+pub fn Storage.save_settings(mut s: Storage, settings: abdm.settings.Settings) needs { std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let saved = settings.clone()
+    saved.integration.api_key = abdm.windows.protect(saved.integration.api_key)
+    saved.proxy.password = abdm.windows.protect(saved.proxy.password)
+    saved.updates.token = abdm.windows.protect(saved.updates.token)
+    s.write(s.file("settings.json"), std.json.encode(saved))?
+}
+
+/// Only what tells a torrent (until 0.7.0) from other downloads.
+@derive(std.Json)
+struct Old { kind: str = "Http" }
+
+pub fn Storage.load_downloads(mut s: Storage) -> Vec<abdm.item.Item> needs { std.sys.Fs, std.sys.Clock, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let items = read_with(s.file("downloads.json"), decode_downloads)? ?? []
+    for i in 0..items.len() {
+        if items[i].password is .Some(password) {
+            let plain = s.decrypted(password)
+            items[i].password = if plain.is_empty() { .None } else { .Some(plain) }
+        }
+        for name in items[i].headers.keys() {
+            if abdm.request.is_secret(name) { items[i].headers.insert(name.clone(), s.decrypted(items[i].headers.get_cloned(name) ?? "")) }
+        }
+    }
+    items
+}
+
+/// Torrents are dropped. Anything else that cannot be read counts as damage, so that the backup is used.
+priv fn decode_downloads(text: str) -> Option<Vec<abdm.item.Item>> {
+    let kinds = (try std.json.decode<Vec<Old>>(text)).ok() ?? return .None
+    let has_torrents = false
+    for old in kinds { has_torrents = has_torrents || old.kind == "Torrent" }
+    if !has_torrents { return (try std.json.decode<Vec<abdm.item.Item>>(text)).ok() }
+    let items: Vec<abdm.item.Item> = []
+    let root = std.json.Cursor.new(text)
+    for i in 0..kinds.len() {
+        if kinds[i].kind == "Torrent" { continue }
+        let entry = (try root.index(i)).ok() ?? return .None
+        items.push((try entry.decode<abdm.item.Item>()).ok() ?? return .None)
+    }
+    .Some(items)
+}
+
+pub fn Storage.save_downloads(mut s: Storage, items: Vec<abdm.item.Item>) needs { std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let saved = items.clone()
+    let current: Map<str, str> = Map.new<str, str>()
+    for i in 0..saved.len() {
+        if saved[i].password is .Some(password) { saved[i].password = .Some(s.encrypted(password, mut current)) }
+        for name in saved[i].headers.keys() {
+            if abdm.request.is_secret(name) { saved[i].headers.insert(name.clone(), s.encrypted(saved[i].headers.get_cloned(name) ?? "", mut current)) }
+        }
+    }
+    s.known = current
+    s.write(s.file("downloads.json"), std.json.encode(saved))?
+}
+
+priv fn Storage.encrypted(s: Storage, plain: str, mut current: Map<str, str>) -> str needs { abdm.windows.Windows } {
+    let secret = s.known.get_cloned(plain) ?? (current.get_cloned(plain) ?? abdm.windows.protect(plain))
+    current.insert(plain.clone(), secret.clone())
+    secret
+}
+
+priv fn Storage.decrypted(mut s: Storage, saved: str) -> str needs { abdm.windows.Windows } {
+    let plain = abdm.windows.unprotect(saved)
+    if saved != plain && !plain.is_empty() { s.known.insert(plain.clone(), saved.clone()) }
+    plain
+}
+
+pub fn Storage.load_queues(s: Storage) -> Vec<abdm.queue.Queue> needs { std.sys.Fs, std.sys.Clock, abdm.windows.Windows } fails { abdm.failure.Error } {
+    read<Vec<abdm.queue.Queue>>(s.file("queues.json"))? ?? []
+}
+
+pub fn Storage.save_queues(mut s: Storage, queues: Vec<abdm.queue.Queue>) needs { std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    s.write(s.file("queues.json"), std.json.encode(queues))?
+}
+
+/// How far a download is.
+pub fn Storage.load_parts(s: Storage, id: u64) -> Option<Vec<abdm.parts.Part>> needs { std.sys.Fs, std.sys.Clock, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let .Some(parts) = read<Vec<abdm.parts.Part>>(s.parts_file(id))? else { return .None }
+    // Positions that make no sense would stop the whole app when it calculates with them.
+    for p in parts { if !p.makes_sense() { return .None } }
+    .Some(parts)
+}
+
+pub fn Storage.save_parts(mut s: Storage, id: u64, parts: Vec<abdm.parts.Part>) needs { std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    s.write(s.parts_file(id), std.json.encode(parts))?
+}
+
+/// Forget how far a download is. The backup too, or it would bring the old progress back.
+pub fn Storage.delete_parts(s: Storage, id: u64) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove("${s.parts_file(id)}.bak")
+    let _ = try std.sys.Fs.remove(s.parts_file(id))
+}
+
+// ------------------------------------------------------------------ files
+
+priv fn decode<T: std.Json>(text: str) -> Option<T> { (try std.json.decode<T>(text)).ok() }
+
+priv fn read<T: std.Json>(file: str) -> Option<T> needs { std.sys.Fs, std.sys.Clock, abdm.windows.Windows } fails { abdm.failure.Error } {
+    read_with(file, { text => decode<T>(text) })?
+}
+
+/// Read a file, or its backup. One that cannot be understood is renamed to "<name>.corrupt-<time>" (to be
+/// rescued by hand) instead of stopping the app.
+priv fn read_with<T>(file: str, understand: str -> Option<T>) -> Option<T> needs { std.sys.Fs, std.sys.Clock, abdm.windows.Windows } fails { abdm.failure.Error } {
+    match try std.sys.Fs.read(file) {
+        .Ok(bytes) => {
+            if (try std.text.from_utf8_slice(bytes.view_of())).ok() is .Some(text) {
+                if understand(text) is .Some(value) { return .Some(value) }
+            }
+            let _ = try std.sys.Fs.rename(file, "$file.corrupt-${abdm.clock.now_millis()}")
+        }
+        // Not damaged, but out of reach (locked by another program): report it, change nothing.
+        .Err(e) => if e.kind != std.sys.IoKind.NotFound { fail .Storage { why: "$file: ${abdm.failure.of_file(e).text()}" } }
+    }
+    let backup: Option<str> = try std.sys.Fs.read_text("$file.bak")
+    match backup { .Some(text) => understand(text), .None => .None }
+}
+
+/// Save this as the new version of the file, and keep the current one as the backup.
+priv fn Storage.write(mut s: Storage, file: str, json: str) needs { std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let text = std.json.format_pretty(json) ?? json.clone()
+    s.number += 1
+    let new = abdm.names.join(abdm.names.folder_of(file), ".${abdm.names.file_name(file)}.${abdm.windows.Windows.process_id()}.${s.number}.tmp")
+    replace(file, new, text) catch { e => { let _ = try std.sys.Fs.remove(new); fail abdm.failure.of_file(e) } }
+}
+
+priv fn replace(file: str, new: str, text: str) needs { std.sys.Fs, abdm.windows.Windows } fails { std.sys.IoError } {
+    write_to_disk(new, text)?
+    // The backup is a second name for the current version, which stays in place all the time.
+    let copy = "$new.bak.tmp"
+    let kept = try std.sys.Fs.link_os(std.path.OsPath.from_str(file), std.path.OsPath.from_str(copy))
+    if kept is .Ok(_) || (try std.sys.Fs.copy_file_with(file, copy, std.sys.CopyOptions {})) is .Ok(_) {
+        if (try std.sys.Fs.rename(copy, "$file.bak")) is .Err(_) { let _ = try std.sys.Fs.remove(copy) }
+    }
+    for _ in 1..TRIES {
+        match try std.sys.Fs.rename(new, file) {
+            .Ok(_) => return
+            // Another program holds it for a moment: a virus scanner or a backup.
+            .Err(_) => abdm.windows.Windows.sleep(PAUSE_MS)
+        }
+    }
+    std.sys.Fs.rename(new, file)?
+}
+
+priv fn write_to_disk(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(file, .CreateNew)?
+    let written = try { std.sys.Fs.write_all(fd, text)?; std.sys.Fs.sync(fd, .Stable)? }
+    std.sys.Fs.close(move fd)?
+    written?
+}
+
+/// No data folder yet.
+pub fn none() -> Storage { Storage { root: "" } }
+
+/// Save a file of its own, like `tools.json`. Never two at the same time for one file.
+pub fn write_json(file: str, json: str) needs { std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let s = none()
+    s.write(file, json)?
+}

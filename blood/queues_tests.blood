@@ -1,0 +1,334 @@
+/// Queues and schedules, and saving the lists.
+namespace abdm.manager
+
+const BIG: u64 = 2_097_152
+
+priv fn is_active(id: u64) -> bool needs { Core } { for q in queues() { if q.id == id { return q.active } }; false }
+priv fn is_queued(id: u64) -> bool needs { Core } { match get(id) { .Some(d) => d.queued, .None => false } }
+priv fn runs(id: u64) -> bool needs { Core } { status(id) == .Downloading }
+priv fn new_queue(name: str, at_once: u32) -> u64 needs { Core } { create_queue(name, at_once) ?? 0 }
+
+/// Add downloads that take 20 seconds each to a queue.
+priv fn App.fill(a: App, queue: u64, count: u64) -> Vec<u64> needs { Core } {
+    let out: Vec<u64> = []
+    for i in 0..count {
+        let r = a.want(a.file(BIG, "q$i.bin"))
+        r.start = false
+        r.queue_id = .Some(queue)
+        r.speed_limit = 100 * 1024
+        out.push(added(r))
+    }
+    out
+}
+
+/// The main queue with long downloads, one at a time, the first of which is under way.
+priv fn App.busy_queue(a: App, count: u64) -> Vec<u64> needs { Core } {
+    ok(try update_queue(0, "Main", 1))
+    let ids = a.fill(0, count)
+    ok(try start_queue(0))
+    receiving(ids[0])
+    ids
+}
+
+/// Wait until all of these are finished. Returns the most that ran at the same time.
+priv fn most_at_once(ids: Vec<u64>) -> u64 needs { Core } {
+    let (most, done): (u64, u64) = (0, 0)
+    while done < ids.len() {
+        let now: u64 = 0
+        done = 0
+        for id in ids { if status(id) == .Completed { done += 1 } else if runs(id) { now += 1 } }
+        most = std.num.max(most, now)
+        sleep(5)
+    }
+    most
+}
+
+test "only so many run at the same time" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let queue = new_queue("Night", 1)
+            let ids: Vec<u64> = []
+            for i in 0..3u32 { let r = app.want(app.file(400_000, "q$i.bin?slow=true")); r.start = false; r.queue_id = .Some(queue); ids.push(added(r)) }
+            ok(try start_queue(queue))
+            check("one at a time", most_at_once(ids) == 1)
+            for i in 0..3u32 { check("content", app.read("q$i.bin") == abdm.site.bytes(400_000)) }
+            wait_until("the queue stops by itself", { => !is_active(queue) })
+        }?
+    }
+}
+
+test "pausing one lets the next begin" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let ids = app.busy_queue(3)
+            check("by its queue", (match get(ids[0]) { .Some(d) => d.by_queue, .None => false }) && is_queued(ids[1]))
+            ok(try pause(ids[0]))
+            wait_until("the next one begins", { => runs(ids[1]) })
+            check("it stays paused", status(ids[0]) == .Paused && is_active(0))
+            // One that still waits can be taken out, too. With nothing left to do, the queue stops.
+            ok(try pause(ids[2]))
+            ok(try pause(ids[1]))
+            wait_until("the queue stops", { => !is_active(0) })
+            sleep(300)
+            for id in ids { check("paused", status(id) == .Paused) }
+            // Starting the queue again takes all of them back in.
+            ok(try start_queue(0))
+            wait_until("the first one goes on", { => runs(ids[0]) })
+        }?
+    }
+}
+
+test "what is removed does not go on" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let ids = app.busy_queue(1)
+            ok(try remove(ids[0], true))
+            check("gone", get(ids[0]) is .None && is_idle())
+            sleep(300)
+            let requests = raw.site.requests.load(.SeqCst)
+            sleep(700)
+            check("quiet", raw.site.requests.load(.SeqCst) == requests && app.names().is_empty())
+        }?
+    }
+}
+
+test "stopping everything stops the queue" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let ids = app.busy_queue(2)
+            pause_all()
+            wait_until("everything has stopped", { => is_idle() })
+            sleep(300)
+            check("idle", is_idle())
+            for id in ids { check("stopped", !runs(id)) }
+        }?
+    }
+}
+
+test "closing the app stops the queue" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let _ = app.busy_queue(2)
+            shutdown()
+            check("idle", is_idle())
+            sleep(300)
+            check("nothing starts again while the app closes", is_idle())
+        }?
+    }
+}
+
+test "deleting a queue keeps its downloads" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let queue = new_queue("Night", 1)
+            let ids = app.fill(queue, 2)
+            ok(try delete_queue(queue))
+            check("not twice, and not the main one", (try delete_queue(queue)) is .Err(_) && (try delete_queue(0)) is .Err(_))
+            let left = queues()
+            check("in the main queue", left.len() == 1 && left[0].id == 0 && left[0].items == ids)
+            for id in ids { check("its queue", (match get(id) { .Some(d) => d.queue_id == 0, .None => false })) }
+            check("it does not exist any more", (try move_to_queue(ids[0], queue)) is .Err(_))
+            check("a queue needs a name", (try create_queue("  ", 1)) is .Err(_))
+        }?
+    }
+}
+
+// "Download" in the window with several links.
+test "several links take turns" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let night = new_queue("Night", 2)
+            let old = app.fill(night, 1)[0]
+            let seen = event_count()
+            let requests: Vec<NewDownload> = []
+            for i in 0..6u32 { let r = app.want(app.file(300_000, "new$i.bin?slow=true")); r.queue_id = .Some(night); requests.push(r) }
+            let ids: Vec<u64> = []
+            for result in add_all(requests) { ids.push(id_of(result)) }
+            check("they wait", is_active(night) && is_queued(ids[5]) && !is_queued(old))
+            check("two at a time", most_at_once(ids) == 2)
+            wait_until("the queue stops by itself", { => !is_active(night) })
+            check("announced once", all_done(mut seen) == 1)
+            check("nobody has started this one", status(old) == .Added)
+            ok(try start_queue(night))
+            wait_until("it begins with its queue", { => runs(old) })
+        }?
+    }
+}
+
+test "links that take turns can be stopped" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let night = new_queue("Night", 1)
+            let old = app.fill(night, 1)[0]
+            ok(try set_queue_schedule(night, abdm.queue.Schedule { start_enabled: true, start_minute: 1380 }))
+            let requests: Vec<NewDownload> = []
+            for i in 0..4u32 { let r = app.want(app.file(BIG, "new$i.bin")); r.queue_id = .Some(night); r.speed_limit = 100 * 1024; requests.push(r) }
+            let last: Vec<NewDownload> = [requests[3].clone()]
+            requests.truncate(3)
+            let ids: Vec<u64> = []
+            for result in add_all(requests) { ids.push(id_of(result)) }
+            receiving(ids[0])
+            ok(try pause(ids[0]))
+            wait_until("the next one begins", { => runs(ids[1]) })
+            // The old one and what was paused come along when it is the time of the queue, and with new links.
+            check("not yet", !is_queued(old))
+            apply_schedule(0, 1380)
+            let last = id_of(add_all(last)[0])
+            wait_until("all of them wait", { => is_queued(old) && is_queued(ids[0]) && is_queued(ids[2]) && is_queued(last) })
+            ok(try stop_queue(night))
+            wait_until("everything has stopped", { => is_idle() })
+            sleep(700)
+            check("still", is_idle())
+            for d in list() { check("stopped", d.status != .Downloading) }
+        }?
+    }
+}
+
+test "a running queue notices changes" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let ids = app.busy_queue(2)
+            ok(try update_queue(0, "Main", 2))
+            wait_until("the second one begins", { => runs(ids[1]) })
+            ok(try update_queue(0, "Main", 4))
+            let night = new_queue("Night", 1)
+            let (one, two) = (app.fill(0, 1)[0], app.fill(night, 1)[0])
+            ok(try move_to_queue(two, 0))
+            wait_until("the new ones begin", { => runs(one) && runs(two) })
+        }?
+    }
+}
+
+// The only running download of a queue is moved to another one.
+test "a queue ends without its last download" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let night = new_queue("Night", 1)
+            let r = app.want(app.file(400_000, "a.bin"))
+            r.start = false
+            r.queue_id = .Some(night)
+            r.speed_limit = 400_000
+            let id = added(r)
+            let seen = event_count()
+            ok(try start_queue(night))
+            receiving(id)
+            ok(try move_to_queue(id, 0))
+            wait_until("the queue stops", { => !is_active(night) })
+            let _ = finished(id)
+            check("announced once", all_done(mut seen) == 1)
+        }?
+    }
+}
+
+test "schedules start and stop a queue" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let queue = new_queue("Night", 2)
+            let id = app.fill(queue, 1)[0]
+            ok(try set_queue_schedule(queue, abdm.queue.Schedule { start_enabled: true, start_minute: 1380, stop_enabled: true, stop_minute: 390, days: [0, 4] }))
+            apply_schedule(1, 1380)
+            check("not on a Tuesday", !is_active(queue))
+            apply_schedule(0, 1379)
+            check("not a minute early", !is_active(queue))
+            apply_schedule(0, 1380)
+            check("now", is_active(queue) && runs(id))
+            apply_schedule(1, 390)
+            check("stops the next morning", !is_active(queue))
+            wait_until("its download has stopped", { => status(id) == .Paused })
+            apply_schedule(4, 1380)
+            check("on Friday", is_active(queue))
+            apply_schedule(5, 390)
+            check("and the morning after", !is_active(queue))
+            app.reopen(raw) { => () }
+            for q in queues() { if q.id == queue { check("saved", q.schedule.start_enabled) } }
+        }?
+    }
+}
+
+test "speed rules replace the limit" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            set { mut s => s.global_speed_limit = 5000 }
+            check("the limit", speed_limit_now() == (5000, false))
+            // From midnight to midnight, every day.
+            set { mut s => s.speed_schedule = [abdm.settings.Rule { start_minute: 0, end_minute: 0, limit: 1234 }] }
+            check("the rule", speed_limit_now() == (1234, true))
+        }?
+    }
+}
+
+// As long as another program reads a file, like a backup or a virus scanner, Windows does not let anybody replace it.
+test "the app opens while its files are read" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let held: Vec<u64> = []
+            for name in ["settings.json", "downloads.json", "queues.json"] { held.push(abdm.windows.hold(app.data(name), 1)) }
+            app.reopen(raw) { => () }
+            set { mut s => s.default_connections = 3 }
+            for one in held { let _ = abdm.windows.Windows.close_handle(one) }
+            wait_until("the settings are saved after all", { => (match try std.json.decode<abdm.settings.Settings>(app.saved("settings.json")) { .Ok(s) => s.default_connections == 3, .Err(_) => false }) })
+        }?
+    }
+}
+
+test "what could not be saved is saved later" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            set { mut s => s.extract.enabled = false }
+            let id = app.slowly(app.file(400_000, "a.zip"))
+            receiving(id)
+            let held = abdm.windows.hold(app.data("downloads.json"), 1)
+            let _ = finished(id)
+            let _ = abdm.windows.Windows.close_handle(held)
+            let _ = app.saved_as_finished()
+            held = abdm.windows.hold(app.data("downloads.json"), 1)
+            ok(try remove(id, true))
+            check("gone", get(id) is .None && app.names().is_empty())
+            let _ = abdm.windows.Windows.close_handle(held)
+            wait_until("the list is saved without it", { => app.saved("downloads.json").trim() == "[]" })
+        }?
+    }
+}
+
+// The window waits for functions like these.
+test "nobody waits for the disk" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let night = new_queue("Night", 1)
+            let requests: Vec<NewDownload> = []
+            for i in 0..200u32 {
+                let r = app.want("https://example.invalid/$i.bin")
+                r.start = false
+                let _ = r.headers.insert("Cookie", "session=$i")
+                requests.push(r)
+            }
+            let ids: Vec<u64> = []
+            for result in add_all(requests) { ids.push(id_of(result)) }
+            let start = std.sys.Clock.now()
+            for id in ids { ok(try move_to_queue(id, night)) }
+            check("moving them took ${seconds_since(start)}", seconds_since(start) < 2.0f64)
+            app.reopen(raw) { => () }
+            for q in queues() { if q.id == night { check("closing the app saves everything", q.items == ids) } }
+        }?
+    }
+}
+
+// What was there before must not look as if it had just arrived.
+test "going on shows what is there" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let r = app.want(app.file(8_000_000, "a.bin"))
+            r.speed_limit = 8_000_000
+            let id = added(r)
+            wait_until("half of it arrives", { => downloaded(id) > 4_000_000 })
+            let before = paused(id).downloaded
+            ok(try set_speed_limit(id, 200_000))
+            ok(try start(id))
+            let start = std.sys.Clock.now()
+            while seconds_since(start) < 2.5f64 {
+                if get(id) is .Some(now) { check("${now.downloaded} bytes, ${now.speed} per second", now.downloaded >= before && now.speed < 2_000_000) }
+                sleep(5)
+            }
+        }?
+    }
+}

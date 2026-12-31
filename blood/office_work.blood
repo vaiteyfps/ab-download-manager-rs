@@ -1,0 +1,243 @@
+/// What takes time, away from the windows.
+namespace abdm.app
+
+pub bundle Tools = { Office, std.sys.Random, abdm.manager.Core, abdm.desktop.Port, abdm.desktop.Native, abdm.desktop.Border, abdm.desktop.Errand, abdm.desktop.Previewer, abdm.files.Explorer, abdm.clipboard.Board, abdm.power.Switch, abdm.registry.Registry, abdm.extension.Door, abdm.extension.Recent }
+
+/// What did not work, for the user.
+pub struct Trouble { why: str }
+
+/// How often the windows hear of a program that is being fetched.
+const REPORT_EVERY: u64 = 100_000_000
+/// Somebody is waiting for the window that opens after that.
+const TIME_TO_LOOK: u64 = 8_000_000_000
+
+/// So much can be done at the same time.
+const AT_ONCE: u64 = 16
+
+/// Runs until the app ends.
+pub fn work() needs { Tools } {
+    scope {
+        // Each job gets a task of its own. Tasks that only wait for jobs would cost a megabyte each.
+        let busy: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let updates = plan_from(std.sys.Clock.now())
+        while !is_leaving() {
+            let has_room = busy.len() < AT_ONCE
+            if !has_room { let _ = try std.tasks.sleep(std.time.millis(20)) }
+            let is_wanted = has_room && Office.is_wanted(if busy.is_empty() { 1_000_000_000 } else { 200_000_000 })
+            if updates.is_time(std.sys.Clock.now(), { => abdm.manager.settings().updates.auto_check }) { Office.give(.CheckForUpdates) }
+            let i = 0u64
+            while i < busy.len() {
+                if !std.tasks.Task.is_finished(busy[i]) { i += 1; continue }
+                if busy.try_remove(i) is .Some(done) { std.tasks.Task.join_ok(move done) }
+            }
+            if is_wanted { busy.push(fork { if Office.take() is .Some(job) { carry_out(job) } }) }
+        }
+        for t in move busy { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+fn carry_out(job: Work) needs { Tools } {
+    match job {
+        .File { id, how } => if (try abdm.files.carry_out(id, how)) is .Err(e) { tell(.Message { title: "That did not work", text: e.text() }) }
+        .Website { link } => if (try abdm.files.open_website(link)) is .Err(e) { tell(.Message { title: "The website could not be opened", text: e.text() }) }
+        .Restart { ids } => {
+            let ready: Vec<u64> = []
+            for id in ids {
+                match try abdm.manager.restart(id) { .Ok(_) => ready.push(id), .Err(e) => tell(.Message { title: "The download could not start over", text: e.text() }) }
+            }
+            tell(.Ready { ids: ready, running: true })
+        }
+        .Delete { ids, files } => for id in ids {
+            if (try abdm.manager.remove(id, files)) is .Err(e) { tell(.Message { title: "The download could not be deleted", text: e.text() }) }
+        }
+        .Renew { id, address } => renew(id, address)
+        .Compare { id, link, left_out } => compare(id, link, left_out)
+        .SaveSettings => save_settings()
+        .ChangeTools { remove } => change_tools(remove)
+        .Copied => offer_copied()
+        .DeepLink { link } => open_deep_link(link)
+        .ChooseFolder { window, category, start } => if abdm.desktop.choose_apart(window, start) is .Some(folder) { tell(.Folder { category, folder }) }
+        .TurnOff { action } => turn_off(action)
+        .CheckForUpdates => check_for_updates()
+        .InstallUpdate => install_update()
+        .Preview { window, of, file } => tell(.Preview { window, of, picture: abdm.desktop.preview_apart(file, of.size, preview_tag(of), { => !is_leaving() }) })
+        .Look { window, look, request } => look_for(window, look, request)
+        .Earlier { window, look, link } => find_earlier(window, look, link)
+        .SetUp { window, look } => set_up_videos(window, look)
+        .AddOne { window, request, folder, remembered } => add_one(window, request, folder, remembered)
+        .AddMany { window, requests, folder } => add_many(window, requests, folder)
+        .ChooseFor { window, parent, start } => if abdm.desktop.choose_apart(parent, start) is .Some(folder) { tell(.ForWindow { window, answer: .Picked { folder } }) }
+        .FileFor { window, id, how, title, closes } => do_with_file(window, id, how, title, closes)
+        .Known { links, left_out, on_top } => find_known(links, left_out, on_top)
+    }
+}
+
+/// Another picture has another number, so that it is painted.
+priv fn preview_tag(of: abdm.previews.Of) -> u64 { of.id << 40 ^ std.f64.to_bits(of.finished.to_f64()) ^ of.size.to_u64() << 32 | 1 }
+
+// -------------------------------------------------------------- settings
+
+const BAD_REPO: str = "the update repository must look like owner/name"
+
+priv fn trimmed(repo: str) -> str {
+    let (from, to, text) = (0u64, 0u64, repo.trim().clone())
+    to = text.len()
+    while from < to && text.byte(from) == '/' { from += 1 }
+    while to > from && text.byte(to - 1) == '/' { to -= 1 }
+    text[from..to].clone()
+}
+
+/// Take over the changes that wait, and bring Windows and the browsers in line with them. Each gets the newest settings, and
+/// they are made one after the other, so none undoes another.
+fn save_settings() needs { Tools } {
+    Office.lock_settings()
+    defer Office.unlock_settings()
+    let changes: Vec<Change> = []
+    Office.state { mut s => changes = std.mem.replace(mut s.changes, []) }
+    if changes.is_empty() { return }
+    let why = ""
+    for c in changes { if (try save_one(c)) is .Err(e) { why = e.why } }
+    tell(.Saved { why })
+}
+
+priv fn save_one(what: Change) needs { Tools } fails { Trouble } {
+    let before = abdm.manager.settings()
+    let new = before.clone()
+    match what {
+        .Edit { edit } => edit.apply(mut new)
+        .Key { key } => new.integration.api_key = key.clone()
+        .Theme { theme } => new.app.theme = theme
+        .NoOffers => new.app.clipboard_watch = false
+    }
+    if !abdm.update.is_repo(trimmed(new.updates.repo)) { fail Trouble { why: BAD_REPO.clone() } }
+    if new == before { return }
+    let after = match try abdm.manager.update_settings(new) { .Ok(s) => s, .Err(e) => fail Trouble { why: e.text() } }
+    if is_test_copy() { return }
+    let problem = follow(before, after)
+    if before.integration != after.integration { abdm.extension.Door.restart() }
+    if !problem.is_empty() { fail Trouble { why: problem } }
+}
+
+/// Do what a change of the settings means for Windows itself. Returns what did not work.
+priv fn follow(before: abdm.settings.Settings, after: abdm.settings.Settings) -> str needs { Tools } {
+    let place = abdm.registry.of_user()
+    if before.integration.enabled != after.integration.enabled { let _ = place.sync_browser_host(abdm.manager.data_dir(), after.integration.enabled) }
+    if before.app.deep_links != after.app.deep_links { let _ = try place.sync_links(after.app.deep_links) }
+    if before.app.start_with_windows != after.app.start_with_windows {
+        if (try place.set_autostart(after.app.start_with_windows)) is .Err(e) { return "Windows did not accept the change: ${e.text()}" }
+    }
+    ""
+}
+
+/// Bring what is registered with Windows and the browsers in line with the settings, and with where this copy of the app is.
+pub fn register() needs { Tools } {
+    let s = abdm.manager.settings()
+    let place = abdm.registry.of_user()
+    let _ = place.sync_browser_host(abdm.manager.data_dir(), s.integration.enabled)
+    let _ = try place.sync_links(s.app.deep_links)
+    if s.app.start_with_windows { let _ = try place.set_autostart(true) }
+}
+
+// -------------------------------------------------------------- the programs for video sites
+
+priv fn change_tools(remove: bool) needs { Tools } {
+    let why = ""
+    if remove {
+        if (try abdm.manager.uninstall_media_tools()) is .Err(e) { why = e.text() }
+    } else {
+        let last = 0u64
+        let result = try abdm.manager.install_media_tools({ what, received, size =>
+            let now = std.sys.Clock.now()
+            if now - last >= REPORT_EVERY { last = now; tell(.Tools { what: what.clone(), received, size }) }
+        })
+        if result is .Err(e) { why = e.text() }
+    }
+    tell(.ToolsDone { removed: remove, why })
+}
+
+// -------------------------------------------------------------- copied links
+
+priv fn offer_copied() needs { Tools } {
+    let s = abdm.manager.settings()
+    // What is copied in the app itself is not news.
+    if !s.app.clipboard_watch || abdm.clipboard.is_app_in_front() { return }
+    let .Some(text) = abdm.clipboard.copied_text() else { return }
+    if abdm.clipboard.offer(text, s) is .Some(offer) { if is_new_copy(offer.link) { tell(.Offer { offer }) } }
+}
+
+// -------------------------------------------------------------- new addresses
+
+priv fn renew(id: u64, address: abdm.manager.NewAddress) needs { Tools } {
+    match try abdm.manager.renew(id, address) { .Ok(_) => tell(.Ready { ids: [id], running: true }), .Err(e) => tell(.Message { title: "The download did not go on", text: e.text() }) }
+}
+
+/// The address that a link from the browser is for a download.
+pub fn address_of(link: abdm.extension.Source) -> abdm.manager.NewAddress {
+    abdm.manager.NewAddress { link: link.link.trim().clone(), headers: link.headers.clone() ?? Map.new<str, str>(), download_page: link.download_page.clone() }
+}
+
+priv fn size_at(request: abdm.manager.NewDownload) -> Option<u64> needs { Tools } { match try abdm.manager.probe(request) { .Ok(info) => info.content_length, .Err(_) => .None } }
+
+/// If the link leads to a file of the same size, it is the new address of the download. If not, it is a link like others.
+priv fn compare(id: u64, link: abdm.extension.Source, left_out: abdm.extension.LeftOut) needs { Tools } {
+    let size: Option<u64> = .None
+    if link.download() is .Some(request) {
+        scope {
+            let look = fork { size_at(request) }
+            let end = std.sys.Clock.now() + TIME_TO_LOOK
+            while !std.tasks.Task.is_finished(look) && std.sys.Clock.now() < end { let _ = try std.tasks.sleep(std.time.millis(20)) }
+            if std.tasks.Task.is_finished(look) { size = std.tasks.Task.join_ok(move look); decide(id, link, left_out, size) }
+            // A server that says nothing for longer than this does not hold up the user.
+            else { decide(id, link, left_out, size); let _ = std.tasks.Task.join_ok(move look) }
+        }
+    } else { decide(id, link, left_out, size) }
+}
+
+priv fn decide(id: u64, link: abdm.extension.Source, left_out: abdm.extension.LeftOut, size: Option<u64>) needs { Tools } {
+    let is_it = match abdm.manager.item(id) { .Some(d) => fits(d, size), .None => false }
+    if is_it { wait_for_address(.None); renew(id, address_of(link)) } else { tell(.Links { links: [link.clone()], left_out }) }
+}
+
+fn fits(d: abdm.item.Item, size: Option<u64>) -> bool { d.status != .Completed && size.is_some() && d.content_length == size }
+
+/// Whether a copied link may lead to the file: it is on the same website, or has the same name. The link is only looked at
+/// here. It could be a private one that works once.
+fn could_be(d: abdm.item.Item, link: str) -> bool {
+    let host = abdm.words.host(link)
+    if host == abdm.words.host(d.link) { return true }
+    if d.download_page is .Some(page) { if host == abdm.words.host(page) { return true } }
+    match abdm.names.from_url(link) { .Some(name) => name.lower() == d.name.lower(), .None => false }
+}
+
+// -------------------------------------------------------------- the end of all downloads
+
+/// The countdown ran to its end.
+priv fn turn_off(action: abdm.power.Action) needs { Tools } {
+    // A new download is running by now. And trying the countdown out does not turn the PC off.
+    if !abdm.manager.is_idle() || is_test_copy() { return }
+    // When Windows shuts down it tells the app, which ends then. After sleeping, the app goes on.
+    abdm.manager.rest()
+    if action.carry_out() is .Some(why) { tell(.Notice { title: "Windows did not do it", text: "${action.announcement()}: $why" }) }
+}
+
+// -------------------------------------------------------------- tests
+
+test "repositories look like owner/name" {
+    for good in ["a/b", "some-one/My.App_2"] { assert abdm.update.is_repo(good) }
+    for bad in ["", "a", "a/", "/b", "a/b/c", "../x", "a/..", "a b/c", "ä/b", "${"x".repeat(101)}/b"] { assert !abdm.update.is_repo(bad) }
+    assert trimmed(" /a/b/ ") == "a/b" && trimmed("///") == ""
+}
+
+test "a new address is for the same file" {
+    let d = abdm.item.new(1, .Http, "https://files.example.com/a/setup.exe", "C:\\Down", "Setup.exe", 0)
+    d.content_length = .Some(10)
+    d.download_page = .Some("https://www.shop.example/page")
+    assert fits(d, .Some(10)) && !fits(d, .Some(11)) && !fits(d, .None)
+    d.content_length = .None
+    assert !fits(d, .None)
+    d.content_length = .Some(10)
+    d.status = .Completed
+    assert !fits(d, .Some(10))
+    assert could_be(d, "https://files.example.com/other.zip") && could_be(d, "https://www.shop.example/x") && could_be(d, "https://cdn.example.net/z/setup.exe?t=1")
+    assert !could_be(d, "https://news.example.org/story")
+}

@@ -1,0 +1,200 @@
+/// Input that is meant to do harm, secrets, damaged files and viruses.
+namespace abdm.manager
+
+test "a server cannot choose another folder" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let r = app.want(app.file(10_000, "x?disposition=attachment%3B%20filename%3D%22..%2F..%2Fevil.exe%22"))
+            r.folder = .Some(app.path("inbox\\new"))
+            check("name", finished(added(r)).name == "evil.exe")
+            check("place", app.is_there("inbox\\new\\evil.exe") && !app.is_there("evil.exe"))
+        }?
+    }
+}
+
+test "dangerous requests are refused" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            for link in ["file:///C:/Windows/win.ini", "javascript:alert(1)", "ftp://x/y", ""] { check(link, (try add(app.want(link))) is .Err(_)) }
+            let r = app.want("https://example.com/a")
+            let _ = r.headers.insert("X-A", "1\r\nX-Injected: 2")
+            check("another header", (try add(r)) is .Err(_))
+            let r = app.want("https://example.com/a")
+            r.folder = .Some("relative")
+            check("a folder", (try add(r)) is .Err(_))
+            check("none", list().is_empty())
+        }?
+    }
+}
+
+test "damaged files are not kept" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            app.write("copy", "")
+            std.sys.Fs.write(app.path("copy"), abdm.site.bytes(200_000)) ?? ()
+            let sum = abdm.checksum.sha256(app.path("copy")) ?? ""
+            let r = app.want(app.file(200_000, "good.bin"))
+            r.checksum = .Some("sha256:$sum")
+            let _ = finished(added(r))
+            let r = app.want(app.file(200_000, "bad.bin"))
+            r.checksum = .Some("sha256:${"0".repeat(64)}")
+            let id = added(r)
+            check("noticed", failed(id) == .Checksum && message(id).contains("checksum") && !app.is_there("bad.bin"))
+        }?
+    }
+}
+
+test "secrets are forgotten after the download" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let r = app.want(app.file(50_000, "c.bin?token=SECRET123"))
+            let _ = r.headers.insert("Cookie", "session=abc")
+            let _ = r.headers.insert("Accept-Language", "en")
+            r.username = .Some("me")
+            r.password = .Some("hunter2")
+            r.download_page = .Some("https://example.com/page?ref=SECRET456")
+            let id = added(r)
+            let _ = finished(id)
+            let .Some(d) = item(id) else { return }
+            check("forgotten", d.password is .None && d.headers.len() == 1 && d.headers.get_cloned("Accept-Language") == .Some("en"))
+            let saved = app.saved_as_finished()
+            check("not even encrypted: $saved", !saved.contains("hunter2") && !saved.contains("dpapi:") && saved.contains("\"Accept-Language\": \"en\""))
+            let mark = abdm.windows.read_stream(app.path("c.bin"), "Zone.Identifier") ?? ""
+            check(mark, mark.contains("ZoneId=3") && mark.contains("HostUrl=http://127.0.0.1") && !mark.contains("SECRET"))
+        }?
+    }
+}
+
+test "secrets stay behind at a redirect to another host" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            // The address can be one, too: the other host is not told where it was.
+            let r = app.want(app.link("to-elsewhere/start?signature=SECRET-2"))
+            for (name, value) in [("Cookie", "SECRET-1"), ("X-Api-Key", "SECRET-3"), ("X-Auth-Token", "SECRET-4"), ("X-Plain", "for all")] { let _ = r.headers.insert(name.clone(), value.clone()) }
+            r.username = .Some("me")
+            r.password = .Some("hunter2")
+            let _ = finished(added(r))
+            check("content", app.read("file.bin") == std.bytes.of_str("content"))
+            check("what may be known", raw.value.load(.SeqCst) > 0)
+            check("no secrets", !raw.flag.load(.SeqCst))
+            let id = app.go(app.link("loop"))
+            let _ = failed(id)
+            check(message(id), message(id) == "too many redirects")
+        }?
+    }
+}
+
+test "a password in a link is kept apart from it" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let plain = app.file(1000, "p.bin")
+            let link = plain.replace("http://", "http://me:hunter%322@")
+            let r = app.want(link)
+            r.start = false
+            let id = added(r)
+            let .Some(d) = item(id) else { return }
+            check("apart", d.link == plain && d.username == .Some("me") && d.password == .Some("hunter22"))
+            check("it is still known by the link the user has", find_duplicates(link).len() == 1)
+            ok(try start(id))
+            let _ = finished(id)
+            check("forgotten", !app.saved_as_finished().contains("hunter"))
+        }?
+    }
+}
+
+// Until 0.10.0 they stayed there, readable for everybody who gets hold of the file.
+test "passwords are taken out of links that are saved already" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let r = app.want("https://example.invalid/f.bin")
+            r.start = false
+            let id = added(r)
+            app.reopen(raw) { => app.save("downloads.json", app.saved("downloads.json").replace("https://", "https://me:hunter%322@")) }
+            let .Some(d) = item(id) else { return }
+            check("apart", d.link == "https://example.invalid/f.bin" && d.username == .Some("me") && d.password == .Some("hunter22"))
+            for name in ["downloads.json", "downloads.json.bak"] { check(name, !app.saved(name).contains("hunter")) }
+        }?
+    }
+}
+
+// The text of a failure is shown, saved, and sent as a notification.
+test "errors do not tell the address" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            set { mut s => s.max_retries = 0 }
+            // Nobody listens there.
+            let id = app.go("http://127.0.0.1:9/a.bin?token=SECRET")
+            check("unreachable", failed(id) == .Unreachable)
+            check(message(id), !message(id).contains("SECRET"))
+        }?
+    }
+}
+
+test "secrets are encrypted on the disk" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            set { mut s => { s.integration.api_key = "APIKEY-0123456789"; s.proxy.password = "PROXYPASS" } }
+            let r = app.want("https://example.invalid/f.bin")
+            r.start = false
+            let _ = r.headers.insert("Cookie", "session=SECRETCOOKIE")
+            r.password = .Some("SECRETPW")
+            let id = added(r)
+            wait_until("the settings are saved", { => app.saved("settings.json").contains("dpapi:") })
+            for name in ["downloads.json", "settings.json"] {
+                for secret in ["SECRETCOOKIE", "SECRETPW", "APIKEY-0123456789", "PROXYPASS"] { check("$secret is in $name", !app.saved(name).contains(secret)) }
+            }
+            app.reopen(raw) { => () }
+            let .Some(d) = item(id) else { return }
+            check("the download's", d.password == .Some("SECRETPW") && d.headers.get_cloned("Cookie") == .Some("session=SECRETCOOKIE"))
+            check("the settings'", settings().integration.api_key == "APIKEY-0123456789" && settings().proxy.password == "PROXYPASS")
+        }?
+    }
+}
+
+test "the disk is never filled" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            set { mut s => s.min_free_space = std.u64.MAX / 4 } // more than any disk has
+            // Without a size, the space can only be checked while the file arrives.
+            for name in ["big.bin", "stream.bin?no_length=true&no_ranges=true"] {
+                let id = app.go(app.file(100_000, name))
+                check(name, failed(id) == .DiskFull && message(id).contains("disk space"))
+            }
+        }?
+    }
+}
+
+test "a virus scan decides" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            fake_scanner("exit 0")
+            check("clean", (match app.get_all(app.file(200_000, "clean.bin")).scan { .Some(o) => o.result == "clean", .None => false }))
+            check("content", app.read("clean.bin") == abdm.site.bytes(200_000))
+            fake_scanner("echo Threat : Test/Fake&exit 2")
+            let id = app.go(app.file(200_000, "bad.bin"))
+            check("a threat", failed(id) == .Threat)
+            check(message(id), message(id).contains("Test/Fake") && message(id).contains("still in the folder"))
+            check("its name", (match get(id) { .Some(d) => d.scan == .Some(abdm.item.Outcome { result: "threat", detail: "Test/Fake" }), .None => false }))
+            // Another antivirus may be active, for example.
+            fake_scanner("exit 5")
+            check("not scanned", (match app.get_all(app.file(1000, "unscanned.bin")).scan { .Some(o) => o.result == "not_scanned", .None => false }))
+            set { mut s => s.scan_downloads = false }
+            check("off", app.get_all(app.file(1000, "off.bin")).scan is .None)
+        }?
+    }
+}
+
+// Defender returns 0 ("no threat") also when it has found one and removed the file.
+test "a file that defender removes is not clean" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            fake_scanner("del /q ${app.path("bad.exe")}&echo Scanning x found 1 threats.&exit 0")
+            let id = app.go(app.file(1000, "bad.exe"))
+            check("a threat", failed(id) == .Threat)
+            check(message(id), message(id).contains("Defender removed the file"))
+            fake_scanner("del /q ${app.path("gone.exe")}&echo Scanning x found no threats.&exit 0")
+            let scan = app.get_all(app.file(1000, "gone.exe")).scan
+            check("$scan", (match scan { .Some(o) => o.result == "not_scanned" && o.detail.contains("gone"), .None => false }))
+        }?
+    }
+}

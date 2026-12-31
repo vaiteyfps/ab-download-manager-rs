@@ -1,0 +1,187 @@
+/// Dedicated integration test entry. The launcher creates a new non-input desktop and a fresh data directory.
+/// All synthetic messages are addressed to the test process's own HWND. Never switch desktops.
+namespace abdm.desktop
+
+pub shareable extern service Isolation {
+    fn desktop(thread: u32) -> u64 = "GetThreadDesktop"
+    fn info(handle: u64, index: i32, @ptr mut data: [u16], size: u32, mut used: u32) -> i32 = "GetUserObjectInformationW"
+    fn owner(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    fn screen(hwnd: u64, mut point: Point) -> i32 = "ClientToScreen"
+    fn process() -> u64 = "GetCurrentProcess"
+    fn times(process: u64, mut created: u64, mut ended: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes"
+}
+
+priv fn isolated(thread: u32, expected: str) -> bool needs { Isolation } {
+    if !expected.starts_with("BloodCheck_") || expected.len() != 43 { return false }
+    let desk = Isolation.desktop(thread)
+    if desk == 0 { return false }
+    let name = Vec.filled<u16>(128,0)
+    let used = 0u32
+    if Isolation.info(desk,2,mut name[0..128],256,mut used) == 0 || used < 2 || used > 256 { return false }
+    if std.utf16.utf16_to_utf8_lossy(name[0..used.to_u64()/2-1]) != expected { return false }
+    let active = Vec.filled<u16>(2,1)
+    Isolation.info(desk,6,mut active[0..2],4,mut used) != 0 && active[0] == 0 && active[1] == 0
+}
+
+priv fn cpu() -> u64 needs { Isolation } {
+    let (a,b,k,u) = (0u64,0u64,0u64,0u64)
+    if Isolation.times(Isolation.process(),mut a,mut b,mut k,mut u) == 0 { return 0xFFFFFFFFFFFFFFFF }
+    k+u
+}
+
+struct Report { root: str, text: str = "", errors: u32 = 0 }
+
+priv fn Report.note(mut r: Report, line: str) needs { std.sys.Fs } {
+    r.text = "${r.text}$line\n"
+    if (try std.sys.write_text(abdm.names.join(r.root,"checks.txt"),r.text)).is_err() { r.errors += 1 }
+}
+
+priv fn Report.check(mut r: Report, ok: bool, label: str) needs { std.sys.Fs } {
+    if !ok { r.errors += 1 }
+    r.note(if ok { "PASS $label" } else { "FAIL $label" })
+}
+
+priv fn Report.photo(mut r: Report, p: abdm.pane.Pane, name: str) needs { std.sys.Fs } {
+    let path = abdm.names.join(r.root,"$name.bmp")
+    r.check((try abdm.bitmap.write(path,p.canvas)).is_ok(),"client pixels $name ${p.canvas.w}x${p.canvas.h}")
+}
+
+priv fn now() -> f64 needs { Port } { Port.now().to_f64() }
+
+/// Bound waits only in this test driver. The window itself supplies the redraw deadline.
+priv fn pump(mut win: Window, mut h: abdm.home.Home, mut p: abdm.pane.Pane, ms: u64) -> bool needs { Host } {
+    let until = Port.now()+ms
+    loop {
+        let at = Port.now()
+        let wait = std.num.min(win.timeout(at.to_f64()),if at >= until { 0 } else { (until-at).to_u32() })
+        let result = try wait_for(win.port,wait)
+        let .Ok(packet) = result else { return false }
+        let time = now()
+        let input = false
+        if packet is .Some(e) {
+            if e.msg == FAILED { return false }
+            let _ = win.listen(e,mut p,mut h,time)
+            input = e.msg != 15
+        }
+        if !win.draw(mut h,mut p,time,input) { return false }
+        win.commands(mut h)
+        if win.closed || win.asked_close || Port.now() >= until { break }
+    }
+    true
+}
+
+priv fn click(win: Window, p: abdm.pane.Pane, x: f64, y: f64) -> bool needs { Native } {
+    let xy = packed((x*p.canvas.scale).to_i32(),(y*p.canvas.scale).to_i32())
+    Native.async(win.hwnd,0x200,0,xy) != 0 && Native.async(win.hwnd,0x201,1,xy) != 0 && Native.async(win.hwnd,0x202,0,xy) != 0
+}
+
+priv fn measure_idle(mut r: Report, mut w: Window, mut h: abdm.home.Home, mut p: abdm.pane.Pane) needs { Host, Isolation, std.sys.Fs } {
+    let before = cpu()
+    let frames = w.frames
+    let no_timer = w.timeout(now()) == 0xFFFFFFFF
+    let alive = pump(mut w,mut h,mut p,2000)
+    let after = cpu()
+    r.check(alive && no_timer && frames == w.frames,"idle: no scheduled or presented frames for two seconds")
+    if before == 0xFFFFFFFFFFFFFFFF || after == 0xFFFFFFFFFFFFFFFF { r.check(false,"read process times"); return }
+    r.note("Idle CPU time (100 ns units) ${after-before}")
+    r.check(before == after,"zero measured CPU time over two seconds")
+}
+
+priv fn exercise(mut r: Report, mut w: Window, mut h: abdm.home.Home, mut p: abdm.pane.Pane) needs { Host, Isolation, std.sys.Fs } {
+    let hwnd = w.hwnd
+    let dpi = Border.dpi(hwnd)
+    r.note("Native DPI $dpi")
+    r.check(w.framed,"native frame subclass")
+    r.photo(p,"main-dark")
+    measure_idle(mut r,mut w,mut h,mut p)
+    let hit = Point { x: ((p.w-69.0)*p.canvas.scale).to_i32(),y: (18.0*p.canvas.scale).to_i32() }
+    let converted = Isolation.screen(hwnd,mut hit) != 0
+    r.check(converted && Border.send(hwnd,0x84,0,packed(hit.x,hit.y)) == 9,"native HTMAXBUTTON hit test")
+    r.note("NOT TESTED Windows shell snap-layout flyout on a private desktop")
+    let original = p.canvas.w
+    let width = if p.w > 1040.0 { 980.0 } else { 1100.0 }
+    let resized = Border.position(hwnd,0,0,0,(width*p.canvas.scale).to_i32(),(650.0*p.canvas.scale).to_i32(),22) != 0
+    r.check(resized && pump(mut w,mut h,mut p,800) && p.canvas.w != original,"native resize")
+    let clicked = click(w,p,40.0,p.h-110.0)
+    r.check(clicked && pump(mut w,mut h,mut p,700) && h.page == .Settings,"mouse opens Settings")
+    r.photo(p,"settings-dark")
+    let escape = Native.async(hwnd,0x100,27,1) != 0 && Native.async(hwnd,0x101,27,0xC0000001) != 0
+    r.check(escape && pump(mut w,mut h,mut p,500) && h.page == .Downloads,"keyboard Escape returns to Downloads")
+    let search = click(w,p,p.w-300.0,36.0)
+    r.check(search && pump(mut w,mut h,mut p,350) && p.has_focus("find"),"focus search")
+    let sent = Native.async(hwnd,0x102,0x37,1) != 0 && Native.async(hwnd,0x102,0x2D,1) != 0
+    r.check(sent && pump(mut w,mut h,mut p,400) && p.text_of("find") == "7-" && h.list.is_searching(),"typed search filters downloads")
+    r.photo(p,"search-dark")
+    h.prefs.settings.app.theme = .Light
+    let _ = Native.async(hwnd,0x31A,0,0)
+    r.check(pump(mut w,mut h,mut p,550) && !p.theme.dark,"light theme change")
+    r.photo(p,"search-light")
+    let _ = click(w,p,40.0,p.h-110.0)
+    let _ = pump(mut w,mut h,mut p,600)
+    for i in 0..8u64 {
+        let ok = click(w,p,140.0,89.0+46.0*i.to_f64())
+        let sections: Vec<abdm.home.Section> = [.General,.Folders,.Downloads,.Speed,.Connection,.Video,.Browser,.Updates]
+        r.check(ok && pump(mut w,mut h,mut p,450) && h.prefs.section == sections[i],"section $i")
+        r.photo(p,"settings-light-$i")
+    }
+    for scale in [1.0f64,1.5f64] {
+        let percent = (100.0*scale).to_u32()
+        if dpi.to_f64() == 96.0*scale { r.note("Native scale $percent%") }
+        else { r.note("NOT TESTED native $percent% monitor. Renderer-only scale below.") }
+        let sample = abdm.pane.pane(1180.0,740.0,scale,abdm.theme.light())
+        let _ = picture(mut h,mut sample,0.0,false)
+        let _ = picture(mut h,mut sample,1000.0,false)
+        r.photo(sample,"renderer-$percent")
+        sample.letters.end()
+    }
+}
+
+priv fn session(mut r: Report, desktop: str, second: bool) -> bool needs { Host, Isolation, abdm.manager.Core } {
+    let h = main_home(abdm.listing.View {})
+    h.prefs.browser_status(.None,"",true)
+    h.prefs.settings.app.theme = if second { .Light } else { .Dark }
+    let o = main_options(!second,true)
+    r.note("Creating native window")
+    let w = create(o,[]) catch { e => { r.check(false,"create window Windows error ${e.code}"); return false } }
+    defer { r.check(w.close(),"native window thread joined") }
+    let pid = 0u32
+    let thread = Isolation.owner(w.hwnd,mut pid)
+    if pid != abdm.windows.Windows.process_id() || !isolated(thread,desktop) { r.check(false,"window isolation"); return false }
+    let p = abdm.pane.pane(1.0,1.0,1.0,if o.dark { abdm.theme.dark() } else { abdm.theme.light() })
+    defer { p.letters.end() }
+    p.calm = !animations_are_on()
+    w.resize(mut p)
+    p.set_focus("list")
+    r.note("Presenting first frame")
+    if !w.show() || !pump(mut w,mut h,mut p,1800) || w.frames == 0 || Native.visible(w.hwnd) == 0 {
+        r.check(false,"show and present window")
+        return false
+    }
+    r.check(true,if second { "reopen" } else { "open" })
+    if second { r.photo(p,"reopened-light") } else { exercise(mut r,mut w,mut h,mut p) }
+    let _ = Native.async(w.hwnd,16,0,0)
+    r.check(pump(mut w,mut h,mut p,1000) && w.asked_close,"native close request")
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let desktop = std.sys.Env.var("ABDM_WINDOW_TEST_DESKTOP") ?? ""
+    let root = std.sys.Env.var("ABDM_BLOOD_DATA_DIR") ?? ""
+    if root.is_empty() || desktop.is_empty() || !root.ends_with("\\$desktop\\data") { return 90 }
+    provide { Isolation, Native, Border, Platform, Port, abdm.letters.Gdi, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, abdm.manager.Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        if !isolated(Native.tid(),desktop) { return 91 }
+        if std.sys.Fs.exists(root) ?? true { return 92 }
+        if (try std.sys.Fs.make_dir_all(root)).is_err() { return 93 }
+        let r = Report { root }
+        r.note("PASS private non-input desktop")
+        if (try prepare_fixture(r.root)) is .Err(e) { r.check(false,e.text()); return 94 }
+        defer { abdm.manager.shutdown() }
+        if session(mut r,desktop,false) { let _ = session(mut r,desktop,true) }
+        r.note("Finished. Failed checks: ${r.errors}")
+        if r.errors == 0 { 0 } else { 1 }
+    }
+}
+
+test "a missing private desktop identifier refuses execution" {
+    provide { Isolation, Native } { assert !isolated(Native.tid(),"") }
+}

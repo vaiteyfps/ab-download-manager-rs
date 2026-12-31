@@ -1,0 +1,87 @@
+/// Queues: downloads that run one after the other, by hand or on a schedule.
+namespace abdm.queue
+
+/// The queue every download belongs to unless another one is chosen.
+pub const MAIN: u64 = 0
+const MOST_AT_ONCE: u32 = 32
+
+@derive(std.Json, Eq, std.Show)
+pub struct Queue {
+    pub id: u64
+    pub name: str
+    /// How many of its downloads run at the same time.
+    pub max_concurrent: u32
+    /// Its downloads, in the order they will be started.
+    pub items: Vec<u64> = []
+    /// Whether it is starting its downloads now.
+    pub active: bool = false
+    pub schedule: Schedule = Schedule {}
+}
+
+/// When a queue starts and stops by itself (local time). Both times are optional.
+@derive(std.Json, Eq, std.Show)
+pub struct Schedule {
+    pub start_enabled: bool = false
+    pub start_minute: u32 = 150
+    pub stop_enabled: bool = false
+    pub stop_minute: u32 = 450
+    pub days: Vec<u8> = [0, 1, 2, 3, 4, 5, 6]
+}
+
+pub fn new(id: u64, name: str, at_once: u32) -> Queue {
+    Queue { id, name: name.clone(), max_concurrent: at_once_in_range(at_once) }
+}
+
+pub fn at_once_in_range(count: u32) -> u32 { std.num.max(1, std.num.min(count, MOST_AT_ONCE)) }
+
+/// The same schedule with every value in its range. No day at all means every day.
+pub fn Schedule.sanitized(s: Schedule) -> Schedule {
+    let days = abdm.week.sorted(s.days)
+    if days.is_empty() { days = abdm.week.all() }
+    Schedule {
+        start_enabled: s.start_enabled, start_minute: s.start_minute % abdm.week.DAY
+        stop_enabled: s.stop_enabled, stop_minute: s.stop_minute % abdm.week.DAY, days
+    }
+}
+
+pub fn Schedule.starts_at(s: Schedule, day: u8, minute: u32) -> bool {
+    s.start_enabled && s.start_minute == minute && s.days.contains(day)
+}
+
+/// Whether a queue that was running may still run. Only one that starts and also stops by itself has hours.
+pub fn Schedule.is_open_at(s: Schedule, day: u8, minute: u32) -> bool {
+    if !s.start_enabled || !s.stop_enabled || s.start_minute == s.stop_minute { return true }
+    abdm.week.is_between(s.days, s.start_minute, s.stop_minute, day, minute)
+}
+
+/// A stop time earlier than the start belongs to the night after a selected day.
+pub fn Schedule.stops_at(s: Schedule, day: u8, minute: u32) -> bool {
+    let overnight = s.start_enabled && s.stop_minute < s.start_minute
+    s.stop_enabled && s.stop_minute == minute && (s.days.contains(day) || (overnight && s.days.contains(abdm.week.before(day))))
+}
+
+priv fn monday(start_minute: u32, stop_minute: u32) -> Schedule {
+    Schedule { start_enabled: true, start_minute, stop_enabled: true, stop_minute, days: [0] }
+}
+
+test "schedules" {
+    let day = monday(540, 1020)
+    assert day.starts_at(0, 540) && !day.starts_at(0, 541) && !day.starts_at(1, 540)
+    assert day.stops_at(0, 1020) && !day.stops_at(1, 1020)
+    let night = monday(1380, 360)
+    assert night.stops_at(1, 360) && !night.stops_at(2, 360)
+    assert !Schedule {}.starts_at(0, 150)
+    assert day.is_open_at(0, 540) && !day.is_open_at(0, 1020) && !day.is_open_at(1, 720)
+    assert night.is_open_at(0, 1380) && night.is_open_at(1, 300)
+    assert !night.is_open_at(1, 1380) && !night.is_open_at(0, 300) && !night.is_open_at(1, 360)
+    let open = monday(540, 1020)
+    open.stop_enabled = false
+    assert open.is_open_at(3, 0)
+}
+
+test "queue values are brought into range" {
+    let odd = Schedule { start_minute: 1500, days: [] }.sanitized()
+    assert odd.start_minute == 60 && odd.days == abdm.week.all()
+    assert Schedule { days: [5, 0, 9, 5] }.sanitized().days.len() == 2
+    assert new(1, "Night", 0).max_concurrent == 1 && new(1, "Night", 1000).max_concurrent == 32
+}

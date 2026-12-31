@@ -1,0 +1,103 @@
+/// The start and the end of the app.
+namespace abdm.app
+
+/// By this other copies find the running one. A test copy has a name of its own for each data folder.
+const CLASS: str = "ABDM.Blood.Hub"
+
+fn class_of(folder: str, is_test: bool) -> str {
+    if !is_test { return CLASS.clone() }
+    let sum = std.crypto.sha256(std.bytes.of_str(folder.lower()).view_of())
+    "$CLASS.Test.${abdm.checksum.hex(sum[0..8])}"
+}
+
+pub shareable extern service Process { fn exit(code: u32) = "ExitProcess" }
+
+/// Open the downloads and settings of the user, and bring them up to date.
+priv fn open_engine(folder: str, downloads: str, is_test: bool) needs { abdm.manager.Core, std.sys.Random } fails { Trouble } {
+    if (try abdm.manager.open(folder)) is .Err(e) { fail Trouble { why: e.text() } }
+    if is_test { if (try abdm.desktop.add_samples(folder)) is .Err(e) { fail Trouble { why: e.text() } } }
+    // A test copy has a folder of its own by now.
+    abdm.manager.suggest_folder(downloads)
+    abdm.manager.upgrade()
+    // Scripts need a key to add downloads without asking.
+    let s = abdm.manager.settings()
+    if s.integration.api_key.is_empty() {
+        s.integration.api_key = abdm.extension.random_token() catch { _ => fail Trouble { why: "Windows gave no random numbers" } }
+        if (try abdm.manager.update_settings(s)) is .Err(e) { fail Trouble { why: e.text() } }
+    }
+    abdm.manager.set_virus_scanner(abdm.scan.defender())
+}
+
+pub bundle Everything = { Screen, Process, std.sys.Net, std.sys.Env }
+
+/// Runs the app until the user leaves it. A test copy registers nothing with Windows or the browsers, opens no port, never
+/// updates itself (but from a server for tests, which `update_from` names with its key) and does not turn the PC off. The portable
+/// version registers nothing by itself either.
+pub fn run(is_test: bool, update_from: Option<(str, str)>) -> u8 needs { Everything } {
+    let is_portable = abdm.identity.is_portable()
+    let .Some(folder) = abdm.identity.data_folder() else { return fail_to_start("Windows does not say where the data of the user is.") }
+    let (name, arguments): (str, Vec<str>) = (class_of(folder, is_test || is_portable), [abdm.windows.own_path() ?? ""])
+    for a in std.os.args() { arguments.push(a.clone()) }
+    // Started a second time, the app hands over to the one that runs.
+    if !abdm.desktop.is_first(name) { if abdm.desktop.hand_over(name, abdm.launch.packed(arguments)) { return 0 } }
+    if (try abdm.launch.take(folder)) is .Err(_) { return fail_to_start(abdm.launch.ALREADY_RUNNING) }
+    let port = abdm.desktop.open_port()
+    if port == 0 { return fail_to_start("Windows error ${abdm.desktop.Port.error()}") }
+    if (try open_engine(folder, abdm.files.downloads_folder(), is_test)) is .Err(e) { return fail_to_start(e.why) }
+    let hub = abdm.desktop.open_hub(port, name) catch { e => return fail_to_start("Windows error ${e.code}") }
+    Office.state { mut s => { s.port = port; s.test_copy = is_test; s.update_from = update_from.clone() } }
+    let ui = windows(port, hub, is_test)
+    hub.show_icon(ui.tip())
+    let _ = hub.watch_clipboard()
+    scope {
+        let engine = fork { abdm.manager.run() }
+        let news = fork { forward() }
+        let jobs = fork { work() }
+        let browser = fork { clean_up(); if !is_test { if !is_portable { register() }; serve() } }
+        // Otherwise the end of a small download could be missed.
+        while !is_listening() { let _ = try std.tasks.sleep(std.time.millis(1)) }
+        if abdm.manager.settings().app.go_on_at_start { let _ = abdm.manager.go_on() }
+        started(abdm.launch.read(arguments))
+        ui.run()
+        Office.state { mut s => s.leaving = true }
+        abdm.extension.Door.finish()
+        abdm.manager.shutdown()
+        hub.close()
+        // Everything is saved. A server that does not answer, or an open dialog of Windows, holds up nothing any more.
+        Process.exit(0)
+        std.tasks.Task.join_ok(move browser)
+        std.tasks.Task.join_ok(move jobs)
+        std.tasks.Task.join_ok(move news)
+        std.tasks.Task.join_ok(move engine)
+    }
+    0
+}
+
+priv fn is_listening() -> bool needs { Office } { let out = false; Office.state { mut s => out = s.listening }; out }
+
+/// Tell the user why the app cannot start.
+priv fn fail_to_start(why: str) -> u8 needs { abdm.desktop.Shelter } { abdm.desktop.alert("AB Download Manager could not start.\n\n$why"); 1 }
+
+test "test copies have names of their own" {
+    assert class_of("C:\\A", false) == CLASS && class_of("C:\\a", true) == class_of("C:\\A", true) && class_of("C:\\B", true) != class_of("C:\\A", true)
+    assert class_of("C:\\A", true).len() == CLASS.len() + 22
+}
+
+test "the first start of the real app works" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, abdm.manager.Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks, abdm.files.Explorer } {
+        let dir = std.r#test.TempDir.new()?
+        let downloads = abdm.names.join(dir.path(), "Downloads")
+        let result = try open_engine(dir.path(), downloads, false)
+        let has_folders = abdm.windows.attributes(abdm.names.join(downloads, "Video")).is_some()
+        abdm.manager.shutdown()
+        let first = abdm.manager.settings()
+        // The next one keeps what the first one has chosen.
+        let again = try open_engine(dir.path(), "C:\\Other", false)
+        let second = abdm.manager.settings()
+        std.r#test.TempDir.close(move dir)?
+        assert result is .Ok(_) && again is .Ok(_)
+        assert first.default_folder == downloads && has_folders
+        assert first.integration.api_key.len() >= 32 && abdm.manager.list().is_empty()
+        assert second.default_folder == first.default_folder && second.integration.api_key == first.integration.api_key
+    }
+}

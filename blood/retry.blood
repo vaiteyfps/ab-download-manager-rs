@@ -1,0 +1,57 @@
+/// Trying again after a passing error. Times are in nanoseconds.
+namespace abdm.retry
+
+const SECOND: u64 = 1_000_000_000
+/// While nothing answers at all (the router restarts, or the PC has just woken up), it is worth trying for this
+/// long...
+const SILENCE: u64 = 3_600_000_000_000
+/// ...this often.
+const SILENT_PAUSE: u64 = 30_000_000_000
+
+@derive(Copy)
+pub struct Retries {
+    /// How often it is tried again after passing errors. With 0, it never is.
+    most: u32
+    pub failures: u32 = 0
+    /// When this row of failures began.
+    since: Option<u64> = .None
+}
+
+pub fn up_to(most: u32) -> Retries { Retries { most } }
+
+/// How long to wait after this many failures in a row: 1 s, 2 s, 4 s ... up to 30 s.
+pub fn backoff(failures: u32) -> u64 { std.num.min(500_000_000u64 << std.num.min(failures, 6).to_u64(), 30 * SECOND) }
+
+/// It went on a little: a new row begins.
+pub fn Retries.reset(mut r: Retries) { r.failures = 0; r.since = .None }
+
+/// How long to wait after this failure before the next try, or nothing to give up.
+pub fn Retries.pause_after(mut r: Retries, e: abdm.failure.Error, now: u64) -> Option<u64> {
+    r.failures += 1
+    let since = r.since ?? now
+    r.since = .Some(since)
+    // A bad certificate does not get better by asking again.
+    if r.most == 0 || !e.is_transient() || e.kind() == .Certificate { return .None }
+    if r.failures <= r.most { return .Some(backoff(r.failures)) }
+    if e.is_silence() && now - since < SILENCE { .Some(SILENT_PAUSE) } else { .None }
+}
+
+priv fn tries(most: u32, e: abdm.failure.Error) -> (u32, u64) {
+    let (r, now) = (up_to(most), 0u64)
+    while r.pause_after(e, now) is .Some(pause) { now += pause }
+    (r.failures - 1, now / SECOND)
+}
+
+test "waits grow up to half a minute" {
+    let expected: Vec<u64> = [1, 2, 4, 8, 16, 30, 30, 30]
+    for n in 0..8u64 { assert backoff(n.to_u32() + 1) == expected[n] * SECOND }
+}
+
+test "silence is met with patience" {
+    let (count, time) = tries(3, .Network { code: 12029 })
+    assert count >= 120 && count <= 123 && time / 60 == 60
+    assert tries(0, .Network { code: 12029 }).0 == 0
+    assert tries(3, .HttpStatus { status: 503 }) == (3, 7)
+    assert tries(3, .HttpStatus { status: 404 }).0 == 0
+    assert tries(3, .Network { code: 12175 }).0 == 0
+}

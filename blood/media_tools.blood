@@ -1,0 +1,277 @@
+/// The helper programs in the app's `tools` folder: which are installed, and whether they are still what was installed.
+namespace abdm.media
+
+const STATE_FILE: str = "tools.json"
+/// Where the programs put what they unpack while they run.
+const TEMP_FOLDER: str = "temp"
+
+/// What `tools.json` remembers.
+@derive(std.Json, Eq, std.Show)
+struct State {
+    ytdlp: Option<Installed> = .None
+    ffmpeg: Option<Installed> = .None
+    /// When the latest version of yt-dlp was last looked up (milliseconds since 1970).
+    last_check: i64 = 0
+}
+
+/// A program as it was installed.
+@derive(std.Json, Eq, std.Show)
+struct Installed {
+    version: str
+    /// Of its files, which must all be unchanged before it runs: the name of each (in the tools folder, with `/`), and its SHA-256
+    /// in lower-case hex.
+    hashes: Vec<Vec<str>>
+}
+
+/// A helper program.
+@derive(Copy, Eq, std.Show)
+enum Program { YtDlp, Ffmpeg }
+
+priv fn Program.name(p: Program) -> str { match p { .YtDlp => "yt-dlp", .Ffmpeg => "FFmpeg" } }
+
+/// The files it cannot do without.
+priv fn Program.files(p: Program) -> Vec<str> { match p { .YtDlp => ["yt-dlp.exe"], .Ffmpeg => ["ffmpeg/ffmpeg.exe", "ffmpeg/ffprobe.exe"] } }
+
+/// Whether `known` has the hash of each of its files.
+pub fn Program.is_complete(p: Program, known: Vec<Vec<str>>) -> bool {
+    for file in p.files() { if known.find_index({ pair => pair[0] == file }) is .None { return false } }
+    true
+}
+
+/// The program, if it counts as installed: it does not if one of the files it cannot do without has no known hash.
+priv fn State.installed(s: State, p: Program) -> Option<Installed> {
+    let found = match p { .YtDlp => s.ytdlp.clone(), .Ffmpeg => s.ffmpeg.clone() }
+    match found { .Some(one) if p.is_complete(one.hashes) => .Some(one), _ => .None }
+}
+
+priv fn read_state(text: str) -> State {
+    let state = std.json.decode<State>(text) ?? State {}
+    for one in [state.ytdlp.clone(), state.ffmpeg.clone()] {
+        if one is .Some(program) { for pair in program.hashes { if pair.len() != 2 { return State {} } } }
+    }
+    state
+}
+
+/// What is known about the programs, and who uses them.
+pub struct Desk {
+    dir: str = ""
+    state: State = State {}
+    /// Someone fetches, replaces or removes programs.
+    changing: bool = false
+    /// So many run the programs right now. Replacing or removing them needs them alone.
+    running: u32 = 0
+    alone: bool = false
+    /// The number of the next temporary folder.
+    next_temp: u64 = 1
+}
+
+pub shareable service Kept { fn change(f: (mut Desk) -> ()) }
+
+priv fn new_desk() -> Desk { Desk {} }
+
+pub layer Kept.Live: Kept {
+    let state: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex<Desk>(new_desk())
+    fn change(f: (mut Desk) -> ()) { std.sync.Shared.with_mutex<Desk, ()>(state) { mut desk => f(mut desk) } }
+}
+
+/// What this needs.
+pub bundle Tools = { Kept, abdm.process.Processes, abdm.windows.Windows, std.sys.Clock, std.sys.Fs, abdm.live.Jobs, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post }
+
+/// The programs, checked and ready to run. Until `let_go`, they are not replaced or removed.
+struct Programs {
+    ytdlp: str
+    /// The folder with FFmpeg, if it is installed.
+    ffmpeg: Option<str>
+    /// The folder for what they unpack while they run.
+    temp: str
+}
+
+/// Use what is installed in the `tools` folder of the app's data.
+pub fn open(data_dir: str) needs { Kept, std.sys.Fs, abdm.windows.Windows } {
+    let dir = abdm.names.join(data_dir, "tools")
+    // Programs that were still running when the app ended have left something there.
+    let _ = try abdm.windows.delete_folder(abdm.names.join(dir, TEMP_FOLDER))
+    let text: Option<str> = try std.sys.Fs.read_text(abdm.names.join(dir, STATE_FILE))
+    let state = read_state(text ?? "")
+    Kept.change { mut d => { d.dir = dir.clone(); d.state = state.clone() } }
+}
+
+priv fn state() -> State needs { Kept } {
+    let out = State {}
+    Kept.change { mut d => out = d.state.clone() }
+    out
+}
+
+/// A file or folder in the tools folder; `name` may use `/`.
+priv fn path(name: str) -> str needs { Kept } {
+    let dir = ""
+    Kept.change { mut d => dir = d.dir.clone() }
+    abdm.names.join(dir, name.replace("/", "\\"))
+}
+
+priv fn is_file(file: str) -> bool needs { std.sys.Fs } { match try std.sys.Fs.stat(file) { .Ok(found) => found.kind == .File, .Err(_) => false } }
+
+/// The version of a program, if all of its files are there.
+priv fn version(p: Program) -> Option<str> needs { Kept, std.sys.Fs } {
+    let .Some(found) = state().installed(p) else { return .None }
+    for file in p.files() { if !is_file(path(file)) { return .None } }
+    .Some(found.version.clone())
+}
+
+/// Which programs are installed.
+pub fn status() -> ToolsStatus needs { Kept, std.sys.Fs } { ToolsStatus { ytdlp: version(.YtDlp), ffmpeg: version(.Ffmpeg) } }
+
+/// When the latest version of yt-dlp was last looked up; nothing if it is not installed.
+priv fn last_check() -> Option<i64> needs { Kept } {
+    let s = state()
+    if s.ytdlp is .Some(_) { .Some(s.last_check) } else { .None }
+}
+
+/// Keep everyone from starting the programs, until `share`. Not possible while one of them runs.
+priv fn take_alone() -> bool needs { Kept } {
+    let out = false
+    Kept.change { mut d => if d.running == 0 && !d.alone { d.alone = true; out = true } }
+    out
+}
+priv fn share() needs { Kept } { Kept.change { mut d => d.alone = false } }
+
+/// Be the only one who changes the programs, until `done_changing`. `false` if someone else does.
+priv fn try_changing() -> bool needs { Kept } {
+    let out = false
+    Kept.change { mut d => if !d.changing { d.changing = true; out = true } }
+    out
+}
+priv fn start_changing(stop: () -> bool) needs { Kept, abdm.windows.Windows } fails { abdm.failure.Error } {
+    while !try_changing() { if stop() { fail .Cancelled }; abdm.windows.Windows.sleep(20) }
+}
+priv fn done_changing() needs { Kept } { Kept.change { mut d => d.changing = false } }
+
+/// Change what is known about the programs, and save it. Only while it is `changing`, so that the newest state is what stays on
+/// the disk.
+priv fn record(change: (mut State) -> ()) needs { Kept, std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let (new, dir) = (State {}, "")
+    Kept.change { mut d => { change(mut d.state); new = d.state.clone(); dir = d.dir.clone() } }
+    std.sys.Fs.make_dir_all(dir) catch { e => fail abdm.failure.of_file(e) }
+    abdm.storage.write_json(abdm.names.join(dir, STATE_FILE), std.json.encode(new))?
+}
+
+/// Remove both programs.
+pub fn uninstall(stop: () -> bool) needs { Kept, std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    start_changing(stop)?
+    defer done_changing()
+    if !take_alone() { fail problem("a video download is running; pause it first") }
+    defer share()
+    let _ = try std.sys.Fs.remove(path("yt-dlp.exe"))
+    let _ = try abdm.windows.delete_folder(path("ffmpeg"))
+    record({ mut s => { s.ytdlp = .None; s.ffmpeg = .None } })?
+}
+
+/// The programs, after making sure that they are still what was installed.
+priv fn programs(stop: () -> bool) -> Programs needs { Kept, std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    // Before the check, so that what was checked is what runs.
+    let has_begun = false
+    while !has_begun {
+        Kept.change { mut d => if !d.alone { d.running += 1; has_begun = true } }
+        if !has_begun { if stop() { fail .Cancelled }; abdm.windows.Windows.sleep(20) }
+    }
+    match try checked(stop) { .Ok(all) => all, .Err(e) => { let_go(); fail e } }
+}
+priv fn let_go() needs { Kept } { Kept.change { mut d => d.running -= 1 } }
+
+priv fn checked(stop: () -> bool) -> Programs needs { Kept, std.sys.Fs } fails { abdm.failure.Error } {
+    if !is_intact(.YtDlp, stop)? { fail problem("video downloads are not set up yet (Settings → Video sites)") }
+    let has_ffmpeg = is_intact(.Ffmpeg, stop)?
+    Programs { ytdlp: path("yt-dlp.exe"), ffmpeg: if has_ffmpeg { .Some(path("ffmpeg")) } else { .None }, temp: path(TEMP_FOLDER) }
+}
+
+/// Whether a program is installed. Fails if it is there, but not as it was installed.
+priv fn is_intact(p: Program, stop: () -> bool) -> bool needs { Kept, std.sys.Fs } fails { abdm.failure.Error } {
+    let .Some(found) = state().installed(p) else { return false }
+    for pair in found.hashes {
+        let file = path(pair[0])
+        if !is_file(file) { return false }
+        match try abdm.checksum.Checksum.verify(abdm.checksum.of_sha256(pair[1]), file, stop) {
+            .Ok(_) => ()
+            .Err(.ChecksumMismatch { .. }) => fail problem("${p.name()} was changed after it was installed; reinstall it in Settings → Video sites")
+            .Err(e) => fail e
+        }
+    }
+    true
+}
+
+// ------------------------------------------------------------------ tests
+
+/// "abc" in every file.
+const ABC: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+/// Everything these tests need.
+pub bundle Bench = { Tools, std.sys.Env, std.sys.Net, std.tasks.Tasks }
+
+/// Tools whose files all hold "abc", as `tools.json` says. Returns the data folder.
+priv fn with_abc() -> str needs { Bench } fails { abdm.failure.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+    open(dir)
+    std.sys.Fs.make_dir_all(path("ffmpeg"))?
+    for file in ["yt-dlp.exe", "ffmpeg/ffmpeg.exe", "ffmpeg/ffprobe.exe"] { std.sys.write_text(path(file), "abc")? }
+    record({ mut s => {
+        s.ytdlp = .Some(Installed { version: "1", hashes: [["yt-dlp.exe", ABC.clone()]] })
+        s.ffmpeg = .Some(Installed { version: "1", hashes: [["ffmpeg/ffmpeg.exe", ABC.clone()], ["ffmpeg/ffprobe.exe", ABC.clone()]] })
+    } })?
+    dir
+}
+
+/// Why the programs may not run, or nothing.
+priv fn refused() -> str needs { Bench } { match try programs({ => false }) { .Ok(_) => { let_go(); "" }, .Err(e) => e.text() } }
+
+test "the saved state can be read" {
+    let saved = "{\"ytdlp\":{\"version\":\"2026.12.12\",\"hashes\":[[\"yt-dlp.exe\",\"aa\"]]},\"ffmpeg\":{\"version\":\"build 471abcd47990\",\"hashes\":[[\"ffmpeg/ffmpeg.exe\",\"bb\"],[\"ffmpeg/ffprobe.exe\",\"cc\"]]},\"last_check\":7}"
+    let s = read_state(saved)
+    assert s.last_check == 7
+    let (ytdlp, ffmpeg) = (s.installed(.YtDlp), s.installed(.Ffmpeg))
+    assert (match ytdlp { .Some(one) => one.hashes[0][1] == "aa", .None => false }) && (match ffmpeg { .Some(one) => one.hashes[1][1] == "cc", .None => false })
+    assert std.json.encode(s) == saved
+    assert read_state("{\"ytdlp\":null,\"last_check\":3}").last_check == 3
+    for bad in ["", "{", "{\"ytdlp\":{\"version\":\"1\",\"hashes\":[[\"yt-dlp.exe\"]]}}"] { assert read_state(bad) == State {} }
+}
+
+test "only unchanged programs run" {
+    provide { std.sys.Host, Kept.Live, abdm.process.Processes, abdm.windows.Windows, abdm.live.Jobs.Live, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, std.tasks.PoolTasks } {
+        let dir = with_abc()?
+        open(dir)
+        // It is remembered.
+        assert status().ready()
+        let all = programs({ => false })?
+        assert all.ytdlp == "$dir\\tools\\yt-dlp.exe" && all.ffmpeg == .Some("$dir\\tools\\ffmpeg")
+        let_go()
+
+        std.sys.write_text(path("ffmpeg/ffprobe.exe"), "abd")?
+        assert refused() == "FFmpeg was changed after it was installed; reinstall it in Settings → Video sites"
+        std.sys.Fs.remove(path("ffmpeg/ffprobe.exe"))?
+        // Not complete, so not used.
+        let without = programs({ => false })?
+        assert without.ffmpeg is .None
+        let_go()
+        assert status().ytdlp is .Some(_) && status().ffmpeg is .None
+
+        std.sys.write_text(path("yt-dlp.exe"), "abd")?
+        assert refused().starts_with("yt-dlp was changed after it was installed")
+        // Without a hash to compare with, it must not run either.
+        record({ mut s => s.ytdlp = .Some(Installed { version: "1", hashes: [] }) })?
+        assert refused().contains("not set up yet") && status().ytdlp is .None
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "running programs are not removed" {
+    provide { std.sys.Host, Kept.Live, abdm.process.Processes, abdm.windows.Windows, abdm.live.Jobs.Live, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, std.tasks.PoolTasks } {
+        let dir = with_abc()?
+        let _ = programs({ => false })?
+        assert (match try uninstall({ => false }) { .Err(e) => e.text().contains("pause it first"), .Ok(_) => false }) && status().ready()
+        let_go()
+        uninstall({ => false })?
+        assert !is_file(path("yt-dlp.exe")) && !(std.sys.Fs.exists(path("ffmpeg")) ?? true)
+        open(dir)
+        assert status() == ToolsStatus {}
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

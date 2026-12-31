@@ -1,0 +1,107 @@
+/// What becomes of the links from the browser extension, from scripts and from `abdm://` links.
+namespace abdm.app
+
+const NO_WINDOWS: str = "the app has no windows any more"
+
+pub layer FromBrowser: abdm.extension.App needs { Office, abdm.manager.Core, abdm.desktop.Port } {
+    fn add(request: abdm.extension.Request) -> Option<str> { receive(request) }
+    fn queues() -> Vec<abdm.extension.Queue> {
+        let out: Vec<abdm.extension.Queue> = []
+        for q in abdm.manager.queues() { out.push(abdm.extension.Queue { id: q.id, name: q.name.clone() }) }
+        out
+    }
+    fn add_download(task: abdm.extension.Task) -> Option<str> { match try add_task(task) { .Ok(_) => .None, .Err(e) => .Some(e.why) } }
+}
+
+priv fn add_task(task: abdm.extension.Task) needs { abdm.manager.Core } fails { Trouble } {
+    let .Some(d) = task.download_source.download() else { fail Trouble { why: "unsupported download" } }
+    let d = d
+    let queue: Option<u64> = if task.start_queue { task.queue_id } else { .None }
+    d.folder = task.folder.clone()
+    d.queue_id = task.queue_id
+    d.start = task.start_download && queue is .None
+    if task.name is .Some(name) { d.name = .Some(name.clone()) }
+    if (try abdm.manager.add(d)) is .Err(e) { fail Trouble { why: e.text() } }
+    if queue is .Some(q) { if (try abdm.manager.start_queue(q)) is .Err(e) { fail Trouble { why: e.text() } } }
+}
+
+/// Show links to the user, or add them right away if the request says so. (The API only lets those say that whom the user
+/// trusts.) An error goes back: the browser can download them itself.
+pub fn receive(request: abdm.extension.Request) -> Option<str> needs { Office, abdm.manager.Core, abdm.desktop.Port } {
+    let (links, left_out): (Vec<abdm.extension.Source>, abdm.extension.LeftOut) = ([], request.left_out)
+    for item in request.items { if item.download() is .Some(_) { links.push(item.clone()) } else { left_out.unusable += 1 } }
+    if links.is_empty() { return .Some("no supported links") }
+    // Several links come from a selection, with everything that was in it. The user is always asked about them, as in the
+    // original app. One link may be the new address of a download that waits for it.
+    if !request.options.silent_add || links.len() > 1 || waiting().is_some() {
+        if is_leaving() { return .Some(NO_WINDOWS.clone()) }
+        if links.len() == 1 { if waiting() is .Some(id) { Office.give(.Compare { id, link: links[0].clone(), left_out }); return .None } }
+        tell(.Links { links, left_out })
+        return .None
+    }
+    for link in links {
+        let .Some(d) = link.download() else { continue }
+        let d = d
+        d.start = request.options.silent_start
+        if (try abdm.manager.add(d)) is .Err(e) { return .Some(e.text()) }
+    }
+    .None
+}
+
+/// Somebody opened an `abdm://` link: the extension when it cannot reach the API, or a web page.
+fn open_deep_link(link: str) needs { Tools } {
+    if !abdm.manager.settings().app.deep_links { return }
+    match try abdm.extension.read_deep_link(link) {
+        .Err(refusal) => { tell(.Show); tell(.Notice { title: "Could not open the link", text: "This abdm:// link is not valid: ${refusal.reason}" }) }
+        .Ok(request) => {
+            // The extension opens such a link when its request failed or took too long. If the request did arrive, this is
+            // the same click once more.
+            if !abdm.extension.Recent.first_time(request.request_id) { return }
+            if receive(request).is_some() { abdm.extension.Recent.forget(request.request_id) }
+        }
+    }
+}
+
+/// Keeps the API for the extension open, as long as the app runs.
+pub fn serve() needs { Office, abdm.manager.Core, abdm.desktop.Port, abdm.extension.Door, abdm.extension.Recent, std.sys.Net } {
+    provide { FromBrowser } {
+        abdm.extension.keep_open({ => abdm.manager.settings().integration }, { status, is_for_user =>
+            if !is_for_user { tell(.Browser { status: status.clone() }) }
+            else if status.warning() is .Some(w) { tell(.Notice { title: w.0.clone(), text: w.1.clone() }) }
+        })
+    }
+}
+
+/// The app was started again while it runs, or for the first time.
+pub fn started(launch: abdm.launch.Launch) needs { Office, abdm.desktop.Port } {
+    match launch { .Show => tell(.Show), .InBackground => (), .Link { link } => Office.give(.DeepLink { link: link.clone() }) }
+}
+
+priv fn one(link: str, silent: bool) -> abdm.extension.Request {
+    abdm.extension.Request { items: [abdm.extension.Source { link: link.clone() }], options: abdm.extension.Options { silent_add: silent } }
+}
+
+test "links from the browser are shown, or added if the user trusts the sender" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, abdm.manager.Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks, abdm.desktop.Port, Office.Live } {
+        let dir = std.r#test.TempDir.new()?
+        let _ = try abdm.manager.open(dir.path())
+        assert receive(one("https://example.com/a.zip", false)) is .None
+        let news = Office.collect()
+        assert news.len() == 1 && news[0] is .Links { .. } && abdm.manager.list().is_empty()
+        assert receive(one("magnet:?xt=1", false)) == .Some("no supported links")
+        assert receive(one("https://example.com/a.zip", true)) is .None
+        assert Office.collect().is_empty() && abdm.manager.list().len() == 1
+        // It may be the new address of a download that waits, whatever the sender wants.
+        wait_for_address(.Some(1))
+        assert receive(one("https://example.com/b.zip", true)) is .None
+        assert next_work(0) is .Some(.Compare { id: 1, .. }) && abdm.manager.list().len() == 1
+        // Several are always shown.
+        let many = one("https://example.com/c.zip", true)
+        many.items.push(abdm.extension.Source { link: "https://example.com/d.zip" })
+        assert receive(many) is .None && Office.collect().len() == 1
+        Office.state { mut s => s.leaving = true }
+        assert receive(many) == .Some(NO_WINDOWS)
+        abdm.manager.shutdown()
+        std.r#test.TempDir.close(move dir)?
+    }
+}

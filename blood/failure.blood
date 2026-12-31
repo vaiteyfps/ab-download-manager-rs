@@ -1,0 +1,213 @@
+/// What can go wrong with a download, and how each failure is reported. The texts and the saved names are
+/// those of the Rust version.
+namespace abdm.failure
+
+@derive(Eq, std.Show)
+pub enum Error {
+    InvalidLink { why: str }
+    InvalidHeader { name: str }
+    InvalidArgument { why: str }
+    NotFound { id: u64 }
+    QueueNotFound { id: u64 }
+    /// The request failed: no connection, a time-out, a bad certificate... `code` is that of Windows.
+    /// `late`: the answer had begun already.
+    Network { code: u32, late: bool = false }
+    Redirect { why: str }
+    HttpStatus { status: u64 }
+    RangeMismatch
+    FileChanged
+    ResumeNotSupported
+    SizeMismatch { expected: u64, got: u64 }
+    ChecksumMismatch { expected: str, got: str }
+    BadChecksum { text: str }
+    /// Reading or writing a file failed. `full`: because there is no space.
+    Io { why: str, full: bool }
+    /// The answer ended before everything was there.
+    CutOff
+    Storage { why: str }
+    DiskFull { needed: u64, available: u64 }
+    WebPage
+    InvalidProxy { why: str }
+    Hls { why: str }
+    Update { why: str }
+    Threat { why: str }
+    Media { why: str }
+    Cancelled
+}
+
+/// For the explanations and suggestions the app shows.
+@derive(Copy, Eq, std.Show)
+pub enum Kind {
+    Unauthorized, Forbidden, NotFound, ProxyAuthentication, TooManyRequests, ClientError, ServiceUnavailable, ServerError
+    UnexpectedStatus, FileChanged, Checksum, ResumeNotSupported, DiskFull, Write, Timeout, UnknownHost, Unreachable
+    ConnectionReset, Certificate, WebPage, Threat, Other
+}
+
+// The numbers WinHTTP gives.
+const TIMEOUT: u32 = 12002
+const NAME_NOT_RESOLVED: u32 = 12007
+const CANNOT_CONNECT: u32 = 12029
+const CONNECTION_ERROR: u32 = 12030
+const INVALID_ANSWER: u32 = 12152
+const SECURE_FAILURE: u32 = 12175
+
+/// Whether the encryption or the certificate was the problem.
+priv fn is_certificate(code: u32) -> bool {
+    code == SECURE_FAILURE || code == 12037 || code == 12038 || code == 12044 || code == 12045 || code == 12157 || (code >= 12169 && code <= 12171) || code == 12179
+}
+
+/// What is shown to the user. It never contains the address: that may hold a token.
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .InvalidLink { why } => "invalid link: $why"
+        .InvalidHeader { name } => "invalid header \"$name\""
+        .InvalidArgument { why } => "invalid argument: $why"
+        .NotFound { id } => "download $id not found"
+        .QueueNotFound { id } => "queue $id not found"
+        .Network { code, .. } => "network error: ${network_text(code)}"
+        .Redirect { why } => why.clone()
+        .HttpStatus { status } => "server responded with HTTP $status"
+        .RangeMismatch => "server sent a different byte range than requested"
+        .FileChanged => "the file on the server has changed since the download started"
+        .ResumeNotSupported => "server no longer supports resuming this download"
+        .SizeMismatch { expected, got } => "downloaded size $got does not match expected size $expected"
+        .ChecksumMismatch { expected, got } => "checksum mismatch (expected $expected, got $got)"
+        .BadChecksum { text } => "unsupported checksum format \"$text\" (use sha256:<hex> or sha512:<hex>)"
+        .Io { why, .. } => "i/o error: $why"
+        .CutOff => "i/o error: unexpected end of file"
+        .Storage { why } => "storage error: $why"
+        .DiskFull { needed, available } => "not enough free disk space ($needed bytes needed, $available available)"
+        .WebPage => "a web page arrived instead of the file"
+        .InvalidProxy { why } => "invalid proxy: $why"
+        .Hls { why } => why.clone()
+        .Update { why } => "update: $why"
+        .Threat { why } => why.clone()
+        .Media { why } => why.clone()
+        .Cancelled => "cancelled"
+    }
+}
+
+priv fn network_text(code: u32) -> str {
+    if is_certificate(code) { return "the server's certificate is not valid" }
+    if code == TIMEOUT { return "the server took too long" }
+    if code == NAME_NOT_RESOLVED { return "the server was not found" }
+    if code == CANNOT_CONNECT { return "no connection to the server" }
+    if code == CONNECTION_ERROR { return "the connection broke off" }
+    "Windows error $code"
+}
+
+/// Whether the same request could succeed later.
+pub fn Error.is_transient(e: Error) -> bool {
+    match e {
+        .Network { .. } | .CutOff => true
+        .HttpStatus { status } => status == 408 || status == 425 || status == 429 || (status >= 500 && status < 600)
+        _ => false
+    }
+}
+
+/// Servers that allow only a few connections per visitor answer the extra ones like this.
+pub fn Error.may_be_connection_limit(e: Error) -> bool {
+    if e is .HttpStatus { status } { return status == 403 || status == 409 || e.is_transient() }
+    e.is_transient()
+}
+
+/// Nothing answered: there was no connection, or it broke before the answer began.
+pub fn Error.is_silence(e: Error) -> bool { match e { .Network { late, .. } => !late, _ => false } }
+
+pub fn Error.kind(e: Error) -> Kind {
+    match e {
+        .Network { code, .. } => if is_certificate(code) { Kind.Certificate } else if code == TIMEOUT { .Timeout } else if code == NAME_NOT_RESOLVED { .UnknownHost }
+            else if code == CANNOT_CONNECT { .Unreachable } else if code == CONNECTION_ERROR || code == INVALID_ANSWER { .ConnectionReset } else { .Other }
+        .HttpStatus { status } => match status {
+            401 => .Unauthorized
+            403 => .Forbidden
+            404 | 410 => .NotFound
+            407 => .ProxyAuthentication
+            429 => .TooManyRequests
+            503 => .ServiceUnavailable
+            _ => if status >= 400 && status < 500 { .ClientError } else if status >= 500 && status < 600 { .ServerError } else { .UnexpectedStatus }
+        }
+        .FileChanged | .SizeMismatch { .. } => .FileChanged
+        .RangeMismatch | .ResumeNotSupported => .ResumeNotSupported
+        .ChecksumMismatch { .. } => .Checksum
+        .DiskFull { .. } => .DiskFull
+        .Io { full, .. } => if full { .DiskFull } else { .Write }
+        .CutOff => .ConnectionReset
+        .WebPage => .WebPage
+        .Threat { .. } => .Threat
+        _ => .Other
+    }
+}
+
+/// How a kind is saved. These names must not change.
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Unauthorized => "http_401", .Forbidden => "http_403", .NotFound => "http_404", .ProxyAuthentication => "http_407"
+        .TooManyRequests => "http_429", .ClientError => "http_4xx", .ServiceUnavailable => "http_503", .ServerError => "http_5xx"
+        .UnexpectedStatus => "http", .FileChanged => "changed", .Checksum => "checksum", .ResumeNotSupported => "no_resume"
+        .DiskFull => "no_space", .Write => "write", .Timeout => "timeout", .UnknownHost => "unknown_host"
+        .Unreachable => "unreachable", .ConnectionReset => "reset", .Certificate => "ssl", .WebPage => "web_page"
+        .Threat => "threat", .Other => "other"
+    }
+}
+
+/// The kind with this name. One from a newer version of the app counts as "other".
+pub fn kind_named(name: str) -> Kind {
+    let all: [Kind; 21] = [
+        .Unauthorized, .Forbidden, .NotFound, .ProxyAuthentication, .TooManyRequests, .ClientError, .ServiceUnavailable, .ServerError
+        .UnexpectedStatus, .FileChanged, .Checksum, .ResumeNotSupported, .DiskFull, .Write, .Timeout, .UnknownHost, .Unreachable
+        .ConnectionReset, .Certificate, .WebPage, .Threat,
+    ]
+    for kind in all { if kind.name() == name { return kind } }
+    .Other
+}
+
+/// Whether a queue tries such a download again when it is started: the reason can be gone by itself.
+pub fn Kind.may_pass(k: Kind) -> bool {
+    k is .ConnectionReset | .DiskFull | .ServerError | .ServiceUnavailable | .Timeout | .TooManyRequests | .UnknownHost | .Unreachable | .Write
+}
+
+priv fn is_named(e: Error, name: str) {
+    let got = e.kind().name()
+    assert got == name
+    assert kind_named(got) == e.kind()
+}
+
+test "failure kinds are saved under stable names" {
+    is_named(.HttpStatus { status: 401 }, "http_401")
+    is_named(.HttpStatus { status: 410 }, "http_404")
+    is_named(.HttpStatus { status: 418 }, "http_4xx")
+    is_named(.HttpStatus { status: 502 }, "http_5xx")
+    is_named(.HttpStatus { status: 304 }, "http")
+    is_named(.FileChanged, "changed")
+    is_named(.RangeMismatch, "no_resume")
+    is_named(.DiskFull { needed: 2, available: 1 }, "no_space")
+    is_named(.Io { why: "", full: false }, "write")
+    is_named(.Network { code: 12002 }, "timeout")
+    is_named(.CutOff, "reset")
+    is_named(.Network { code: 12175 }, "ssl")
+    is_named(.Network { code: 12007 }, "unknown_host")
+    is_named(.Network { code: 12029 }, "unreachable")
+    is_named(.WebPage, "web_page")
+    is_named(.Threat { why: "" }, "threat")
+    is_named(.Hls { why: "" }, "other")
+    assert kind_named("something new") == .Other && kind_named("checksum") == .Checksum
+}
+
+test "what may pass" {
+    assert Error.HttpStatus { status: 503 }.is_transient() && !Error.HttpStatus { status: 404 }.is_transient()
+    assert Error.HttpStatus { status: 403 }.may_be_connection_limit() && !Error.HttpStatus { status: 403 }.is_transient()
+    assert !Error.FileChanged.is_transient() && Error.CutOff.is_transient() && !Error.CutOff.is_silence()
+}
+
+/// What an operation on a file ran into.
+pub fn of_file(e: std.sys.IoError) -> Error {
+    match e.kind {
+        .UnexpectedEof => .CutOff
+        .NotFound => .Io { why: "the file or folder was not found", full: false }
+        .Denied | .NotPermitted => .Io { why: "access is denied", full: false }
+        .Exists => .Io { why: "something with this name exists already", full: false }
+        .Other { code } => .Io { why: "error $code", full: code == std.os.ENOSPC || code == 112 || code == 39 }
+        _ => .Io { why: "the file cannot be used", full: false }
+    }
+}

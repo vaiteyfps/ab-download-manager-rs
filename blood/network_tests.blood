@@ -1,0 +1,302 @@
+/// Bad networks, and servers with bad manners.
+namespace abdm.manager
+
+const EMPTY: str = "Content-Length: 0"
+
+/// What the server of the tests does with a request. The first part of the path says how it behaves.
+pub fn answer(raw: abdm.raw.Raw, asked: abdm.raw.Asked) needs { abdm.crypt.Cng, std.sys.Net, std.tasks.Tasks, std.sys.Clock } {
+    let (way, rest) = abdm.names.cut(asked.path, "/") ?? (asked.path.clone(), "")
+    let known = asked.request.header("if-range") ?? ""
+    match way {
+        // files/<size>/<name>?<how>
+        "files" => asked.like_site(raw, abdm.site.bytes(std.num.parse_u64((abdm.names.cut(rest, "/") ?? ("0", "")).0) ?? 0))
+        "reversed" => { let file = abdm.site.bytes(1_000_000); file.reverse(); asked.like_site(raw, file) }
+        "changed" => { let file = abdm.site.bytes(2_097_152); file[10] = file[10] ^ 1; asked.like_site(raw, file) }
+        "elsewhere" => {
+            for secret in ["SECRET", "authorization"] { if asked.request.headers.find_index({ h => h.name.contains(secret) || h.value.contains(secret) }) is .Some(_) { raw.flag.store(true, .SeqCst) } }
+            if asked.request.header("x-plain") == .Some("for all") { let _ = raw.value.fetch_add(1, .SeqCst) }
+            asked.good(raw, std.bytes.of_str("content"), "")
+        }
+        "to-elsewhere" => asked.head("307 Temporary Redirect", "Location: http://localhost:${(abdm.names.cut(asked.request.header("host") ?? "", ":") ?? ("", "")).1}/elsewhere/file.bin\n$EMPTY")
+        "loop" => asked.head("307 Temporary Redirect", "Location: /loop\n$EMPTY")
+        "stream" => answer_stream(raw, asked, rest)
+        "pieces" | "whole" | "busy-pieces" => abdm.hls.answer(raw, asked, way, rest)
+        "update" => abdm.update.answer(raw, asked, rest)
+        "zip" => asked.good(raw, abdm.manager.zip_named(rest), "")
+        "abc" => asked.good(raw, std.bytes.of_str("abc"), "")
+        "abc-stream" => { asked.head("200 OK", "Connection: close\n"); asked.body(raw, std.bytes.of_str("abc").view_of()) }
+        "good" => asked.good(raw, abdm.site.bytes(std.num.parse_u64(abdm.names.cut(rest, "/").map({ move p => p.0 }) ?? rest) ?? 0), "")
+        "named" => asked.good(raw, abdm.site.bytes(3_000_000), "Content-Disposition: attachment; filename=\"nice.bin\"\n")
+        "hiccup" => if asked.number < 2 { asked.head("503 Service Unavailable", EMPTY) } else { asked.good(raw, abdm.site.bytes(300_000), "") }
+        "busy" => if raw.flag.load(.SeqCst) { asked.head("503 Service Unavailable", EMPTY) } else { asked.good(raw, abdm.site.bytes(1000), "") }
+        "gone" => { let _ = raw.gone.fetch_add(1, .SeqCst); asked.head("404 Not Found", EMPTY) }
+        "dated" => {
+            // Many servers send no `ETag`, only a date.
+            let number = raw.value.load(.SeqCst)
+            let date = "Tue, 2$number Dec 2026 10:00:00 GMT"
+            let file = Vec.filled<u8>(3_000_000, '0' + number.to_u8())
+            if !known.is_empty() && known != date { asked.whole(raw, file, "Last-Modified: $date\n") } else { asked.good(raw, file, "Last-Modified: $date\n") }
+        }
+        "mirrors" => asked.head("302 Found", "Location: /${if asked.number % 2 == 0 { "nginx" } else { "apache" }}/file.iso\n$EMPTY")
+        "nginx" | "apache" => {
+            let (mark, file) = ("\"$way\"", abdm.site.bytes(4_000_000))
+            if !known.is_empty() && known != mark { asked.whole(raw, file, "ETag: $mark\n") } else { asked.good(raw, file, "ETag: $mark\n") }
+        }
+        "signed" => asked.head("302 Found", "Location: /cdn/${std.sys.Clock.now() / 1_000_000_000 + 1}\n$EMPTY")
+        "cdn" => {
+            if (std.num.parse_u64(rest) ?? 0) < std.sys.Clock.now() / 1_000_000_000 { asked.head("403 Forbidden", EMPTY); return }
+            let file = abdm.site.bytes(3_000_000)
+            let part = asked.good_head(file.len(), "")
+            asked.slowly(raw, file.view_of()[part.0..std.num.min(part.1, part.0 + 200_000)], 16384, 50)
+        }
+        "shrinks" | "grows" => {
+            let lines = if way == "grows" { 1000 + 10 * asked.number } else { 1000 - 10 * asked.number }
+            let file = std.bytes.of_str("a line of the export\n".repeat(lines))
+            asked.head("200 OK", "Content-Type: text/csv\nContent-Length: ${file.len()}")
+            asked.body(raw, file.view_of())
+        }
+        "claims" | "claims-marked" | "claims-partial" => {
+            // The first request gets a proper answer, but no other range works.
+            let (file, mark) = (abdm.site.bytes(2_000_000), if way == "claims-marked" { "ETag: \"v1\"\n" } else { "" })
+            if asked.is_check() { asked.good(raw, file, mark); return }
+            if way == "claims-partial" && asked.range() is .Some(_) {
+                asked.head("206 Partial Content", "Content-Range: bytes 0-1999999/2000000\nContent-Length: 2000000")
+                asked.body(raw, file.view_of())
+                return
+            }
+            asked.whole(raw, file, mark)
+        }
+        "forgets" => {
+            let file = abdm.site.bytes(3_000_000)
+            if raw.flag.swap(false, .SeqCst) { asked.whole(raw, file, "ETag: \"v1\"\n") } else { asked.good(raw, file, "ETag: \"v1\"\n") }
+        }
+        "shorter" => {
+            // At most 256 KB for each request, and it says so.
+            let file = abdm.site.bytes(6_000_000)
+            let (from, to) = asked.range() ?? (0, .None)
+            let to = std.num.min(std.num.min(to ?? 5_999_999, from + 262_143), 5_999_999)
+            asked.head("206 Partial Content", "Content-Range: bytes $from-$to/6000000\nContent-Length: ${to - from + 1}")
+            asked.body(raw, file.view_of()[from..to + 1])
+        }
+        "never" => {
+            // It cannot go on where it stopped, and breaks off each time a little later.
+            asked.head("200 OK", "Content-Length: 100000")
+            asked.body(raw, abdm.site.bytes(100_000).view_of()[0..10_000 * std.num.min(asked.number, 9)])
+            let _ = try std.tasks.sleep(std.time.millis(50))
+        }
+        "expired" => asked.head("302 Found", "Location: /login\n$EMPTY")
+        "login" | "page" => {
+            // Scripts often forget to say what they send, and then it is called a page.
+            let page = if rest == "real.zip" { "PK\u{5}\u{6} or so" } else { "<!DOCTYPE html>\n<html>Please sign in.</html>" }
+            asked.head("200 OK", "Content-Type: text/html\nContent-Length: ${page.len()}")
+            asked.body(raw, std.bytes.of_str(page).view_of())
+        }
+        "foreign" => {
+            let line = std.bytes.of_str("Content-Length: 5\r\nContent-Disposition: ")
+            match rest {
+                "1" => line.push_bytes(std.bytes.of_str("attachment; filename=\"Übung 1.pdf\"").view_of())
+                "2" => { line.push_bytes(std.bytes.of_str("attachment; filename=\"").view_of()); line.push(0xDC); line.push_bytes(std.bytes.of_str("bung 2.pdf\"").view_of()) }
+                "3" => line.push_bytes(std.bytes.of_str("attachment; filename=\"Übung 3.pdf\"; filename*=UTF-8''%C3%9Cbung%203.pdf").view_of())
+                _ => line.push_bytes(std.bytes.of_str("attachment; filename=\"راهنما.pdf\"").view_of())
+            }
+            asked.head_bytes("200 OK", line)
+            asked.body(raw, std.bytes.of_str("hello").view_of())
+        }
+        "slow-one" | "silent-one" => {
+            // One of six connections is bad, the others are fast.
+            let file = abdm.site.bytes(12_000_000)
+            let (from, to) = asked.good_head(12_000_000, "")
+            if from == 2_000_000 && !raw.flag.swap(true, .SeqCst) {
+                asked.body(raw, file.view_of()[from..from + 100_000])
+                if way == "silent-one" { asked.hang(raw) } else { asked.slowly(raw, file.view_of()[from + 100_000..to], 2048, 100) }
+                return
+            }
+            asked.slowly(raw, file.view_of()[from..to], 131072, 15)
+        }
+        "evil" => answer_evil(raw, asked, rest)
+        _ => asked.head("404 Not Found", EMPTY)
+    }
+}
+
+test "a hiccup at the very start" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let _ = finished(app.begin("hiccup/a.bin"))
+            check("content", app.read("a.bin") == abdm.site.bytes(300_000))
+        }?
+    }
+}
+
+test "a queue survives a short loss of the network" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let ids: Vec<u64> = []
+            for i in 0..6u32 { ids.push(app.waiting("good/100000/$i.bin")) }
+            raw.offline.store(true, .SeqCst)
+            let _ = try start_queue(0)
+            sleep(1500)
+            for d in list() { check("no error", d.status != .Error) }
+            raw.offline.store(false, .SeqCst)
+            for id in ids { let _ = finished(id) }
+        }?
+    }
+}
+
+// When a queue is started again, by hand or by its schedule, what failed for the moment gets another chance. What needs
+// the user does not.
+test "failed downloads get another chance" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            set { mut s => s.max_retries = 0 }
+            raw.flag.store(true, .SeqCst)
+            let (busy, gone) = (app.waiting("busy/busy.bin"), app.waiting("gone/gone.bin"))
+            let _ = try start_queue(0)
+            check("busy", failed(busy) == .ServiceUnavailable)
+            check("gone", failed(gone) == .NotFound)
+            raw.flag.store(false, .SeqCst)
+            let requests = raw.gone.load(.SeqCst)
+            let _ = try start_queue(0)
+            wait_until("it is there", { => (match get(busy) { .Some(d) => d.status == .Completed && d.failure is .None, .None => false }) })
+            check("still gone", failed(gone) == .NotFound && raw.gone.load(.SeqCst) == requests)
+        }?
+    }
+}
+
+test "another version of the same size is noticed" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            raw.value.store(1, .SeqCst)
+            let id = app.begun("dated/image.bin", 500_000)
+            raw.value.store(2, .SeqCst)
+            let _ = try start(id)
+            check("changed", failed(id) == .FileChanged)
+            if (try restart(id)) is .Err(e) { panic(e.text()) }
+            let _ = finished(id)
+            check("only the new one", app.read("image.bin") == Vec.filled<u8>(3_000_000, '2'))
+        }?
+    }
+}
+
+// The address leads to another mirror for each request. All of them have the same file, but each kind of server marks it in
+// its own way.
+test "mirrors with marks of their own" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let _ = finished(app.begin("mirrors/file.iso"))
+            check("content", app.read("file.iso") == abdm.site.bytes(4_000_000))
+        }?
+    }
+}
+
+// The address behind the link is valid for a second, and every connection breaks off again and again.
+test "a signed address that expires during the download" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let request = app.request("signed/get")
+            request.name = .Some("a.bin")
+            let _ = finished(add(request) ?? 0)
+            check("content", app.read("a.bin") == abdm.site.bytes(3_000_000))
+        }?
+    }
+}
+
+// A server without ranges that makes the file anew for each request, like an export.
+test "a file that is made anew for each request" {
+    for (way, lines) in [("shrinks", 990u64), ("grows", 1010u64)] {
+        provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+            with_app { app, raw =>
+                let d = finished(app.begin("$way/export.csv"))
+                check("$way ${app.read("export.csv").len()}", app.read("export.csv").len() == lines * 21 && d.content_length == .Some(lines * 21))
+            }?
+        }
+    }
+}
+
+test "ranges that do not work after all" {
+    for way in ["claims", "claims-marked", "claims-partial"] {
+        provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+            with_app { app, raw =>
+                let d = finished(app.begin("$way/a.bin"))
+                check(way, d.resume_support == .Some(false) && app.read("a.bin") == abdm.site.bytes(2_000_000))
+            }?
+        }
+    }
+}
+
+// When a download goes on, the server has no ranges this time. What is there is not thrown away.
+test "a server that forgets its ranges for once" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let id = app.begun("forgets/a.bin", 1_000_000)
+            let before = downloaded(id)
+            raw.flag.store(true, .SeqCst)
+            let _ = try start(id)
+            check("refused", failed(id) == .ResumeNotSupported)
+            check("kept", downloaded(id) == before)
+            let _ = try start(id)
+            wait_until("it is there", { => (match get(id) { .Some(d) => d.status == .Completed, .None => false }) })
+            check("content", app.read("a.bin") == abdm.site.bytes(3_000_000))
+        }?
+    }
+}
+
+test "answers that are shorter than asked" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let start = std.sys.Clock.now()
+            let _ = finished(app.begin("shorter/a.bin"))
+            check("content", app.read("a.bin") == abdm.site.bytes(6_000_000))
+            check("it does not wait before it asks for the rest", std.sys.Clock.now() - start < 5_000_000_000)
+        }?
+    }
+}
+
+test "a download that cannot finish gives up" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            set { mut s => s.max_retries = 1 }
+            let _ = failed(app.begin("never/a.bin"))
+            check("${raw.count.load(.SeqCst)} requests", raw.count.load(.SeqCst) <= 5)
+        }?
+    }
+}
+
+// The link has expired when it is its turn: it leads to a page to sign in.
+test "a web page instead of the file" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            set { mut s => s.extract.enabled = false }
+            check("a page", failed(app.begin("expired/film.mkv")) == .WebPage)
+            check("nothing stays ${app.names()}", app.names().is_empty())
+            let _ = finished(app.begin("page/real.zip"))
+            let _ = finished(app.begin("page/article"))
+            check("names", app.names() == ["article", "real.zip"])
+        }?
+    }
+}
+
+test "names that are not plain ascii" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            for (path, name) in [("1", "Übung 1.pdf"), ("2", "Übung 2.pdf"), ("3", "Übung 3.pdf"), ("4", "راهنما.pdf")] {
+                let d = finished(app.begin("foreign/$path"))
+                check("${d.name} instead of $name", d.name == name)
+            }
+        }?
+    }
+}
+
+test "the end does not wait for a bad connection" {
+    for way in ["slow-one", "silent-one"] {
+        provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+            with_app { app, raw =>
+                set { mut s => s.min_part_size = 512 * 1024 } // as in the app
+                let start = std.sys.Clock.now()
+                let _ = finished(app.begin("$way/a.bin"))
+                check("content", app.read("a.bin") == abdm.site.bytes(12_000_000))
+                let took = (std.sys.Clock.now() - start) / 1_000_000
+                check("$way: it waited $took ms for the bad one", took < 9000)
+            }?
+        }
+    }
+}

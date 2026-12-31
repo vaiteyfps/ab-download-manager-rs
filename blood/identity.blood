@@ -1,0 +1,34 @@
+/// What this version of the app is called, so that it and the Rust version can live on one PC. Each has its own data.
+namespace abdm.identity
+
+/// The same as that of the Rust version that it does everything of.
+pub const VERSION: str = "0.12.1"
+pub const NAME: str = "AB Download Manager Blood"
+pub const PROGRAM: str = "abdm-blood.exe"
+/// What browsers start when the app is closed (see `abdm.host`).
+pub const HOST_PROGRAM: str = "abdm-blood-host.exe"
+const FOLDER: str = "dev.abdm-blood.app"
+/// Another data folder, for tests.
+const FOLDER_VARIABLE: str = "ABDM_BLOOD_DATA_DIR"
+/// If this file is next to the program, it is the portable version: its data are in a folder next to it, and it registers nothing
+/// with Windows or the browsers by itself.
+const PORTABLE_MARK: str = "portable.txt"
+const PORTABLE_FOLDER: str = "data"
+
+pub fn is_portable() -> bool needs { abdm.windows.Windows } {
+    match neighbour(PORTABLE_MARK) { .Some(mark) => match abdm.windows.attributes(mark) { .Some(a) => a & 0x10 == 0, .None => false }, .None => false }
+}
+
+/// Where the settings and the list are.
+pub fn data_folder() -> Option<str> needs { abdm.process.Processes, abdm.windows.Windows } {
+    if abdm.process.variable(FOLDER_VARIABLE) is .Some(folder) { return .Some(folder) }
+    if is_portable() { return neighbour(PORTABLE_FOLDER) }
+    match abdm.process.variable("APPDATA") { .Some(folder) => .Some(abdm.names.join(folder, FOLDER)), .None => .None }
+}
+
+/// A file next to this program.
+pub fn neighbour(name: str) -> Option<str> needs { abdm.windows.Windows } {
+    let own = abdm.windows.own_path()?
+    let at: Option<u64> = try own.rfind("\\")
+    match at { .Some(at) => .Some("${own[0..at]}\\$name"), .None => .None }
+}

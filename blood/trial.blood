@@ -1,0 +1,12 @@
+/// A test copy of the app: it runs next to the real one without touching it, with data of its own.
+namespace abdm.trial
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    provide { abdm.letters.Gdi, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, abdm.manager.Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks, abdm.desktop.Native, abdm.desktop.Border, abdm.desktop.Port, abdm.desktop.Platform, abdm.desktop.Shelter, abdm.desktop.Errand, abdm.desktop.Previewer, abdm.files.Explorer, abdm.clipboard.Board, abdm.power.Switch, abdm.registry.Registry, abdm.extension.Door.Live, abdm.extension.Recent.Live, abdm.app.Office.Live, abdm.app.Process } {
+        // It never uses the data of the user.
+        if (std.sys.Env.var("ABDM_BLOOD_DATA_DIR") ?? "").is_empty() && !abdm.identity.is_portable() { return 90 }
+        // It is only updated from a server for tests, if there is one: with its address, and the key of that test.
+        let from: Option<(str, str)> = match std.sys.Env.var("ABDM_BLOOD_TEST_UPDATES") { .Some(base) => .Some((base, std.sys.Env.var("ABDM_BLOOD_TEST_KEY") ?? "")), .None => .None }
+        abdm.app.run(true, from)
+    }
+}

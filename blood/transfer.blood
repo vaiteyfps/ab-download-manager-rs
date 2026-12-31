@@ -1,0 +1,297 @@
+/// The transfer of one file over several connections, into its temp file.
+///
+/// Each connection gets a part of the file and writes it to its place. When there are no parts left, a connection
+/// takes over half of what the busiest other one still has to do, so that all of them stay busy until the end. At
+/// the very end, one that is free takes over the whole rest of a part whose connection is too slow for it.
+namespace abdm.transfer
+
+/// How many times in a row a connection fails before it leaves the work to the others.
+const LEAVE_AFTER: u32 = 3
+/// How long to wait when the server turned the last connection away, too.
+const REFUSED_PAUSE: u64 = 1_000_000_000
+/// How often a free connection looks whether another one is too slow.
+const LOOK_AGAIN: u64 = 250_000_000
+/// After an answer that was shorter than asked for, the rest is asked for at once if this much came.
+const WORTH_ASKING: u64 = 65536
+/// Data is written in pieces of about this size...
+const WRITE_SIZE: u64 = 262_144
+/// ...or, on a slow connection, this often.
+const WRITE_INTERVAL: u64 = 500_000_000
+/// Unless the space is reserved: look at the free disk space each time this much has arrived.
+const SPACE_CHECK: u64 = 16_777_216
+
+/// Everything there is to know for the transfer of one file. Its parts, and the address all connections go to, are
+/// in the live state of the download.
+pub struct Transfer {
+    pub id: u64
+    pub client: abdm.net.Client
+    /// The link, as it was given.
+    pub link: abdm.request.Request
+    /// The temp file, which exists already.
+    pub file: str
+    /// The size of the file, when it is certain. A server without ranges can make the file anew for each request,
+    /// so there the answer itself says where it ends.
+    pub size: Option<u64> = .None
+    /// The server can send any part of the file.
+    pub resumable: bool = false
+    /// The whole space for it is taken already, so it cannot run out.
+    pub reserved: bool = false
+    /// Goes along with every request, so that all connections get the same version.
+    pub validator: Option<str> = .None
+    pub connections: u32 = 1
+    /// Split parts for connections that have nothing left to do, into pieces of this size or more.
+    pub split: Option<u64> = .None
+    pub max_retries: u32 = 0
+    pub min_free_space: u64 = 0
+}
+
+/// A connection that gave up because the server would not serve it. Many servers allow only a few connections per
+/// visitor: the others finish the file, its part included.
+struct Refused {
+    error: abdm.failure.Error
+    /// No connection received anything during all of its attempts: the server is not busy with the others, it does
+    /// not answer at all.
+    stalled: bool
+}
+
+/// Everything a transfer uses.
+pub bundle Tools = { abdm.net.WinHttp, abdm.net.Post, abdm.windows.Windows, abdm.live.Jobs, std.tasks.Tasks, std.sys.Clock, std.sys.Fs }
+
+/// Download everything that is missing. Fails with `Cancelled` when paused.
+pub fn Transfer.run(t: Transfer) needs { Tools } fails { abdm.failure.Error } {
+    while true {
+        let before = abdm.live.downloaded(t.id)
+        let refused = t.connect_all()?
+        let done = false
+        abdm.live.change(t.id) { mut j => done = j.parts.all_done() }
+        if done { return }
+        let .Some(r) = refused else { fail .Storage { why: "transfer ended with incomplete parts" } }
+        // The server did send something before it turned the last connection away, too: give it a moment and try
+        // again. Every such round needs progress.
+        if r.stalled || abdm.live.downloaded(t.id) <= before { fail r.error.clone() }
+        abdm.live.pause(REFUSED_PAUSE) { => abdm.live.is_stopped(t.id) }?
+    }
+}
+
+/// Let all connections work until there is nothing left to do for any of them. The first one that fails for good
+/// stops the others.
+priv fn Transfer.connect_all(t: Transfer) -> Option<Refused> needs { Tools } fails { abdm.failure.Error } {
+    let count = if t.resumable { std.num.max(1, t.connections).to_u64() } else { 1u64 }
+    abdm.live.change(t.id) { mut j => j.failure = .None }
+    let ends = std.tasks.for_n_bounded(count, count) { _ =>
+        let end: Option<Refused> = .None
+        match try t.work() {
+            .Ok(refused) => { end = refused.clone() }
+            .Err(.Cancelled) => ()
+            .Err(error) => abdm.live.change(t.id) { mut j => if j.failure is .None { j.failure = .Some(error.clone()) } }
+        }
+        end
+    }
+    let failure: Option<abdm.failure.Error> = .None
+    abdm.live.change(t.id) { mut j => failure = j.failure.clone() }
+    if failure is .Some(error) { fail error.clone() }
+    if abdm.live.is_stopped(t.id) { fail .Cancelled }
+    let last: Option<Refused> = .None
+    for end in move ends { if end is .Some(_) { last = end } }
+    last
+}
+
+/// Whether all connections are to stop.
+priv fn Transfer.is_over(t: Transfer) -> bool needs { abdm.live.Jobs } {
+    let out = true
+    abdm.live.change(t.id) { mut j => out = j.stopping || j.failure is .Some(_) }
+    out
+}
+
+/// Whether the one with this part is to stop, also because another one has taken the part over.
+priv fn Transfer.is_cut(t: Transfer, part: u64) -> bool needs { abdm.live.Jobs } {
+    let out = true
+    abdm.live.change(t.id) { mut j => out = j.stopping || j.failure is .Some(_) || j.parts.is_cut(part) }
+    out
+}
+
+/// One connection: get part after part. Returns something if the server turned it away.
+priv fn Transfer.work(t: Transfer) -> Option<Refused> needs { Tools } fails { abdm.failure.Error } {
+    let split: Option<u64> = if t.resumable { t.split } else { .None }
+    let pace = 0.0f64
+    loop {
+        if t.is_over() { fail .Cancelled }
+        let (work, now) = (abdm.parts.Work.Nothing, std.sys.Clock.now())
+        abdm.live.change(t.id) { mut j => work = j.parts.assign(split, pace, now) }
+        match work {
+            .Nothing => return .None
+            .Later => abdm.live.pause(LOOK_AGAIN) { => t.is_over() }?
+            .Part(part) => {
+                let result = try t.get(part)
+                // If it is not complete, another connection takes it over.
+                abdm.live.change(t.id) { mut j => pace = j.parts.release(part) }
+                match result {
+                    .Ok(.None) => ()
+                    .Ok(refused) => return refused
+                    // Another one has done so already, because this one was too slow.
+                    .Err(.Cancelled) => if t.is_over() { fail .Cancelled }
+                    .Err(error) => fail error
+                }
+            }
+        }
+    }
+}
+
+/// Get one part, and try again after passing errors.
+priv fn Transfer.get(t: Transfer, part: u64) -> Option<Refused> needs { Tools } fails { abdm.failure.Error } {
+    let retries = abdm.retry.up_to(t.max_retries)
+    // What all connections together had received at the last failure.
+    let total_before: Option<u64> = .None
+    loop {
+        let position = t.position(part)
+        let error: abdm.failure.Error = match try t.download(part) {
+            .Ok(_) => return .None
+            .Err(.Cancelled) => fail .Cancelled
+            .Err(e) => e
+        }
+        abdm.live.change(t.id) { mut j => j.parts.rest(part) }
+        let now = t.position(part)
+        let gained = if now > position { now - position } else { 0 }
+        // Only failures without any progress count. Without ranges, what arrived is lost, and every failure counts.
+        if t.resumable && gained > 0 {
+            retries.reset()
+            total_before = .None
+            // The server sent less than it was asked for, and said so, which it may do.
+            if gained >= WORTH_ASKING && error is .CutOff { continue }
+        }
+        let wait = retries.pause_after(error, std.sys.Clock.now())
+        if t.ask_link_again(part, error)? && retries.failures == 1 { continue }
+        let total = abdm.live.downloaded(t.id)
+        let others_work = match total_before { .Some(before) => total > before, .None => false }
+        total_before = .Some(total)
+        let too_many = t.resumable && error.may_be_connection_limit()
+        if too_many && (wait is .None || (others_work && retries.failures >= LEAVE_AFTER)) {
+            return .Some(Refused { stalled: error.is_transient() && !others_work, error })
+        }
+        let .Some(time) = wait else { fail error }
+        abdm.live.pause(time) { => t.is_cut(part) }?
+    }
+}
+
+priv fn Transfer.position(t: Transfer, part: u64) -> u64 needs { abdm.live.Jobs } {
+    let out: u64 = 0
+    abdm.live.change(t.id) { mut j => out = j.parts.position(part) }
+    out
+}
+
+/// Where the connections go now.
+priv fn Transfer.address(t: Transfer) -> abdm.request.Request needs { abdm.live.Jobs } {
+    let out: Option<abdm.request.Request> = .None
+    abdm.live.change(t.id) { mut j => out = j.address.clone() }
+    out ?? t.link.clone()
+}
+
+/// The address a link leads to is often valid for a while only, or its server goes away. If it does not work any
+/// more, find out where the link leads to now. Returns whether that is somewhere else.
+priv fn Transfer.ask_link_again(t: Transfer, part: u64, error: abdm.failure.Error) -> bool needs { Tools } fails { abdm.failure.Error } {
+    let old = t.address().url
+    let is_gone = match error {
+        .HttpStatus { status } => status == 400 || status == 401 || status == 403 || status == 404 || status == 410
+        _ => error.is_silence()
+    }
+    if old == t.link.url || !is_gone { return false }
+    let new: Option<std.url.Url> = .None
+    match try abdm.probe.probe(t.client, t.link, false, { => t.is_cut(part) }) {
+        .Ok(info) => { new = (try std.url.parse(info.final_url)).ok() }
+        .Err(.Cancelled) => fail .Cancelled
+        .Err(_) => return false
+    }
+    let .Some(url) = new else { return false }
+    if url == old { return false }
+    let address = t.link.for_url(url)
+    abdm.live.change(t.id) { mut j => j.address = .Some(address.clone()) }
+    true
+}
+
+/// Download what is missing of a part over one connection. What arrived is kept, however this ends.
+priv fn Transfer.download(t: Transfer, part: u64) needs { Tools } fails { abdm.failure.Error } {
+    let (range, now): (Option<(u64, Option<u64>)>, u64) = (.None, std.sys.Clock.now())
+    abdm.live.change(t.id) { mut j => { range = j.parts.begin(part, !t.resumable, now); j.connections += 1 } }
+    defer abdm.live.change(t.id) { mut j => j.connections -= 1 }
+    let .Some(missing) = range else { return }
+    let ask = if t.resumable { abdm.net.Ask { range: .Some(missing), if_range: t.validator.clone() } } else { abdm.net.Ask {} }
+    let request = if t.resumable { t.address() } else { t.link.clone() }
+    let r = abdm.net.send(t.client, request, ask, { => t.is_cut(part) })?
+    let result = try t.receive(mut r, part, missing.0)
+    r.close()
+    result?
+    let complete = true
+    abdm.live.change(t.id) { mut j => complete = j.parts.end(part) }
+    if !complete { fail .CutOff }
+}
+
+/// Whether the server sends what it was asked for.
+priv fn Transfer.check(t: Transfer, r: abdm.net.Response, from: u64) fails { abdm.failure.Error } {
+    if !t.resumable {
+        if r.status < 200 || r.status > 299 { fail .HttpStatus { status: r.status } }
+        return
+    }
+    if r.status == 206 {
+        let .Some(sent) = abdm.request.content_range(r.header("content-range") ?? "") else { fail .RangeMismatch }
+        let .Some(bytes) = sent.bytes else { fail .RangeMismatch }
+        if bytes.0 != from { fail .RangeMismatch }
+        if t.size is .Some(expected) { if sent.total is .Some(total) { if expected != total { fail .FileChanged } } }
+        return
+    }
+    if r.status != 200 { fail .HttpStatus { status: r.status } }
+    if t.validator is .Some(known) { if r.header("etag") != .Some(known.clone()) && r.header("last-modified") != .Some(known.clone()) { fail .FileChanged } }
+    // The same version, or nobody can tell: it does not send parts (any more).
+    fail .ResumeNotSupported
+}
+
+/// Receive until the part is complete or the server has nothing more to send, and write it to its place.
+priv fn Transfer.receive(t: Transfer, mut r: abdm.net.Response, part: u64, from: u64) needs { Tools } fails { abdm.failure.Error } {
+    t.check(r, from)?
+    let file: std.os.Fd = std.sys.Fs.open(t.file, .ReadWrite) catch { e => fail abdm.failure.of_file(e) }
+    defer std.sys.Fs.close_quiet(move file)
+    let (buffer, position) = (std.bytes.Bytes.new(), from)
+    let result = try t.fill(mut r, part, file, mut buffer, mut position)
+    t.write(part, file, mut buffer, mut position)?
+    result?
+}
+
+priv fn Transfer.fill(t: Transfer, mut r: abdm.net.Response, part: u64, file: std.os.Fd, mut buffer: std.bytes.Bytes, mut position: u64) needs { Tools } fails { abdm.failure.Error } {
+    let (last_write, since_check) = (std.sys.Clock.now(), SPACE_CHECK)
+    while true {
+        let begun = buffer.len()
+        let got = r.read(mut buffer, { => t.is_cut(part) })?
+        if got == 0 { return }
+        let now = std.sys.Clock.now()
+        abdm.live.change(t.id) { mut j => j.parts.heard(part, got, now) }
+        if (try abdm.live.acquire(t.id, got, { => t.is_cut(part) })) is .Err(e) { buffer.truncate(begun); fail e }
+        let kept: (u64, bool) = (0, true)
+        abdm.live.change(t.id) { mut j => kept = j.parts.keep(part, got) }
+        buffer.truncate(begun + kept.0)
+        if kept.1 { return }
+        now = std.sys.Clock.now()
+        if buffer.len() >= WRITE_SIZE || now - last_write >= WRITE_INTERVAL {
+            t.write(part, file, mut buffer, mut position)?
+            last_write = now
+        }
+        // There was enough space when it started. But nobody knows how large a file without a size will get, and
+        // other programs write to the disk, too: look again now and then.
+        since_check += kept.0
+        if !t.reserved && since_check >= SPACE_CHECK {
+            since_check = 0
+            abdm.windows.ensure_space(abdm.names.folder_of(t.file), 0, t.min_free_space)?
+        }
+    }
+}
+
+/// Write what arrived to its place in the file.
+priv fn Transfer.write(t: Transfer, part: u64, file: std.os.Fd, mut buffer: std.bytes.Bytes, mut position: u64) needs { Tools } fails { abdm.failure.Error } {
+    let written: u64 = 0
+    while written < buffer.len() {
+        written += std.sys.Fs.write_at(file, position + written, buffer.view_range(written, buffer.len())) catch { e => fail abdm.failure.of_file(e) }
+    }
+    if written == 0 { return }
+    position += written
+    buffer.clear()
+    let now = position
+    abdm.live.change(t.id) { mut j => j.parts.written(part, now) }
+}

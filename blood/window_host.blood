@@ -1,0 +1,303 @@
+namespace abdm.desktop
+
+pub bundle Host = { Native, Border, Port, Platform, abdm.letters.Gdi, std.sys.Clock }
+
+pub struct Window {
+    pub hwnd: u64 = 0
+    thread: u64 = 0
+    icons: WindowIcons = WindowIcons {}
+    pub port: u64 = 0
+    pub kind: Kind = .Main
+    pub entrance: Entrance = .InFront
+    pub framed: bool = false
+    pub minimized: bool = false
+    pub maximized: bool = false
+    pub dirty: bool = true
+    pub force: bool = true
+    pub closed: bool = false
+    pub asked_close: bool = false
+    pub pace: Pace = Pace {}
+    pub input: Input = Input {}
+    pub next: f64 = -1.0
+    pub frames: u64 = 0
+    pub cursor: abdm.pane.Cursor = .Arrow
+}
+
+pub struct Options {
+    pub kind: Kind, pub entrance: Entrance = .InFront, pub place: Place = .Centre { after: 0 }
+    pub width: f64, pub height: f64, pub min_width: u32 = 0, pub min_height: u32 = 0
+    pub title: str, pub dark: bool
+    /// Where its events go, if several windows share one place. Without one, it has its own.
+    pub port: u64 = 0
+    /// It has no frame, but its size can be changed.
+    pub resizable: bool = false
+    /// Above the windows of other programs.
+    pub on_top: bool = false
+}
+
+pub fn main_options(dark: bool, test_copy: bool) -> Options {
+    Options { kind: .Main, width: 1180.0, height: 740.0, min_width: 940, min_height: 580, dark,
+        title: if test_copy { "AB Download Manager (test copy)" } else { "AB Download Manager" } }
+}
+
+pub fn Window.place(win: Window) -> Option<(i32,i32)> needs { Native } {
+    let r = Box {}
+    if win.closed || Native.visible(win.hwnd) == 0 || Native.rect(win.hwnd,mut r) == 0 { return .None }
+    .Some((r.left,r.top))
+}
+
+priv fn attribute(hwnd: u64, field: u32, value: u32) needs { Native } {
+    let words: Vec<u32> = [value]
+    let _ = Native.attribute(hwnd,field,words.view_of(),4)
+}
+
+pub fn Window.dress(win: Window, dark: bool) needs { Native } {
+    if win.closed { return }
+    attribute(win.hwnd,20,if dark { 1 } else { 0 })
+    attribute(win.hwnd,33,2)
+    attribute(win.hwnd,34,border_colour(win.kind.look(),dark))
+}
+
+pub fn dress_all(windows: Vec<Window>, dark: bool) needs { Native } {
+    for win in windows { win.dress(dark) }
+}
+
+priv fn request(win: Window, msg: u32, value: u64) -> bool needs { Native } {
+    !win.closed && win.hwnd != 0 && Native.async(win.hwnd,msg,value,0) != 0
+}
+
+pub fn Window.show(win: Window) -> bool needs { Native } {
+    if win.entrance == .InFront { win.bring_to_front() } else { request(win,SHOW,1) }
+}
+
+pub fn Window.bring_to_front(win: Window) -> bool needs { Native } { request(win,FRONT,0) }
+pub fn Window.hide(win: Window) -> bool needs { Native } { request(win,HIDE,0) }
+
+/// Destroy on the owning thread before closing either handle.
+pub fn Window.close(mut win: Window) -> bool needs { Native, Port } {
+    if win.thread == 0 { return true }
+    if !win.closed { let _ = request(win,END,0) }
+    if Native.wait(win.thread,5000) != 0 { return false }
+    win.closed = true
+    let _ = Port.close(win.thread)
+    let _ = Port.close(win.port)
+    win.icons.free()
+    win.thread = 0
+    win.hwnd = 0
+    win.port = 0
+    true
+}
+
+pub fn create(o: Options, taken: Vec<(i32,i32)>) -> Window needs { Native, Border, Port, Platform } fails { Failure } {
+    let _ = Native.dpi_mode(0xFFFFFFFFFFFFFFFC)
+    let main = o.kind == .Main
+    let (width,height) = (o.width,o.height)
+    let (x,y,scale) = (-2147483647i32-1,0i32,1.0f64)
+    if screen_with_mouse() is .Some(s) {
+        scale = s.scale
+        if main {
+            width = std.f64.max(o.min_width.to_f64(),std.f64.min(width,s.width.to_f64()/scale-40.0))
+            height = std.f64.max(o.min_height.to_f64(),std.f64.min(height,s.height.to_f64()/scale-40.0))
+        }
+        let here = position(s,o.place,width,height,taken)
+        x = here.0
+        y = here.1
+    }
+    let port = open_port()
+    if port == 0 { fail Failure { code: Port.error() } }
+    let launch = Launch { port,style: if main { 0x00CF0000 } else if o.resizable { 0x80070000 } else { 0x80000000 },
+        ex: if o.entrance == .Offer { 0x80 } else { 0x40000 }, x,y,width: (width*scale).to_i32(),height: (height*scale).to_i32(),
+        minimum_w: o.min_width, minimum_h: o.min_height, main: if main { 1 } else { 0 }, resizable: if o.resizable { 1 } else { 0 } }
+    let ptr = Border.alloc(0,48)
+    if ptr == 0 { let _ = Port.close(port); fail Failure { code: 8 } }
+    Native.put_launch(ptr,launch,48)
+    let tid = 0u32
+    let thread = Native.thread(0,0,Native.loop_fn().raw(),ptr,0,mut tid)
+    if thread == 0 {
+        let code = Port.error()
+        let _ = Border.free(ptr)
+        let _ = Port.close(port)
+        fail Failure { code }
+    }
+    let win = Window { port, thread, kind: o.kind, entrance: o.entrance, framed: main }
+    loop {
+        let .Some(e) = wait_for(port,200)? else {
+            if Native.wait(thread,0) != 0 { continue }
+            let _ = win.close()
+            fail Failure { code: 6 }
+        }
+        if e.msg == FAILED { let _ = win.close(); fail Failure { code: e.data.to_u32() } }
+        if e.msg == NO_FRAME { win.framed = false }
+        if e.msg == READY { win.hwnd = e.hwnd; break }
+    }
+    win.call(o.title)
+    win.dress(o.dark)
+    let dpi = Border.dpi(win.hwnd)
+    win.icons.set(win.hwnd,dpi)
+    let side = if main { edge(dpi) } else { 0 }
+    let caption = if main && !win.framed { missing_height(win.hwnd).to_i32() } else { 0 }
+    let _ = Border.position(win.hwnd,0,x,y,(width*dpi.to_f64()/96.0+0.5).to_i32()+2*side,(height*dpi.to_f64()/96.0+0.5).to_i32()+side+caption,20)
+    if o.port != 0 { let _ = Native.store(win.hwnd,0,o.port) }
+    if o.on_top { win.put_on_top() }
+    win
+}
+
+/// The name of the window, on the taskbar and for other programs.
+pub fn Window.call(win: Window, title: str) needs { Native } { let _ = Native.title(win.hwnd,std.sys.utf8_to_utf16_nul(title).view_of()) }
+pub fn Window.put_on_top(win: Window) needs { Border } { let _ = Border.position(win.hwnd,0xFFFFFFFFFFFFFFFF,0,0,0,0,0x4013) }
+
+/// Let it be this high, without moving it. Its upper edge stays where it is.
+pub fn Window.set_height(win: Window, width: f64, height: f64) needs { Border } {
+    if win.closed { return }
+    let dpi = Border.dpi(win.hwnd).to_f64()
+    let _ = Border.position(win.hwnd,0,0,0,(width*dpi/96.0+0.5).to_i32(),(height*dpi/96.0+0.5).to_i32(),0x4016)
+}
+/// It cannot be made lower than this from now on.
+pub fn Window.set_least_height(win: Window, height: u32) needs { Native } { if !win.closed { let _ = Native.store(win.hwnd,16,height.to_u64()) } }
+
+/// Let the user drag a file out of the window. `DRAGGED` comes when that is over.
+pub fn Window.drag_out(win: Window, file: str) -> bool needs { Native, Border } {
+    let units = std.sys.utf8_to_utf16_nul(file)
+    let n = units.len()-1
+    if n == 0 || n > 32767 { return false }
+    let all: Vec<u16> = [n.to_u16()]
+    for i in 0..n { all.push(units[i]) }
+    let at = Border.alloc(0,2*all.len())
+    if at == 0 { return false }
+    Native.put_text(at,all.view_of(),2*all.len())
+    if request(win,DRAG,at) { return true }
+    let _ = Border.free(at)
+    false
+}
+
+pub fn Window.resize(win: Window, mut p: abdm.pane.Pane) needs { Border, abdm.letters.Gdi } {
+    let rect = Vec.filled<i32>(4,0)
+    if Border.bounds(win.hwnd,mut rect[0..4]) == 0 || rect[2] <= 0 || rect[3] <= 0 { return }
+    let scale = std.f64.max(1.0,Border.dpi(win.hwnd).to_f64()/96.0)
+    p.resize(rect[2].to_f64()/scale,rect[3].to_f64()/scale,scale)
+}
+
+/// Handle one event before measuring. Return false for events the application must interpret.
+pub fn Window.listen(mut win: Window, e: Packet, mut p: abdm.pane.Pane, mut h: abdm.home.Home, now: f64) -> bool needs { Host } {
+    if e.hwnd != win.hwnd { return false }
+    if e.msg == 0x8020 {
+        win.dirty = true
+        h.maximize_hover = e.data & 1 != 0
+        h.maximize_down = e.data & 2 != 0
+        return true
+    }
+    let heard = win.hear(e,mut p,h.prefs.settings.app.theme,now)
+    h.is_maximized = win.maximized
+    heard
+}
+
+/// The same for any window. The choice of the user is `theme`.
+pub fn Window.hear(mut win: Window, e: Packet, mut p: abdm.pane.Pane, theme: abdm.settings.Theme, now: f64) -> bool needs { Host } {
+    if e.hwnd != win.hwnd { return false }
+    let _ = win.pace.lets(if e.msg == 15 { .Occluded } else { .Input },now)
+    win.dirty = true
+    match e.msg {
+        2 => win.closed = true
+        16 => win.asked_close = true
+        15 => win.force = true
+        // Windows has kept the button release for itself.
+        DRAGGED => { p.happen(.MouseUp { button: .Left, x: -1.0, y: -1.0 }); p.happen(.MouseLeft) }
+        5 | 0x2E0 | 0x7E => {
+            if e.msg == 0x2E0 { win.icons.set(win.hwnd,Border.dpi(win.hwnd)) }
+            win.minimized = Native.iconic(win.hwnd) != 0
+            win.maximized = Border.zoomed(win.hwnd) != 0
+            win.resize(mut p)
+            win.force = true
+        }
+        0x31A | 0x1A => {
+            let dark = is_dark(theme)
+            win.dress(dark)
+            p.theme = if dark { abdm.theme.dark() } else { abdm.theme.light() }
+            p.calm = !animations_are_on()
+            p.canvas.forget_picture()
+        }
+        _ => return win.input.deliver(e,mut p)
+    }
+    true
+}
+
+fn picture(mut h: abdm.home.Home, mut p: abdm.pane.Pane, now: f64, input: bool) -> bool needs { abdm.letters.Gdi, std.sys.Clock } { picture_of(mut p,now,input,{ mut p => h.show(mut p) }) }
+
+priv fn picture_of(mut p: abdm.pane.Pane, now: f64, input: bool, show: (mut abdm.pane.Pane) -> ()) -> bool needs { abdm.letters.Gdi } {
+    if input { p.canvas.look(); p.begin(now); show(mut p); p.end() }
+    p.canvas.look()
+    p.begin(now)
+    show(mut p)
+    p.end()
+    if !p.canvas.looked() { return false }
+    p.begin(now)
+    show(mut p)
+    p.end()
+    true
+}
+
+pub fn Window.timeout(win: Window, now: f64) -> u32 {
+    if win.minimized { return 0xFFFFFFFF }
+    let mut_due = win.next
+    if win.pace.later is .Some(at) { if mut_due < 0.0 || at < mut_due { mut_due = at } }
+    if win.dirty { return 0 }
+    if mut_due < 0.0 { return 0xFFFFFFFF }
+    std.f64.clamp(std.f64.ceil(mut_due-now),0.0,4294967294.0).to_u32()
+}
+
+pub fn Window.draw(mut win: Window, mut h: abdm.home.Home, mut p: abdm.pane.Pane, now: f64, input: bool) -> bool needs { Host } {
+    if (input || win.dirty) && !win.closed && !win.minimized { let _ = request(win,TASK_PROGRESS,progress_word(progress(h.totals))) }
+    win.paint(mut p,now,input,{ mut p => h.show(mut p) })
+}
+
+/// Show what `show` describes, if that has changed and it is time for it.
+pub fn Window.paint(mut win: Window, mut p: abdm.pane.Pane, now: f64, input: bool, show: (mut abdm.pane.Pane) -> ()) -> bool needs { Host } {
+    if win.closed || win.minimized { return true }
+    let due = win.pace.due(now)
+    if !input && !due && win.timeout(now) != 0 { return true }
+    win.dirty = false
+    win.next = -1.0
+    if !win.pace.lets(.Redraw,now) { return true }
+    let changed = picture_of(mut p,now,input,show)
+    if p.next >= 0.0 { win.next = now+std.f64.max(1.0,p.next) }
+    if win.cursor != p.cursor {
+        win.cursor = p.cursor
+        let _ = request(win,CURSOR,match p.cursor { .Arrow => 0, .Text => 1, .Hand => 2, .Grab => 3 })
+    }
+    if !changed && !win.force { return true }
+    win.frames += 1
+    win.force = false
+    present(win.hwnd,p.canvas)
+}
+
+/// Move it with the mouse, make it small, or change its size.
+pub fn Window.move_with_mouse(win: Window) needs { Native } { let _ = request(win,MOVE,0) }
+pub fn Window.minimize(win: Window) needs { Native } { let _ = request(win,SHOW,2) }
+pub fn Window.toggle_size(win: Window) needs { Native } { let _ = request(win,ZOOM,0) }
+
+/// Return non-window requests to the app in their original order.
+pub fn Window.commands(mut win: Window, mut h: abdm.home.Home) needs { Native } {
+    let pending = std.mem.replace(mut h.asks,[])
+    for ask in move pending {
+        match ask {
+            .Close => win.asked_close = true
+            .Minimize => { let _ = request(win,SHOW,2) }
+            .ToggleMaximized => { let _ = request(win,ZOOM,0) }
+            .MoveWindow => { let _ = request(win,MOVE,0) }
+            _ => h.asks.push(ask)
+        }
+    }
+}
+
+test "a resting window has no timer and an unchanged picture is not repainted" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        let p = abdm.pane.pane(940.0,580.0,1.0,abdm.theme.dark())
+        defer { p.letters.end() }
+        let h = abdm.home.home(abdm.listing.new(abdm.listing.View {},[],[],[]))
+        let w = Window { dirty: false }
+        assert picture(mut h,mut p,0.0,false)
+        let _ = picture(mut h,mut p,5000.0,false)
+        assert !picture(mut h,mut p,5100.0,false)
+        assert p.next < 0.0 && w.timeout(5100.0) == 0xFFFFFFFF
+    }
+}

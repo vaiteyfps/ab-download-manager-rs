@@ -1,0 +1,327 @@
+/// Just enough OpenPGP (RFC 4880 / RFC 9580, version 4 packets) to check yt-dlp's detached release signature against its
+/// pinned RSA signing key. Anything unusual is refused: other key or signature versions, other algorithms, other signature
+/// types, unknown critical subpackets, expired signatures and trailing data.
+namespace abdm.openpgp
+
+/// Why it is refused, for the log and the user.
+@derive(Eq, std.Show)
+pub struct Bad { pub text: str }
+
+priv fn bad(text: str) -> Bad { Bad { text: text.clone() } }
+
+/// The kinds of packets that are read (RFC 9580, section 5).
+const SIGNATURE_PACKET: u8 = 2
+const PUBLIC_KEY_PACKET: u8 = 6
+
+/// RSA for everything, and RSA for signatures only.
+priv fn is_rsa(algorithm: u8) -> bool { algorithm == 1 || algorithm == 3 }
+
+// ------------------------------------------------------------------ reading
+
+/// Takes OpenPGP data apart, from front to back.
+struct Reader { data: Vec<u8>, at: u64 = 0 }
+
+priv fn Reader.is_over(r: Reader) -> bool { r.at == r.data.len() }
+
+priv fn Reader.take(mut r: Reader, count: u64) -> Vec<u8> fails { Bad } {
+    if count > r.data.len() - r.at { fail bad("truncated OpenPGP data") }
+    r.at += count
+    r.data.slice(r.at - count, r.at)
+}
+
+priv fn Reader.byte(mut r: Reader) -> u8 fails { Bad } { r.take(1)?[0] }
+
+/// A number of `count` bytes, the highest first.
+priv fn Reader.big(mut r: Reader, count: u64) -> u64 fails { Bad } {
+    let n: u64 = 0
+    for b in r.take(count)? { n = n << 8 | b.to_u64() }
+    n
+}
+
+/// A number (the highest byte first) after its length in bits.
+priv fn Reader.number(mut r: Reader) -> Vec<u8> fails { Bad } {
+    let bits = r.big(2)?
+    let bytes = r.take((bits + 7) / 8)?
+    // Only the normal form: the highest bit that is set is where the length says.
+    let length: u64 = 0
+    if !bytes.is_empty() {
+        let first = bytes[0]
+        length = bytes.len() * 8
+        for i in 0..8u8 { if first >> (7 - i) != 0 { break }; length -= 1 }
+    }
+    if length != bits { fail bad("malformed OpenPGP number") }
+    bytes
+}
+
+/// Everything must have been read; `what` it was part of.
+priv fn Reader.end(r: Reader, what: str) fails { Bad } { if !r.is_over() { fail bad("unexpected data $what") } }
+
+/// Lengths of packets and subpackets that take two bytes, of which `first` is one.
+priv fn two_byte_length(first: u8, second: u8) -> u64 { ((first.to_u64() - 192) << 8) + second.to_u64() + 192 }
+
+/// Decode ASCII armor. Its headers and check value are skipped: the signature covers what matters.
+priv fn dearmor(text: str) -> Vec<u8> fails { Bad } {
+    let (has_begun, in_headers, encoded) = (false, true, "")
+    for line in text.split("\n") {
+        let line = line.trim()
+        if !has_begun { has_begun = line.starts_with("-----BEGIN PGP "); continue }
+        if in_headers {
+            if line.contains(": ") { continue }
+            in_headers = false
+            if line.is_empty() { continue }
+        }
+        if line.starts_with("-----END PGP ") {
+            return std.enc.base64_decode_vec(std.bytes.of_str(encoded).view_of(), .Standard) catch { _ => fail bad("bad armor") }
+        }
+        if !line.starts_with("=") { encoded.push(line) }
+    }
+    fail bad(if has_begun { "unterminated OpenPGP armor" } else { "no OpenPGP armor" })
+}
+
+/// A packet: what it is, and what is in it.
+@derive(Eq, std.Show)
+struct Packet { kind: u8, body: Vec<u8> }
+
+priv fn packets(data: Vec<u8>) -> Vec<Packet> fails { Bad } {
+    let (r, out): (Reader, Vec<Packet>) = (Reader { data: data.clone() }, [])
+    while !r.is_over() { out.push(packet(mut r)?) }
+    out
+}
+
+priv fn packet(mut r: Reader) -> Packet fails { Bad } {
+    let header = r.byte()?
+    if header & 0x80 == 0 { fail bad("not an OpenPGP packet") }
+    let is_new_format = header & 0x40 != 0
+    let length: u64 = 0
+    if is_new_format {
+        let first = r.byte()?
+        if first < 192 { length = first.to_u64() }
+        else if first < 224 { length = two_byte_length(first, r.byte()?) }
+        else if first == 255 { length = r.big(4)? }
+        else { fail bad("partial-length OpenPGP packets are not supported") }
+    } else {
+        length = match header & 3 {
+            0 => r.big(1)?
+            1 => r.big(2)?
+            2 => r.big(4)?
+            _ => fail bad("indeterminate-length OpenPGP packets are not supported")
+        }
+    }
+    Packet { kind: if is_new_format { header & 0x3f } else { header >> 2 & 0x0f }, body: r.take(length)? }
+}
+
+// ------------------------------------------------------------------ keys
+
+/// An RSA public key from a version 4 OpenPGP key.
+pub struct RsaKey {
+    modulus: Vec<u8>
+    exponent: Vec<u8>
+    /// The SHA-1 of the key's packet.
+    fingerprint: Vec<u8>
+}
+
+/// The primary key of an armored public key block, which must be a version 4 RSA key.
+pub fn key_from(armored: str) -> RsaKey fails { Bad } {
+    let all = packets(dearmor(armored)?)?
+    if all.is_empty() { fail bad("empty key block") }
+    if all[0].kind != PUBLIC_KEY_PACKET { fail bad("not an OpenPGP public key") }
+    let body = Reader { data: all[0].body.clone() }
+    if body.byte()? != 4 { fail bad("only version 4 keys are supported") }
+    let _created = body.big(4)?
+    if !is_rsa(body.byte()?) { fail bad("not an RSA key") }
+    let modulus = body.number()?
+    let exponent = body.number()?
+    body.end("in the key packet")?
+    let length = all[0].body.len()
+    if length > 65535 { fail bad("the key is too long") }
+    let hash = std.crypto.Sha1.new()
+    let start: [u8; 3] = [0x99, (length >> 8).to_u8(), (length & 255).to_u8()]
+    hash.update(start)
+    hash.update(all[0].body.view_of())
+    RsaKey { modulus, exponent, fingerprint: std.slice.to_vec(hash.finish()) }
+}
+
+/// The fingerprint in upper-case hex, as it is usually written.
+pub fn RsaKey.fingerprint_hex(k: RsaKey) -> str { abdm.checksum.hex(k.fingerprint.view_of()).upper() }
+
+/// Whether `issuer` (a fingerprint, or the key id at its end) means this key.
+priv fn RsaKey.is_from(k: RsaKey, issuer: Vec<u8>) -> bool { issuer == k.fingerprint || (issuer.len() == 8 && k.fingerprint.slice(k.fingerprint.len() - 8, k.fingerprint.len()) == issuer) }
+
+/// Check a detached signature (binary or armored) over `data` made by this key.
+pub fn RsaKey.verify(k: RsaKey, data: Vec<u8>, signature: Vec<u8>) needs { abdm.crypt.Cng, abdm.windows.Windows, std.sys.Clock } fails { Bad } {
+    let is_armored = signature.len() >= 10 && signature.slice(0, 10) == std.bytes.of_str("-----BEGIN")
+    let raw = signature.clone()
+    if is_armored { raw = dearmor(std.text.from_utf8(signature) catch { _ => fail bad("bad armor") })? }
+    let all = packets(raw)?
+    if all.len() != 1 || all[0].kind != SIGNATURE_PACKET { fail bad("expected exactly one signature") }
+    let s = read_signature(all[0].body)?
+    s.properties.check(k, abdm.clock.now_millis())?
+    let (digest, name) = s.digest(data)?
+    if digest.slice(0, 2) != s.digest_start { fail bad("the signature does not match the file") }
+    // OpenPGP numbers have no leading zeros; RSA wants the signature as long as the modulus.
+    if s.value.len() > k.modulus.len() { fail bad("the signature is too long") }
+    if !abdm.crypt.is_signed(k.modulus, k.exponent, name, digest, s.value) { fail bad("the signature does not match the file") }
+}
+
+// ------------------------------------------------------------------ signatures
+
+/// A version 4 RSA signature over a file.
+struct Signature {
+    hash_algorithm: u8
+    /// The part of the signature itself that is signed together with the file.
+    signed_part: Vec<u8>
+    properties: Properties
+    /// The first two bytes of the digest, to notice a wrong file quickly.
+    digest_start: Vec<u8>
+    value: Vec<u8>
+}
+
+priv fn read_signature(body: Vec<u8>) -> Signature fails { Bad } {
+    let rest = Reader { data: body.clone() }
+    let (version, kind) = (rest.byte()?, rest.byte()?)
+    let (algorithm, hash_algorithm) = (rest.byte()?, rest.byte()?)
+    if version != 4 { fail bad("only version 4 signatures are supported") }
+    if kind != 0 { fail bad("not a signature over a file") }
+    if !is_rsa(algorithm) { fail bad("not an RSA signature") }
+    let length = rest.big(2)?
+    let hashed = rest.take(length)?
+    let signed_part = body.slice(0, 6 + length)
+    let unsigned_length = rest.big(2)?
+    let unhashed = rest.take(unsigned_length)?
+    let digest_start = rest.take(2)?
+    let value = rest.number()?
+    rest.end("after the signature")?
+    let properties = Properties {}
+    properties.read(hashed, true)?
+    properties.read(unhashed, false)?
+    Signature { hash_algorithm, signed_part, properties, digest_start, value }
+}
+
+/// The digest that must have been signed, and the name of its hash. It is that of the file, then the signed part of the
+/// signature, then how long that is.
+priv fn Signature.digest(s: Signature, data: Vec<u8>) -> (Vec<u8>, str) fails { Bad } {
+    let end: Vec<u8> = [4, 0xff]
+    for i in 0..4u64 { end.push((s.signed_part.len() >> (24 - i * 8) & 255).to_u8()) }
+    match s.hash_algorithm {
+        8 => { let h = std.crypto.Sha256.new(); for part in [data.clone(), s.signed_part.clone(), end.clone()] { h.update(part.view_of()) }; (std.slice.to_vec(h.finish()), "SHA256") }
+        9 => { let h = std.crypto.Sha384.new(); for part in [data.clone(), s.signed_part.clone(), end.clone()] { h.update(part.view_of()) }; (std.slice.to_vec(h.finish()), "SHA384") }
+        10 => { let h = std.crypto.Sha512.new(); for part in [data.clone(), s.signed_part.clone(), end.clone()] { h.update(part.view_of()) }; (std.slice.to_vec(h.finish()), "SHA512") }
+        _ => fail bad("unsupported signature hash (SHA-256, SHA-384 or SHA-512 only)")
+    }
+}
+
+/// What a signature's subpackets say.
+struct Properties {
+    /// Seconds since 1970.
+    created: Option<u64> = .None
+    /// Seconds after `created`; 0 = never.
+    expires_after: Option<u64> = .None
+    /// Key ids or fingerprints.
+    issuers: Vec<Vec<u8>> = []
+}
+
+/// Take in the subpackets of an area: the one that is signed together with the file, or the one behind it, where anyone could
+/// change it. Times only count where they are signed.
+priv fn Properties.read(mut p: Properties, data: Vec<u8>, is_signed: bool) fails { Bad } {
+    let r = Reader { data: data.clone() }
+    while !r.is_over() {
+        let first = r.byte()?
+        let length = if first < 192 { first.to_u64() } else if first < 255 { two_byte_length(first, r.byte()?) } else { r.big(4)? }
+        let subpacket = Reader { data: r.take(length)? }
+        let kind = subpacket.byte()?
+        let content = subpacket.take(length - 1)?
+        match kind & 0x7f {
+            2 if is_signed => { p.created = .Some(seconds(content, "bad creation time")?) }
+            3 if is_signed => { p.expires_after = .Some(seconds(content, "bad expiration time")?) }
+            16 => { p.issuers.push(content) }
+            33 => {
+                if content.len() != 21 || content[0] != 4 { fail bad("unsupported issuer fingerprint") }
+                p.issuers.push(content.slice(1, 21))
+            }
+            other => { if kind & 0x80 != 0 { fail bad("unsupported critical signature subpacket $other") } }
+        }
+    }
+}
+
+/// A subpacket that is nothing but a number of seconds.
+priv fn seconds(content: Vec<u8>, problem: str) -> u64 fails { Bad } {
+    if content.len() != 4 { fail bad(problem) }
+    let r = Reader { data: content.clone() }
+    r.big(4)?
+}
+
+/// The signature must be by `key` and still be valid.
+priv fn Properties.check(p: Properties, key: RsaKey, now: i64) fails { Bad } {
+    let .Some(created) = p.created else { fail bad("the signature has no creation time") }
+    if p.expires_after is .Some(after) { if after > 0 && ((created + after) * 1000).to_i64() < now { fail bad("the signature has expired") } }
+    for issuer in p.issuers { if !key.is_from(issuer) { fail bad("signed by a different key") } }
+}
+
+// ------------------------------------------------------------------ tests
+
+priv fn read_packets(bytes: Vec<u8>) -> std.Result<Vec<Packet>, Bad> { try packets(bytes) }
+priv fn read_number(bytes: Vec<u8>) -> std.Result<Vec<u8>, Bad> { let r = Reader { data: bytes.clone() }; try r.number() }
+priv fn read_armor(body: str) -> std.Result<Vec<u8>, Bad> { try dearmor("text before\n-----BEGIN PGP SIGNATURE-----\n${body}-----END PGP SIGNATURE-----\n") }
+
+test "packet lengths" {
+    // Old format, one-byte length; new format, two-byte length.
+    assert read_packets([0x88, 2, 1, 2]) == .Ok([Packet { kind: 2, body: [1, 2] }])
+    let long: Vec<u8> = [0xC2, 192, 8]
+    for _ in 0..200u32 { long.push(7) }
+    assert read_packets(long) == .Ok([Packet { kind: 2, body: Vec.filled<u8>(200, 7) }])
+    assert read_packets([0x88, 5, 1]) is .Err(_) // truncated
+    assert read_packets([0x08, 1, 1]) is .Err(_) // no packet bit
+    assert read_packets([0xC2, 0xE1, 1]) is .Err(_) // partial length
+    assert read_packets([0x8B, 1, 1]) is .Err(_) // no length
+}
+
+test "numbers must be canonical" {
+    assert read_number([0, 9, 1, 0xff]) == .Ok([1, 0xff])
+    assert read_number([0, 16, 0x80, 0]) == .Ok([0x80, 0])
+    assert read_number([0, 16, 0, 0xff]) is .Err(_) // leading zero byte
+    assert read_number([0, 9, 0xff, 0xff]) is .Err(_) // bit count does not match
+    assert read_number([0, 16, 1]) is .Err(_) // truncated
+    assert read_number([0, 16, 1, 0]) is .Err(_) // top bit not set for a whole-byte count
+}
+
+test "armor" {
+    assert read_armor("Version: 1\nComment: x\n\nAQID\nBAUG\n=abcd\n") == .Ok([1, 2, 3, 4, 5, 6])
+    assert read_armor("\nAQID\n") == .Ok([1, 2, 3])
+    assert read_armor("AQID\n") == .Ok([1, 2, 3]) // no empty line
+    assert read_armor("\nA*ID\n") is .Err(_) // not base64
+    assert (try dearmor("-----BEGIN PGP SIGNATURE-----\n\nAQID\n")) is .Err(_) // no end
+    assert (try dearmor("AQID")) is .Err(_) // no beginning
+}
+
+/// Read both areas of a signature, which must be by the key with the fingerprint 07 07 07..., in the year 2026.
+priv fn allowed(signed: Vec<u8>, unsigned: Vec<u8>) -> bool {
+    let key = RsaKey { modulus: [], exponent: [], fingerprint: Vec.filled<u8>(20, 7) }
+    let p = Properties {}
+    let result = try { p.read(signed, true)?; p.read(unsigned, false)?; p.check(key, 1_790_000_000_000)? }
+    result is .Ok(_)
+}
+
+/// These subpackets after a creation time, which every signature must have.
+priv fn dated(more: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [5, 2, 0, 0, 0, 1]
+    for b in more { out.push(b) }
+    out
+}
+
+test "signature properties" {
+    assert allowed(dated([]), [])
+    assert !allowed([], dated([])) // a time that is not signed does not count
+    assert !allowed(dated([5, 3, 0, 0, 0, 1]), []) // expired
+    assert allowed(dated([5, 3, 0, 0, 0, 0]), []) // never expires
+    assert allowed(dated([9, 16, 7, 7, 7, 7, 7, 7, 7, 7]), []) // by its key id
+    assert !allowed(dated([]), [9, 16, 7, 7, 7, 7, 7, 7, 7, 8]) // another key
+    assert !allowed(dated([2, 16, 7]), []) // not a key id
+    let by_fingerprint = dated([22, 33, 4])
+    for _ in 0..20u32 { by_fingerprint.push(7) }
+    assert allowed(by_fingerprint, [])
+    assert allowed(dated([2, 0x14, 1]), []) // unknown, but not critical
+    assert !allowed(dated([2, 0x94, 1]), []) // unknown and critical
+    assert !allowed(dated([4, 2, 0, 0, 1]), []) // a time that is too short
+    assert !allowed(dated([9, 20, 1]), []) // truncated
+    assert !allowed(dated([0]), []) // without a kind
+}

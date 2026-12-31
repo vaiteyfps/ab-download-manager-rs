@@ -1,0 +1,270 @@
+/// The settings, in the same form as those of the Rust version. Values that are missing get their defaults.
+namespace abdm.settings
+
+pub const MOST_CONNECTIONS: u32 = 32
+pub const MOST_RULES: u64 = 32
+const MOST_CATEGORIES: u64 = 64
+const LONGEST_EXTENSION: u64 = 16
+pub const REPO: str = "vaiteyfps/ab-download-manager-rs"
+const VERSION: u32 = 2
+
+@derive(std.Json, Eq, std.Show)
+pub struct Settings {
+    /// Which one-time changes these settings have been through.
+    pub version: u32 = 0
+    pub default_folder: str = ""
+    /// Sort downloads into a folder per category.
+    pub category_subfolders: bool = true
+    pub categories: Vec<Category> = default_categories()
+    pub default_connections: u32 = 8
+    pub min_part_size: u64 = 524_288
+    /// A connection that is finished takes over half of what another one still has to do.
+    pub dynamic_part_creation: bool = true
+    /// Reserve the whole space on the disk before downloading.
+    pub preallocate: bool = false
+    /// Bytes per second for all downloads together; 0 = no limit.
+    pub global_speed_limit: u64 = 0
+    /// Other limits at set times; the first rule that applies wins.
+    pub speed_schedule: Vec<Rule> = []
+    pub max_retries: u32 = 8
+    pub min_free_space: u64 = 67_108_864
+    pub mark_of_the_web: bool = true
+    pub scan_downloads: bool = true
+    pub prevent_sleep: bool = true
+    pub default_user_agent: Option<str> = .None
+    pub integration: Integration = Integration {}
+    pub proxy: Proxy = Proxy {}
+    pub app: Behavior = Behavior {}
+    pub updates: Updates = Updates {}
+    pub extract: Extract = Extract {}
+    pub media: Media = Media {}
+}
+
+/// Files that belong together, like videos.
+@derive(std.Json, Eq, std.Show)
+pub struct Category {
+    pub name: str
+    /// Lower-case, without the dot.
+    pub extensions: Vec<str>
+    /// Where its files go; none = a folder with its name in the default folder.
+    @std.Json(omit_empty) pub folder: Option<str> = .None
+}
+
+/// "From start to end on these days, limit all downloads together". Equal times mean all day.
+@derive(std.Json, Eq, std.Show)
+pub struct Rule {
+    pub days: Vec<u8> = [0, 1, 2, 3, 4, 5, 6]
+    pub start_minute: u32 = 540
+    pub end_minute: u32 = 1080
+    pub limit: u64 = 1_048_576
+}
+
+@derive(std.Json, Eq, std.Show, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum ProxyMode { System, None, Manual }
+
+@derive(std.Json, Eq, std.Show)
+pub struct Proxy {
+    pub mode: ProxyMode = .System
+    pub url: str = ""
+    pub username: str = ""
+    pub password: str = ""
+}
+
+@derive(std.Json, Eq, std.Show)
+pub struct Integration {
+    pub enabled: bool = true
+    pub port: u16 = 15151
+    /// Ask for the key on every request.
+    pub api_key_enforced: bool = false
+    pub api_key: str = ""
+}
+
+@derive(std.Json, Eq, std.Show)
+pub struct Updates { pub auto_check: bool = true, pub repo: str = REPO, pub token: str = "" }
+
+@derive(std.Json, Eq, std.Show)
+pub struct Extract { pub enabled: bool = true, pub delete_archive: bool = false }
+
+@derive(std.Json, Eq, std.Show)
+pub struct Media { pub auto_update: bool = true }
+
+@derive(std.Json, Eq, std.Show, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum Theme { System, Dark, Light }
+
+@derive(std.Json, Eq, std.Show)
+pub struct Behavior {
+    pub close_to_tray: bool = true
+    pub notify_on_complete: bool = true
+    pub notify_on_error: bool = true
+    pub start_with_windows: bool = false
+    pub deep_links: bool = true
+    pub sound_when_done: bool = false
+    pub clipboard_watch: bool = true
+    pub progress_window: bool = true
+    pub complete_window: bool = true
+    pub go_on_at_start: bool = true
+    pub theme: Theme = .System
+}
+
+pub fn category(name: str, extensions: str) -> Category { Category { name: name.clone(), extensions: extensions.split(" ") } }
+
+pub fn default_categories() -> Vec<Category> {
+    [
+        category("Compressed", "zip rar 7z tar gz tgz bz2 xz zst iso cab")
+        category("Documents", "pdf doc docx xls xlsx ppt pptx odt ods odp txt rtf csv epub md")
+        category("Music", "mp3 flac wav aac ogg opus m4a wma aiff")
+        category("Video", "mp4 mkv avi mov wmv webm flv m4v mpg mpeg ts 3gp")
+        category("Programs", "exe msi msix appx apk jar dmg pkg deb rpm appimage")
+        category("Images", "jpg jpeg png gif webp bmp svg tif tiff heic avif ico psd")
+    ]
+}
+
+/// Apply the one-time changes that these settings have not been through yet. Whether there were any.
+pub fn Settings.upgrade(mut s: Settings) -> bool {
+    let before = s.version
+    if before < 1 { s.category_subfolders = true }
+    if before < 2 { s.preallocate = false }
+    s.version = std.num.max(before, VERSION)
+    before < VERSION
+}
+
+/// Bring every value into its allowed range.
+pub fn Settings.sanitize(mut s: Settings) {
+    s.default_connections = std.num.max(1, std.num.min(s.default_connections, MOST_CONNECTIONS))
+    s.min_part_size = std.num.max(1024, std.num.min(s.min_part_size, 2_147_483_648))
+    s.max_retries = std.num.min(s.max_retries, 100)
+    if s.integration.port < 1024 { s.integration.port = 15151 }
+    s.proxy.url = s.proxy.url.trim().clone()
+    let repo = s.updates.repo.trim().clone()
+    while repo.starts_with("/") { repo = repo[1..repo.len()].clone() }
+    while repo.ends_with("/") { repo = repo[0..repo.len() - 1].clone() }
+    s.updates.repo = if repo.is_empty() { REPO.clone() } else { repo }
+    s.updates.token = s.updates.token.trim().clone()
+    let categories: Vec<Category> = []
+    for c in s.categories {
+        if c.name.trim().is_empty() || categories.len() >= MOST_CATEGORIES { continue }
+        let extensions: Vec<str> = []
+        for e in c.extensions {
+            let e = e.trim().lower()
+            while e.starts_with(".") { e = e[1..e.len()].clone() }
+            if !e.is_empty() && e.len() <= LONGEST_EXTENSION && is_plain(e) { extensions.push(e) }
+        }
+        let folder = match c.folder { .Some(f) if abdm.names.is_good_folder(f) => Option.Some(f.clone()), _ => Option<str>.None }
+        categories.push(Category { name: abdm.names.safe(c.name.trim()), extensions, folder })
+    }
+    s.categories = categories
+    let rules: Vec<Rule> = []
+    for r in s.speed_schedule {
+        if rules.len() < MOST_RULES {
+            rules.push(Rule { days: abdm.week.sorted(r.days), start_minute: r.start_minute % abdm.week.DAY, end_minute: r.end_minute % abdm.week.DAY, limit: r.limit })
+        }
+    }
+    s.speed_schedule = rules
+}
+
+priv fn is_plain(text: str) -> bool {
+    for i in 0..text.len() { if !((text.byte(i) >= 'a' && text.byte(i) <= 'z') || (text.byte(i) >= '0' && text.byte(i) <= '9')) { return false } }
+    true
+}
+
+pub fn Rule.applies(r: Rule, day: u8, minute: u32) -> bool {
+    if r.start_minute == r.end_minute { return r.days.contains(day) }
+    abdm.week.is_between(r.days, r.start_minute, r.end_minute, day, minute)
+}
+
+/// The limit for all downloads that is in force at this local time, and whether a rule set it.
+pub fn Settings.limit_at(s: Settings, day: u8, minute: u32) -> (u64, bool) {
+    for r in s.speed_schedule { if r.applies(day, minute) { return (r.limit, true) } }
+    (s.global_speed_limit, false)
+}
+
+/// Which category a file belongs to, by its extension.
+pub fn Settings.category_of(s: Settings, name: str) -> Option<u64> {
+    let at = abdm.names.extension_at(name)
+    if at + 1 >= name.len() { return .None }
+    let extension = name[at + 1..name.len()].lower()
+    for i in 0..s.categories.len() { if s.categories[i].extensions.contains(extension) { return .Some(i) } }
+    .None
+}
+
+pub fn Settings.folder_of(s: Settings, category: Category) -> str {
+    match category.folder { .Some(folder) => folder.clone(), .None => abdm.names.join(s.default_folder, category.name) }
+}
+
+/// Where a file with this name goes when no folder was chosen.
+pub fn Settings.folder_for(s: Settings, name: str) -> str {
+    match s.category_of(name) { .Some(i) if s.category_subfolders => s.folder_of(s.categories[i]), _ => s.default_folder.clone() }
+}
+
+/// Every folder downloads go to without the user choosing one.
+pub fn Settings.folders(s: Settings) -> Vec<str> {
+    let out: Vec<str> = [s.default_folder.clone()]
+    if s.category_subfolders { for c in s.categories { out.push(s.folder_of(c)) } }
+    out
+}
+
+priv fn rule(days: Vec<u8>, start_minute: u32, end_minute: u32, limit: u64) -> Rule { Rule { days: days.clone(), start_minute, end_minute, limit } }
+
+test "speed rules" {
+    let day = rule([0], 540, 1080, 100)
+    assert day.applies(0, 540) && !day.applies(0, 1080) && !day.applies(1, 720)
+    let night = rule([0], 1380, 360, 0)
+    assert night.applies(0, 1410) && night.applies(1, 300) && !night.applies(1, 1410) && !night.applies(0, 300)
+    let weekend = rule([5, 6], 0, 0, 7)
+    assert weekend.applies(6, 0) && weekend.applies(5, 1439) && !weekend.applies(4, 600)
+    let s = Settings { global_speed_limit: 50, speed_schedule: [day, weekend] }
+    assert s.limit_at(0, 600) == (100, true) && s.limit_at(6, 600) == (7, true) && s.limit_at(2, 600) == (50, false)
+}
+
+priv fn goes_to(s: Settings, name: str, folder: str) { let got = s.folder_for(name); assert got == folder }
+
+test "files are sorted into category folders" {
+    let s = Settings { default_folder: "C:\\Down" }
+    goes_to(s, "a.zip", abdm.names.join("C:\\Down", "Compressed"))
+    goes_to(s, "a.PDF", abdm.names.join("C:\\Down", "Documents"))
+    goes_to(s, "a.mp3", abdm.names.join("C:\\Down", "Music"))
+    goes_to(s, "a.mkv", abdm.names.join("C:\\Down", "Video"))
+    goes_to(s, "a.exe", abdm.names.join("C:\\Down", "Programs"))
+    goes_to(s, "a.jpg", abdm.names.join("C:\\Down", "Images"))
+    goes_to(s, "a.tar.gz", abdm.names.join("C:\\Down", "Compressed"))
+    goes_to(s, "a.unknown", "C:\\Down")
+    goes_to(s, "no extension", "C:\\Down")
+    assert s.folders().len() == 7
+    s.categories[3].folder = .Some("D:\\Films")
+    goes_to(s, "a.mkv", "D:\\Films")
+    s.category_subfolders = false
+    goes_to(s, "a.mkv", "C:\\Down")
+    assert s.folders().len() == 1
+}
+
+test "older settings are changed once" {
+    let old = std.json.decode<Settings>("{\"category_subfolders\":false,\"default_connections\":4,\"preallocate\":true}")?
+    assert old.upgrade() && old.category_subfolders && !old.preallocate && old.default_connections == 4
+    old.category_subfolders = false
+    old.preallocate = true
+    let saved = std.json.decode<Settings>(std.json.encode(old))?
+    assert saved == old
+    assert !saved.upgrade() && !saved.category_subfolders && saved.preallocate
+    let one = std.json.decode<Settings>("{\"version\":1,\"category_subfolders\":false,\"preallocate\":true}")?
+    assert one.upgrade() && !one.preallocate && !one.category_subfolders
+}
+
+test "values are brought into range" {
+    let s = Settings { default_connections: 1000, min_part_size: 1, updates: Updates { repo: " /" } }
+    s.categories = [Category { name: "a/b:c", extensions: [" .ZIP", "a-b"], folder: .Some("relative") }, category("  ", "x")]
+    s.sanitize()
+    assert s.default_connections == 32 && s.min_part_size == 1024 && s.updates.repo == REPO
+    assert s.categories.len() == 1 && s.categories[0] == category("b_c", "zip")
+}
+
+test "settings of the Rust version can be read" {
+    let s = std.json.decode<Settings>("{\"proxy\":{\"mode\":\"manual\",\"url\":\"http://p:1\"},\"app\":{\"theme\":\"dark\",\"close_to_tray\":false},\"categories\":[{\"name\":\"A\",\"extensions\":[\"b\"]}],\"later\":{\"x\":[1]}}")?
+    assert s.proxy.mode == .Manual && s.app.theme == .Dark && !s.app.close_to_tray && s.app.go_on_at_start && s.categories.len() == 1
+    let text = std.json.encode(s)
+    assert text.contains("\"theme\":\"dark\"") && text.contains("\"mode\":\"manual\"") && !text.contains("\"folder\":null")
+}
+
+/// Whether a finished download with this name is extracted. `choice` is what the user chose for this download.
+pub fn Settings.extracts(s: Settings, choice: Option<bool>, name: str) -> bool { (choice ?? s.extract.enabled) && abdm.extract.is_archive(name) }

@@ -1,0 +1,206 @@
+namespace abdm.listing
+
+priv fn files(names: Vec<str>) -> Vec<abdm.manager.Snapshot> {
+    let all: Vec<abdm.manager.Snapshot> = []
+    for i in 0..names.len() {
+        let d = abdm.state.sample()
+        d.id = i + 1
+        d.name = names[i].clone()
+        d.last_try = (i + 1).to_i64()
+        all.push(d)
+    }
+    all
+}
+
+priv fn two_queues() -> Vec<abdm.queue.Queue> { [abdm.queue.new(0, "Main", 1), abdm.queue.new(5, "Night", 1)] }
+
+priv fn of(names: Vec<str>) -> List needs { std.sys.Clock } { new(View {}, files(names), two_queues(), abdm.settings.default_categories()) }
+priv fn of_downloads(downloads: Vec<abdm.manager.Snapshot>) -> List needs { std.sys.Clock } { new(View {}, downloads.clone(), [], abdm.settings.default_categories()) }
+
+priv fn names(l: List) -> str { let t = ""; for r in l.rows() { t = "$t${r.name} " }; t.trim().clone() }
+priv fn chips(l: List) -> str { let t = ""; for c in l.chips() { t = "$t${c.title}=${c.count} " }; t.trim().clone() }
+priv fn numbers(all: Vec<u64>) -> str { let t = ""; for n in all { t = "$t$n " }; t.trim().clone() }
+priv fn chosen(l: List) -> str { let t = ""; for id in l.selected() { t = "$t${l.row_of(id) ?? 99} " }; t.trim().clone() }
+
+/// The heading, name and place in its block of each row: "Today|a.zip|first".
+priv fn blocks(l: List) -> str {
+    let t = ""
+    for r in l.rows() {
+        let place = if !r.joined { "card" } else if r.first && r.last { "alone" } else if r.first { "first" } else if r.last { "last" } else { "middle" }
+        t = "$t${r.heading}|${r.name}|$place "
+    }
+    t.trim().clone()
+}
+
+priv fn with(id: u64, name: str, status: abdm.item.Status, last_try: i64) -> abdm.manager.Snapshot {
+    let d = abdm.state.sample()
+    d.id = id
+    d.name = name.clone()
+    d.status = status
+    d.last_try = last_try
+    d
+}
+
+test "the newest is on top and the order can be changed" {
+    provide { std.sys.Host } {
+        let l = of(["b.zip", "A.mp4", "c.pdf"])
+        assert names(l) == "c.pdf A.mp4 b.zip"
+        l.sort_by(.Name)
+        assert names(l) == "A.mp4 b.zip c.pdf"
+        l.sort_by(.Name)
+        assert names(l) == "c.pdf b.zip A.mp4"
+    }
+}
+
+test "chips choose a category or a queue" {
+    provide { std.sys.Host } {
+        let l = of(["b.zip", "a.mp4", "c.zip", "unknown"])
+        assert chips(l) == "All types=4 Compressed=2 Video=1"
+        l.show_chip(1)
+        assert names(l) == "c.zip b.zip" && l.title() == "Compressed"
+        l.show_shelf(.Queues)
+        assert chips(l) == "All queues=4 Main=4 Night=0"
+        l.show_chip(2)
+        assert l.rows().is_empty()
+        let night = match l.current_queue() { .Some(q) => q.id, .None => 99 }
+        assert night == 5 && l.title() == "Night"
+        // The queue is deleted while it is shown.
+        l.queues_changed([abdm.queue.new(0, "Main", 1)])
+        let main = match l.current_queue() { .Some(q) => q.id, .None => 99 }
+        assert l.rows().len() == 4 && main == 0
+    }
+}
+
+test "a row changes with its download and with the day" {
+    provide { std.sys.Host } {
+        let l = of(["a.zip", "b.zip"])
+        let changed = files(["c.zip"])
+        changed[0].status = .Paused
+        let _ = l.downloads_changed(changed, [])
+        let shown = ""
+        for r in l.rows() { shown = "$shown${r.name}:${r.status} " }
+        assert shown == "b.zip:Not started c.zip:Paused "
+        l.search_for("C.Z")
+        // It is found by its new name.
+        assert names(l) == "c.zip" && l.is_searching()
+        // At midnight the rows are made anew.
+        if l.entries.remove(1) is .Some(e) { let e = e; e.date_there = "09:99"; l.entries.insert(1, e) }
+        l.arrange()
+        assert l.rows()[0].date == "09:99"
+        l.day = 5
+        l.arrange()
+        assert l.rows()[0].date != "09:99"
+    }
+}
+
+test "the list has a heading for each day" {
+    provide { std.sys.Host } {
+        let day: i64 = 24 * 60 * 60 * 1000
+        let now = abdm.clock.now_millis()
+        let l = of_downloads([
+            with(1, "old", .Completed, now - day), with(2, "stopped", .Paused, now - day + 1), with(3, "b", .Completed, now - 1)
+            with(4, "a", .Completed, now), with(5, "runs", .Downloading, now - 9 * day), with(6, "failed", .Error, now)
+        ])
+        assert blocks(l) == "Now|failed|card |runs|card Today|a|first |b|last Yesterday|stopped|card |old|alone"
+        l.sort_by(.Date)
+        // The oldest first.
+        assert blocks(l) == "Now|runs|card |failed|card Yesterday|old|alone |stopped|card Today|b|first |a|last"
+        l.sort_by(.Name)
+        assert blocks(l) == "|a|first |b|last |failed|card |old|alone |runs|card |stopped|card"
+    }
+}
+
+test "a finished download stays for a moment" {
+    provide { std.sys.Host } {
+        let now = abdm.clock.now_millis()
+        let l = of_downloads([with(1, "1", .Downloading, now), with(2, "2", .Downloading, now), with(3, "3", .Completed, now)])
+        l.show_shelf(.Active)
+        assert numbers(l.downloads_changed([with(2, "2", .Completed, now)], [])) == "2"
+        // It is where it was.
+        assert blocks(l) == "Now|2|card |1|card" && l.rows()[0].finishing
+        // It finishes once.
+        assert l.downloads_changed([with(2, "2", .Completed, now)], []).is_empty() && l.rows()[0].finishing
+        l.settle([2, 77])
+        assert blocks(l) == "Now|1|card"
+        l.show_shelf(.All)
+        assert blocks(l) == "Now|1|card Today|3|first |2|last"
+        assert !l.rows()[2].finishing && l.rows()[2].settling
+        l.end_settling([2, 77])
+        assert !l.rows()[2].settling
+    }
+}
+
+test "a page is as long as its rows" {
+    provide { std.sys.Host } {
+        let now = abdm.clock.now_millis()
+        let downloads: Vec<abdm.manager.Snapshot> = []
+        for id in 1..=20u64 { downloads.push(with(id, "x", if id > 10 { .Paused } else { .Completed }, now)) }
+        let l = of_downloads(downloads)
+        assert l.page(450.0, true) == 5
+        l.press(15, Keys {})
+        // Lower rows, and some of each.
+        assert l.page(450.0, true) == 5 && l.page(450.0, false) == -6 && l.page(10.0, false) == -1
+    }
+}
+
+test "shelves and search" {
+    provide { std.sys.Host } {
+        let downloads = files(["one.zip", "two.zip"])
+        downloads[0].status = .Completed
+        downloads[1].link = "https://mirror.example.org/x"
+        let l = of_downloads(downloads)
+        l.show_shelf(.Done)
+        assert names(l) == "one.zip"
+        l.show_shelf(.Active)
+        assert names(l) == "two.zip"
+        l.show_shelf(.All)
+        for (search, found) in [("ONE", "one.zip"), ("mirror", "two.zip"), ("nothing", ""), ("", "two.zip one.zip")] { l.search_for(search); assert names(l) == found }
+    }
+}
+
+test "a failed download says why" {
+    provide { std.sys.Host } {
+        let d = abdm.state.sample()
+        d.status = .Error
+        assert row(d).status == "Failed" && row(d).detail == "Something Went Wrong"
+        d.scan = .Some(abdm.item.Outcome { result: "threat", detail: "EICAR" })
+        assert row(d).status == "Threat found" && row(d).detail == "EICAR"
+    }
+}
+
+test "selecting with the mouse" {
+    provide { std.sys.Host } {
+        let l = of(["a", "b", "c", "d"])
+        let (plain, control, shift) = (Keys {}, Keys { control: true }, Keys { shift: true })
+        l.press(1, plain)
+        assert chosen(l) == "1"
+        l.press(3, shift)
+        assert chosen(l) == "1 2 3"
+        l.press(0, shift)
+        // A range always begins where the last plain press was.
+        assert chosen(l) == "0 1"
+        l.press(3, control)
+        l.press(0, control)
+        assert chosen(l) == "1 3"
+        l.press_right(3)
+        // It belongs to the selection.
+        assert chosen(l) == "1 3"
+        l.press_right(2)
+        assert chosen(l) == "2"
+        l.press(9, plain)
+        assert chosen(l) == "2"
+    }
+}
+
+test "selecting with the keyboard" {
+    provide { std.sys.Host } {
+        let l = of(["a", "b", "c", "d"])
+        for (by, extend, row, shown) in [(1i64, false, 0u64, "0"), (1, true, 1, "0 1"), (5, true, 3, "0 1 2 3"), (-1, true, 2, "0 1 2"), (-1, false, 1, "1")] {
+            assert l.move_by(by, extend) == .Some(row)
+            assert chosen(l) == shown
+        }
+        assert l.move_by(-1, true) == .Some(0) && l.move_by(1, true) == .Some(1) && chosen(l) == "1"
+        let _ = l.downloads_changed([], [1, 2, 3, 4])
+        assert l.move_by(1, false).is_none() && chosen(l) == ""
+    }
+}

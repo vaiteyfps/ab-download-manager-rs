@@ -1,0 +1,62 @@
+namespace abdm.app
+
+test "what a window asks for is taken once and nothing in it is lost" {
+    provide { std.sys.Host, Office.Live } {
+        let w = abdm.adding.adding(abdm.adding.just("https://example.com/a.zip"), abdm.settings.Settings {}, [], [], false)
+        let b: Body = .Add { w }
+        let all = b.requests()
+        assert all.len() == 1 && all[0] is .Add { wish: .Look { .. } }
+        assert b.requests().is_empty() && b is .Add { .. }
+        assert b.progress_of().is_none() && b.ending_of().is_none() && b.wanted_height() == .Some((218.0, false))
+        let d = abdm.state.sample()
+        d.id = 7
+        let b: Body = .Completed { w: abdm.ended.completed(d) }
+        b.is_free()
+        assert b.ending_of() == .Some(7) && b.requests().is_empty() && b.wanted_height().is_none()
+        let b: Body = .Progress { w: abdm.progress.progress(d, true, 0) }
+        assert b.progress_of() == .Some(7) && b.wanted_height() == .Some((283.0, true))
+        // An older look at a link is given up, and so is the one of a window that is gone.
+        look_only_at(1, .Some(4))
+        look_only_at(2, .Some(1))
+        look_only_at(1, .Some(5))
+        assert is_looking(1, 5) && !is_looking(1, 4) && is_looking(2, 1)
+        look_only_at(1, .None)
+        assert !is_looking(1, 5) && is_looking(2, 1)
+    }
+}
+
+test "the notification says what happened" {
+    let d = abdm.state.sample()
+    d.name = "a.zip"
+    d.status = .Completed
+    assert notice_of(d) == ("Download complete", "a.zip")
+    d.status = .Error
+    d.failure = .Some(abdm.manager.Failure { kind: .ServerError, message: "the server answered 503" })
+    assert notice_of(d) == ("Download failed", "a.zip: the server answered 503")
+}
+
+priv fn add_wrong(folder: str) -> Vec<News> needs { Tools } {
+    add_one(3, abdm.manager.NewDownload { link: "https://example.com/a.zip" }, "relative", .None)
+    add_one(3, abdm.manager.NewDownload { link: "magnet:?xt=1" }, folder, .None)
+    add_one(3, abdm.manager.NewDownload { link: "https://example.com/a.zip" }, folder, .None)
+    add_many(4, [abdm.manager.NewDownload { link: "https://example.com/b.zip" }, abdm.manager.NewDownload { link: "nonsense" }], .None)
+    add_many(4, [], .Some("relative"))
+    find_known([abdm.adding.just("https://example.com/a.zip"), abdm.adding.just("https://example.com/c.zip")], abdm.extension.LeftOut {}, true)
+    Office.collect()
+}
+
+test "downloads are added away from the windows" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, abdm.manager.Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks, abdm.desktop.Native, abdm.desktop.Border, abdm.desktop.Port, abdm.desktop.Errand, abdm.desktop.Previewer, abdm.files.Explorer, abdm.clipboard.Board, abdm.power.Switch, abdm.registry.Registry, abdm.extension.Door.Live, abdm.extension.Recent.Live, Office.Live } {
+        let dir = std.r#test.TempDir.new()?
+        let _ = try abdm.manager.open(dir.path())
+        let news = add_wrong(abdm.names.join(dir.path(), "new"))
+        assert news.len() == 6
+        assert news[0] is .ForWindow { window: 3, answer: .NotAdded { .. } } && news[1] is .ForWindow { window: 3, answer: .NotAdded { .. } }
+        assert news[2] is .ForWindow { window: 3, answer: .Added { id: 1, starts: false } }
+        assert news[4] is .ForWindow { window: 4, answer: .NotAdded { .. } }
+        if news[3] is .ForWindow { answer: .ManyAdded { results }, .. } { assert results.len() == 2 && results[0].is_empty() && !results[1].is_empty() } else { assert false }
+        if news[5] is .Many { links, on_top, .. } { assert on_top && links.len() == 2 && links[0].1 && !links[1].1 } else { assert false }
+        abdm.manager.shutdown()
+        std.r#test.TempDir.close(move dir)?
+    }
+}

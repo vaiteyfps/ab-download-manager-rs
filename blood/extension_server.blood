@@ -1,0 +1,196 @@
+/// The local HTTP API through which the browser extension and scripts hand downloads to the app.
+namespace abdm.extension
+
+/// Hundreds of links, each with the cookies of its site. The native-messaging host takes as much.
+const MOST_BODY: u64 = 4_194_304
+/// More than the extension ever needs. Each request may hold a megabyte of memory.
+const AT_ONCE: u64 = 16
+/// For a complete request and its answer, which do not leave this PC.
+const TIME: u64 = 10_000_000_000
+/// How long stopping waits for requests that are not answered yet.
+const PATIENCE: u64 = 2_000_000_000
+/// How long a client may take to notice that it was answered before it had sent everything.
+const FAREWELL: u64 = 1_000_000_000
+
+/// A queue of the app, as scripts see it: its id is what they send as `queueId`.
+@derive(std.Json, Eq)
+pub struct Queue { pub id: u64, pub name: str }
+
+/// What the app does with the requests. Errors are short texts.
+pub shareable service App {
+    /// From the browser: show the links to the user, or add them right away if the request says so.
+    fn add(request: Request) -> Option<str>
+    fn queues() -> Vec<Queue>
+    /// From a script: add this download without asking. An error is sent back.
+    fn add_download(task: Task) -> Option<str>
+}
+
+/// Where the requests come in.
+///
+/// The extension asks for "localhost". Browsers try `[::1]` for that first, and then 127.0.0.1. If the app only had one of
+/// them, any program could take the other one, and would get the links of the extension with their cookies.
+pub linear struct Server {
+    pub guard: Guard
+    ipv4: std.os.Fd
+    ipv6: Option<std.os.Fd>
+    /// Another program has the port on `[::1]`. That is where browsers look for "localhost" first, so it gets what the
+    /// extension sends.
+    pub ipv6_is_taken: bool
+}
+
+pub fn Server.close(move s: Server) needs { std.sys.Net } {
+    let Server { ipv4, ipv6, .. } = move s
+    close(move ipv4, move ipv6)
+}
+
+pub fn close(move ipv4: std.os.Fd, move ipv6: Option<std.os.Fd>) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move ipv4)
+    match move ipv6 { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => () }
+}
+
+/// Tells a server to stop: when the last requests must be answered; 0 = it goes on.
+pub struct Ending { due: std.sync.Atomic<u64> }
+
+pub fn ending() -> Ending { Ending { due: std.sync.Atomic.new(0) } }
+priv fn Ending.has_begun(e: Ending) -> bool { e.due.load(.SeqCst) != 0 }
+priv fn Ending.is_over(e: Ending) -> bool needs { std.sys.Clock } { let due = e.due.load(.SeqCst); due != 0 && std.sys.Clock.now() > due }
+
+priv fn listen_on(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: false })? }
+
+/// "Only one program can have this port" and "not allowed", as Windows says it.
+pub fn is_taken(e: std.sys.IoError) -> bool { match e.kind { .Denied | .NotPermitted | .Exists => true, .Other { code } => code == 100 || code == 10048 || code == 10013, _ => false } }
+
+/// Take the port (0 = any free one) on both addresses of this PC.
+pub fn open(port: u16, api_key: str, api_key_enforced: bool) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let ipv4 = listen_on(std.sys.SocketAddr.localhost(port))?
+    let port = match try std.sys.Net.local_port(ipv4) { .Ok(port) => port, .Err(e) => { std.sys.Net.close_quiet(move ipv4); fail e } }
+    let guard = Guard { port, api_key: api_key.clone(), api_key_enforced }
+    match try listen_on(std.sys.SocketAddr.localhost_v6(port)) {
+        .Ok(ipv6) => Server { guard, ipv4: move ipv4, ipv6: .Some(move ipv6), ipv6_is_taken: false }
+        // On a PC without IPv6, nobody else can listen there either.
+        .Err(e) => Server { guard, ipv4: move ipv4, ipv6: .None, ipv6_is_taken: is_taken(e) }
+    }
+}
+
+pub bundle Serving = { App, Recent, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+
+/// Answer requests until `Ending.stop` is called.
+pub fn run(guard: Guard, ipv4: std.os.Fd, ipv6: Option<std.os.Fd>, ending: Ending) needs { Serving } {
+    let queue = std.sync.Channel.unbounded<std.os.Fd>()
+    scope {
+        // Whoever comes when all are busy waits.
+        let workers = fork { std.tasks.for_n_unordered(AT_ONCE, AT_ONCE) { _ => work(guard, queue, ending) } }
+        match ipv6 {
+            .Some(ipv6) => {
+                let door = fork { let_in(ipv6, queue, ending) }
+                let_in(ipv4, queue, ending)
+                std.tasks.Task.join_ok(move door)
+            }
+            .None => let_in(ipv4, queue, ending)
+        }
+        std.sync.Channel.close(queue)
+        std.tasks.Task.join_ok(move workers)
+    }
+    std.sync.Channel.close_drain(move queue) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// Take no more requests, and give the current ones a moment. A client that hangs in the middle of a request does not hold
+/// this up. `port` is that of the server.
+pub fn Ending.stop(e: Ending, port: u16) needs { std.sys.Net, std.sys.Clock } {
+    e.due.store(std.sys.Clock.now() + PATIENCE, .SeqCst)
+    // Both doors wait for a visitor, so here are two.
+    for addr in [std.sys.SocketAddr.localhost(port), std.sys.SocketAddr.localhost_v6(port)] {
+        match try std.sys.Net.connect(addr, .None) { .Ok(fd) => std.sys.Net.close_quiet(move fd), .Err(_) => () }
+    }
+}
+
+priv fn let_in(listener: std.os.Fd, queue: std.sync.Channel<std.os.Fd>, ending: Ending) needs { std.sys.Net, std.tasks.Tasks } {
+    while !ending.has_begun() {
+        match try std.sys.Net.accept(listener) {
+            .Ok(fd) => {
+                if ending.has_begun() { std.sys.Net.close_quiet(move fd); return }
+                match queue.try_send(move fd) { .Ok(_) => (), .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item) }
+            }
+            .Err(_) => { let _ = try std.tasks.sleep(std.time.millis(100)) }
+        }
+    }
+}
+
+priv fn work(guard: Guard, queue: std.sync.Channel<std.os.Fd>, ending: Ending) needs { Serving } {
+    while true {
+        match try queue.recv() {
+            .Ok(fd) => { visit(guard, fd, ending); std.sys.Net.close_quiet(move fd) }
+            .Err(_) => return
+        }
+    }
+}
+
+/// A connection, which is for one request. It ends when its time is up, whatever the other side does.
+priv fn visit(guard: Guard, fd: std.os.Fd, ending: Ending) needs { Serving } {
+    let due = std.sys.Clock.now() + TIME
+    let .Some(r) = abdm.web.read_head(fd, TIME, { => ending.is_over() }) else { return }
+    let path = r.path[0..r.path.find("?") ?? r.path.len()].clone()
+    let answer = match try guard.admit(path, r) {
+        .Err(refusal) => refusal.answer()
+        .Ok(.Prove { proof }) => Answer { text: "pong", headers: "$PROOF: $proof\r\n" }
+        .Ok(.Pass) => { let a = respond(guard, fd, path, r, due, ending); a.headers.push("x-content-type-options: nosniff\r\n"); a }
+    }
+    let text = if r.method == "HEAD" { "" } else { answer.text.clone() }
+    let head = "HTTP/1.1 ${answer.status} ${meaning(answer.status)}\r\ncontent-type: ${answer.kind}\r\ncontent-length: ${answer.text.len()}\r\ncache-control: no-store\r\nconnection: close\r\n${answer.headers}\r\n"
+    if (try std.sys.Net.send(fd, "$head$text")) is .Err(_) { return }
+    // If the connection ended before the other side has sent everything, it could lose the answer.
+    let _ = try std.sys.Net.shutdown_write(fd)
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) { return }
+    let (last, waste) = (std.num.min(std.sys.Clock.now() + FAREWELL, due), std.bytes.Bytes.new())
+    while std.sys.Clock.now() < last && !ending.is_over() {
+        waste.clear()
+        match try std.sys.Net.recv_upto(fd, mut waste, 65536) {
+            .Ok(count) => if count == 0 { return }
+            .Err(e) => { if e.kind != .WouldBlock { return }; let _ = try std.tasks.sleep(std.time.millis(2)) }
+        }
+    }
+}
+
+struct Answer {
+    status: u16 = 200
+    text: str
+    kind: str = "text/plain; charset=utf-8"
+    /// More headers, each with the end of its line.
+    headers: str = ""
+}
+
+priv fn Refusal.answer(r: Refusal) -> Answer { Answer { status: r.status, text: r.reason.clone() } }
+
+priv fn meaning(status: u16) -> str {
+    match status { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 413 => "Payload Too Large", _ => "Error" }
+}
+
+priv fn respond(guard: Guard, fd: std.os.Fd, path: str, r: abdm.web.Incoming, due: u64, ending: Ending) -> Answer needs { Serving } {
+    let is_queues = path == "/queues"
+    if !is_queues && path != PING && path != "/add" && path != HEADLESS { return Answer { status: 404, text: "" } }
+    let is_right = if is_queues { r.method == "GET" || r.method == "HEAD" } else { r.method == "POST" }
+    if !is_right { return Answer { status: 405, text: "", headers: "allow: ${if is_queues { "GET,HEAD" } else { "POST" }}\r\n" } }
+    if path == PING { return Answer { text: "pong" } }
+    if is_queues { return Answer { text: std.json.encode(App.queues()), kind: "application/json" } }
+    let body = match abdm.web.read_body(fd, r, MOST_BODY, due, { => ending.is_over() }) {
+        .Whole { bytes } => match try std.text.from_utf8(bytes) { .Ok(text) => text, .Err(_) => return bad_request("Request body didn't contain valid UTF-8").answer() }
+        .TooLarge => return Answer { status: 413, text: "length limit exceeded" }
+        .Broken => return bad_request("invalid request body").answer()
+    }
+    let done: Result<(), Refusal> = if path == HEADLESS { try add_from_script(body) } else { try add_links(body, guard.is_trusted(r)) }
+    match done { .Ok(_) => Answer { text: "OK" }, .Err(refusal) => refusal.answer() }
+}
+
+priv fn add_links(body: str, is_trusted: bool) needs { App, Recent } fails { Refusal } {
+    let request = read_request(body)?
+    // It is not refused: the app asks the user.
+    if !is_trusted { request.options = Options {} }
+    if Recent.first_time(request.request_id) {
+        if App.add(request) is .Some(_) {
+            Recent.forget(request.request_id)
+            fail bad_request("could not add download")
+        }
+    }
+}
+
+priv fn add_from_script(body: str) needs { App } fails { Refusal } { if App.add_download(read_task(body)?) is .Some(why) { fail bad_request(why) } }

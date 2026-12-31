@@ -1,0 +1,131 @@
+/// IFileOpenDialog in folder mode. Run on a worker STA to leave the owner responsive.
+namespace abdm.desktop
+
+pub shareable extern service Dialog {
+    @indirect fn options(fp: u64, dialog: u64, mut flags: u32) -> i32
+    @indirect fn configure(fp: u64, dialog: u64, flags: u32) -> i32
+    @indirect fn title(fp: u64, dialog: u64, @ptr text: [u16]) -> i32
+    @indirect fn call(fp: u64, dialog: u64, value: u64) -> i32
+    @indirect fn result(fp: u64, dialog: u64, mut item: u64) -> i32
+    @indirect fn name(fp: u64, item: u64, kind: u32, mut text: u64) -> i32
+    fn length(text: u64) -> i32 = "lstrlenW"
+    fn read(@ptr mut dest: [u16], source: u64, bytes: u64) = "RtlMoveMemory"
+    fn free(p: u64) = "CoTaskMemFree"
+}
+
+priv fn ancestor(start: str) -> Option<str> needs { abdm.windows.Windows } {
+    let path = start.clone()
+    while path.len() > 0 {
+        let a = abdm.windows.Windows.attributes(std.sys.utf8_to_utf16_nul(path).view_of())
+        if a != 0xFFFFFFFF && (a & 16) != 0 { return .Some(path) }
+        let parent = std.path.parent_in(.Windows,path) ?? ""
+        if path == parent { break }
+        path = parent
+    }
+    .None
+}
+
+priv fn configure(dialog: u64, start: str) -> bool needs { Dialog, Com, Shell, abdm.windows.Windows } {
+    let flags = 0u32
+    if Dialog.options(method(dialog,10),dialog,mut flags) < 0 { return false }
+    if Dialog.configure(method(dialog,9),dialog,flags | 0x60) < 0 { return false }
+    let title = std.sys.utf8_to_utf16_nul("Choose a folder")
+    if Dialog.title(method(dialog,17),dialog,title.view_of()) < 0 { return false }
+    if ancestor(start) is .Some(folder) {
+        let item = 0u64
+        if shell_item(folder,mut item) >= 0 {
+            let _ = Dialog.call(method(dialog,12),dialog,item)
+            release(item)
+        }
+    }
+    true
+}
+
+priv fn dialog_object() -> u64 needs { Com } {
+    let class = Guid { first: 0xdc1c5a9c, second: 0xe88a, third: 0x4dde, tail: 0xf7ae202af860a1a5 }
+    let iid = Guid { first: 0xd57c7288, second: 0xd4ad, third: 0x4768, tail: 0x60d93295960902be }
+    let obj = 0u64
+    if Com.create(class,0,1,iid,mut obj) < 0 { 0 } else { obj }
+}
+
+pub fn choose_folder(parent: u64, start: str) -> Option<str> needs { Dialog, Com, Shell, abdm.windows.Windows } {
+    if parent == 0 || Com.start(0) < 0 { return .None }
+    defer { Com.stop() }
+    let dialog = dialog_object()
+    if dialog == 0 { return .None }
+    defer { release(dialog) }
+    if !configure(dialog,start) || Dialog.call(method(dialog,3),dialog,parent) < 0 { return .None }
+    let item = 0u64
+    if Dialog.result(method(dialog,20),dialog,mut item) < 0 { return .None }
+    defer { release(item) }
+    let path = 0u64
+    if Dialog.name(method(item,5),item,0x80058000,mut path) < 0 { return .None }
+    defer { Dialog.free(path) }
+    let n = Dialog.length(path).to_u64()
+    let wide = Vec.filled<u16>(n,0)
+    Dialog.read(mut wide[0..n],path,2*n)
+    .Some(std.utf16.utf16_to_utf8_lossy(wide.view_of()))
+}
+
+pub shareable extern service Errand {
+    @c_symbol("abdm_choose")
+    fn choose_fn() -> std.ffi.CFn<fn(u64) -> u32>
+    fn fetch(@ptr mut into: [u16], from: u64, size: u64) = "RtlMoveMemory"
+}
+
+/// So many units: the window in the first four, then whether there is a result, and from the ninth on the text.
+const ERRAND: u64 = 32776
+
+@c_fn("abdm_choose")
+fn choose_thread(at: u64) -> u32 {
+    provide { std.Unsafe } { provide { Errand, Native, Com, Shell, Dialog, abdm.windows.Windows } { choose_for(at) } }
+}
+
+priv fn choose_for(at: u64) -> u32 needs { Errand, Native, Com, Shell, Dialog, abdm.windows.Windows } {
+    let units = Vec.filled<u16>(ERRAND, 0)
+    Errand.fetch(mut units[0..ERRAND], at, 2 * ERRAND)
+    let (parent, end) = (0u64, 8u64)
+    for i in 0..4u64 { parent = parent | (units[i].to_u64() << (16 * i)) }
+    while end < ERRAND && units[end] != 0 { end += 1 }
+    let start = std.utf16.utf16_to_utf8_lossy(units[8..end])
+    let .Some(folder) = choose_folder(parent, start) else { return 1 }
+    let text = std.sys.utf8_to_utf16_nul(folder)
+    if text.len() > ERRAND - 8 { return 1 }
+    Native.put_text(at + 16, text.view_of(), 2 * text.len())
+    let done: Vec<u16> = [1]
+    Native.put_text(at + 8, done.view_of(), 2)
+    0
+}
+
+/// Let the user choose a folder. The dialog has a thread of its own, and this only waits for it.
+pub fn choose_apart(parent: u64, start: str) -> Option<str> needs { Errand, Native, Border, Port, std.tasks.Tasks } {
+    let at = Border.alloc(8, 2 * ERRAND)
+    if at == 0 { return .None }
+    defer { let _ = Border.free(at) }
+    let units: Vec<u16> = []
+    for i in 0..4u64 { units.push((parent >> (16 * i) & 65535).to_u16()) }
+    for _ in 0..4u32 { units.push(0) }
+    for unit in std.sys.utf8_to_utf16_nul(start) { if units.len() < ERRAND - 1 { units.push(unit) } }
+    units.push(0)
+    Native.put_text(at, units.view_of(), 2 * units.len())
+    let id = 0u32
+    let thread = Native.thread(0, 0, Errand.choose_fn().raw(), at, 0, mut id)
+    if thread == 0 { return .None }
+    while Native.wait(thread, 0) != 0 { let _ = try std.tasks.sleep(std.time.millis(50)) }
+    let _ = Port.close(thread)
+    let (back, end) = (Vec.filled<u16>(ERRAND, 0), 8u64)
+    Errand.fetch(mut back[0..ERRAND], at, 2 * ERRAND)
+    if back[4] != 1 { return .None }
+    while end < ERRAND && back[end] != 0 { end += 1 }
+    .Some(std.utf16.utf16_to_utf8_lossy(back[8..end]))
+}
+
+test "folder chooser starts at the nearest existing ancestor without showing a dialog" {
+    provide { std.Unsafe } { provide { Com, Shell, Dialog, abdm.windows.Windows, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let missing = abdm.names.join(dir.path(),"missing\\child")
+        assert ancestor(missing) == .Some(dir.path().clone())
+        assert choose_folder(0,missing).is_none()
+        std.r#test.TempDir.close(move dir)?
+    } }
+}

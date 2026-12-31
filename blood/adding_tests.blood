@@ -1,0 +1,320 @@
+/// Tests of the windows for new downloads.
+namespace abdm.adding
+
+priv fn once(mut p: abdm.pane.Pane, ms: f64, mut w: Adding) -> abdm.small.Reply needs { abdm.letters.Gdi } { p.begin(ms); let reply = w.show(mut p, false); p.end(); reply }
+priv fn press(mut p: abdm.pane.Pane, id: str) {
+    let a = p.area_of(id)
+    assert a.w > 0.0
+    let (x, y) = (a.x + a.w / 2.0, a.y + a.h / 2.0)
+    p.happen(.MouseMoved { x, y })
+    p.happen(.MouseDown { button: .Left, x, y, double: false, held: abdm.pane.Held {} })
+    p.happen(.MouseUp { button: .Left, x, y })
+    p.happen(.MouseLeft)
+}
+/// Press it, let the window see that, and wait for what moves. This takes 1.8 seconds.
+priv fn click(mut p: abdm.pane.Pane, ms: f64, mut w: Adding, id: str) needs { abdm.letters.Gdi } { press(mut p, id); for i in 0..3u32 { let _ = once(mut p, ms + i.to_f64() * 600.0, mut w) } }
+priv fn key(mut p: abdm.pane.Pane, k: abdm.pane.Key) { p.happen(.KeyDown { key: k, held: abdm.pane.Held {} }); p.happen(.KeyUp { key: k }) }
+
+priv fn queues() -> Vec<(u64, str)> { [(1, "Main"), (7, "Night")] }
+priv fn window(link: Link, by_itself: bool) -> Adding { adding(link, some_settings(), queues(), suggestions([], some_settings()), by_itself) }
+priv fn pane(w: f64, h: f64, dark: bool) -> abdm.pane.Pane needs { abdm.letters.Gdi } { let p = abdm.pane.pane(w, h, 1.5, if dark { abdm.theme.dark() } else { abdm.theme.light() }); p.compact = true; p }
+
+/// What it looks for, if that is the last wish.
+priv fn looks_at(w: Adding) -> str { if w.wishes.is_empty() { return "" }; match w.wishes[w.wishes.len() - 1] { .Look { request, .. } => request.link.clone(), _ => "" } }
+priv fn adds(w: Adding) -> Option<abdm.manager.NewDownload> { if w.wishes.is_empty() { return .None }; match w.wishes[w.wishes.len() - 1] { .Add { request, .. } => .Some(request.clone()), _ => .None } }
+priv fn named(name: str) -> Found { let i = some_file(); i.suggested_name = name.clone(); .File { info: i } }
+
+test "a window that comes up by itself waits a moment" { assert is_too_early(true, 40.0) && !is_too_early(true, 600.0) && !is_too_early(false, 0.0) }
+
+test "what is found out fills in the window" {
+    let w = window(just(" https://example.com/get?id=1 "), false)
+    assert looks_at(w) == "https://example.com/get?id=1" && w.lookup == .Running && w.can_add && w.name_text == "get" && w.folder_text == "C:\\Downloads"
+    w.answer(w.look, .Ok(named("film.mkv")))
+    assert w.lookup == .Found && w.size == "363.35 KB" && w.resume == .Yes && w.name_text == "film.mkv" && w.folder_text == "C:\\Downloads\\Video" && w.kind == .Video && !w.can_extract
+    // An answer about an older link does not count.
+    w.link_text = "https://example.com/other.zip"
+    let old = w.look
+    w.look_now()
+    w.answer(old, .Ok(named("film.mkv")))
+    assert w.lookup == .Running && w.name_text == "other.zip" && w.can_extract && w.extract == w.settings.extract.enabled
+    // One note at a time: what went wrong, then the link, then that it was added before.
+    w.earlier(w.look, .Some("Already in your list"))
+    assert w.shown_note() == (.Caution, "Already in your list")
+    w.answer(w.look, .Err(Unknown { why: "Could not check the link: no" }))
+    assert w.shown_note() == (.Bad, "Could not check the link: no") && w.lookup == .Nothing
+    w.not_added("full")
+    assert w.shown_note() == (.Bad, "full")
+    // Not a link at all.
+    w.link_text = "ftp://example.com/a"
+    w.look_now()
+    assert !w.can_add && w.shown_note() == (.Bad, "Link is not valid: use an http:// or https:// link.")
+    w.link_text = ""
+    w.look_now()
+    assert !w.can_add && w.shown_note().1.is_empty()
+    w.pasted(.None)
+    assert w.shown_note() == (.Caution, "The clipboard has no http:// or https:// link.")
+    w.pasted(.Some("https://example.com/b.zip"))
+    assert looks_at(w) == "https://example.com/b.zip"
+}
+
+test "a download waits until it is known what the link leads to" {
+    let w = window(just("https://example.com/watch?v=1"), false)
+    w.add(.Start)
+    assert !w.can_add && adds(w) is .None && w.shown_note().1 == "Checking the link first…"
+    w.answer(w.look, .Ok(.Video { video: abdm.media.Info { title: "A talk", heights: [720], has_audio: true } }))
+    let r = adds(w) ?? abdm.manager.NewDownload { link: "" }
+    // The name of a video is a guess, so the engine finds it again.
+    assert r.start && r.kind == .Some(.Media) && r.media_format == .Some("best") && r.media_title == .Some("A talk") && r.name is .None && r.folder is .None
+    // Twice does nothing.
+    let count = w.wishes.len()
+    w.add(.Start)
+    assert w.wishes.len() == count
+    w.not_added("no")
+    // As MP3.
+    w.quality = w.qualities.len() - 1
+    w.follow_quality()
+    assert w.name_text == "A talk.mp3" && w.folder_text == "C:\\Downloads\\Music"
+    w.add(.Queue { id: 7 })
+    let r = adds(w) ?? abdm.manager.NewDownload { link: "" }
+    assert !r.start && r.queue_id == .Some(7) && r.media_format == .Some("mp3")
+
+    // If nothing is found, the user has to choose again.
+    let w = window(just("https://example.com/watch?v=1"), false)
+    w.add(.OnlyList)
+    w.answer(w.look, .Err(Unknown { why: "This link is a web page, not a file.", needs_tools: true }))
+    assert w.can_add && w.offers_setup && w.shown_note().0 == .Caution && adds(w) is .None
+    // Now the programs are fetched, and it is looked at again.
+    w.set_up()
+    w.setting_up(w.look, "Downloading yt-dlp… 50% of 1 MB")
+    assert w.shown_note().1.starts_with("Downloading yt-dlp") && w.lookup == .Running
+    let look = w.look
+    w.was_set_up(look, "no connection")
+    assert w.offers_setup && w.shown_note() == (.Bad, "Could not set up video downloads: no connection")
+    w.set_up()
+    w.was_set_up(w.look, "")
+    assert looks_at(w) == "https://example.com/watch?v=1" && w.lookup == .Running
+}
+
+test "a link from the browser keeps its cookies and its name" {
+    let link = with_cookie()
+    link.link = "https://example.com/v/master.m3u8"
+    link.kind = .Some(.Hls)
+    link.suggested_name = .Some("The news.m3u8")
+    let w = window(link, true)
+    if w.wishes[0] is .Look { request, .. } { assert request.kind == .Some(.Hls) && request.headers.len() == 1 }
+    w.answer(w.look, .Ok(found_file(.Some(abdm.hls.Stream { qualities: [quality_named("1080p"), quality_named("720p")] }))))
+    assert w.name_text == "The news.ts" && w.qualities.len() == 3 && !w.can_check
+    w.quality = 2
+    w.folder_text = "D:\\Films"
+    w.choose_folder()
+    assert w.category.is_empty() || w.category == "Video"
+    w.password = "secret"
+    w.user = "me"
+    w.limited = true
+    w.checksum = "nonsense"
+    w.add(.Start)
+    // What is not offered does not count.
+    let r = adds(w) ?? abdm.manager.NewDownload { link: "" }
+    assert r.hls_variant == .Some("https://example.com/720p") && r.name == .Some("The news.ts") && r.folder == .Some("D:\\Films") && r.speed_limit == 512_000 && r.username == .Some("me") && r.checksum is .None && r.headers.len() == 1
+    w.not_added("")
+    w.connections = "99"
+    w.add(.Start)
+    assert w.problem.starts_with("Connections:") && w.shown_note().0 == .Bad
+}
+
+test "the window for a new download" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.letters.Gdi } {
+        for dark in [true, false] {
+            let (w, p) = (window(just("https://example.com/setup.exe"), true), pane(WIDTH, 218.0, dark))
+            defer { p.letters.end() }
+            let _ = once(mut p, 0.0, mut w)
+            // Enter comes too early.
+            key(mut p, .Return)
+            let _ = once(mut p, 100.0, mut w)
+            assert adds(w) is .None
+            abdm.bitmap.keep("add-looking-$dark", p)
+            w.answer(w.look, .Ok(named("setup.zip")))
+            for i in 1..4u32 { let _ = once(mut p, i.to_f64() * 600.0, mut w) }
+            abdm.bitmap.keep("add-$dark", p)
+
+            // Typing a link: it is looked at after a moment.
+            p.set_focus("link")
+            p.happen(.Typed { text: "?a=1" })
+            let look = w.look
+            let _ = once(mut p, 3000.0, mut w)
+            assert w.link_text == "https://example.com/setup.exe?a=1" && w.look == look
+            let _ = once(mut p, 3400.0, mut w)
+            assert w.look == look
+            let _ = once(mut p, 3600.0, mut w)
+            assert w.look != look && looks_at(w) == w.link_text
+            w.answer(w.look, .Ok(named("setup.zip")))
+            w.earlier(w.look, .Some("Already in your list as \"setup.zip\", finished 3 days ago, the file is still there (+2 more)"))
+
+            // Another folder, from the list.
+            click(mut p, 4000.0, mut w, "recent")
+            assert w.open == .Folders
+            abdm.bitmap.keep("add-folders-$dark", p)
+            click(mut p, 6000.0, mut w, "folder/3")
+            assert w.open == .Nothing
+            assert w.folder_text == w.folders[3]
+            assert w.category == "Compressed"
+            assert w.least_height() == 232.0
+            p.resize(WIDTH, 232.0, 1.5)
+            let _ = once(mut p, 7900.0, mut w)
+            click(mut p, 8000.0, mut w, "remember")
+            assert w.remember
+            abdm.bitmap.keep("add-notes-$dark", p)
+
+            // The queues.
+            click(mut p, 10000.0, mut w, "add")
+            assert w.open == .Queues
+            abdm.bitmap.keep("add-queues-$dark", p)
+            key(mut p, .Escape)
+            assert once(mut p, 12000.0, mut w) == .None && w.open == .Nothing
+            click(mut p, 12100.0, mut w, "add")
+            click(mut p, 14000.0, mut w, "queue/1")
+            assert (match adds(w) { .Some(r) => r.queue_id == .Some(7) && !r.start && r.folder == .Some(w.folders[3].clone()), .None => false })
+            if w.wishes[w.wishes.len() - 1] is .Add { remembered, .. } { assert remembered is .Some(_) }
+            w.not_added("This folder cannot be used: access is denied")
+
+            // The options.
+            click(mut p, 16000.0, mut w, "options")
+            assert w.open == .Options
+            click(mut p, 18000.0, mut w, "limited")
+            assert w.limited
+            abdm.bitmap.keep("add-options-$dark", p)
+            p.scroll_to("sheet", 500.0, 0.0)
+            for i in 0..2u32 { let _ = once(mut p, 20000.0 + i.to_f64() * 500.0, mut w) }
+            abdm.bitmap.keep("add-options-low-$dark", p)
+            click(mut p, 21000.0, mut w, "password")
+            p.happen(.Typed { text: "pä" })
+            let _ = once(mut p, 23000.0, mut w)
+            // What was found without a password does not need one.
+            assert w.password == "pä" && w.typing < 0.0
+            // A press beside the sheet closes it, and does nothing else.
+            p.happen(.MouseMoved { x: 60.0, y: 55.0 })
+            p.happen(.MouseDown { button: .Left, x: 60.0, y: 55.0, double: false, held: abdm.pane.Held {} })
+            let _ = once(mut p, 23100.0, mut w)
+            p.happen(.MouseUp { button: .Left, x: 60.0, y: 55.0 })
+            let _ = once(mut p, 23200.0, mut w)
+            assert w.open == .Nothing
+            click(mut p, 24000.0, mut w, "download")
+            assert (match adds(w) { .Some(r) => r.start && r.speed_limit == 512_000 && r.password == .Some("pä"), .None => false })
+            key(mut p, .Escape)
+            assert once(mut p, 26000.0, mut w) == .No
+        }
+    }
+}
+
+test "videos can be chosen from, and need programs first" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.letters.Gdi } {
+        let (w, p) = (window(just("https://example.com/watch?v=1"), false), pane(WIDTH, 218.0, true))
+        defer { p.letters.end() }
+        w.answer(w.look, .Err(Unknown { why: "This link is a web page, not a file. To save videos from pages like this:", needs_tools: true }))
+        for i in 0..3u32 { let _ = once(mut p, i.to_f64() * 600.0, mut w) }
+        abdm.bitmap.keep("add-setup", p)
+        click(mut p, 2000.0, mut w, "set up")
+        assert w.wishes[w.wishes.len() - 1] is .SetUp { .. }
+        w.was_set_up(w.look, "")
+        w.answer(w.look, .Ok(.Video { video: abdm.media.Info { title: "A talk", site: "Youtube", heights: [1080], duration: .Some(65.0) } }))
+        click(mut p, 4000.0, mut w, "options")
+        click(mut p, 6000.0, mut w, "quality")
+        assert w.above.has_list()
+        abdm.bitmap.keep("add-qualities", p)
+        click(mut p, 8000.0, mut w, "list/2")
+        assert !w.above.has_list() && w.quality == 2 && w.open == .Options
+    }
+}
+
+// -------------------------------------------------------------- many links
+
+priv fn words(unusable: u64, too_many: u64) -> str { in_words(abdm.extension.LeftOut { unusable, too_many }) }
+
+test "the list says what is not in it" {
+    assert words(0, 0) == "" && words(1, 0) == "1 link was left out: it cannot be used or was there twice." && words(3, 0) == "3 links were left out: they cannot be used or were there twice."
+    assert words(0, 1) == "1 link was left out: the list has room for 500." && words(2, 300) == "302 links were left out: some cannot be used or were there twice, and the list has room for 500."
+}
+
+test "known links are not chosen" {
+    let l = just("https://example.com/files/movie.mkv?x=1")
+    let (new, old) = (row_of(l, false), row_of(l, true))
+    assert new.name == "movie.mkv" && new.kind == .Video && new.chosen && !new.known && !old.chosen && old.known
+    l.suggested_name = .Some("My film.mp3")
+    assert row_of(l, false).name == "My film.mp3" && row_of(l, false).kind == .Music && row_of(just("https://example.com"), false).name == "download"
+}
+
+test "links show what they are" {
+    let l = just("https://me:secret@example.com/get?id=1")
+    l.suggested_name = .Some("Invoice \u{202E}fdp.exe")
+    let r = row_of(l, false)
+    assert r.name == "Invoice _fdp.exe" && r.kind == .Program && r.link == "https://example.com/get?id=1"
+}
+
+test "many problems are told in short" {
+    assert in_short(["1", "2"]) == "1\n2" && in_short(["1", "2", "3", "4", "5"]) == "1\n2\n3\n… and 2 more"
+}
+
+priv fn some_batch(names: Vec<str>) -> Batch {
+    let b = batch(some_settings(), queues(), true)
+    let links: Vec<(Link, bool)> = []
+    for name in names { links.push((just("https://example.com/$name"), name == "old.zip")) }
+    b.take_in(links, abdm.extension.LeftOut {})
+    b
+}
+priv fn picture(mut p: abdm.pane.Pane, ms: f64, mut b: Batch) -> abdm.small.Reply needs { abdm.letters.Gdi } { p.begin(ms); let reply = b.show(mut p); p.end(); reply }
+priv fn hit(mut p: abdm.pane.Pane, ms: f64, mut b: Batch, id: str) needs { abdm.letters.Gdi } { press(mut p, id); for i in 0..3u32 { let _ = picture(mut p, ms + i.to_f64() * 600.0, mut b) } }
+
+test "links that were chosen go to the list" {
+    let b = some_batch(["film.mkv", "old.zip", "film.mkv", "a.pdf"])
+    assert b.rows.len() == 3 && b.left_out.unusable == 1 && b.chosen() == 2
+    b.queue = 1
+    b.add(true)
+    assert !b.can_add
+    if b.wishes[0] is .Add { requests, folder } { assert requests.len() == 2 && requests[0].start && requests[1].link == "https://example.com/a.pdf" && requests[0].queue_id == .Some(7) && requests[0].folder is .None && folder is .None }
+    // One of them did not work: it stays chosen.
+    assert !b.added(["", "it is damaged"]) && b.can_add && b.problem == "https://example.com/a.pdf: it is damaged" && b.rows[0].known && b.chosen() == 1
+    b.by_type = false
+    b.folder = "Films"
+    b.add(false)
+    assert b.problem.contains("full path") && b.wishes.len() == 1
+    b.folder = " D:\\Films "
+    b.add(false)
+    if b.wishes[1] is .Add { requests, folder } { assert !requests[0].start && requests[0].folder == .Some("D:\\Films") && folder == .Some("D:\\Films") }
+    // More links have come meanwhile, so it stays open.
+    b.take_in([(just("https://example.com/new.zip"), false)], abdm.extension.LeftOut { too_many: 2 })
+    assert !b.added([""]) && b.chosen() == 1 && b.left_out.too_many == 2
+    b.add(false)
+    assert b.added([""])
+}
+
+test "the window for many links" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.letters.Gdi } {
+        for dark in [true, false] {
+            let names: Vec<str> = ["film.mkv", "old.zip", "film.mkv", "report with a long name.pdf"]
+            for i in 0..20u64 { names.push("picture-$i.jpg") }
+            let (b, p) = (some_batch(names), pane(BATCH_WIDTH, BATCH_HEIGHT, dark))
+            defer { p.letters.end() }
+            for i in 0..3u32 { let _ = picture(mut p, i.to_f64() * 500.0, mut b) }
+            abdm.bitmap.keep("batch-$dark", p)
+            let count = b.chosen()
+            hit(mut p, 2000.0, mut b, "link/0")
+            assert b.chosen() == count - 1
+            hit(mut p, 4000.0, mut b, "none")
+            assert b.chosen() == 0 && p.area_of("download").w <= 0.0
+            hit(mut p, 6000.0, mut b, "all")
+            assert b.chosen() == b.rows.len()
+            hit(mut p, 8000.0, mut b, "place")
+            hit(mut p, 10000.0, mut b, "list/1")
+            assert !b.by_type
+            b.go_on("https://example.com/a: one\nhttps://example.com/b: two\nhttps://example.com/c: three\n… and 2 more")
+            for i in 0..3u32 { let _ = picture(mut p, 12000.0 + i.to_f64() * 500.0, mut b) }
+            abdm.bitmap.keep("batch-folder-$dark", p)
+            hit(mut p, 14000.0, mut b, "browse")
+            assert b.wishes[0] is .Browse { .. }
+            hit(mut p, 16000.0, mut b, "download")
+            assert b.wishes[1] is .Add { .. }
+            key(mut p, .Escape)
+            assert picture(mut p, 18000.0, mut b) == .No
+        }
+    }
+}

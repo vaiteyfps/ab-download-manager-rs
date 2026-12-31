@@ -1,0 +1,225 @@
+/// What the parts of the app tell each other. The windows live in one task, which must never wait for the disk or the network.
+/// Everything that takes time is `Work` for other tasks, and what comes of it goes back as `News`.
+namespace abdm.app
+
+/// For the windows.
+pub enum News {
+    /// Show the main window, or bring it to the front.
+    Show
+    /// Links from the browser, or from an `abdm://` link.
+    Links { links: Vec<abdm.extension.Source>, left_out: abdm.extension.LeftOut }
+    Downloads { changed: Vec<abdm.manager.Snapshot>, removed: Vec<u64>, ended: Vec<abdm.manager.Snapshot>, running: (u64, u64) }
+    Queues
+    Settings
+    SpeedLimit
+    /// All downloads are finished.
+    AllDone
+    Browser { status: abdm.extension.Status }
+    /// Something went wrong that the user has to know.
+    Message { title: str, text: str }
+    /// The same, as a notification of Windows.
+    Notice { title: str, text: str }
+    /// How the programs for video sites come along.
+    Tools { what: str, received: u64, size: Option<u64> }
+    ToolsDone { removed: bool, why: str }
+    /// The settings were saved, or not.
+    Saved { why: str }
+    Offer { offer: abdm.clipboard.Offer }
+    /// These downloads may be started, or run already.
+    Ready { ids: Vec<u64>, running: bool }
+    /// A folder was chosen.
+    Folder { category: Option<u64>, folder: str }
+    /// A small picture of a file for a main window, if there is one.
+    Preview { window: u64, of: abdm.previews.Of, picture: Option<abdm.paint.Picture> }
+    /// Something for one of the compact windows.
+    ForWindow { window: u64, answer: Answer }
+    /// Links to pick from, each with whether it was downloaded before.
+    Many { links: Vec<(abdm.adding.Link, bool)>, left_out: abdm.extension.LeftOut, on_top: bool }
+    Update { update: abdm.home.Update }
+    Quit
+}
+
+/// For the other tasks.
+pub enum Work {
+    File { id: u64, how: abdm.files.How }
+    Website { link: str }
+    Restart { ids: Vec<u64> }
+    Delete { ids: Vec<u64>, files: bool }
+    Renew { id: u64, address: abdm.manager.NewAddress }
+    /// A link came while this download waits for a new address.
+    Compare { id: u64, link: abdm.extension.Source, left_out: abdm.extension.LeftOut }
+    /// Take over the changes of the settings that wait in the `State`.
+    SaveSettings
+    ChangeTools { remove: bool }
+    /// Another program has copied something.
+    Copied
+    DeepLink { link: str }
+    ChooseFolder { window: u64, category: Option<u64>, start: str }
+    TurnOff { action: abdm.power.Action }
+    Preview { window: u64, of: abdm.previews.Of, file: str }
+    CheckForUpdates
+    InstallUpdate
+    // For one of the compact windows:
+    Look { window: u64, look: u32, request: abdm.manager.NewDownload }
+    Earlier { window: u64, look: u32, link: str }
+    SetUp { window: u64, look: u32 }
+    AddOne { window: u64, request: abdm.manager.NewDownload, folder: str, remembered: Option<(str, str)> }
+    AddMany { window: u64, requests: Vec<abdm.manager.NewDownload>, folder: Option<str> }
+    ChooseFor { window: u64, parent: u64, start: str }
+    /// If it does not work, the user reads why under `title`.
+    FileFor { window: u64, id: u64, how: abdm.files.How, title: str, closes: bool }
+    /// Find out which of these links were downloaded before.
+    Known { links: Vec<abdm.adding.Link>, left_out: abdm.extension.LeftOut, on_top: bool }
+}
+
+/// A change of the settings.
+pub enum Change {
+    Edit { edit: abdm.home.Edit }
+    Key { key: str }
+    Theme { theme: abdm.settings.Theme }
+    /// Do not offer copied links any more.
+    NoOffers
+}
+
+/// What more than one task has to know.
+pub struct State {
+    pub test_copy: bool = false
+    /// Where the windows wait for news.
+    pub port: u64 = 0
+    pub leaving: bool = false
+    /// The news of the engine are passed on from now on.
+    pub listening: bool = false
+    pub when_done: abdm.power.Action = .Nothing
+    /// The last link that was offered, or that the app itself copied. It is not offered again.
+    pub copied: str = ""
+    /// The download that waits for a new address, and until when.
+    pub waiting: Option<(u64, u64)> = .None
+    pub changes: Vec<Change> = []
+    /// Which look at its link each window waits for.
+    pub looks: Vec<(u64, u32)> = []
+    /// What is known about new versions, and whether one is looked for or fetched right now.
+    pub update: abdm.home.Update = abdm.home.Update {}
+    pub updating: bool = false
+    /// Where a test copy gets updates: the address of a server, and the key they are signed with.
+    pub update_from: Option<(str, str)> = .None
+}
+
+pub shareable service Office {
+    fn put(news: News)
+    /// Everything there is, in the order it came.
+    fn collect() -> Vec<News>
+    fn give(work: Work)
+    /// Whether there is something to do. Waits for it, but not longer than this. Whoever hears of it has to `take` it.
+    fn is_wanted(ns: u64) -> bool
+    fn take() -> Option<Work>
+    fn state(f: (mut State) -> ())
+    /// Held while the settings are changed, so that no change undoes another.
+    fn lock_settings()
+    fn unlock_settings()
+}
+
+pub layer Office.Live: Office {
+    let messages: std.sync.Shared<std.sync.Mutex<Vec<News>>> = std.sync.Shared.new_mutex<Vec<News>>([])
+    let jobs: std.sync.Shared<std.sync.Mutex<Vec<Work>>> = std.sync.Shared.new_mutex<Vec<Work>>([])
+    let common: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
+    let bell: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let turn: std.sync.Semaphore = std.sync.Semaphore.new(1)
+    fn put(item: News) { std.sync.Shared.with_mutex<Vec<News>, ()>(messages) { mut all => all.push(item.clone()) } }
+    fn collect() -> Vec<News> { std.sync.Shared.with_mutex<Vec<News>, Vec<News>>(messages) { mut all => std.mem.replace(mut all, []) } }
+    fn give(item: Work) {
+        std.sync.Shared.with_mutex<Vec<Work>, ()>(jobs) { mut all => all.push(item.clone()) }
+        bell.release(1)
+    }
+    fn is_wanted(ns: u64) -> bool { bell.acquire_timeout(1, std.time.nanos(ns)) }
+    fn take() -> Option<Work> { std.sync.Shared.with_mutex<Vec<Work>, Option<Work>>(jobs) { mut all => (try all.remove(0)).ok() } }
+    fn state(f: (mut State) -> ()) { std.sync.Shared.with_mutex<State, ()>(common) { mut s => f(mut s) } }
+    fn lock_settings() { turn.acquire(1) }
+    fn unlock_settings() { turn.release(1) }
+}
+
+/// The next thing to do. Waits for it, but not longer than this.
+pub fn next_work(ns: u64) -> Option<Work> needs { Office } { if Office.is_wanted(ns) { Office.take() } else { .None } }
+
+/// Tell the windows something, and wake them.
+pub fn tell(news: News) needs { Office, abdm.desktop.Port } {
+    Office.put(news)
+    let port = 0u64
+    Office.state { mut s => port = s.port }
+    if port != 0 { let _ = abdm.desktop.post(port, abdm.desktop.Packet { hwnd: 0, msg: abdm.desktop.NEWS }) }
+}
+
+pub fn is_test_copy() -> bool needs { Office } { let out = false; Office.state { mut s => out = s.test_copy }; out }
+pub fn is_leaving() -> bool needs { Office } { let out = false; Office.state { mut s => out = s.leaving }; out }
+
+/// Change the settings, after every change that was asked for before.
+pub fn change(what: Change) needs { Office } {
+    Office.state { mut s => s.changes.push(what.clone()) }
+    Office.give(.SaveSettings)
+}
+
+/// Remember a link that was copied. Whether it was another one before.
+pub fn is_new_copy(link: str) -> bool needs { Office } {
+    let out = false
+    Office.state { mut s => { out = s.copied != link; s.copied = link.clone() } }
+    out
+}
+
+/// Put text on the clipboard. The app does not offer it to itself.
+pub fn copy(text: str) needs { Office, abdm.clipboard.Tools } {
+    let _ = is_new_copy(text.trim())
+    let _ = abdm.clipboard.set_text(text)
+}
+
+// -------------------------------------------------------------- a download that waits for a new address
+
+/// So long the next link from the browser may be meant for the download.
+const PATIENCE: u64 = 600_000_000_000
+
+pub fn wait_for_address(id: Option<u64>) needs { Office, std.sys.Clock } {
+    let until = std.sys.Clock.now() + PATIENCE
+    Office.state { mut s => s.waiting = (match id { .Some(id) => .Some((id, until)), .None => .None }) }
+}
+
+/// The download that waits for a new address.
+pub fn waiting() -> Option<u64> needs { Office, std.sys.Clock } {
+    let (now, out): (u64, Option<u64>) = (std.sys.Clock.now(), .None)
+    Office.state { mut s => if s.waiting is .Some(w) { if now < w.1 { out = .Some(w.0) } } }
+    out
+}
+
+test "news and work keep their order, and changes wait for their turn" {
+    provide { std.sys.Host, Office.Live, abdm.desktop.Port } {
+        tell(.Show)
+        tell(.Queues)
+        let news = Office.collect()
+        assert news.len() == 2 && news[0] is .Show && news[1] is .Queues && Office.collect().is_empty()
+        change(.NoOffers)
+        change(.Key { key: "k" })
+        assert next_work(0) is .Some(.SaveSettings) && next_work(0) is .Some(.SaveSettings) && next_work(1_000_000) is .None
+        Office.state { mut s => assert s.changes.len() == 2 && s.changes[1] is .Key { .. } }
+        assert is_new_copy("a") && !is_new_copy("a") && is_new_copy("b") && is_new_copy("a")
+    }
+}
+
+test "news wake the windows" {
+    provide { std.sys.Host, Office.Live, abdm.desktop.Port } {
+        let port = abdm.desktop.open_port()
+        defer { let _ = abdm.desktop.Port.close(port) }
+        Office.state { mut s => s.port = port }
+        tell(.Quit)
+        let e = abdm.desktop.wait_for(port, 1000)? ?? abdm.desktop.Packet { hwnd: 1, msg: 0 }
+        assert e.hwnd == 0 && e.msg == abdm.desktop.NEWS
+    }
+}
+
+test "a download waits for its new address, until it has one" {
+    provide { std.sys.Host, Office.Live } {
+        assert waiting() is .None
+        wait_for_address(.Some(7))
+        assert waiting() == .Some(7)
+        Office.state { mut s => s.waiting = .Some((7, 0)) }
+        assert waiting() is .None
+        wait_for_address(.None)
+        assert waiting() is .None
+    }
+}

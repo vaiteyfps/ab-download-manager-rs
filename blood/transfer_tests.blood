@@ -1,0 +1,62 @@
+namespace abdm.transfer
+
+/// Download a file from the test site. Returns what went wrong, or nothing if the file is as it should be.
+priv fn fetch(folder: str, id: u64, link: str, good: Vec<u8>, change: (mut Transfer) -> ()) -> str needs { Tools } {
+    match try begin(folder, id, link, good, change) { .Ok(_) => "", .Err(e) => e.text() }
+}
+
+priv fn begin(folder: str, id: u64, link: str, good: Vec<u8>, change: (mut Transfer) -> ()) needs { Tools } fails { abdm.failure.Error } {
+    let file = abdm.names.join(folder, "$id.part")
+    let client = abdm.net.client(abdm.settings.Proxy { mode: .None })?
+    let t = Transfer { id, client: client.clone(), link: abdm.request.new(link, [])?, file: file.clone(), connections: 8, split: .Some(65536), max_retries: 5 }
+    let info = abdm.probe.probe(t.client, t.link, true, { => false })?
+    t.resumable = info.resume_support
+    t.size = if info.resume_support { info.content_length } else { .None }
+    t.validator = info.validator()
+    change(mut t)
+    std.sys.Fs.write(file, []) catch { e => fail abdm.failure.of_file(e) }
+    abdm.live.begin(id, 1, 0, std.sys.Clock.now())
+    let table = abdm.parts.table(abdm.parts.initial(t.size, t.resumable, t.connections, t.split ?? 1024), std.sys.Clock.now())
+    abdm.live.change(id) { mut j => j.parts = table.clone() }
+    let result = try t.run()
+    let got = std.sys.Fs.read(file) ?? []
+    let _ = try std.sys.Fs.remove(file)
+    abdm.live.end(id, 1)
+    client.close()
+    result?
+    if got != good { fail .Storage { why: "the file is wrong: ${got.len()} bytes" } }
+}
+
+/// The same from a test site of its own, which only has this one visitor.
+priv fn case(folder: str, id: u64, how: str, good: Vec<u8>, change: (mut Transfer) -> ()) -> str needs { Tools, std.sys.Net } {
+    let site = abdm.site.new(good.clone())
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { _ => return "no server" }
+    defer { let _ = try std.sys.Net.close(move listener) }
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let (out, begun) = ("", std.sys.Clock.now())
+    scope {
+        let server = fork { site.run(listener) }
+        out = fetch(folder, id, "http://127.0.0.1:$port/a.bin$how", good, change)
+        site.stop(port)
+        std.tasks.Task.join_ok(move server)
+    }
+    "$how|$out|${(std.sys.Clock.now() - begun) / 1000000} ms|${site.requests.load(.SeqCst)} requests"
+}
+
+test "files arrive over many connections" {
+    provide { std.sys.Host, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        let good = abdm.site.bytes(5_000_000)
+        let results: Vec<str> = []
+        scope {
+            let post = fork { abdm.net.run() }
+            let cases: Vec<str> = ["", "?slow", "?no_ranges", "?no_length&no_ranges", "?flaky=3", "?max=3", "?max=2&refuse_with=403&slow", "?versioned&slow"]
+            results = std.tasks.for_n_bounded(cases.len(), 8) { i => case(folder, i, cases[i], good, { _ => () }) }
+            abdm.net.Post.finish()
+            std.tasks.Task.join_ok(move post)
+        }
+        std.sys.Fs.remove_tree(folder)?
+        let _ = dbg(results.clone())
+        for r in results { assert r.contains("||") }
+    }
+}

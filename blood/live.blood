@@ -1,0 +1,124 @@
+/// Live progress of the running downloads, shared between their jobs and everyone who shows it.
+namespace abdm.live
+
+/// What a running download is doing.
+@derive(Copy, Eq, std.Show)
+pub enum Activity { Receiving, Converting, Scanning, Extracting }
+
+/// How far a running download is, and what it is doing.
+pub struct Job {
+    pub id: u64
+    /// Which run of it this is: an old one that ends must not take the state of a new one with it.
+    pub run: u64
+    /// Files: their parts.
+    pub parts: abdm.parts.Table
+    /// Where the link leads to. All connections go there: one link can lead to many mirrors, and each of them
+    /// marks its copy of the file in its own way.
+    pub address: Option<abdm.request.Request> = .None
+    pub limiter: abdm.speed.Limiter
+    pub activity: Activity = .Receiving
+    /// Video streams: segments and bytes that are there.
+    pub segments_done: u32 = 0
+    pub segments: u32 = 0
+    pub stream_bytes: u64 = 0
+    /// Video sites: bytes received, and the size that is expected.
+    pub site_received: u64 = 0
+    pub site_total: Option<u64> = .None
+    /// Connections that are receiving right now.
+    pub connections: u32 = 0
+    /// Somebody wants it to stop.
+    pub stopping: bool = false
+    /// The first connection that failed for good. It stops the others.
+    pub failure: Option<abdm.failure.Error> = .None
+}
+
+/// Bytes received, however it is fetched.
+pub fn Job.downloaded(j: Job) -> u64 { j.parts.downloaded() + j.stream_bytes + j.site_received }
+
+pub struct All {
+    pub jobs: Vec<Job> = []
+    /// The limit for all downloads together.
+    pub limiter: abdm.speed.Limiter
+}
+
+pub fn All.place(a: All, id: u64) -> Option<u64> { a.jobs.find_index { j => j.id == id } }
+
+pub shareable service Jobs { fn change(f: (mut All) -> ()) }
+
+priv fn nothing() -> All { All { limiter: abdm.speed.limiter(0, 0) } }
+
+pub layer Jobs.Live: Jobs {
+    let state: std.sync.Shared<std.sync.Mutex<All>> = std.sync.Shared.new_mutex<All>(nothing())
+    fn change(f: (mut All) -> ()) { std.sync.Shared.with_mutex<All, ()>(state) { mut all => f(mut all) } }
+}
+
+/// Change something of a running download, if it still runs.
+pub fn change(id: u64, f: (mut Job) -> ()) needs { Jobs } {
+    Jobs.change { mut all => if all.place(id) is .Some(i) { f(mut all.jobs[i]) } }
+}
+
+pub fn begin(id: u64, run: u64, limit: u64, now: u64) needs { Jobs } {
+    Jobs.change { mut all =>
+        // An even newer one may have been here first.
+        if all.jobs.find_index({ j => j.id == id && j.run > run }) is .Some(_) { return }
+        all.jobs.retain { j => j.id != id }
+        all.jobs.push(Job { id, run, parts: abdm.parts.table([], now), limiter: abdm.speed.limiter(limit, now) })
+    }
+}
+
+pub fn end(id: u64, run: u64) needs { Jobs } { Jobs.change { mut all => all.jobs.retain { j => j.id != id || j.run != run } } }
+
+pub fn stop(id: u64) needs { Jobs } { change(id) { mut j => j.stopping = true } }
+
+/// Whether a download is to stop, or has gone.
+pub fn is_stopped(id: u64) -> bool needs { Jobs } {
+    let out = true
+    change(id) { mut j => out = j.stopping }
+    out
+}
+
+pub fn downloaded(id: u64) -> u64 needs { Jobs } {
+    let out: u64 = 0
+    change(id) { mut j => out = j.downloaded() }
+    out
+}
+
+/// Wait, unless it is to stop.
+pub fn pause(time: u64, stop: () -> bool) needs { std.tasks.Tasks, std.sys.Clock } fails { abdm.failure.Error } {
+    let end = std.sys.Clock.now() + time
+    while true {
+        if stop() { fail .Cancelled }
+        let now = std.sys.Clock.now()
+        if now >= end { return }
+        std.tasks.sleep(std.time.nanos(std.num.min(end - now, 50_000_000))) catch { std.tasks.Cancelled => fail .Cancelled }
+    }
+}
+
+/// Wait until both limits, that of all downloads and its own, let the bytes pass.
+pub fn acquire(id: u64, bytes: u64, stop: () -> bool) needs { Jobs, std.tasks.Tasks, std.sys.Clock } fails { abdm.failure.Error } {
+    for own in [false, true] {
+        let missing = bytes.to_f64()
+        while true {
+            let (wait, now): (Option<u64>, u64) = (.None, std.sys.Clock.now())
+            Jobs.change { mut all =>
+                if !own { wait = all.limiter.take(mut missing, now) } else if all.place(id) is .Some(i) { wait = all.jobs[i].limiter.take(mut missing, now) }
+            }
+            let .Some(time) = wait else { break }
+            pause(time, stop)?
+        }
+    }
+}
+
+/// Try until it works, or until it makes no sense any more.
+pub fn persistently<T>(retries: u32, stop: () -> bool, attempt: () -> std.Result<T, abdm.failure.Error>) -> T needs { std.tasks.Tasks, std.sys.Clock } fails { abdm.failure.Error } {
+    let row = abdm.retry.up_to(retries)
+    loop {
+        match attempt() {
+            .Ok(done) => return done
+            .Err(error) => {
+                let .Some(time) = row.pause_after(error, std.sys.Clock.now()) else { fail error }
+                pause(time, stop)?
+            }
+        }
+    }
+}

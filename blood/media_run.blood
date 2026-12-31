@@ -1,0 +1,261 @@
+/// Running yt-dlp: asking it what a page offers, and downloading with it.
+namespace abdm.media
+
+const PROBE_TIMEOUT: u64 = 90_000_000_000
+/// The largest page description that is accepted.
+const MAX_PAGE: u64 = 67_108_864
+/// Of the errors about a page, this much is read.
+const MAX_ERRORS: u64 = 1_048_576
+
+/// A download from a video site.
+pub struct Job {
+    /// The download that is told how far it is.
+    pub id: u64
+    /// The address of the page.
+    pub url: str
+    /// What to download.
+    pub format: str
+    /// Where the file is put together. What is there already is continued.
+    pub work_dir: str
+    /// Bytes per second; 0 = no limit.
+    pub rate_limit: u64 = 0
+    /// The proxy to connect through. (It may hold a password.)
+    pub proxy: Option<str> = .None
+}
+
+/// Ask what a page offers.
+pub fn probe(url: str, proxy: Option<str>, stop: () -> bool) -> Info needs { Tools } fails { abdm.failure.Error } {
+    let link = abdm.request.valid_link(url)?.href()
+    let programs = programs(stop)?
+    defer let_go()
+    let call = programs.ytdlp(proxy)
+    for arg in ["-J", "--no-playlist", "--flat-playlist", "--", link] { call.args.push(arg.clone()) }
+    let (end, is_late) = (std.sys.Clock.now() + PROBE_TIMEOUT, false)
+    let answer = try in_temp(call) { p => try abdm.process.run_apart(p, MAX_PAGE, MAX_ERRORS, { => is_late = std.sys.Clock.now() > end; is_late || stop() }) }
+    if is_late { fail problem("the site took too long to answer") }
+    let (code, said, errors) = answer?
+    if said.len() > MAX_PAGE { fail problem("the page description is too large") }
+    if code != 0 { fail failure(std.text.from_utf8_lossy(errors.view_of())) }
+    page_info(said.view_of())?
+}
+
+/// Download a video or its sound, and return the finished file (inside the job's `work_dir`).
+pub fn Job.download(j: Job, stop: () -> bool) -> str needs { Tools } fails { abdm.failure.Error } {
+    let programs = programs(stop)?
+    defer let_go()
+    let call = j.call(programs)?
+    let report = Report {}
+    let code = in_temp(call, { p => try abdm.process.follow(p, stop, { line => report.line(line, j.id) }) })?
+    if code != 0 { fail failure(report.error) }
+    let .Some(file) = finished_file(j.work_dir, report.file)? else { fail problem("yt-dlp finished but no file was found") }
+    file
+}
+
+// ------------------------------------------------------------------ the command
+
+priv fn Job.call(j: Job, programs: Programs) -> abdm.process.Program needs { Kept, abdm.process.Processes, abdm.windows.Windows } fails { abdm.failure.Error } {
+    if j.format == "mp3" && programs.ffmpeg is .None { fail problem("MP3 needs FFmpeg (Settings → Video sites)") }
+    let link = abdm.request.valid_link(j.url)?.href()
+    let call = programs.ytdlp(j.proxy)
+    match programs.ffmpeg {
+        .Some(ffmpeg) => { call.args.append_cloned(best_streams(j.format)); call.args.push("--ffmpeg-location"); call.args.push(ffmpeg.clone()) }
+        .None => call.args.append_cloned(whole_streams(j.format))
+    }
+    if j.rate_limit > 0 { call.args.push("--limit-rate"); call.args.push("${j.rate_limit}") }
+    // One job is one file: only the first video of a playlist.
+    for arg in ["--no-playlist", "--playlist-items", "1", "--no-simulate", "--no-mtime", "--continue"] { call.args.push(arg.clone()) }
+    call.args.append_cloned(report_arguments())
+    // The address comes last, and can never be taken for an option.
+    for arg in ["-o", "media.%(ext)s", "-P", j.work_dir.clone(), "--", link] { call.args.push(arg.clone()) }
+    call
+}
+
+/// yt-dlp, deaf to every configuration file and plugin on this PC. Its temporary folder is one of its own (see `in_temp`).
+priv fn Programs.ytdlp(p: Programs, proxy: Option<str>) -> abdm.process.Program needs { Kept, abdm.process.Processes, abdm.windows.Windows } {
+    let number: u64 = 0
+    Kept.change { mut d => { number = d.next_temp; d.next_temp += 1 } }
+    let temp = abdm.names.join(p.temp, "$number")
+    let call = abdm.process.Program {
+        path: p.ytdlp.clone(), args: ["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8", "--color", "never", "--no-warnings"]
+        // It looks for helper programs in the folder where it runs, too. In this one is only what the app has put there. In a
+        // download folder, one could have come with a download.
+        folder: abdm.names.folder_of(p.ytdlp)
+        environment: .Some(abdm.process.environment_with(["PYTHONUTF8=1", "PYTHONIOENCODING=utf-8", "TMP=$temp", "TEMP=$temp"]))
+        errors_apart: true
+    }
+    // The proxy's address may hold a password, so it is not an argument: it reads this one option as if it was in a
+    // configuration file.
+    if proxy is .Some(address) {
+        call.given = "--proxy ${in_quotes(address)}\n"
+        call.args.push("--config-locations")
+        call.args.push("-")
+    }
+    call
+}
+
+/// `text` as one value in a configuration file of yt-dlp, which is read like a shell command.
+priv fn in_quotes(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// yt-dlp's arguments for the best streams of a page, which FFmpeg joins or converts.
+priv fn best_streams(format: str) -> Vec<str> {
+    if format == "mp3" { return ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"] }
+    if format == "audio" { return whole_streams(format) }
+    ["-f", "bv*+ba/b", "-S", "${size_order(format)},vcodec:h264,acodec:aac", "--merge-output-format", "mp4/mkv"]
+}
+
+/// Which size of a video yt-dlp prefers: the largest up to the chosen one, or else the smallest above it. For this it looks at
+/// the shorter side, so 1080p is right for an upright video, too. (With a condition like `[height<=1080]` only the small versions
+/// of that would be left.)
+priv fn size_order(format: str) -> str { match height(format) { .Some(lines) => "res:$lines", .None => "res" } }
+
+/// yt-dlp's arguments for a stream that needs no FFmpeg: for a video, one that already has its sound.
+priv fn whole_streams(format: str) -> Vec<str> {
+    let out: Vec<str> = ["-f", if is_audio(format) { "ba[ext=m4a]/ba/b" } else { "b" }]
+    if height(format) is .Some(_) { out.push("-S"); out.push(size_order(format)) }
+    out
+}
+
+// ------------------------------------------------------------------ the process
+
+/// Run a program that has a temporary folder of its own (`TEMP`), which is deleted when it has ended.
+///
+/// `yt-dlp.exe` unpacks itself into it at every start, and deletes that when it ends by itself, but not when it is stopped. So
+/// every pause would leave it in `%TEMP%`.
+priv fn in_temp<T>(p: abdm.process.Program, run: (abdm.process.Program) -> std.Result<T, abdm.failure.Error>) -> T needs { std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let temp = ""
+    if p.environment is .Some(lines) { for line in lines { if line.starts_with("TEMP=") { temp = line[5..line.len()].clone() } } }
+    std.sys.Fs.make_dir_all(temp) catch { e => fail problem("yt-dlp could not be started: ${abdm.failure.of_file(e).text()}") }
+    let result = run(p)
+    // Programs that were ended a moment ago may still hold their files.
+    for _ in 0..30u32 { if (try abdm.windows.delete_folder(temp)) is .Ok(_) { break }; abdm.windows.Windows.sleep(100) }
+    result?
+}
+
+// ------------------------------------------------------------------ the finished file
+
+/// The file yt-dlp reported, if it really is in `folder`; otherwise the largest finished one there.
+priv fn finished_file(folder: str, reported: Option<str>) -> Option<str> needs { std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    let real = std.sys.Fs.resolve(folder) catch { e => fail abdm.failure.of_file(e) }
+    let (best, size, name): (Option<str>, u64, str) = (.None, 0, "")
+    if reported is .Some(file) {
+        // Links in its path lead away from here.
+        if (try std.sys.Fs.resolve(file)) is .Ok(found) { if abdm.names.folder_of(found).lower() == real.lower() { name = abdm.names.file_name(found) } }
+    }
+    for one in abdm.windows.found_in(abdm.windows.units(folder))? {
+        if one.is_folder() || one.is_link() { continue }
+        if one.name == name { return .Some(abdm.names.join(folder, name)) }
+        if is_finished(one.name) && (best is .None || one.size >= size) { best = .Some(abdm.names.join(folder, one.name)); size = one.size }
+    }
+    best
+}
+
+/// Whether this is the name of a finished download, not of something in between.
+priv fn is_finished(name: str) -> bool {
+    let name = name.lower()
+    name.starts_with("media.") && !name.ends_with(".part") && !name.ends_with(".ytdl") && !name.contains(".temp.")
+}
+
+// ------------------------------------------------------------------ tests
+
+priv fn in_a_row(words: Vec<str>) -> str { let out = ""; for word in words { if !out.is_empty() { out.push(" ") }; out.push(word) }; out }
+
+test "formats choose streams" {
+    for (format, best, whole) in [
+        ("best", "-f bv*+ba/b -S res,vcodec:h264,acodec:aac --merge-output-format mp4/mkv", "-f b")
+        ("720p", "-f bv*+ba/b -S res:720,vcodec:h264,acodec:aac --merge-output-format mp4/mkv", "-f b -S res:720")
+        ("audio", "-f ba[ext=m4a]/ba/b", "-f ba[ext=m4a]/ba/b")
+    ] { assert in_a_row(best_streams(format)) == best && in_a_row(whole_streams(format)) == whole }
+    assert in_a_row(best_streams("mp3")) == "-f ba/b -x --audio-format mp3 --audio-quality 0"
+}
+
+test "only finished files in the folder count" {
+    provide { std.sys.Host, abdm.windows.Windows } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        let (folder, outside) = (abdm.names.join(dir, "work"), abdm.names.join(dir, "media.mp4"))
+        std.sys.Fs.create_dir(folder)?
+        std.sys.write_text(outside, "somewhere else")?
+        assert finished_file(folder, .Some(outside.clone()))? is .None
+        for (name, size) in [("media.mp4", 5u64), ("media.mkv", 9), ("media.f251.webm.part", 99), ("media.mp4.ytdl", 99), ("media.temp.mp4", 99), ("other.mp4", 99)] {
+            std.sys.Fs.write(abdm.names.join(folder, name), Vec.filled<u8>(size, 0))?
+        }
+        std.sys.Fs.create_dir(abdm.names.join(folder, "media.folder"))?
+        let (first, second) = (abdm.names.join(folder, "media.mp4"), abdm.names.join(folder, "media.mkv"))
+        assert finished_file(folder, .Some(first.clone()))? == .Some(first)
+        // The largest instead.
+        assert finished_file(folder, .Some(outside.clone()))? == .Some(second.clone())
+        assert finished_file(folder, .Some(abdm.names.join(folder, "gone.mp4")))? == .Some(second.clone())
+        assert finished_file(folder, .Some("$folder\\..\\media.mp4"))? == .Some(second.clone())
+        assert finished_file(folder, .None)? == .Some(second)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+/// Tools with `tar.exe` in the place of yt-dlp. Returns the data folder.
+priv fn with_tar() -> str needs { Bench } fails { abdm.failure.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+    open(dir)
+    std.sys.Fs.make_dir_all(abdm.names.join(dir, "tools"))?
+    let _ = std.sys.Fs.copy_file(abdm.names.join(abdm.process.system_folder() ?? "", "tar.exe"), path("yt-dlp.exe"))?
+    let hash = abdm.checksum.sha256(path("yt-dlp.exe"))?
+    record({ mut s => s.ytdlp = .Some(Installed { version: "1", hashes: [["yt-dlp.exe", hash.clone()]] }) })?
+    dir
+}
+
+/// Like yt-dlp, which unpacks itself when it starts.
+test "what a stopped program has unpacked is deleted" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        let temp = abdm.names.join(dir, "1")
+        std.sys.write_text(abdm.names.join(dir, "unpack.cmd"), "@echo x> \"%TEMP%\\library.dll\"\r\n@echo unpacked\r\n@ping -n 30 127.0.0.1 >nul\r\n")?
+        let p = abdm.process.Program {
+            path: abdm.names.join(abdm.process.system_folder() ?? "", "cmd.exe"), args: ["/d", "/c", ".\\unpack.cmd"], folder: dir.clone()
+            environment: .Some(abdm.process.environment_with(["TEMP=$temp"])), errors_apart: true
+        }
+        let (was_there, is_over) = (false, std.sync.Atomic.new(false))
+        let result = try in_temp(p) { p => try abdm.process.follow(p, { => is_over.load(.SeqCst) }, { line =>
+            if line == "unpacked" { was_there = is_file(abdm.names.join(temp, "library.dll")); is_over.store(true, .SeqCst) }
+        }) }
+        assert result is .Err(.Cancelled) && was_there && !(std.sys.Fs.exists(temp) ?? true)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "yt-dlp gets exactly these arguments" {
+    provide { std.sys.Host, Kept.Live, abdm.process.Processes, abdm.windows.Windows, abdm.live.Jobs.Live, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, std.tasks.PoolTasks } {
+        let dir = with_tar()?
+        let all = programs({ => false })?
+        let j = Job { id: 1, url: "https://example.com/watch?v=1", format: "best", work_dir: dir.clone(), rate_limit: 1000, proxy: .Some("http://me:se\"cret\\@proxy:8080") }
+        let call = j.call(all)?
+        // Never in the download folder.
+        assert call.folder == "$dir\\tools"
+        let wanted: Vec<str> = ["--ignore-config", "--no-plugin-dirs", "--encoding", "utf-8", "--color", "never", "--no-warnings", "--config-locations", "-", "-f", "b", "--limit-rate", "1000", "--no-playlist", "--playlist-items", "1", "--no-simulate", "--no-mtime", "--continue"]
+        wanted.append_cloned(report_arguments())
+        for more in ["-o", "media.%(ext)s", "-P", dir.clone(), "--", "https://example.com/watch?v=1"] { wanted.push(more.clone()) }
+        assert call.args == wanted
+        // The password stays out of the arguments, which every program on the PC can see.
+        assert call.given == "--proxy \"http://me:se\\\"cret\\\\@proxy:8080\"\n"
+        j.url = "--exec=calc"
+        assert (match try j.call(all) { .Err(e) => e.text().contains("address"), .Ok(_) => false })
+        j.url = "https://example.com/"
+        j.format = "mp3"
+        assert (match try j.call(all) { .Err(e) => e.text() == "MP3 needs FFmpeg (Settings → Video sites)", .Ok(_) => false })
+        assert all.ytdlp(.None).given.is_empty()
+        let_go()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a program that fails says why" {
+    provide { std.sys.Host, Kept.Live, abdm.process.Processes, abdm.windows.Windows, abdm.live.Jobs.Live, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, std.tasks.PoolTasks } {
+        let dir = with_tar()?
+        // It does not know yt-dlp's arguments, and ends with a hint where to find its own.
+        let why = match try probe("https://example.com/", .None, { => false }) { .Ok(_) => "it worked", .Err(e) => e.text() }
+        assert why.contains("--help")
+        assert (try probe("file:///c:/x", .None, { => false })) is .Err(.InvalidLink { .. })
+        // Nothing runs any more, and nothing is left.
+        assert (std.sys.Fs.list(path("temp"))?).is_empty()
+        uninstall({ => false })?
+        assert (match try probe("https://example.com/", .None, { => false }) { .Err(e) => e.text().contains("not set up yet"), .Ok(_) => false })
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

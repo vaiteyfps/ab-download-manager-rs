@@ -1,0 +1,513 @@
+/// Starting, pausing, restarting and removing downloads, and their queues.
+namespace abdm.manager
+
+/// How long a download may take to stop (it saves its progress first).
+const STOP_TIMEOUT: u64 = 15_000_000_000
+
+/// Where an unfinished download is found now. Only the link is needed.
+pub struct NewAddress {
+    pub link: str
+    pub headers: Map<str, str> = Map.new<str, str>()
+    pub download_page: Option<str> = .None
+    pub user_agent: Option<str> = .None
+}
+
+/// Start a download, or go on with it.
+pub fn start(id: u64) needs { Core } fails { abdm.failure.Error } {
+    let is_running = false
+    Store.change { mut w =>
+        let _ = w.held.remove(id)
+        is_running = w.is_running(id)
+        if !is_running { let _ = w.by_queue.remove(id) }
+    }
+    if !is_running { launch(id, .None)? }
+}
+
+/// `queue`: it is its turn in this queue.
+priv fn launch(id: u64, queue: Option<u64>) needs { Core } fails { abdm.failure.Error } {
+    let .Some(d) = item(id) else { fail .NotFound { id } }
+    if d.status == .Completed && exists(d.final_path()) { return }
+    let (now, clock, started, run) = (abdm.clock.now_millis(), std.sys.Clock.now(), false, 0u64)
+    Store.change { mut w =>
+        // Checked again, now that the state cannot change: the user may have paused the download or stopped the queue
+        // since it was picked, or others were started.
+        let fits = !w.is_running(id) && w.before_closing is .None && (match queue { .Some(q) => w.can_wait(id) && w.has_room(q), .None => true })
+        if fits { if w.place(id) is .Some(i) {
+            if queue is .Some(_) { let _ = w.by_queue.insert(id) }
+            w.items[i].status = .Downloading
+            w.items[i].error = .None
+            w.items[i].error_code = .None
+            w.items[i].complete_time = .None
+            w.items[i].scan = .None
+            if w.items[i].start_time is .None { w.items[i].start_time = .Some(now) }
+            w.items[i].last_try = .Some(now)
+            w.running.push(Running { id, run: w.next_run })
+            run = w.next_run
+            w.next_run += 1
+            w.save_soon(clock)
+            w.emit(.Changed { id })
+            started = true
+        } }
+    }
+    if !started { return }
+    abdm.live.begin(id, run, d.speed_limit, clock)
+    Store.change { mut w => w.to_run.push((id, run)) }
+    Store.ring()
+    Store.ring_saver()
+}
+
+/// Tell a download to stop, if it runs. Returns that run.
+priv fn cancel(id: u64) -> Option<u64> needs { Store, abdm.live.Jobs } {
+    let run: Option<u64> = .None
+    Store.change { mut w => if w.run_of(id) is .Some(r) { w.running[r].stopping = true; run = .Some(w.running[r].run) } }
+    if run is .Some(_) { abdm.live.stop(id) }
+    run
+}
+
+/// Pause a download. A queue will not start it again by itself.
+pub fn pause(id: u64) needs { Core } fails { abdm.failure.Error } {
+    let (found, is_running) = (false, false)
+    Store.change { mut w => if w.place(id) is .Some(i) {
+        found = true
+        if w.items[i].status == .Added { w.items[i].status = .Paused }
+        let _ = w.held.insert(id)
+        is_running = w.is_running(id)
+        // One that runs reports the change once it has stopped.
+        if !is_running { w.emit(.Changed { id }) }
+    } }
+    if !found { fail .NotFound { id } }
+    if is_running { let _ = cancel(id) } else { save_soon() }
+}
+
+/// Throw away what was downloaded so far and download the file again from the start (it changed on the server, or
+/// what arrived was damaged).
+pub fn restart(id: u64) needs { Core } fails { abdm.failure.Error } {
+    stop_for_good(id)?
+    forget_progress(id)?
+    start(id)?
+}
+
+const STILL_BUSY: str = "the download is still busy; try again in a moment"
+
+priv fn forget_progress(id: u64) needs { Core } fails { abdm.failure.Error } {
+    let .Some(before) = item(id) else { fail .NotFound { id } }
+    // The whole file is there, but not finished: a threat was found in it, for example. It must not stay beside the
+    // new one.
+    if before.received { delete_files(before)? }
+    Store.lock(SAVING_PARTS)
+    defer Store.unlock(SAVING_PARTS)
+    let (problem, storage) = ("", no_storage())
+    Store.change { mut w =>
+        storage = w.storage.clone()
+        match w.place(id) {
+            .None => { problem = "the download is not on the list" }
+            .Some(_) if w.is_running(id) => { problem = STILL_BUSY }
+            .Some(i) if w.items[i].status == .Completed => { problem = "the download is finished" }
+            .Some(i) => {
+                before = w.items[i].clone()
+                w.items[i].content_length = .None
+                w.items[i].server_etag = .None
+                w.items[i].server_last_modified = .None
+                w.items[i].hls_progress = .None
+                w.items[i].received = false
+                w.items[i].renewed = .None
+                w.items[i].arrived_as = .None
+                w.items[i].sound = .None
+                w.items[i].extracted = .None
+                if w.items[i].media is .Some(m) { w.items[i].media = .Some(abdm.item.Media { format: m.format.clone(), title: m.title.clone() }) }
+                let _ = w.saved_parts.shift_remove(id)
+            }
+        }
+    }
+    if !problem.is_empty() { fail .InvalidArgument { why: problem } }
+    storage.delete_parts(id)
+    remove_unfinished_files(before)
+}
+
+/// Remove a download. What it left unfinished is deleted (also a file with a threat, which never counts as
+/// finished), and with `delete_file` the finished file is, too. Fails if the file cannot be deleted: then the
+/// download stays on the list.
+pub fn remove(id: u64, delete_file: bool) needs { Core } fails { abdm.failure.Error } {
+    stop_for_good(id)?
+    let .Some(d) = item(id) else { fail .NotFound { id } }
+    if d.received || (delete_file && d.status == .Completed) { delete_files(d)? }
+    // The regular save of the progress looks at the list, too.
+    Store.lock(SAVING_PARTS)
+    let run = cancel(id)
+    let (gone, storage) = (d.clone(), no_storage())
+    Store.change { mut w => { storage = w.storage.clone(); gone = w.remove(id) ?? d.clone() } }
+    Store.unlock(SAVING_PARTS)
+    // It did not stop in time, or was started meanwhile. It could make its files anew until it ends.
+    if run is .Some(_) { wait_for_job(id) }
+    Store.lock(SAVING_PARTS)
+    storage.delete_parts(id)
+    remove_unfinished_files(gone)
+    Store.unlock(SAVING_PARTS)
+    save_soon()
+    emit(.Removed { id })
+    let _ = advance_queue(gone.queue_id)
+}
+
+/// Stop a download, and keep the queues from starting it again.
+priv fn stop_for_good(id: u64) needs { Core } fails { abdm.failure.Error } {
+    let found = false
+    Store.change { mut w => if w.place(id) is .Some(_) { found = true; let _ = w.held.insert(id) } }
+    if !found { fail .NotFound { id } }
+    stop(id)
+}
+
+/// Stop a download if it runs, and wait until its progress is saved.
+priv fn stop(id: u64) needs { Core } {
+    let .Some(run) = cancel(id) else { return }
+    wait_while { => is_same_run(id, run) }
+}
+
+/// Wait until the task of a download that is not on the list any more has ended.
+priv fn wait_for_job(id: u64) needs { Core } {
+    wait_while { => has_job(id) }
+}
+
+priv fn is_same_run(id: u64, run: u64) -> bool needs { Store } {
+    let out = false
+    Store.change { mut w => out = (match w.run_of(id) { .Some(r) => w.running[r].run == run, .None => false }) }
+    out
+}
+
+priv fn has_job(id: u64) -> bool needs { abdm.live.Jobs } {
+    let out = false
+    abdm.live.Jobs.change { mut all => out = all.place(id) is .Some(_) }
+    out
+}
+
+priv fn is_any_running() -> bool needs { Store } {
+    let out = false
+    Store.change { mut w => out = !w.running.is_empty() }
+    out
+}
+
+priv fn wait_while(busy: () -> bool) needs { std.sys.Clock, std.tasks.Tasks } {
+    let end = std.sys.Clock.now() + STOP_TIMEOUT
+    while busy() && std.sys.Clock.now() < end { let _ = try std.tasks.sleep(std.time.millis(5)) }
+}
+
+/// Stop every download and every queue.
+pub fn pause_all() needs { Core } {
+    let ids: Vec<u64> = []
+    Store.change { mut w =>
+        let waiting: Vec<u64> = []
+        // The queues first, or they would start the next download as soon as one stops.
+        for q in 0..w.queues.len() {
+            if !w.queues[q].active { continue }
+            w.queues[q].active = false
+            for id in w.queues[q].items { waiting.push(id) }
+        }
+        for r in w.running { ids.push(r.id) }
+        w.emit(.QueuesChanged)
+        for id in waiting { w.emit(.Changed { id }) }
+    }
+    for id in ids { let _ = cancel(id) }
+}
+
+/// Go on with what was running when the app was closed, or crashed. What the user had paused stays paused, and a queue
+/// that would not run at this time does not either. The app calls this once, after its start. Returns how many
+/// downloads there were.
+pub fn go_on() -> u64 needs { Core } {
+    let (now, running, in_queue): (abdm.clock.Minute, Vec<u64>, Vec<u64>) = (abdm.clock.local_minute(), [], [])
+    Store.change { mut w =>
+        for i in 0..w.items.len() {
+            let was = w.items[i].interrupted
+            w.items[i].interrupted = .None
+            if !is_unfinished(w.items[i].status) { continue }
+            let is_open = match w.queue(w.items[i].queue_id) { .Some(q) => w.queues[q].schedule.is_open_at(now.weekday(), now.of_day()), .None => false }
+            if was == .Some(.Running) { running.push(w.items[i].id) }
+            if was == .Some(.InQueue) && is_open { in_queue.push(w.items[i].id) }
+        }
+    }
+    for id in running { let _ = try start(id) }
+    start_in_turn(in_queue)
+    running.len() + in_queue.len()
+}
+
+const NO_NEW_ADDRESS: str = "this download cannot get a new address"
+
+/// Give a download a new address, because the old one does not work any more, and go on where it stopped. Before that,
+/// the engine makes sure that the same file is there.
+pub fn renew(id: u64, new: NewAddress) needs { Core } fails { abdm.failure.Error } {
+    let request = abdm.request.new(new.link, header_list(new.headers))?
+    request.set_agent(new.user_agent)?
+    let .Some(d) = item(id) else { fail .NotFound { id } }
+    if d.kind != .Http || d.status == .Completed || d.received { fail .InvalidArgument { why: NO_NEW_ADDRESS } }
+    stop_for_good(id)?
+    let problem = ""
+    Store.change { mut w =>
+        match w.place(id) {
+            .None => { problem = NO_NEW_ADDRESS }
+            .Some(_) if w.is_running(id) => { problem = STILL_BUSY }
+            .Some(i) if w.items[i].status == .Completed || w.items[i].received => { problem = NO_NEW_ADDRESS }
+            .Some(i) => {
+                let is_same_server = match try std.url.parse(w.items[i].link) { .Ok(old) => abdm.request.is_same_server(old, request.url), .Err(_) => false }
+                if request.sign_in is .Some(pair) {
+                    w.items[i].username = .Some(pair.0.clone())
+                    w.items[i].password = if pair.1.is_empty() { .None } else { .Some(pair.1.clone()) }
+                } else if !is_same_server {
+                    // Another server must not hear the password of this one.
+                    w.items[i].username = .None
+                    w.items[i].password = .None
+                }
+                w.items[i].link = request.url.href()
+                w.items[i].headers = new.headers.clone()
+                if new.user_agent is .Some(_) { w.items[i].user_agent = new.user_agent.clone() }
+                if new.download_page is .Some(page) { if (try abdm.request.valid_link(page)) is .Ok(_) { w.items[i].download_page = .Some(page.clone()) } }
+                w.items[i].renewed = .Some(true)
+            }
+        }
+    }
+    if !problem.is_empty() { fail .InvalidArgument { why: problem } }
+    start(id)?
+}
+
+priv fn header_list(headers: Map<str, str>) -> Vec<abdm.request.Header> {
+    let out: Vec<abdm.request.Header> = []
+    for name in headers.keys() { out.push(abdm.request.Header { name: name.clone(), value: headers.get_cloned(name) ?? "" }) }
+    out
+}
+
+/// Stop everything, and save it, but stay ready: before the PC sleeps.
+pub fn rest() needs { Core } {
+    pause_all()
+    wait_while { => is_any_running() }
+    save_lists_or_log()
+    save_settings_or_log()
+}
+
+/// Stop everything, and wait until all progress is saved. For closing the app: `run` ends then.
+pub fn shutdown() needs { Core } {
+    Store.change { mut w => if w.before_closing is .None { w.before_closing = .Some(w.under_way()) } }
+    pause_all()
+    wait_while { => is_any_running() }
+    // This is the last word: a save that was asked for before does not come any more after it.
+    save_lists_or_log()
+    save_settings_or_log()
+    Store.change { mut w => { w.closed = true; w.lists_due = .None; w.settings_due = false } }
+    Store.ring()
+    Store.ring_saver()
+}
+
+/// Change a download's own speed limit (bytes per second; 0 = no limit). Applies at once.
+pub fn set_speed_limit(id: u64, limit: u64) needs { Core } fails { abdm.failure.Error } {
+    let _ = change_item(id) { mut d => d.speed_limit = limit }?
+    abdm.live.change(id) { mut j => j.limiter.rate = limit }
+}
+
+/// Change how many connections a download uses, from its next start on.
+pub fn set_connections(id: u64, connections: u32) needs { Core } fails { abdm.failure.Error } {
+    let _ = change_item(id) { mut d => d.connections = .Some(std.num.clamp(connections, 1, abdm.settings.MOST_CONNECTIONS)) }?
+}
+
+/// Change something about a download, save it and tell everyone. Returns the new state.
+priv fn change_item(id: u64, f: (mut abdm.item.Item) -> ()) -> abdm.item.Item needs { Store, std.sys.Clock } fails { abdm.failure.Error } {
+    let (out, now): (Option<abdm.item.Item>, u64) = (.None, std.sys.Clock.now())
+    Store.change { mut w => if w.place(id) is .Some(i) {
+        f(mut w.items[i])
+        out = .Some(w.items[i].clone())
+        w.save_soon(now)
+        w.emit(.Changed { id })
+    } }
+    Store.ring_saver()
+    let .Some(d) = out else { fail .NotFound { id } }
+    d
+}
+
+/// Delete the files of a download that have their final names: the file itself, and the sound of a stream if that has
+/// its own. As long as one still has its temporary name, a file with its final name belongs to somebody else.
+priv fn delete_files(d: abdm.item.Item) needs { std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    if d.arrived_as is .None || !exists(d.temp_path()) { delete(d.final_path())? }
+    if d.sound_path() is .Some(sound) { if !exists(d.sound_temp_path()) { delete(sound)? } }
+}
+
+/// Delete a file that the user wants to be gone. It may be gone already. A virus scanner or a backup may hold it for a
+/// moment.
+priv fn delete(file: str) needs { std.sys.Fs, abdm.windows.Windows } fails { abdm.failure.Error } {
+    for attempt in 0..15u32 {
+        match try std.sys.Fs.remove(file) {
+            .Ok(_) => return
+            .Err(e) => {
+                if e.kind == .NotFound { return }
+                if attempt == 14 { fail .Io { why: "\"${abdm.names.file_name(file)}\" could not be deleted: ${reason(abdm.failure.of_file(e))}", full: false } }
+                abdm.windows.Windows.sleep(100)
+            }
+        }
+    }
+}
+
+priv fn reason(e: abdm.failure.Error) -> str { match e { .Io { why, .. } => why.clone(), _ => e.text() } }
+
+/// Delete everything an unfinished download left in its folder.
+priv fn remove_unfinished_files(d: abdm.item.Item) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(d.temp_path())
+    for folder in [d.stream_folder(), d.site_folder(), abdm.names.join(d.folder, ".abdm-extract-${d.id}")] { let _ = try std.sys.Fs.remove_tree(folder) }
+}
+
+// -------------------------------------------------------------- queues
+
+priv fn checked_name(name: str) -> str fails { abdm.failure.Error } {
+    let name = name.trim()
+    if name.is_empty() || name.len() > 100 { fail .InvalidArgument { why: "queue name must be 1-100 characters" } }
+    name.clone()
+}
+
+/// Whether a download has failed for a reason that can be gone the next time, without the user doing anything about it:
+/// the network, a busy server, or a drive that was not there.
+priv fn failed_for_now(d: abdm.item.Item) -> bool { d.status == .Error && (match d.error_code { .Some(name) => abdm.failure.kind_named(name).may_pass(), .None => false }) }
+
+/// Save the queues and tell everyone. What it means for a running queue, the ticker finds out.
+priv fn queues_changed() needs { Store, std.sys.Clock } { save_soon(); emit(.QueuesChanged) }
+
+/// Add an empty queue that runs `at_once` downloads at the same time.
+pub fn create_queue(name: str, at_once: u32) -> u64 needs { Store, std.sys.Clock } fails { abdm.failure.Error } {
+    let name = checked_name(name)?
+    let id: u64 = 1
+    Store.change { mut w =>
+        if !w.queues.is_empty() { id = w.queues[w.queues.len() - 1].id + 1 }
+        w.queues.push(abdm.queue.new(id, name, at_once))
+    }
+    queues_changed()
+    id
+}
+
+/// Change a queue's name and how many of its downloads run at the same time.
+pub fn update_queue(id: u64, name: str, at_once: u32) needs { Store, std.sys.Clock } fails { abdm.failure.Error } {
+    let name = checked_name(name)?
+    change_queue(id) { mut q => { q.name = name.clone(); q.max_concurrent = abdm.queue.at_once_in_range(at_once) } }?
+}
+
+/// Set when a queue starts and stops by itself.
+pub fn set_queue_schedule(id: u64, schedule: abdm.queue.Schedule) needs { Store, std.sys.Clock } fails { abdm.failure.Error } {
+    let schedule = schedule.sanitized()
+    change_queue(id) { mut q => q.schedule = schedule.clone() }?
+}
+
+priv fn change_queue(id: u64, f: (mut abdm.queue.Queue) -> ()) needs { Store, std.sys.Clock } fails { abdm.failure.Error } {
+    let found = false
+    Store.change { mut w => if w.queue(id) is .Some(q) { found = true; f(mut w.queues[q]) } }
+    if !found { fail .QueueNotFound { id } }
+    queues_changed()
+}
+
+/// Delete a queue; its downloads move to the main queue.
+pub fn delete_queue(id: u64) needs { Store, std.sys.Clock } fails { abdm.failure.Error } {
+    if id == abdm.queue.MAIN { fail .InvalidArgument { why: "the main queue cannot be deleted" } }
+    let (found, moved): (bool, Vec<u64>) = (false, [])
+    Store.change { mut w => if w.queue(id) is .Some(q) {
+        found = true
+        moved = w.queues[q].items.clone()
+        for d in moved { let _ = try w.move_to_queue(d, abdm.queue.MAIN) }
+        w.queues.retain { other => other.id != id }
+    } }
+    if !found { fail .QueueNotFound { id } }
+    queues_changed()
+    Store.change { mut w => for d in moved { w.emit(.Changed { id: d }) } }
+}
+
+/// Put a download at the end of another queue.
+pub fn move_to_queue(id: u64, queue: u64) needs { Store, std.sys.Clock } fails { abdm.failure.Error } {
+    let result: std.Result<(), abdm.failure.Error> = .Ok(())
+    Store.change { mut w => result = try w.move_to_queue(id, queue) }
+    result?
+    queues_changed()
+    emit(.Changed { id })
+}
+
+/// Start the downloads of a queue in order, the ones that were paused included, and those that failed for a reason that
+/// may have gone.
+pub fn start_queue(id: u64) needs { Core } fails { abdm.failure.Error } {
+    let (found, items): (bool, Vec<u64>) = (false, [])
+    Store.change { mut w => if w.queue(id) is .Some(q) {
+        found = true
+        w.queues[q].active = true
+        items = w.queues[q].items.clone()
+        for d in items {
+            let _ = w.held.remove(d)
+            if w.place(d) is .Some(i) { if failed_for_now(w.items[i]) {
+                w.items[i].status = .Paused
+                w.items[i].error = .None
+                w.items[i].error_code = .None
+            } }
+        }
+        w.emit(.QueuesChanged)
+    } }
+    if !found { fail .QueueNotFound { id } }
+    let _ = advance_queue(id)
+    emit_waiting(items)
+}
+
+/// Start new downloads one after the other, as many at the same time as their queue allows. What has waited in the queue
+/// goes on waiting until the queue is started, unless it runs already.
+priv fn start_in_turn(ids: Vec<u64>) needs { Core } {
+    if ids.is_empty() { return }
+    let queues: Vec<u64> = []
+    Store.change { mut w =>
+        for id in ids { if w.place(id) is .Some(i) { if !queues.contains(w.items[i].queue_id) { queues.push(w.items[i].queue_id) } } }
+        queues.sort_by_key { q => q }
+        for id in queues {
+            let .Some(q) = w.queue(id) else { continue }
+            if !w.queues[q].active { for d in w.queues[q].items.clone() { if w.can_wait(d) { let _ = w.held.insert(d) } } }
+            w.queues[q].active = true
+        }
+        for id in ids { let _ = w.held.remove(id) }
+        w.emit(.QueuesChanged)
+    }
+    for q in queues { let _ = advance_queue(q) }
+    emit_waiting(ids)
+}
+
+/// Stop a queue and pause its downloads.
+pub fn stop_queue(id: u64) needs { Core } fails { abdm.failure.Error } {
+    let (found, items): (bool, Vec<u64>) = (false, [])
+    Store.change { mut w => if w.queue(id) is .Some(q) {
+        found = true
+        w.queues[q].active = false
+        items = w.queues[q].items.clone()
+        w.emit(.QueuesChanged)
+    } }
+    if !found { fail .QueueNotFound { id } }
+    for d in items { let _ = cancel(d) }
+    emit_waiting(items)
+}
+
+/// Start and stop the queues whose time has come. Called once for every minute.
+pub fn apply_schedule(weekday: u8, minute: u32) needs { Core } {
+    let (to_stop, to_start): (Vec<u64>, Vec<u64>) = ([], [])
+    Store.change { mut w => for q in w.queues {
+        // Also one that runs already is started: maybe only for some of its downloads (see `start_in_turn`).
+        if q.active && q.schedule.stops_at(weekday, minute) { to_stop.push(q.id) } else if q.schedule.starts_at(weekday, minute) { to_start.push(q.id) }
+    } }
+    for id in to_stop { let _ = try stop_queue(id) }
+    for id in to_start { let _ = try start_queue(id) }
+}
+
+/// Look after the running queues: a download was added or moved, or more of them may run at the same time than before.
+priv fn advance_queues() needs { Core } {
+    let active: Vec<u64> = []
+    Store.change { mut w => for q in w.queues { if q.active { active.push(q.id) } } }
+    for id in active { if advance_queue(id) { Store.change { mut w => w.announce_idle(true) } } }
+}
+
+/// Start the next downloads of a running queue, as many as it may run at the same time. A queue with nothing left to do
+/// stops. Returns whether it has.
+priv fn advance_queue(id: u64) -> bool needs { Core } {
+    let (next, finished): (Vec<u64>, bool) = ([], false)
+    Store.change { mut w => if w.queue(id) is .Some(q) { if w.queues[q].active {
+        let running = w.running_in(q)
+        let most = w.queues[q].max_concurrent.to_u64()
+        let waits = false
+        for d in w.queues[q].items { if w.can_wait(d) { waits = true; if running + next.len() < most { next.push(d) } } }
+        finished = running == 0 && !waits
+        if finished { w.queues[q].active = false; w.emit(.QueuesChanged) }
+    } } }
+    for d in next { let _ = try launch(d, .Some(id)) }
+    finished
+}
+
+/// A queue started or stopped: the downloads that wait in it look different now.
+priv fn emit_waiting(items: Vec<u64>) needs { Store } { Store.change { mut w => for id in items { if w.can_wait(id) { w.emit(.Changed { id }) } } } }

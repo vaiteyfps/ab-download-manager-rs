@@ -1,0 +1,279 @@
+/// What the window for a new download says about a link, the qualities of a video, and what is found out about a link.
+namespace abdm.adding
+
+const HOUR: i64 = 3600
+const DAY: i64 = 86400
+
+/// Warns that a link was added before. `earlier` begins with the newest of these downloads.
+pub fn already_there(earlier: Vec<abdm.manager.Duplicate>) -> Option<str> needs { std.sys.Clock } {
+    if earlier.is_empty() { return .None }
+    let (newest, now) = (earlier[0].clone(), abdm.clock.now_millis())
+    let when = match newest.complete_time { .Some(finished) => "finished ${ago(finished, now)}", .None => "added ${ago(newest.date_added, now)}" }
+    let file = if newest.status != .Completed { "" } else if newest.file_exists { ", the file is still there" } else { ", the file was moved or deleted" }
+    let more = if earlier.len() == 1 { "" } else { " (+${earlier.len() - 1} more)" }
+    .Some("Already in your list as \"${newest.name}\", $when$file$more")
+}
+
+/// How long ago something was: "5 minutes ago". Both times are in milliseconds since 1970.
+fn ago(then: i64, now: i64) -> str needs { std.sys.Clock } {
+    let seconds = std.num.max(now - then, 0) / 1000
+    if seconds < 60 { "just now" }
+    else if seconds < HOUR { "${abdm.words.count((seconds / 60).to_u64(), "minute")} ago" }
+    else if seconds < DAY { "${abdm.words.count((seconds / HOUR).to_u64(), "hour")} ago" }
+    else if seconds < 2 * DAY { "yesterday" }
+    else if seconds < 30 * DAY { "${abdm.words.count((seconds / DAY).to_u64(), "day")} ago" }
+    else { abdm.words.date(then) }
+}
+
+/// Where a video is from, how long it is and so on.
+fn about_video(v: abdm.media.Info) -> str {
+    let facts: Vec<str> = []
+    if !v.site.is_empty() { facts.push(v.site.clone()) }
+    if v.uploader is .Some(who) { facts.push(who.clone()) }
+    if v.duration is .Some(seconds) { facts.push(abdm.words.duration(seconds)) }
+    if v.playlist { facts.push("playlist of ${match v.playlist_count { .Some(n) => "$n", .None => "several" }} videos: the first one is downloaded") }
+    if facts.is_empty() { "" } else { "Video: ${std.text.join(facts, ", ")}" }
+}
+
+/// How far fetching a program is.
+pub fn fetching(program: str, received: u64, size: Option<u64>) -> str {
+    match size {
+        .Some(size) if size > 0 => "Downloading $program… ${received * 100 / size}% of ${abdm.words.size(size)}"
+        _ => "Downloading $program… ${abdm.words.size(received)}"
+    }
+}
+
+// -------------------------------------------------------------- qualities
+
+/// What a quality means for the engine.
+@derive(Eq, std.Show)
+pub enum Source {
+    /// The best stream of a playlist, or the one with this address.
+    Stream { address: Option<str> }
+    /// A format of a video site.
+    Site { format: str }
+}
+
+/// A quality that a video can be downloaded in, and how it is called in the list.
+@derive(Eq, std.Show)
+pub struct Quality { pub label: str, pub source: Source }
+
+/// The qualities of a stream, if there is more than one.
+fn of_stream(s: abdm.hls.Stream) -> Vec<Quality> {
+    if s.qualities.len() < 2 { return [] }
+    let out: Vec<Quality> = [Quality { label: "Best available", source: .Stream { address: .None } }]
+    for q in s.qualities { out.push(Quality { label: q.label.clone(), source: .Stream { address: .Some(q.uri.clone()) } }) }
+    out
+}
+
+priv fn label_of(format: str) -> str { match format { "2160p" => "2160p (4K)", "1440p" => "1440p (2K)", "1080p" => "1080p (Full HD)", "720p" => "720p (HD)", _ => format.clone() } }
+
+/// The qualities of a video on a page. The first one is the best.
+fn of_video(v: abdm.media.Info) -> Vec<Quality> {
+    let most = highest(v)
+    let out: Vec<Quality> = [Quality { label: match most { .Some(h) => "Best quality (${h}p)", .None => "Best quality" }, source: .Site { format: "best" } }]
+    for format in abdm.media.formats() {
+        if abdm.media.height(format) is .Some(h) { if h <= (most ?? 0) { out.push(Quality { label: label_of(format), source: .Site { format: format.clone() } }) } }
+    }
+    if v.has_audio || most is .Some(_) {
+        out.push(Quality { label: "Audio only (M4A)", source: .Site { format: "audio" } })
+        out.push(Quality { label: "Audio only (MP3)", source: .Site { format: "mp3" } })
+    }
+    out
+}
+
+/// The lines of the best video there is.
+fn highest(v: abdm.media.Info) -> Option<u32> { let most = 0u32; for h in v.heights { most = std.num.max(most, h) }; if most > 0 { .Some(most) } else { .None } }
+
+// -------------------------------------------------------------- what a link leads to
+
+/// Links that end like this lead to files or streams, not to pages with a video.
+priv fn files() -> Vec<str> { ["zip", "exe", "msi", "iso", "7z", "rar", "pdf", "mp4", "mkv", "mp3", "m3u8"] }
+/// The browser puts one of these behind the title of a stream.
+priv fn streams() -> Vec<str> { ["m3u8", "m3u", "ts", "mp4", "mkv", "webm"] }
+
+/// What a link leads to.
+pub enum Found {
+    /// A file, or a stream that becomes one.
+    File { info: abdm.probe.Info }
+    /// A video on a web page.
+    Video { video: abdm.media.Info }
+}
+
+/// Why it is not known what a link leads to. `needs_tools`: it may be a video, and the programs that can tell are not there yet.
+@derive(Eq, std.Show)
+pub struct Unknown { pub why: str, pub needs_tools: bool = false }
+
+/// Whether the server can go on with a file.
+@derive(Copy, Eq, std.Show)
+pub enum Resume { Unknown, Yes, No }
+
+/// What there is to show about something that was found.
+@derive(Eq, std.Show)
+pub struct Summary { pub name: str, pub size: str, pub resume: Resume, pub note: str = "", pub qualities: Vec<Quality> = [] }
+
+/// Ask the server, and yt-dlp if it is a web page. This waits for them.
+pub fn look_up(request: abdm.manager.NewDownload, stop: () -> bool) -> Found needs { abdm.manager.Core } fails { Unknown } {
+    let ready = abdm.manager.media_tools_status().ready()
+    let why_not = match try abdm.manager.probe(request) {
+        .Ok(info) => { if !is_web_page(info) { return .File { info: info.clone() } }; "This link is a web page, not a file." }
+        // Some video sites refuse plain requests. yt-dlp may still read them.
+        .Err(e) => { if is_file(request.link) || !ready { fail Unknown { why: "Could not check the link: ${e.text()}" } }; "Could not check the link: ${e.text()}." }
+    }
+    if !ready { fail Unknown { why: "$why_not To save videos from pages like this:", needs_tools: true } }
+    match try abdm.manager.probe_media(request.link, stop) {
+        .Ok(video) => .Video { video: video.clone() }
+        .Err(e) => fail Unknown { why: "$why_not No video was found on it: ${e.text()}" }
+    }
+}
+
+fn is_web_page(i: abdm.probe.Info) -> bool { i.stream is .None && (i.content_type ?? "").lower().contains("text/html") }
+
+/// The two parts of a name around its last dot.
+priv fn at_last_dot(name: str) -> Option<(str, str)> { match (try name.rfind(".")).ok() { .Some(at) => .Some((name[0..at].clone(), name[at + 1..name.len()].clone())), .None => .None } }
+
+/// Whether the link itself says that it is a file.
+fn is_file(link: str) -> bool { match at_last_dot(abdm.names.from_url(link) ?? "") { .Some(parts) => files().contains(parts.1.lower()), .None => false } }
+
+pub fn Found.summary(f: Found) -> Summary { match f { .File { info } => summary_of_file(info), .Video { video } => summary_of_video(video) } }
+
+/// Whether it is a file as it is on the server, with a checksum.
+fn Found.is_plain_file(f: Found) -> bool { match f { .File { info } => info.stream is .None, .Video { .. } => false } }
+fn Found.is_video(f: Found) -> bool { f is .Video { .. } }
+
+priv fn summary_of_file(i: abdm.probe.Info) -> Summary {
+    let name = i.suggested_name.clone()
+    match i.stream {
+        .None => Summary { name, size: match i.content_length { .Some(n) => abdm.words.size(n), .None => "unknown" }, resume: if i.resume_support { .Yes } else { .No } }
+        .Some(s) => Summary {
+            // Streams go on piece by piece.
+            name, size: match s.duration { .Some(seconds) => abdm.words.duration(seconds), .None => "unknown" }, resume: .Yes
+            note: "Video stream (HLS), ${s.container.upper()}${if s.encrypted { ", AES-128 encrypted" } else { "" }}${if s.separate_sound { ", its sound becomes a second file" } else { "" }}"
+            qualities: of_stream(s)
+        }
+    }
+}
+
+/// The name for a stream on a page with this title. None if it is no stream.
+fn name_of_stream(f: Found, title: str) -> Option<str> {
+    let .File { info } = f else { return .None }
+    let .Some(stream) = info.stream else { return .None }
+    let title = title.trim().clone()
+    let stem = match at_last_dot(title) { .Some(parts) if streams().contains(parts.1.lower()) => parts.0.clone(), _ => title }
+    if stem.is_empty() { .None } else { .Some(abdm.names.safe("${stem.replace("/", "_").replace("\\", "_")}.${stream.container}")) }
+}
+
+/// The name the file of a video will have, as far as that is known before it is there.
+fn name_of_video(v: abdm.media.Info, format: str) -> str { "${abdm.names.safe(title_of(v))}.${abdm.media.likely_extension(format)}" }
+/// The title of a video as a name. A slash in it does not lead into a folder.
+fn title_of(v: abdm.media.Info) -> str { v.title.replace("/", "_").replace("\\", "_") }
+
+priv fn summary_of_video(v: abdm.media.Info) -> Summary {
+    let size = match highest(v) { .Some(h) => "${h}p", .None => match v.duration { .Some(seconds) => abdm.words.duration(seconds), .None => "video" } }
+    Summary { name: name_of_video(v, "best"), size, resume: .Unknown, note: about_video(v), qualities: of_video(v) }
+}
+
+// -------------------------------------------------------------- tests
+
+test "times are told from now" {
+    provide { std.sys.Host } {
+        let now = 1_800_000_000_000i64
+        for (seconds, expected) in [(-5i64, "just now"), (59, "just now"), (60, "1 minute ago"), (3599, "59 minutes ago"), (12 * HOUR, "12 hours ago"), (DAY + HOUR, "yesterday"), (3 * DAY, "3 days ago")] {
+            assert ago(now - seconds * 1000, now) == expected
+        }
+        let long_ago = now - 40 * DAY * 1000
+        assert ago(long_ago, now) == abdm.words.date(long_ago)
+    }
+}
+
+test "earlier downloads are named" {
+    provide { std.sys.Host } {
+        assert already_there([]) is .None
+        let d = abdm.manager.Duplicate { id: 1, name: "a.zip", status: .Paused, date_added: abdm.clock.now_millis(), complete_time: .None, file_exists: false }
+        assert already_there([d.clone()]) == .Some("Already in your list as \"a.zip\", added just now")
+        d.status = .Completed
+        d.complete_time = .Some(abdm.clock.now_millis())
+        assert already_there([d.clone(), d.clone(), d.clone()]) == .Some("Already in your list as \"a.zip\", finished just now, the file was moved or deleted (+2 more)")
+        d.file_exists = true
+        assert (already_there([d.clone()]) ?? "").ends_with("finished just now, the file is still there")
+    }
+}
+
+test "videos are described" {
+    assert about_video(abdm.media.Info {}) == ""
+    let v = abdm.media.Info { site: "Youtube", uploader: .Some("Somebody"), duration: .Some(3725.0), playlist: true, playlist_count: .Some(12) }
+    assert about_video(v) == "Video: Youtube, Somebody, 1:02:05, playlist of 12 videos: the first one is downloaded"
+}
+
+test "fetching programs" {
+    assert fetching("yt-dlp", 512 * 1024, .Some(1024 * 1024)) == "Downloading yt-dlp… 50% of 1 MB"
+    assert fetching("FFmpeg", 1024, .None) == "Downloading FFmpeg… 1 KB" && fetching("FFmpeg", 1024, .Some(0)) == "Downloading FFmpeg… 1 KB"
+}
+
+fn labels(all: Vec<Quality>) -> Vec<str> { let out: Vec<str> = []; for q in all { out.push(q.label.clone()) }; out }
+fn quality_named(label: str) -> abdm.hls.Quality { abdm.hls.Quality { uri: "https://example.com/$label", label: label.clone() } }
+
+test "streams offer their variants" {
+    let s = abdm.hls.Stream { qualities: [quality_named("1080p")] }
+    // There is nothing to choose.
+    assert of_stream(s).is_empty()
+    s.qualities.push(quality_named("720p"))
+    let all = of_stream(s)
+    assert labels(all) == ["Best available", "1080p", "720p"] && all[0].source == .Stream { address: .None } && all[2].source == .Stream { address: .Some("https://example.com/720p") }
+}
+
+test "videos offer what they have" {
+    let all = of_video(abdm.media.Info { heights: [720, 480, 144] })
+    assert labels(all) == ["Best quality (720p)", "720p (HD)", "480p", "360p", "Audio only (M4A)", "Audio only (MP3)"]
+    assert all[0].source == .Site { format: "best" } && all[1].source == .Site { format: "720p" }
+    // The size is not always known.
+    assert labels(of_video(abdm.media.Info {})) == ["Best quality"] && labels(of_video(abdm.media.Info { has_audio: true })) == ["Best quality", "Audio only (M4A)", "Audio only (MP3)"]
+    assert labels(of_video(abdm.media.Info { heights: [2160] }))[1..5] == ["2160p (4K)", "1440p (2K)", "1080p (Full HD)", "720p (HD)"]
+}
+
+fn some_file() -> abdm.probe.Info {
+    abdm.probe.Info { final_url: "https://example.com/setup.exe", suggested_name: "setup.exe", content_length: .Some(372_070), resume_support: true, content_type: .Some("application/octet-stream") }
+}
+
+test "web pages are told from files" {
+    let i = some_file()
+    i.content_type = .Some("Text/HTML; charset=utf-8")
+    assert is_web_page(i)
+    i.content_type = .Some("application/zip")
+    assert !is_web_page(i)
+    i.content_type = .None
+    assert !is_web_page(i)
+    for link in ["https://example.com/a.ZIP?x=1", "https://example.com/film.mp4"] { assert is_file(link) }
+    for link in ["https://example.com/watch?v=a.zip", "https://example.com/page.html", "https://example.com"] { assert !is_file(link) }
+}
+
+test "files are summed up" {
+    assert Found.File { info: some_file() }.summary() == Summary { name: "setup.exe", size: "363.35 KB", resume: .Yes }
+    let i = some_file()
+    i.content_length = .None
+    i.resume_support = false
+    let s = Found.File { info: i }.summary()
+    assert s.size == "unknown" && s.resume == .No
+}
+
+test "streams are summed up" {
+    let i = some_file()
+    i.resume_support = false
+    i.stream = .Some(abdm.hls.Stream { duration: .Some(65.0), encrypted: true, separate_sound: true })
+    let (found, file) = (Found.File { info: i }, Found.File { info: some_file() })
+    assert !found.is_plain_file() && file.is_plain_file()
+    let s = found.summary()
+    assert s.size == "1:05" && s.resume == .Yes && s.note == "Video stream (HLS), TS, AES-128 encrypted, its sound becomes a second file"
+    assert name_of_stream(found, "Dr. Strange 1/2") == .Some("Dr. Strange 1_2.ts") && name_of_stream(found, " News-1080p.M3U8 ") == .Some("News-1080p.ts")
+    assert name_of_stream(found, "") is .None && name_of_stream(file, "News") is .None
+}
+
+test "videos are summed up" {
+    let v = abdm.media.Info { title: "A talk: part 1/2", heights: [1080], duration: .Some(65.0) }
+    let s = Found.Video { video: v.clone() }.summary()
+    assert s.size == "1080p" && s.name == "A talk_ part 1_2.mp4" && s.resume == .Unknown && name_of_video(v, "mp3") == "A talk_ part 1_2.mp3"
+    v.heights = []
+    assert Found.Video { video: v.clone() }.summary().size == "1:05"
+    v.duration = .None
+    assert Found.Video { video: v }.summary().size == "video"
+}

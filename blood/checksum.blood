@@ -1,0 +1,73 @@
+/// Checksums of files.
+namespace abdm.checksum
+
+/// Files are read in pieces of this size.
+const PIECE: u64 = 1_048_576
+
+/// A checksum the user gave: `sha256:<hex>` or `sha512:<hex>`.
+@derive(Eq, std.Show)
+pub struct Checksum { is_long: bool, hex: str }
+
+pub fn parse(text: str) -> Checksum fails { abdm.failure.Error } {
+    let .Some(halves) = abdm.names.cut(text.trim(), ":") else { fail .BadChecksum { text: text.clone() } }
+    let (name, hex) = (halves.0.trim().lower(), halves.1.trim().lower())
+    let is_long = name == "sha512" || name == "sha-512"
+    if !is_long && name != "sha256" && name != "sha-256" { fail .BadChecksum { text: text.clone() } }
+    if hex.len() != (if is_long { 128 } else { 64 }) { fail .BadChecksum { text: text.clone() } }
+    for i in 0..hex.len() { if !((hex.byte(i) >= '0' && hex.byte(i) <= '9') || (hex.byte(i) >= 'a' && hex.byte(i) <= 'f')) { fail .BadChecksum { text: text.clone() } } }
+    Checksum { is_long, hex }
+}
+
+/// Fails if `file` is not the one this checksum belongs to.
+pub fn Checksum.verify(c: Checksum, file: str, stop: () -> bool) needs { std.sys.Fs } fails { abdm.failure.Error } {
+    let got = hash(file, c.is_long, stop)?
+    if got != c.hex { fail .ChecksumMismatch { expected: c.hex.clone(), got } }
+}
+
+/// Of a known SHA-256 in lower-case hex.
+pub fn of_sha256(hex: str) -> Checksum { Checksum { is_long: false, hex: hex.clone() } }
+
+/// The SHA-256 of a file, in lower-case hex.
+pub fn sha256(file: str) -> str needs { std.sys.Fs } fails { abdm.failure.Error } { hash(file, false, { => false })? }
+
+priv fn hash(file: str, is_long: bool, stop: () -> bool) -> str needs { std.sys.Fs } fails { abdm.failure.Error } {
+    let fd: std.os.Fd = std.sys.Fs.open(file, .Read) catch { e => fail abdm.failure.of_file(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let (short, long, piece, at) = (std.crypto.Sha256.new(), std.crypto.Sha512.new(), std.bytes.Bytes.new(), 0u64)
+    while true {
+        if stop() { fail .Cancelled }
+        piece.clear()
+        let got = std.sys.Fs.read_at(fd, at, PIECE, mut piece) catch { e => fail abdm.failure.of_file(e) }
+        if got == 0 { break }
+        at += got
+        if is_long { long.update(piece.view_of()) } else { short.update(piece.view_of()) }
+    }
+    if is_long { hex(long.finish()) } else { hex(short.finish()) }
+}
+
+pub fn hex(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { for digit in [b >> 4, b & 15] { out.push_byte(if digit < 10 { '0' + digit } else { 'a' + digit - 10 }) } }
+    out
+}
+
+test "formats" {
+    let _ = parse("sha256:${"a".repeat(64)}")?
+    let _ = parse("SHA-512:${"B".repeat(128)}")?
+    assert (try parse("md5:abc")) is .Err(_) && (try parse("sha256:${"z".repeat(64)}")) is .Err(_)
+}
+
+test "files are checked" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        let file = abdm.names.join(dir, "abc.txt")
+        std.sys.Fs.write(file, std.bytes.of_str("abc"))?
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert sha256(file)? == abc
+        parse("sha256:${abc.upper()}")?.verify(file, { => false })?
+        parse("sha512:ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")?.verify(file, { => false })?
+        let wrong = try parse("sha256:${"0".repeat(64)}")?.verify(file, { => false })
+        assert wrong == .Err(abdm.failure.Error.ChecksumMismatch { expected: "0".repeat(64), got: abc })
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

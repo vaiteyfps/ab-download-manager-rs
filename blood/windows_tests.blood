@@ -1,0 +1,37 @@
+namespace abdm.windows
+
+test "secrets make a round trip" {
+    provide { Windows } {
+        let stored = protect("session=abc; token=xyz")
+        assert stored.starts_with("dpapi:") && !stored.contains("session")
+        assert unprotect(stored) == "session=abc; token=xyz"
+        assert unprotect("legacy-plain") == "legacy-plain" && protect("") == ""
+        assert unprotect("dpapi:00ff") == "" && unprotect("dpapi:0g") == "" && unprotect("dpapi:") == ""
+    }
+}
+
+priv fn try_files(folder: str) needs { std.sys.Fs, Windows } fails { std.sys.IoError } {
+    assert (free_space(folder) ?? 0) > 0
+    let (a, b) = (abdm.names.join(folder, "a"), abdm.names.join(folder, "b"))
+    std.sys.Fs.write(a, [1, 2, 3])?
+    std.sys.Fs.write(b, [4])?
+    assert is_taken(rename_new(a, b)) && std.sys.Fs.read(b)? == [4]
+    std.sys.Fs.remove(b)?
+    assert rename_new(a, b) == 0 && std.sys.Fs.read(b)? == [1, 2, 3] && !std.sys.Fs.exists(a)?
+    assert rename_new(a, b) == 2
+    if set_sparse(b, true) {
+        let fd = std.sys.Fs.open(b, .ReadWrite)?
+        defer { let _ = try std.sys.Fs.close(move fd) }
+        std.sys.Fs.truncate(fd, 64_000_000)?
+        assert (allocated_size(b) ?? 64_000_000) < 1_000_000
+    }
+}
+
+test "files and space" {
+    provide { std.sys.Host, Windows } {
+        let dir = std.r#test.TempDir.new()?
+        let result = try try_files(dir.path())
+        std.r#test.TempDir.close(move dir)?
+        result?
+    }
+}

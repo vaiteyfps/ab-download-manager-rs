@@ -1,0 +1,56 @@
+/// What the PC does when all downloads are finished: sleep, hibernate or shut down.
+///
+/// The choice is good for one time only. It is gone once it was carried out or cancelled, so that the PC never shuts down by
+/// surprise days later.
+namespace abdm.power
+
+/// How long the user can still say no.
+pub const COUNTDOWN_SECONDS: u32 = 60
+
+pub shareable extern service Switch {
+    fn suspend(hibernate: u8, force: u8, no_wake: u8) -> u8 = "SetSuspendState"
+    fn beep(kind: u32) -> i32 = "MessageBeep"
+}
+
+pub bundle Tools = { Switch, abdm.process.Processes, abdm.windows.Windows, std.sys.Clock }
+
+@derive(Copy, Eq, std.Show)
+pub enum Action { Nothing, Sleep, Hibernate, ShutDown }
+
+pub fn action_at(index: u64) -> Option<Action> { match index { 0 => .Some(.Nothing), 1 => .Some(.Sleep), 2 => .Some(.Hibernate), 3 => .Some(.ShutDown), _ => .None } }
+pub fn Action.index(a: Action) -> u64 { match a { .Nothing => 0, .Sleep => 1, .Hibernate => 2, .ShutDown => 3 } }
+
+/// What is about to happen.
+pub fn Action.announcement(a: Action) -> str {
+    match a { .Nothing => "", .Sleep => "The PC will go to sleep", .Hibernate => "The PC will hibernate", .ShutDown => "The PC will shut down" }
+}
+
+/// What the main window says about it before.
+pub fn Action.note(a: Action) -> str {
+    match a { .Nothing => "", .Sleep => "Sleeps when done", .Hibernate => "Hibernates when done", .ShutDown => "Shuts down when done" }
+}
+
+/// Do it. The error is for the user.
+pub fn Action.carry_out(a: Action) -> Option<str> needs { Tools } {
+    match a {
+        .Nothing => .None
+        .Sleep | .Hibernate => if Switch.suspend(if a == .Hibernate { 1 } else { 0 }, 0, 0) != 0 { .None } else { .Some("Windows error ${abdm.windows.Windows.last_error()}") }
+        .ShutDown => {
+            // The normal way: programs with unsaved work can still stop it.
+            let .Some(folder) = abdm.process.system_folder() else { return .Some("Windows error ${abdm.windows.Windows.last_error()}") }
+            let program = abdm.process.Program { path: abdm.names.join(folder, "shutdown.exe"), args: ["/s", "/t", "0"] }
+            match try abdm.process.run(program, 4096, { => false }) {
+                .Ok(out) => if out.0 == 0 { .None } else { .Some("shutdown.exe failed (exit code: ${out.0})") }
+                .Err(e) => .Some(e.text())
+            }
+        }
+    }
+}
+
+/// Play the system's "information" sound.
+pub fn sound() needs { Switch } { let _ = Switch.beep(0x40) }
+
+test "each choice says what happens" {
+    for i in 1..4u64 { let .Some(a) = action_at(i) else { continue }; assert a.index() == i && a.announcement().starts_with("The PC will ") && a.note().ends_with(" when done") }
+    assert action_at(4) is .None && Action.Nothing.announcement() == "" && Action.Nothing.note() == ""
+}

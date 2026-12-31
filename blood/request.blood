@@ -1,0 +1,222 @@
+/// The requests of a download: which links and headers are allowed, what is secret, and where secrets may go.
+/// The same rules as `http` in the Rust version.
+namespace abdm.request
+
+/// Headers that callers may not set: the engine manages them, or they would break the request.
+const MANAGED: [str; 18] = [
+    "accept-encoding", "connection", "content-length", "expect", "host", "if-match", "if-modified-since", "if-none-match"
+    "if-range", "if-unmodified-since", "keep-alive", "proxy-authorization", "proxy-connection", "range", "te", "trailer"
+    "transfer-encoding", "upgrade",
+]
+
+@derive(Eq)
+pub struct Header { pub name: str, pub value: str }
+
+/// Everything needed to send the requests of one download. It has no `Show`: secrets do not belong in a log.
+@derive(Eq)
+pub struct Request {
+    /// The address, without a user name and password.
+    pub url: std.url.Url
+    pub headers: Vec<Header> = []
+    /// User name and password for the server.
+    pub sign_in: Option<(str, str)> = .None
+}
+
+/// Accept only complete http and https links.
+pub fn valid_link(link: str) -> std.url.Url fails { abdm.failure.Error } {
+    let url = std.url.parse(link.trim()) catch { _ => fail .InvalidLink { why: "this is not a complete address" } }
+    if url.scheme != "http" && url.scheme != "https" {
+        fail .InvalidLink { why: "unsupported scheme \"${url.scheme}\"; only http and https are allowed" }
+    }
+    if url.host.is_empty() { fail .InvalidLink { why: "link has no host" } }
+    url
+}
+
+/// Headers that carry credentials: they are encrypted on the disk, only go to the host they are meant for, and
+/// are forgotten once a download finishes.
+pub fn is_secret(name: str) -> bool {
+    let name = name.lower()
+    name == "cookie" || name == "authorization" || name == "proxy-authorization"
+        || name.contains("token") || name.contains("api-key") || name.contains("secret")
+}
+
+/// Whether two addresses lead to the same server in the same way.
+pub fn is_same_server(a: std.url.Url, b: std.url.Url) -> bool { a.scheme == b.scheme && a.host == b.host && a.port == b.port }
+
+/// The address without a user name and password.
+pub fn without_sign_in(url: std.url.Url) -> std.url.Url { rebuilt(url, url.path, url.query, url.fragment) }
+
+/// The same server with these other parts, and without a sign-in.
+priv fn rebuilt(url: std.url.Url, path: str, query: Option<str>, fragment: Option<str>) -> std.url.Url {
+    let text = "${url.origin()}$path"
+    if query is .Some(q) { text.push("?$q") }
+    if fragment is .Some(f) { text.push("#$f") }
+    std.url.parse(text) ?? url.clone()
+}
+
+priv fn decoded(text: str) -> str { std.text.from_utf8_lossy(abdm.names.percent_decoded(text).view_of()) }
+
+/// Checks the link and the headers; headers that the engine manages itself are left out. A sign-in in the link is
+/// taken out of it, and used.
+pub fn new(link: str, headers: Vec<Header>) -> Request fails { abdm.failure.Error } {
+    let url = valid_link(link)?
+    let sign_in: Option<(str, str)> = .None
+    if !url.userinfo.is_empty() {
+        sign_in = .Some((decoded(url.username()), decoded(url.password())))
+        url = without_sign_in(url)
+    }
+    let kept: Vec<Header> = []
+    for h in headers {
+        let (name, value) = (h.name.trim().lower(), h.value.trim().clone())
+        if !is_header_name(name) { fail .InvalidHeader { name: h.name.clone() } }
+        if is_managed(name) { continue }
+        // Line breaks could smuggle in another header.
+        if !is_header_value(value) { fail .InvalidHeader { name: h.name.clone() } }
+        kept.push(Header { name, value })
+    }
+    // Byte ranges must mean the file itself, never a compressed form of it.
+    kept.push(Header { name: "accept-encoding", value: "identity" })
+    Request { url, headers: kept, sign_in }
+}
+
+priv fn is_managed(name: str) -> bool {
+    if name.starts_with("proxy-") { return true }
+    for managed in MANAGED { if managed == name { return true } }
+    false
+}
+
+priv fn is_header_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let is_plain = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\''
+            || c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+        if !is_plain { return false }
+    }
+    !name.is_empty()
+}
+
+priv fn is_header_value(value: str) -> bool {
+    for i in 0..value.len() { if (value.byte(i) < 32 && value.byte(i) != '\t') || value.byte(i) == 127 { return false } }
+    true
+}
+
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    for h in r.headers { if h.name == name { return .Some(h.value.clone()) } }
+    .None
+}
+
+/// Sign in with these, if there are any. They count more than those in the link.
+pub fn Request.set_sign_in(mut r: Request, username: Option<str>, password: Option<str>) {
+    let (name, word) = ((username ?? "").clone(), (password ?? "").clone())
+    if !name.is_empty() || !word.is_empty() { r.sign_in = .Some((name, word)) }
+}
+
+/// The browser's name to send, unless the headers have one already.
+pub fn Request.set_agent(mut r: Request, name: Option<str>) fails { abdm.failure.Error } {
+    let name = name ?? ""
+    if name.trim().is_empty() || r.header("user-agent") is .Some(_) { return }
+    if !is_header_value(name) { fail .InvalidHeader { name: "User-Agent" } }
+    r.headers.push(Header { name: "user-agent", value: name.clone() })
+}
+
+/// The page the link was on, unless the headers have one already. Another site only learns which site it was, and
+/// a link from https to http leads to nothing.
+pub fn Request.set_page(mut r: Request, page: Option<str>) {
+    if r.header("referer") is .Some(_) { return }
+    let page = match try valid_link(page ?? "") { .Ok(page) => page, .Err(_) => return }
+    if page.scheme == "https" && r.url.scheme == "http" { return }
+    let shown = if is_same_server(page, r.url) { rebuilt(page, page.path, page.query, .None) } else { rebuilt(page, "/", .None, .None) }
+    r.headers.push(Header { name: "referer", value: shown.href() })
+}
+
+/// The same request for another address. Cookies and the sign-in only go along if it is on the same server.
+pub fn Request.for_url(r: Request, url: std.url.Url) -> Request {
+    if is_same_server(r.url, url) { return Request { url: url.clone(), headers: r.headers.clone(), sign_in: r.sign_in.clone() } }
+    let headers: Vec<Header> = []
+    for h in r.headers { if !is_secret(h.name) { headers.push(h.clone()) } }
+    Request { url: url.clone(), headers }
+}
+
+/// The request for the address that a redirect leads to, or nothing if the answer makes no sense as one. Never from
+/// https down to http: anyone on the network could then swap the file and read cookies.
+pub fn Request.redirected(r: Request, location: str) -> Option<Request> fails { abdm.failure.Error } {
+    let target = match try r.url.resolve(location) { .Ok(target) => target, .Err(_) => return .None }
+    if target.scheme != "http" && target.scheme != "https" { return .None }
+    if r.url.scheme == "https" && target.scheme == "http" { fail .Redirect { why: "refused redirect from https to insecure http" } }
+    .Some(r.for_url(without_sign_in(target)))
+}
+
+/// The header lines to send, each with its line end.
+pub fn Request.lines(r: Request) -> str {
+    let out = ""
+    for h in r.headers { out.push("${h.name}: ${h.value}\r\n") }
+    if r.sign_in is .Some(pair) { out.push("authorization: Basic ${base64(std.bytes.of_str("${pair.0}:${pair.1}").view_of())}\r\n") }
+    out
+}
+
+pub fn base64(bytes: [u8]) -> str {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let (out, i) = ("", 0u64)
+    while i < bytes.len {
+        let left = bytes.len - i
+        let three = bytes[i].to_u64() << 16 | (if left > 1 { bytes[i + 1].to_u64() << 8 } else { 0 }) | (if left > 2 { bytes[i + 2].to_u64() } else { 0 })
+        for k in 0..4u64 {
+            if k > left { out.push("=") } else {
+                let at = (three >> (18 - 6 * k)) & 63
+                out.push(letters[at..at + 1])
+            }
+        }
+        i += 3
+    }
+    out
+}
+
+/// scheme://host/path, without anything that may be secret.
+pub fn redacted(link: str) -> Option<str> {
+    match try std.url.parse(link) { .Ok(url) => .Some(rebuilt(url, url.path, .None, .None).href()), .Err(_) => .None }
+}
+
+/// Which bytes of how many the server sends (`Content-Range`).
+@derive(Copy, Eq, std.Show)
+pub struct Range { pub bytes: Option<(u64, u64)>, pub total: Option<u64> }
+
+/// "bytes <from>-<to>/<total>"; "*" stands for what the server does not know.
+pub fn content_range(value: str) -> Option<Range> {
+    let value = value.trim()
+    if !value.starts_with("bytes") { return .None }
+    let .Some(halves) = abdm.names.cut(value[5..value.len()], "/") else { return .None }
+    let total: Option<u64> = .None
+    if halves.1.trim() != "*" {
+        let .Some(known) = (try std.num.parse_u64(halves.1.trim())).ok() else { return .None }
+        total = .Some(known)
+    }
+    if halves.0.trim() == "*" { return .Some(Range { bytes: .None, total }) }
+    let .Some(ends) = abdm.names.cut(halves.0, "-") else { return .None }
+    let .Some(from) = (try std.num.parse_u64(ends.0.trim())).ok() else { return .None }
+    let .Some(to) = (try std.num.parse_u64(ends.1.trim())).ok() else { return .None }
+    if from > to { return .None }
+    .Some(Range { bytes: .Some((from, to)), total })
+}
+
+/// The reverse of `sign_in_of`, for a program that only takes them in the address.
+pub fn with_sign_in(link: str, username: Option<str>, password: Option<str>) -> str {
+    let .Ok(url) = try std.url.parse(link) else { return link.clone() }
+    let plain = without_sign_in(url).href()
+    let (user, secret) = (encoded(username ?? ""), encoded(password ?? ""))
+    if user.is_empty() && secret.is_empty() { return plain }
+    let .Some(halves) = abdm.names.cut(plain, "://") else { return plain }
+    "${halves.0}://$user${if secret.is_empty() { "" } else { ":$secret" }}@${halves.1}"
+}
+
+/// Everything but letters, digits and a few harmless signs is written as `%xx`.
+priv fn encoded(text: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(text) {
+        let is_plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~' || b == '!' || b == '*'
+        if is_plain { out.push_byte(b) } else { let one: [u8; 1] = [b]; out.push("%${abdm.checksum.hex(one).upper()}") }
+    }
+    out
+}
+
+/// The user name and password in an address.
+pub fn sign_in_of(url: std.url.Url) -> (str, str) { (decoded(url.username()), decoded(url.password())) }
