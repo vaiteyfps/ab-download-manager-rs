@@ -79,6 +79,7 @@ export global Shell {
 
 export enum MenuKind {
     none,
+    help,
     download,
     more,
     sort,
@@ -153,6 +154,8 @@ export struct DownloadRow {
     percent: string,
     status: string,
     detail: string,
+    amount: string,
+    eta: string,
     rate: string,
     date: string,
     selected: bool,

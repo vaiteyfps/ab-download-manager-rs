@@ -111,6 +111,7 @@ component SettingRow inherits VerticalLayout {
                 if root.setting.kind == SettingKind.choice: Segments {
                     label: root.setting.title;
                     options: root.setting.options;
+                    option-width: root.setting.options.length > 3 ? 72px : 104px;
                     current: root.setting.value;
                     chosen(value) => { Preferences.set(root.index, value); }
                 }

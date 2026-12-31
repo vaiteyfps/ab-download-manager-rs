@@ -378,6 +378,10 @@ pub enum Theme {
     Dark,
     /// Always light.
     Light,
+    /// Crimson and ember on charcoal.
+    Blood,
+    /// Compact desktop toolbar, tree and table.
+    Classic,
 }
 
 /// How the desktop app behaves. The engine only stores this.
@@ -429,6 +433,17 @@ impl Default for AppBehavior {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternate_themes_round_trip_with_the_same_names_as_blood() {
+        for (theme, name) in [(Theme::Blood, "blood"), (Theme::Classic, "classic")] {
+            let mut settings = Settings::default();
+            settings.app.theme = theme;
+            let json = serde_json::to_value(&settings).unwrap();
+            assert_eq!(json["app"]["theme"], name);
+            assert_eq!(serde_json::from_value::<Settings>(json).unwrap().app.theme, theme);
+        }
+    }
 
     fn rule(days: &[u8], start_minute: u32, end_minute: u32, limit: u64) -> SpeedRule {
         SpeedRule { days: days.iter().copied().collect(), start_minute, end_minute, limit }

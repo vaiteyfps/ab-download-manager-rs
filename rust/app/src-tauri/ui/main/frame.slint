@@ -1,11 +1,22 @@
 // The top of the main window: what is shown, and the search field.
 import { Theme } from "../look.slint";
 import { Glyph } from "../glyphs.slint";
-import { Field } from "../controls.slint";
+import { Pressable, Field } from "../controls.slint";
 import { Frame, CaptionButtons } from "../caption.slint";
-import { Shell, Page, Downloads } from "model.slint";
+import { Shell, Page, Downloads, Command, Menus, MenuKind } from "model.slint";
 
+component MenuButton inherits Pressable {
+    in property <MenuKind> menu;
+    ring-radius: 0px;
+    background: self.has-hover ? #cce5ff : transparent;
+    Text { text: root.label; color: root.enabled ? Theme.text : Theme.faint; font-size: 12px; horizontal-alignment: center; }
+    clicked => {
+        Menus.at = { x: self.absolute-position.x + (root.menu == MenuKind.sort ? 240px : 0px), y: self.absolute-position.y + self.height };
+        Menus.open(root.menu);
+    }
+}
 export component TitleBar inherits Rectangle {
+    property <bool> desktop: Theme.classic && Shell.page == Page.downloads;
     public function search() {
         find.focus();
         find.select-all();
@@ -21,16 +32,18 @@ export component TitleBar inherits Rectangle {
     }
     Text {
         x: 26px;
-        y: (parent.height - self.height) / 2 + 4px;
+        y: root.desktop ? (38px - self.height) / 2 : (parent.height - self.height) / 2 + 4px;
         text: Shell.page == Page.settings ? "Settings" : Shell.page == Page.schedule ? "Queues and schedule" : Downloads.title;
         color: Theme.text;
         font-family: Theme.display-font;
-        font-size: Theme.title;
+        font-size: root.desktop ? 16px : Theme.title;
+        width: find.x - self.x - 8px;
+        overflow: elide;
         font-weight: 600;
     }
     find := Field {
         x: buttons.x - self.width - 18px;
-        y: (parent.height - self.height) / 2 + 4px;
+        y: root.desktop ? (38px - self.height) / 2 : (parent.height - self.height) / 2 + 4px;
         width: 250px;
         visible: Shell.page == Page.downloads;
         pill: true;
@@ -39,6 +52,21 @@ export component TitleBar inherits Rectangle {
         placeholder: "Search downloads";
         clearable: true;
         edited(text) => { Downloads.search(text); }
+    }
+    if root.desktop: HorizontalLayout {
+        y: 38px; height: 26px; padding-left: 5px;
+        MenuButton { label: "Tasks"; menu: MenuKind.more; width: 52px;  }
+        MenuButton { label: "File"; menu: MenuKind.download; width: 42px; enabled: Downloads.selected-count > 0; }
+        MenuButton { label: "Sort by"; menu: MenuKind.sort; width: 60px;  }
+        MenuButton { label: "When done"; menu: MenuKind.when-done; width: 82px;  }
+        MenuButton { label: "Theme"; menu: MenuKind.theme; width: 58px;  }
+        MenuButton { label: "Help"; menu: MenuKind.help; width: 46px;  }
+        Rectangle { horizontal-stretch: 1; }
+        if Shell.new-version != "": Pressable {
+            width: 170px; label: "Update " + Shell.new-version;
+            Text { text: parent.label; color: Theme.accent; font-size: 12px; }
+            clicked => { Shell.run(Command.show-about, 0); }
+        }
     }
     buttons := CaptionButtons {
         x: parent.width - self.width;

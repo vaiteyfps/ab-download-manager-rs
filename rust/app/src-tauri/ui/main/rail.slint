@@ -64,16 +64,12 @@ export component Rail inherits Rectangle {
         y: 20px;
         width: 44px;
         height: 44px;
-        border-radius: 14px;
-        background: Theme.gradient;
+        border-radius: 13px;
+        background: #1d1946;
         drop-shadow-color: Theme.accent.with-alpha(0.5);
         drop-shadow-blur: 18px;
         drop-shadow-offset-y: 4px;
-        Icon {
-            glyph: Glyph.download;
-            size: 24px;
-            tint: #ffffff;
-        }
+        Image { source: @image-url("../icons/logo.svg"); width: parent.width; height: parent.height; }
     }
 
     // The light glides to what was chosen.

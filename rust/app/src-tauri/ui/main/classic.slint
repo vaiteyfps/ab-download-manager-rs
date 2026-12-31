@@ -1,0 +1,130 @@
+// Compact desktop view. Commands and selection belong to the same model as Pulse.
+import { DownloadState, States } from "../state.slint";
+import { Theme } from "../look.slint";
+import { Glyph, Icon } from "../glyphs.slint";
+import { Pressable, ListView } from "../controls.slint";
+import { Shell, Page, Command, Downloads, DownloadRow, Shelf, Menus, MenuKind, Live } from "model.slint";
+
+component Branch inherits Pressable {
+    in property <Glyph> glyph;
+    in property <bool> current;
+    in property <bool> nested;
+    height: 27px;
+    ring-radius: 2px;
+    Rectangle {
+        background: root.current ? #d5eaff : root.has-hover ? #edf5fc : transparent;
+        Icon { x: root.nested ? 22px : 7px; glyph: root.glyph; size: 16px; tint: root.current ? Theme.accent : #466789; }
+        Text { x: root.nested ? 44px : 29px; width: parent.width - self.x - 3px; text: root.label; color: Theme.text; overflow: elide; font-size: 12px; font-weight: root.current ? 600 : 400; }
+    }
+}
+export component Tree inherits Rectangle {
+    width: 166px;
+    background: white;
+    VerticalLayout {
+        WindowMoveArea {
+            height: 64px;
+            Rectangle { background: Theme.window; }
+            Image { source: @image-url("../icons/logo.svg"); x: 12px; width: 30px; height: 30px; }
+            Text { x: 51px; text: "Vaitex"; font-size: 19px; font-weight: 700; color: #183759; }
+        }
+        Rectangle { height: 29px; background: #dae5f1;
+            Text { x: 9px; text: "Categories"; color: #233f60; font-weight: 600; }
+        }
+        Branch { label: "All Downloads"; glyph: Glyph.inbox; current: Downloads.shelf == Shelf.all; clicked => { Downloads.show-shelf(Shelf.all); } }
+        Branch { label: "Active"; glyph: Glyph.download; current: Downloads.shelf == Shelf.active; clicked => { Downloads.show-shelf(Shelf.active); } }
+        Branch { label: "Finished"; glyph: Glyph.check-circle; current: Downloads.shelf == Shelf.done; clicked => { Downloads.show-shelf(Shelf.done); } }
+        Branch { label: "Queues"; glyph: Glyph.layers; current: Downloads.shelf == Shelf.queues; clicked => { Downloads.show-shelf(Shelf.queues); } }
+        Rectangle { height: 1px; background: Theme.line-2; }
+        ListView {
+            vertical-stretch: 1;
+            for chip[i] in Downloads.chips: Branch {
+                nested: true; current: chip.selected; glyph: chip.glyph == Glyph.none ? Glyph.folder : chip.glyph;
+                label: chip.title; clicked => { Downloads.show-chip(i); }
+            }
+        }
+        Branch { label: "Appearance"; glyph: Glyph.monitor; clicked => { Menus.at = {x: 158px, y: self.absolute-position.y}; Menus.open(MenuKind.theme); } }
+        Branch { label: "More"; glyph: Glyph.more; clicked => { Menus.at = {x: 158px, y: self.absolute-position.y}; Menus.open(MenuKind.more); } }
+    }
+    Rectangle { x: parent.width - 1px; width: 1px; background: #b9cadb; }
+}
+
+component Tool inherits Pressable {
+    in property <Glyph> glyph;
+    in property <color> ink;
+    horizontal-stretch: 1;
+    ring-radius: 2px;
+    Rectangle {
+        background: root.pressed ? #bedbfa : root.has-hover && root.enabled ? #daecff : transparent;
+        Icon { y: 6px; size: 24px; glyph: root.glyph; tint: root.enabled ? root.ink : #99a7b8; }
+        Text { y: 34px; height: 17px; width: parent.width; horizontal-alignment: center; text: root.label; font-size: 11px; color: root.enabled ? Theme.text : Theme.faint; }
+    }
+}
+export component Toolbar inherits Rectangle {
+    height: 56px;
+    background: @linear-gradient(180deg, #ffffff 0%, #e2ebf6 100%);
+    HorizontalLayout {
+        Tool { label: "Add URL"; glyph: Glyph.plus; ink: #0874ba; clicked => { Shell.run(Command.add, 0); } }
+        Tool { label: "Resume"; glyph: Glyph.play; ink: #138458; enabled: Downloads.can-resume; clicked => { Shell.run(Command.resume, 0); } }
+        Tool { label: "Stop"; glyph: Glyph.pause; ink: #bf3d32; enabled: Downloads.can-pause; clicked => { Shell.run(Command.pause, 0); } }
+        Tool { label: "Stop All"; glyph: Glyph.list-stop; ink: #af3445; clicked => { Shell.run(Command.pause-all, 0); } }
+        Tool { label: "Delete"; glyph: Glyph.trash; ink: #ab3939; enabled: Downloads.selected-count > 0; clicked => { Shell.run(Command.delete, 0); } }
+        Tool { label: "Properties"; glyph: Glyph.info; ink: #365a86; enabled: Downloads.selected-count == 1; clicked => { Shell.run(Command.details, 0); } }
+        Tool { label: "Scheduler"; glyph: Glyph.calendar; ink: #8154a3; clicked => { Shell.run(Command.show-schedule, 0); } }
+        Tool { label: "Start Queue"; glyph: Glyph.list-play; ink: #148052; clicked => { Shell.run(Command.start-queue, 0); } }
+        Tool { label: "Stop Queue"; glyph: Glyph.list-stop; ink: #b86612; clicked => { Shell.run(Command.stop-queue, 0); } }
+        Tool { label: "Options"; glyph: Glyph.settings; ink: #31668c; clicked => { Shell.run(Command.show-settings, 0); } }
+    }
+}
+
+component Column inherits Pressable {
+    in property <int> sort;
+    ring-radius: 0px;
+    clicked => { Shell.run(Command.sort-by, root.sort); }
+    Rectangle {
+        background: root.has-hover ? #cfe7ff : #e6edf5;
+        Text { x: 6px; text: root.label; color: Theme.text; font-size: 12px; font-weight: 600; }
+        Rectangle { x: parent.width - 1px; width: 1px; background: #bdccdb; }
+    }
+}
+export component TableHead inherits Rectangle {
+    height: 27px;
+    background: #e6edf5;
+    HorizontalLayout {
+        padding-right: 14px;
+        Column { label: "File name"; sort: 1; horizontal-stretch: 1; }
+        Column { label: "Size"; sort: 2; width: 98px; }
+        Column { label: "Status"; sort: 3; width: 104px; }
+        Column { label: "Time left"; sort: 4; width: 86px; }
+        Column { label: "Transfer rate"; sort: 5; width: 91px; }
+        Column { label: "Date"; sort: 0; width: 96px; }
+    }
+}
+component Cell inherits Text { color: Theme.text; font-size: 12px; overflow: elide; vertical-alignment: center; }
+export component TableLine inherits Rectangle {
+    in property <DownloadRow> item;
+    in property <bool> hovered;
+    in property <int> line-index;
+    background: item.selected ? #cce5ff : hovered ? #eaf4fe : Math.mod(line-index,2) == 1 ? #f6f9fc : #ffffff;
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 8px;
+        Icon { glyph: root.item.state == DownloadState.done ? Glyph.check-circle : Glyph.file; tint: States.tint(root.item.state); size: 15px; }
+        Rectangle { width: 6px; }
+        Cell { text: root.item.name; horizontal-stretch: 1; }
+        Cell { width: 98px; text: root.item.amount; }
+        Rectangle { width: 104px;
+            Cell { width: 99px; text: root.item.state == DownloadState.running ? root.item.percent : root.item.status; }
+            if root.item.progress > 0: Rectangle { y: 22px; height: 3px; width: 94px * min(1,root.item.progress); background: States.tint(root.item.state); }
+        }
+        Cell { width: 86px; text: root.item.eta; }
+        Cell { width: 91px; text: root.item.rate; }
+        Cell { width: 96px; text: root.item.date; }
+    }
+}
+export component Footer inherits Rectangle {
+    height: 26px; background: #e4ebf4;
+    Text { x: 9px; width: parent.width - 160px; text: Downloads.rows.length + " items    |    " + Downloads.selected-count + " selected    |    " + Live.summary; overflow: elide; color: Theme.muted; font-size: 12px; }
+    Pressable { x: parent.width - 145px; width: 140px; label: "Sort"; clicked => { Menus.at = self.absolute-position; Menus.open(MenuKind.sort); }
+        Text { text: Downloads.sort-name + (Downloads.ascending ? " ↑" : " ↓"); color: Theme.accent; horizontal-alignment: center; }
+    }
+}

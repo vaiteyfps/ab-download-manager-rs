@@ -6,6 +6,7 @@ import { FileKind, KindTile } from "../kinds.slint";
 import { DownloadState, States } from "../state.slint";
 import { Pressable, Button, ButtonKind, IconButton, Bar, ListView } from "../controls.slint";
 import { Shell, Page, Command, Downloads, DownloadRow, Chip, Menus, MenuKind } from "model.slint";
+import { Toolbar, TableHead, TableLine, Footer } from "classic.slint";
 import { LivePanel } from "live.slint";
 
 component ChipButton inherits Pressable {
@@ -233,7 +234,7 @@ component Card inherits Rectangle {
         easing: ease-out;
     }
 
-    height: root.head + root.above + root.body + root.below;
+    height: Theme.classic ? 27px : root.head + root.above + root.body + root.below;
     accessible-role: list-item;
     accessible-label: root.download.name + ", " + root.download.status;
     accessible-item-selectable: true;
@@ -260,7 +261,7 @@ component Card inherits Rectangle {
         easing: ease-out;
     }
 
-    if root.download.heading != "": Text {
+    if !Theme.classic && root.download.heading != "": Text {
         x: 18px;
         y: root.index == 0 ? 6px : 11px;
         text: root.download.heading;
@@ -269,9 +270,10 @@ component Card inherits Rectangle {
         font-weight: 600;
         opacity: root.here;
     }
+    if Theme.classic: TableLine { item: root.download; hovered: touch.has-hover; line-index: root.index; }
     touch := TouchArea {
-        y: root.head;
-        height: parent.height - root.head;
+        y: Theme.classic ? 0px : root.head;
+        height: parent.height - self.y;
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down) {
                 root.pressed-at(event, { x: self.absolute-position.x + self.mouse-x, y: self.absolute-position.y + self.mouse-y });
@@ -280,6 +282,7 @@ component Card inherits Rectangle {
         double-clicked => { root.opened(); }
     }
     Rectangle {
+        visible: !Theme.classic;
         // Beside it there is room for its shadow.
         x: 12px;
         y: root.head + root.above + (1 - root.here) * 14px;
@@ -713,10 +716,12 @@ export component DownloadsPage inherits Rectangle {
     }
 
     VerticalLayout {
-        padding-left: 24px;
-        padding-right: 10px;
-        spacing: 16px;
-        VerticalLayout {
+        padding-left: Theme.classic ? 0px : 24px;
+        padding-right: Theme.classic ? 0px : 10px;
+        spacing: Theme.classic ? 0px : 16px;
+        if Theme.classic: Toolbar { }
+        if Theme.classic: TableHead { }
+        if !Theme.classic: VerticalLayout {
             padding-right: 14px;
             spacing: 14px;
             if Shell.new-version != "": UpdateBanner { }
@@ -744,6 +749,7 @@ export component DownloadsPage inherits Rectangle {
         }
         Rectangle {
             vertical-stretch: 1;
+            background: Theme.classic ? #fff : transparent;
             keys := FocusScope {
                 key-pressed(event) => {
                     if (event.text == Key.UpArrow) {
@@ -751,9 +757,9 @@ export component DownloadsPage inherits Rectangle {
                     } else if (event.text == Key.DownArrow) {
                         Downloads.move(1, event.modifiers.shift);
                     } else if (event.text == Key.PageUp) {
-                        Downloads.page(rows.visible-height, false, event.modifiers.shift);
+                        if (Theme.classic) { Downloads.move(-max(1, floor(rows.visible-height / 27px)), event.modifiers.shift); } else { Downloads.page(rows.visible-height, false, event.modifiers.shift); }
                     } else if (event.text == Key.PageDown) {
-                        Downloads.page(rows.visible-height, true, event.modifiers.shift);
+                        if (Theme.classic) { Downloads.move(max(1, floor(rows.visible-height / 27px)), event.modifiers.shift); } else { Downloads.page(rows.visible-height, true, event.modifiers.shift); }
                     } else if (event.text == Key.Home) {
                         Downloads.move(-1000000, event.modifiers.shift);
                     } else if (event.text == Key.End) {
@@ -779,8 +785,8 @@ export component DownloadsPage inherits Rectangle {
                     accept
                 }
                 rows := ListView {
-                    x: -12px;
-                    width: parent.width + 12px;
+                    x: Theme.classic ? 0px : -12px;
+                    width: parent.width - self.x;
                     for row[i] in Downloads.rows: Card {
                         download: row;
                         index: i;
@@ -803,7 +809,8 @@ export component DownloadsPage inherits Rectangle {
                 }
             }
             if Downloads.rows.length == 0: Nothing { width: parent.width; height: parent.height; }
-            SelectionBar { }
+            if !Theme.classic: SelectionBar { }
         }
+        if Theme.classic: Footer { }
     }
 }

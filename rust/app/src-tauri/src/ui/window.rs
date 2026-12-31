@@ -123,6 +123,10 @@ macro_rules! app_windows {
 
             fn dress(&self) {
                 self.global::<Palette>().set_color_scheme(if is_dark() { ColorScheme::Dark } else { ColorScheme::Light });
+                let style = self.global::<super::generated::Theme>();
+                let choice = app().manager.settings().app.theme;
+                style.set_blood(choice == Theme::Blood);
+                style.set_classic(choice == Theme::Classic);
                 self.global::<Motion>().set_calm(!platform::animations_are_on());
                 self.global::<Glyphs>().on_image(glyphs::image);
             }
@@ -281,8 +285,8 @@ pub(super) fn position(place: Place, width: f32, height: f32) -> Option<(i32, i3
 /// Whether the windows are dark now.
 pub(super) fn is_dark() -> bool {
     match app().manager.settings().app.theme {
-        Theme::Dark => true,
-        Theme::Light => false,
+        Theme::Dark | Theme::Blood => true,
+        Theme::Light | Theme::Classic => false,
         Theme::System => platform::prefers_dark(),
     }
 }

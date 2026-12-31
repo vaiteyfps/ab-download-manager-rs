@@ -3,6 +3,7 @@ import { Theme } from "../look.slint";
 import { Glyph } from "../glyphs.slint";
 import { Shell, Page, Menus, MenuKind, Downloads, Command, Details } from "model.slint";
 import { TitleBar } from "frame.slint";
+import { Tree } from "classic.slint";
 import { Rail } from "rail.slint";
 import { DownloadsPage } from "downloads.slint";
 import { SchedulePage } from "schedule.slint";
@@ -50,6 +51,7 @@ export component MainWindow inherits Window {
         y: 0;
         width: self.source.width * 1phx;
         height: self.source.height * 1phx;
+        visible: !Theme.blood && !Theme.classic;
         source: Shell.light-above;
         accessible-role: none;
     }
@@ -58,6 +60,7 @@ export component MainWindow inherits Window {
         y: parent.height - self.height;
         width: self.source.width * 1phx;
         height: self.source.height * 1phx;
+        visible: !Theme.blood && !Theme.classic;
         source: Shell.light-below;
         accessible-role: none;
     }
@@ -90,7 +93,8 @@ export component MainWindow inherits Window {
             reject
         }
         HorizontalLayout {
-            Rail { }
+            if Theme.classic && Shell.page == Page.downloads: Tree { }
+            if !Theme.classic || Shell.page != Page.downloads: Rail { }
             VerticalLayout {
                 title-bar := TitleBar { }
                 Rectangle {

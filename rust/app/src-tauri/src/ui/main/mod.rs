@@ -78,7 +78,7 @@ struct Main {
     limit: Cell<SpeedLimitNow>,
     taskbar: Taskbar,
     /// What the light was painted for: dark or not, and the scale of the screen (its bits).
-    lit: Cell<Option<(bool, u32)>>,
+    lit: Cell<Option<(bool, bool, u32)>>,
     /// The download the mouse has just been pressed on.
     touched: Cell<Option<DownloadId>>,
     /// The download in the details, if they are open.
@@ -363,7 +363,7 @@ impl Main {
     fn paint_lights(&self) {
         let theme = self.window.global::<Theme>();
         let scale = self.window.window().scale_factor();
-        let now = Some((theme.get_dark(), scale.to_bits()));
+        let now = Some((theme.get_dark(), theme.get_blood(), scale.to_bits()));
         if self.lit.replace(now) == now {
             return;
         }

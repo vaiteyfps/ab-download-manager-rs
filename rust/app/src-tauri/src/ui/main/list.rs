@@ -629,6 +629,8 @@ pub(super) fn row(download: &DownloadSnapshot, selected: bool) -> DownloadRow {
         progress: status::progress(download).unwrap_or(-1.0),
         percent: status::percent(download).unwrap_or_default().into(),
         status: status::words(download).into(),
+        amount: status::amount(download).into(),
+        eta: download.eta_seconds.map_or_default(text::left).into(),
         detail: details.join("  ·  ").into(),
         rate: if state == DownloadState::Running { text::rate(download.speed).into() } else { SharedString::default() },
         date: text::date(date(download)).into(),

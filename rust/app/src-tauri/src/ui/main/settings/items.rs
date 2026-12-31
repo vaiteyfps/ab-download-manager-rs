@@ -97,14 +97,17 @@ const GENERAL: &[Item] = &[
         "Theme",
         "",
         Control::Choice {
-            options: &["Windows", "Light", "Dark"],
+            options: &["Windows", "Light", "Dark", "Blood", "Classic"],
             get: |settings| match settings.app.theme {
                 Theme::System => 0,
                 Theme::Light => 1,
                 Theme::Dark => 2,
+                Theme::Blood => 3,
+                Theme::Classic => 4,
             },
             set: |settings, choice| {
-                settings.app.theme = [Theme::System, Theme::Light, Theme::Dark].get(choice).copied().unwrap_or_default();
+                settings.app.theme =
+                    [Theme::System, Theme::Light, Theme::Dark, Theme::Blood, Theme::Classic].get(choice).copied().unwrap_or_default();
             },
         },
     )

@@ -39,6 +39,13 @@ impl Main {
         let list = self.list.borrow();
         match kind {
             MenuKind::None => ("", Vec::new()),
+            MenuKind::Help => (
+                "",
+                vec![
+                    entry(Glyph::Sparkle, "Check for updates", Command::CheckForUpdates),
+                    entry(Glyph::Info, "About Vaitex", Command::ShowAbout),
+                ],
+            ),
             MenuKind::Download => {
                 let selected: Vec<&DownloadSnapshot> = list.selected().into_iter().filter_map(|id| list.get(id)).collect();
                 ("", download_menu(&selected, list.queues().len() > 1))

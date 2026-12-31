@@ -4,6 +4,10 @@ A fast, secure download manager for Windows, rewritten in Rust. Based on [AB Dow
 
 ![The main window: running downloads on top, finished ones by day](assets/new-list-by-day.png)
 
+Choose **Settings → General → Theme**. Windows, Light and Dark use the Pulse layout. Blood adds a crimson palette.
+Classic shows a menu bar, toolbar, categories and a compact table. Click a column heading to sort and click again to reverse it.
+Right-click a row for file actions. The Theme menu switches back without restarting.
+
 ## Features
 
 - **Fast downloads** over several connections, with speed limits
