@@ -1,4 +1,4 @@
-//! The download engine of AB Download Manager RS.
+//! The download engine of Vaitex.
 //!
 //! * Files over several connections, with parts that are split again while they are downloaded,
 //!   so that every connection stays busy until the end.

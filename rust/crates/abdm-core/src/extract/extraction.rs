@@ -2,7 +2,7 @@
 
 use super::left_out::LeftOut;
 use super::{blocking, names};
-use crate::filename::{numbered, sanitize_file_name};
+use crate::filename::{HARMLESS, is_shown_by_explorer, numbered, sanitize_file_name};
 use crate::files::{self, Origin};
 use crate::sys;
 use std::fs::Metadata;
@@ -196,12 +196,34 @@ fn clean_folder(folder: PathBuf, origin: Option<&Origin>) -> io::Result<Vec<Stri
                 deleted.push(path.strip_prefix(&top).unwrap_or(&path).to_string_lossy().replace('\\', "/"));
             } else if metadata.is_dir() {
                 folders.push(path);
-            } else if let Some(origin) = origin {
-                origin.mark(&path);
+            } else {
+                let path = made_harmless(path)?;
+                if let Some(origin) = origin {
+                    origin.mark(&path);
+                }
             }
         }
     }
     Ok(deleted)
+}
+
+/// Give a file that Windows Explorer would look into by itself a name with which it does not.
+/// Returns where the file is.
+fn made_harmless(file: PathBuf) -> io::Result<PathBuf> {
+    let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if !is_shown_by_explorer(&name) {
+        return Ok(file);
+    }
+    for attempt in 1..=MAX_ATTEMPTS {
+        let name = format!("{name}{HARMLESS}");
+        let new = file.with_file_name(if attempt == 1 { name } else { numbered(&name, attempt) });
+        match files::patiently(|| sys::rename_new(&file, &new)) {
+            Ok(()) => return Ok(new),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
 }
 
 /// Whether programs can open something with this name. Windows drops dots and spaces at the
@@ -333,6 +355,30 @@ mod tests {
             assert_eq!(std::fs::metadata(folder).unwrap().file_attributes() & 5, 0);
         }
         assert!(inner.join("desktop.ini").exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn explorer_does_not_look_into_files_from_an_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["Read me.lnk", "Read me.lnk.download", "a/b.SCF", "a/site.url", "a/url.txt"];
+        let mut extraction = extracted(dir.path(), "x.zip", &files).await;
+        let origin = Origin { url: "https://example.com/x.zip".into(), referrer: None };
+        extraction.clean(Some(&origin)).await.unwrap();
+        let place = extraction.place().await.unwrap();
+        for (now, before) in [
+            ("Read me.lnk.download", files[1]),
+            ("Read me.lnk (2).download", files[0]),
+            ("a/b.SCF.download", files[2]),
+            ("a/site.url.download", files[3]),
+            ("a/url.txt", files[4]),
+        ] {
+            assert_eq!(std::fs::read(place.join(now)).unwrap(), before.as_bytes(), "{now}");
+            assert!(std::fs::read(place.join(format!("{now}:Zone.Identifier"))).is_ok(), "{now} is marked");
+        }
+        for gone in ["Read me.lnk", "a/b.SCF", "a/site.url"] {
+            assert!(!place.join(gone).exists(), "{gone}");
+        }
     }
 
     #[test]

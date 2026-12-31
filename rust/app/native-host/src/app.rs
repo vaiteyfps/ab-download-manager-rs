@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
 const APP_IDENTIFIER: &str = "dev.abdm-rs.app";
-const APP_FILE: &str = if cfg!(windows) { "abdm-app.exe" } else { "abdm-app" };
+const APP_FILE: &str = if cfg!(windows) { "vaitex.exe" } else { "vaitex" };
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -28,7 +28,7 @@ pub(crate) fn add(request: &str) -> Result<(), String> {
     serde_json::from_str::<Object>(request).map_err(|e| format!("invalid add request: {e}"))?;
     let settings = load_settings()?;
     if !settings.enabled {
-        return Err("browser integration is turned off in AB Download Manager".into());
+        return Err("browser integration is turned off in Vaitex".into());
     }
     if !is_running(&settings)? {
         start()?;
@@ -38,7 +38,7 @@ pub(crate) fn add(request: &str) -> Result<(), String> {
     // the key and the cookies are sent.
     let settings = load_settings()?;
     if !is_running(&settings)? {
-        return Err("AB Download Manager stopped".into());
+        return Err("Vaitex stopped".into());
     }
     send(&settings, request)
 }
@@ -72,13 +72,13 @@ fn is_running(settings: &IntegrationSettings) -> Result<bool, String> {
     let answer = match http::post(settings.port, "/ping", (CHALLENGE_HEADER, &challenge), "{}") {
         Ok(answer) => answer,
         Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::TimedOut) => return Ok(false),
-        Err(e) => return Err(format!("could not reach AB Download Manager: {e}")),
+        Err(e) => return Err(format!("could not reach Vaitex: {e}")),
     };
     let expected = key_proof(&settings.api_key, &challenge);
     if answer.header(PROOF_HEADER).is_some_and(|proof| secrets_match(proof, &expected)) {
         return Ok(true);
     }
-    Err(format!("another program is using port {} and could not prove it is AB Download Manager; nothing was sent to it", settings.port))
+    Err(format!("another program is using port {} and could not prove it is Vaitex; nothing was sent to it", settings.port))
 }
 
 /// Send the links, with the API key.
@@ -97,12 +97,12 @@ fn send(settings: &IntegrationSettings, request: &str) -> Result<(), String> {
 fn start() -> Result<(), String> {
     let app = env::current_exe().map_err(|e| e.to_string())?.with_file_name(APP_FILE);
     if !app.is_file() {
-        return Err(format!("AB Download Manager not found at {}", app.display()));
+        return Err(format!("Vaitex not found at {}", app.display()));
     }
     keep_connection_private();
     let mut command = Command::new(app);
     command.arg("--background").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    spawn_detached(&mut command).map_err(|e| format!("could not start AB Download Manager: {e}"))?;
+    spawn_detached(&mut command).map_err(|e| format!("could not start Vaitex: {e}"))?;
     Ok(())
 }
 
@@ -150,7 +150,7 @@ fn wait_until_running(last_known: &IntegrationSettings) -> Result<(), String> {
             return Ok(());
         }
         if Instant::now() > deadline {
-            return Err("AB Download Manager did not start in time".into());
+            return Err("Vaitex did not start in time".into());
         }
     }
 }

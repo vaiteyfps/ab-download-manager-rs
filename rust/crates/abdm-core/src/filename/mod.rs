@@ -10,6 +10,7 @@ mod safe;
 mod server;
 
 pub use free::unique_name;
+pub(crate) use safe::{HARMLESS, is_shown_by_explorer};
 pub use safe::{sanitize_file_name, validate_folder};
 pub use server::{from_content_disposition, from_url};
 

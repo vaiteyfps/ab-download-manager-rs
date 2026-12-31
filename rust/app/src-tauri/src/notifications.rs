@@ -19,5 +19,5 @@ pub(crate) fn show(title: impl Into<String>, text: impl Into<String>) {
 /// Say something in a box of its own, and wait until the user has read it. For what is important while
 /// there are no windows.
 pub(crate) fn alert(text: &str) {
-    MessageDialog::new().set_level(MessageLevel::Error).set_title("AB Download Manager").set_description(text).show();
+    MessageDialog::new().set_level(MessageLevel::Error).set_title("Vaitex").set_description(text).show();
 }

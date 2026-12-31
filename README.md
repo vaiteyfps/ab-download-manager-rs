@@ -1,4 +1,4 @@
-# AB Download Manager RS
+# Vaitex
 
 A fast, secure download manager for Windows, rewritten in Rust. Based on [AB Download Manager](https://github.com/amir1376/ab-download-manager) by amir1376.
 
@@ -16,7 +16,9 @@ A fast, secure download manager for Windows, rewritten in Rust. Based on [AB Dow
 
 ## Install
 
-Download the newest `x64-setup.exe` from [Releases](https://github.com/vaiteyfps/ab-download-manager-rs/releases/latest). After that, the app updates itself from Settings → Updates and about.
+Download the newest `x64-setup.exe` from [Releases](https://github.com/vaiteyfps/vaitex/releases/latest). After that, the app updates itself from Settings → Updates and about.
+
+Until version 0.12.1, this app was called AB Download Manager RS. The new version takes the place of the old one and keeps your settings and downloads.
 
 ## Browser extension
 
@@ -59,8 +61,8 @@ Then close PowerShell and open it again, so that it finds them.
 **2. Get the code.**
 
 ```powershell
-git clone https://github.com/vaiteyfps/ab-download-manager-rs.git
-cd ab-download-manager-rs\rust
+git clone https://github.com/vaiteyfps/vaitex.git
+cd vaitex\rust
 rustup default stable
 ```
 

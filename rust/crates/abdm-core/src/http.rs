@@ -12,7 +12,7 @@ use std::time::Duration;
 use url::Url;
 
 /// How the app introduces itself, unless a browser's name is to be sent.
-const USER_AGENT: &str = concat!("ABDownloadManager-rs/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("Vaitex/", env!("CARGO_PKG_VERSION"));
 
 const MAX_REDIRECTS: usize = 10;
 
@@ -94,13 +94,36 @@ pub(crate) fn validate_link(link: &str) -> Result<Url> {
 /// Headers that carry credentials: they are encrypted on the disk, only go to the host they
 /// are meant for, and are forgotten once a download finishes.
 pub fn is_secret_header(name: &str) -> bool {
+    const WORDS: [&str; 14] = [
+        "cookie",
+        "auth",
+        "token",
+        "secret",
+        "session",
+        "password",
+        "passwd",
+        "credential",
+        "signature",
+        "api-key",
+        "apikey",
+        "access-key",
+        "csrf",
+        "xsrf",
+    ];
     let name = name.to_ascii_lowercase();
-    matches!(name.as_str(), "cookie" | "authorization" | "proxy-authorization")
-        || ["token", "api-key", "secret"].iter().any(|word| name.contains(word))
+    WORDS.iter().any(|word| name.contains(word))
 }
 
-/// Take out what is only meant for one server.
-fn remove_secrets(headers: &mut HeaderMap) {
+/// Take out what is only meant for one server, as the next request goes to another one (`target`).
+/// That one only learns which site the link was on, like in a browser: the full address of a page
+/// can hold secrets, too.
+fn keep_for_other_server(headers: &mut HeaderMap, target: &Url) {
+    if let Some(page) = headers.remove(header::REFERER)
+        && let Some(shown) = page.to_str().ok().and_then(|page| referer_for(page, target))
+    {
+        headers.insert(header::REFERER, shown);
+    }
+
     let secrets: Vec<HeaderName> = headers.keys().filter(|name| is_secret_header(name.as_str())).cloned().collect();
     for name in secrets {
         headers.remove(name);
@@ -141,8 +164,10 @@ pub fn without_sign_in(link: &str) -> String {
 pub(crate) fn with_sign_in(link: &str, username: Option<&str>, password: Option<&str>) -> String {
     let Ok(mut url) = Url::parse(link) else { return link.to_owned() };
     // This only fails for addresses that cannot have any.
-    let _ = url.set_username(username.unwrap_or_default());
-    let _ = url.set_password(password);
+    // `Url` leaves a `%` as it is, but whoever reads the address takes it for the start of a code.
+    let encoded = |text: &str| text.replace('%', "%25");
+    let _ = url.set_username(&encoded(username.unwrap_or_default()));
+    let _ = url.set_password(password.map(encoded).as_deref());
     url.into()
 }
 
@@ -178,7 +203,7 @@ fn redirected(mut request: Request, target: Url) -> Result<Request> {
         return Err(Error::Redirect("refused redirect from https to insecure http"));
     }
     if !is_same_server(request.url(), &target) {
-        remove_secrets(request.headers_mut());
+        keep_for_other_server(request.headers_mut(), &target);
     }
     *request.url_mut() = target;
     Ok(request)
@@ -272,7 +297,7 @@ impl RequestSpec {
         let mut other = Self { url: url.clone(), ..self.clone() };
         if !is_same_server(&self.url, url) {
             other.sign_in = None;
-            remove_secrets(&mut other.headers);
+            keep_for_other_server(&mut other.headers, url);
         }
         other
     }
@@ -492,6 +517,33 @@ mod tests {
     }
 
     #[test]
+    fn another_server_does_not_learn_the_page() {
+        let page = "https://x.com/page?key=5";
+        let told = |from: &str, to: &str| {
+            let request = Client::new().get(from).header("Referer", page).build().unwrap();
+            let request = redirected(request, Url::parse(to).unwrap()).unwrap();
+            request.headers().get(header::REFERER).map(|page| page.to_str().unwrap().to_owned())
+        };
+        assert_eq!(told("https://x.com/a", "https://x.com/b").as_deref(), Some(page));
+        assert_eq!(told("https://x.com/a", "https://other.com/b").as_deref(), Some("https://x.com/"));
+        assert_eq!(told("https://dl.x.com/a", "https://x.com/b").as_deref(), Some(page), "back to where the page is");
+        let request = RequestSpec::new("https://x.com/a", &headers(&[("Referer", page)])).unwrap();
+        let shown = |to: &str| request.for_url(&Url::parse(to).unwrap()).headers.get(header::REFERER).cloned();
+        assert_eq!(shown("https://other.com/b").unwrap(), "https://x.com/");
+        assert_eq!(shown("http://x.com/b"), None, "readable for everybody on the way");
+    }
+
+    #[test]
+    fn secret_headers_are_known() {
+        for secret in ["Cookie", "Authorization", "X-Auth", "X-Session-Id", "x-api-key", "X-ApiKey", "X-CSRF-Token", "X-Amz-Signature"] {
+            assert!(is_secret_header(secret), "{secret}");
+        }
+        for open in ["Accept", "Accept-Language", "User-Agent", "Referer", "Origin", "Sec-Fetch-Mode"] {
+            assert!(!is_secret_header(open), "{open}");
+        }
+    }
+
+    #[test]
     fn a_sign_in_is_taken_out_of_the_link() {
         let sent = |request: RequestSpec| {
             let request = request.get(&Client::new()).build().unwrap();
@@ -507,6 +559,11 @@ mod tests {
         assert_eq!(without_sign_in("https://x.com"), "https://x.com", "nothing else is changed");
         #[cfg(feature = "media")]
         assert_eq!(with_sign_in("https://x.com/v", Some("me"), Some("se/cret")), "https://me:se%2Fcret@x.com/v");
+        #[cfg(feature = "media")]
+        for secret in ["100%41", "%", "a@b:c/d?e#f", "é"] {
+            let link = with_sign_in("https://x.com/v", Some(secret), Some(secret));
+            assert_eq!(take_sign_in(&mut Url::parse(&link).unwrap()), Some((secret.into(), Some(secret.into()))), "{link}");
+        }
     }
 
     #[test]

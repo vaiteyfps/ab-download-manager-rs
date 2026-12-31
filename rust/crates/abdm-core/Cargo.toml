@@ -1,6 +1,6 @@
 [package]
 name = "abdm-core"
-description = "Download engine of AB Download Manager RS: segmented, resumable, rate-limited downloads"
+description = "Download engine of Vaitex: segmented, resumable, rate-limited downloads"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

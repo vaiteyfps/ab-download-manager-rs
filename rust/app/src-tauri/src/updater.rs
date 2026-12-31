@@ -128,7 +128,7 @@ impl Updater {
         let found = answer.map_err(|_| "the server took too long to answer")??;
         if let Some(update) = found.as_ref().filter(|update| known.as_ref() != Some(&update.version)) {
             let text = format!("Version {} is ready to be installed. Open the app to see what is new.", update.version);
-            notifications::show("AB Download Manager can be updated", text);
+            notifications::show("Vaitex can be updated", text);
         }
         self.change(|state| *state = UpdateState { available: found.clone(), step: Step::Checked });
         Ok(found)

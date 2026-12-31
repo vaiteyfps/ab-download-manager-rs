@@ -24,7 +24,7 @@ pub(crate) enum Launch {
 impl Launch {
     /// Read the command line, which begins with the program itself.
     ///
-    /// A link only counts as the first argument, where Windows puts it (`abdm-app.exe "<link>"`).
+    /// A link only counts as the first argument, where Windows puts it (`vaitex.exe "<link>"`).
     /// So a crafted link cannot smuggle in further options.
     pub(crate) fn from_arguments(arguments: &[String]) -> Self {
         match arguments.get(1) {

@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 /// Stands in every payload, so that a file signed for another app is of no use here.
+///
+/// Not the name that users see: older versions only accept updates with this one.
 pub const APP_ID: &str = "ab-download-manager-rs";
 /// The version in Blood, which has updates of its own. This app never takes them.
 pub const BLOOD_APP_ID: &str = "ab-download-manager-blood";

@@ -7,7 +7,7 @@ use serde::Deserialize;
 use std::fmt;
 use url::Url;
 
-const USER_AGENT: &str = "ab-download-manager-rs-updater";
+const USER_AGENT: &str = "vaitex-updater";
 const API_VERSION: &str = "2022-11-28";
 const MAX_RELEASE_JSON: usize = 4 * 1024 * 1024;
 

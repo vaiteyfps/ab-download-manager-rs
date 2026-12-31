@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! AB Download Manager RS, the desktop app for Windows.
+//! Vaitex, the desktop app for Windows.
 //!
 //! Tauri runs the process: only one at a time, the icon in the notification area, notifications
 //! and opening files. Every window is native (Slint, see [`ui`]). There is no web view, so the app
@@ -137,6 +137,6 @@ fn on_event(event: &RunEvent) {
 /// Tell the user why the app cannot start, and end it.
 fn fail(why: &dyn Error) -> ! {
     tracing::error!("the app cannot start: {why}");
-    notifications::alert(&format!("AB Download Manager could not start.\n\n{why}"));
+    notifications::alert(&format!("Vaitex could not start.\n\n{why}"));
     std::process::exit(1)
 }

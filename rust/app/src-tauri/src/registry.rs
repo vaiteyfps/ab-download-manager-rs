@@ -12,8 +12,10 @@ use std::path::{Path, PathBuf};
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_ALL_ACCESS};
 
-const APP_NAME: &str = "AB Download Manager RS";
-const APP_PROGRAM: &str = "abdm-app.exe";
+const APP_NAME: &str = "Vaitex";
+const APP_PROGRAM: &str = "vaitex.exe";
+/// What the program was called until 0.12.1.
+const OLD_PROGRAM: &str = "abdm-app.exe";
 const HOST_PROGRAM: &str = "abdm-native-host.exe";
 /// The name the browser extension calls for.
 const HOST_NAME: &str = "com.abdownloadmanager";
@@ -192,7 +194,7 @@ fn program_of(command: &str) -> PathBuf {
 
 /// Whether a command starts this app, or a copy of it in another folder.
 fn is_this_app(command: &str) -> bool {
-    program_of(command).file_name().is_some_and(|name| name.eq_ignore_ascii_case(APP_PROGRAM))
+    program_of(command).file_name().is_some_and(|name| [APP_PROGRAM, OLD_PROGRAM].iter().any(|program| name.eq_ignore_ascii_case(program)))
 }
 
 #[cfg(test)]
@@ -245,8 +247,8 @@ mod tests {
         let (scratch, dir) = (Scratch::new("links"), tempfile::tempdir().unwrap());
         let registry = &scratch.0;
         let key = format!(r"{CLASSES}\{}", deeplink::SCHEME);
-        let app = Path::new(r"C:\Program Files\x\abdm-app.exe");
-        let ours = r#""C:\Program Files\x\abdm-app.exe" "%1""#;
+        let app = Path::new(r"C:\Program Files\x\vaitex.exe");
+        let ours = r#""C:\Program Files\x\vaitex.exe" "%1""#;
 
         registry.sync_links_of(app, true).unwrap();
         assert_eq!(registry.command_of(&key).as_deref(), Some(ours));
@@ -290,6 +292,18 @@ mod tests {
         set("magnet", r#""C:\old\ABDM-App.exe" "%1""#);
         registry.remove_torrent_entries();
         assert!(registry.command_of(&format!(r"{CLASSES}\magnet")).is_none());
+    }
+
+    #[test]
+    fn links_go_on_from_the_old_name() {
+        for (command, is_ours) in [
+            (r#""C:\old\ABDM-App.exe" "%1""#, true),
+            (r#""C:\new\Vaitex.exe" "%1""#, true),
+            (r#""C:\new\vaitex-blood.exe" "%1""#, false),
+            (r#""C:\old\abdm-blood.exe" "%1""#, false),
+        ] {
+            assert_eq!(is_this_app(command), is_ours, "{command}");
+        }
     }
 
     #[test]

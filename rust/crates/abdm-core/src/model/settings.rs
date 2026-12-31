@@ -11,7 +11,9 @@ pub const MAX_CONNECTIONS: u32 = 32;
 /// The most rules in the speed schedule.
 pub const MAX_SPEED_RULES: usize = 32;
 /// The GitHub repository updates come from.
-pub const DEFAULT_UPDATE_REPO: &str = "vaiteyfps/ab-download-manager-rs";
+pub const DEFAULT_UPDATE_REPO: &str = "vaiteyfps/vaitex";
+/// What it was called until 0.12.1. It is still in the settings of whoever used the app before.
+const OLD_UPDATE_REPO: &str = "vaiteyfps/ab-download-manager-rs";
 
 const MAX_CATEGORIES: usize = 64;
 const MAX_EXTENSION_LENGTH: usize = 16;
@@ -132,7 +134,7 @@ impl Settings {
         self.proxy.url = self.proxy.url.trim().to_owned();
         self.updates.repo = self.updates.repo.trim().trim_matches('/').to_owned();
         self.updates.token = self.updates.token.trim().to_owned();
-        if self.updates.repo.is_empty() {
+        if self.updates.repo.is_empty() || self.updates.repo.eq_ignore_ascii_case(OLD_UPDATE_REPO) {
             DEFAULT_UPDATE_REPO.clone_into(&mut self.updates.repo);
         }
         self.categories.retain(|c| !c.name.trim().is_empty());
@@ -502,6 +504,16 @@ mod tests {
         old.preallocate = true;
         assert_eq!(old.upgrade(), None);
         assert!(old.preallocate, "whoever wants it keeps it");
+    }
+
+    #[test]
+    fn updates_come_from_the_renamed_repository() {
+        let repo = |repo: &str| {
+            let updates = UpdateSettings { repo: repo.into(), ..UpdateSettings::default() };
+            Settings { updates, ..Settings::default() }.sanitized().updates.repo
+        };
+        assert_eq!(repo(OLD_UPDATE_REPO), DEFAULT_UPDATE_REPO);
+        assert_eq!(repo("somebody/else"), "somebody/else");
     }
 
     #[test]

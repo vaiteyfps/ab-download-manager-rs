@@ -83,7 +83,7 @@ impl App {
     pub(crate) fn recover(&self, why: &str, had_window: bool) {
         if self.started.elapsed() < TRIAL {
             let text = format!(
-                "The windows of AB Download Manager stopped working right after its start, so it has to close.\n\n\
+                "The windows of Vaitex stopped working right after its start, so it has to close.\n\n\
                  {why}\n\nYour downloads are saved. Please report this if it happens again."
             );
             notifications::alert(&text);

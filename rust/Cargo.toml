@@ -7,7 +7,7 @@ version = "0.12.1"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
-repository = "https://github.com/vaiteyfps/ab-download-manager-rs"
+repository = "https://github.com/vaiteyfps/vaitex"
 publish = false
 
 [workspace.dependencies]

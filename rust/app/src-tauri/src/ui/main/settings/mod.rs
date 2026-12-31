@@ -228,7 +228,7 @@ impl Main {
         };
         page.set_update_title(match &state.available {
             Some(update) => format!("Version {} is ready", update.version).into(),
-            None => format!("AB Download Manager {}", updater::VERSION).into(),
+            None => format!("Vaitex {}", updater::VERSION).into(),
         });
         page.set_update_text(update_text(state).into());
         page.set_update_ready(state.available.is_some());

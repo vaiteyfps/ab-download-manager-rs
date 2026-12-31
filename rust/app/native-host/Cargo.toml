@@ -1,6 +1,6 @@
 [package]
 name = "abdm-native-host"
-description = "Native-messaging host: lets the browser extension reach (and start) AB Download Manager RS"
+description = "Native-messaging host: lets the browser extension reach (and start) Vaitex"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

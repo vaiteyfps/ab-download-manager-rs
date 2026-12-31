@@ -1,4 +1,4 @@
-# AB Download Manager — Rust edition
+# Vaitex, for developers
 
 A Rust rewrite of [AB Download Manager](https://github.com/amir1376/ab-download-manager)
 (Apache-2.0; see `../LICENSE`). Everything is Rust: the windows are native ([Slint](https://slint.dev),
@@ -100,7 +100,12 @@ Compared to the original:
 * Cookies, auth headers and passwords are removed from saved state once a download finishes. A user
   name and password in a link (`https://me:secret@host/`) are taken out of it and treated alike.
 * Error texts, which are also saved and sent as notifications, do not contain the address.
-* `desktop.ini`, `autorun.inf` and similar Explorer-read names are renamed.
+* `desktop.ini`, `autorun.inf` and similar Explorer-read names are renamed. Files that Explorer looks into as soon
+  as it shows their folder (`.lnk`, `.url`, `.scf`, `.library-ms`, …) get `.download` at the end, also those in an
+  extracted archive: they could send the user's Windows login hash to a server without being opened.
+* Another server only learns which site a link was on, never the full address of the page.
+* The Windows libraries that the programs need at their start only come from the folder of Windows, not from a file next
+  to the program (`/DEPENDENTLOADFLAG`).
 * Downloads go to `name.abdm-part` and are only moved into place after the size (and,
   if given, the SHA-256/SHA-512 checksum) is verified. Existing files are never overwritten (no-clobber move; temp files are created fresh).
 * TLS via rustls (TLS 1.2+), at most 10 redirects; credentials, cookies, API keys and tokens are
@@ -275,7 +280,7 @@ when the app starts (Settings → General can turn it off); a registration of an
 program is left alone.
 
 **Updates**: the app looks at the GitHub releases of the configured repository (default
-`vaiteyfps/ab-download-manager-rs`) a minute after its start and every 12 hours, and shows a
+`vaiteyfps/vaitex`) a minute after its start and every 12 hours, and shows a
 banner and a notification. "Install and restart" pauses the downloads, runs the verified
 installer and starts the new version. While the repository is private, the app needs a read-only
 fine-grained GitHub token (Contents: read, this repository only) in Settings → Updates and about.

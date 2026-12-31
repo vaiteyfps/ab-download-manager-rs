@@ -22,29 +22,27 @@ Copy-Item (Join-Path $target "release\abdm-native-host.exe") (Join-Path $bin "ab
 
 Push-Location (Join-Path $root "app\src-tauri")
 try {
-    cargo tauri build --config tauri.bundle.conf.json
+    cargo tauri build --config tauri.bundle.conf.json -- --locked
     if ($LASTEXITCODE) { throw "installer build failed" }
 } finally { Pop-Location }
 
-$installer = Get-ChildItem (Join-Path $target "release\bundle\nsis\*_${version}_*-setup.exe") | Where-Object { $_.Name -like "* *" } | Select-Object -First 1
+$installer = Get-ChildItem (Join-Path $target "release\bundle\nsis\Vaitex_${version}_*-setup.exe") | Select-Object -First 1
 if (-not $installer) { throw "installer for $version not found" }
 $installer | Select-Object FullName, Length
 
 $key = Join-Path $env:USERPROFILE ".abdm-rs-release\update-signing.key"
 if (Test-Path $key) {
     $manifest = Join-Path $installer.DirectoryName "latest.json"
-    # GitHub turns spaces in asset names into dots; sign and publish a name without spaces.
-    $release = Join-Path $installer.DirectoryName ($installer.Name -replace " ", "-")
-    Copy-Item $installer.FullName $release -Force
+    $release = $installer.FullName
     $signArgs = @("sign", "--installer", $release, "--version", $version, "--out", $manifest)
     if ($Notes) { $signArgs += @("--notes", $Notes) }
     & (Join-Path $target "release\abdm-release.exe") @signArgs
     if ($LASTEXITCODE) { throw "signing failed" }
     if ($Publish) {
-        $notesText = if ($Notes) { $Notes } else { "AB Download Manager RS $version" }
+        $notesText = if ($Notes) { $Notes } else { "Vaitex $version" }
         # Tag the commit that was built (push it first), not the default branch.
         $commit = (git -C $root rev-parse HEAD).Trim()
-        gh release create "v$version" $release $manifest --target $commit --title "AB Download Manager RS $version" --notes $notesText
+        gh release create "v$version" $release $manifest --target $commit --title "Vaitex $version" --notes $notesText
         if ($LASTEXITCODE) { throw "publishing the release failed" }
     }
 } elseif ($Publish) {

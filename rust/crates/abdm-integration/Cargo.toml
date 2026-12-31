@@ -1,6 +1,6 @@
 [package]
 name = "abdm-integration"
-description = "Local HTTP API for the AB Download Manager browser extension, hardened against web-page abuse"
+description = "Local HTTP API for the Vaitex browser extension, hardened against web-page abuse"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

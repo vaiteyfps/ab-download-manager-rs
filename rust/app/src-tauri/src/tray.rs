@@ -17,7 +17,7 @@ const EXIT: &str = "exit";
 pub(crate) fn create(tauri: &App) -> tauri::Result<()> {
     let item = |id, text| MenuItem::with_id(tauri, id, text, true, None::<&str>);
     let menu = MenuBuilder::new(tauri)
-        .items(&[&item(OPEN, "Open AB Download Manager")?, &item(ADD, "Add new download…")?])
+        .items(&[&item(OPEN, "Open Vaitex")?, &item(ADD, "Add new download…")?])
         .separator()
         .item(&item(PAUSE_ALL, "Pause all downloads")?)
         .separator()
@@ -36,7 +36,7 @@ pub(crate) fn create(tauri: &App) -> tauri::Result<()> {
 }
 
 fn name() -> &'static str {
-    if sandbox::is_test_copy() { "AB Download Manager (test copy)" } else { "AB Download Manager" }
+    if sandbox::is_test_copy() { "Vaitex (test copy)" } else { "Vaitex" }
 }
 
 fn chosen(event: &MenuEvent) {

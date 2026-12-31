@@ -7,6 +7,8 @@ use std::path::{Component, Path, PathBuf};
 const MAX_NAME_BYTES: usize = 200;
 /// Longer "extensions" (with their dot) are part of the name.
 const MAX_EXTENSION_BYTES: usize = 16;
+/// With this at its end, a file means nothing to Windows Explorer. Whoever wants it can take it off.
+pub(crate) const HARMLESS: &str = ".download";
 
 /// Turn any text into the name of one file that is safe on Windows, macOS and Linux.
 pub fn sanitize_file_name(raw: &str) -> String {
@@ -19,6 +21,8 @@ pub fn sanitize_file_name(raw: &str) -> String {
         FALLBACK_NAME.to_owned()
     } else if is_windows_device(&name) || is_read_by_explorer(&name) || is_work_folder(&name) {
         format!("_{name}")
+    } else if is_shown_by_explorer(&name) {
+        format!("{name}{HARMLESS}")
     } else {
         name
     }
@@ -75,6 +79,15 @@ fn is_windows_device(name: &str) -> bool {
 /// the user's login hash.
 fn is_read_by_explorer(name: &str) -> bool {
     ["desktop.ini", "autorun.inf", "folder.htt", "thumbs.db"].iter().any(|special| name.eq_ignore_ascii_case(special))
+}
+
+/// Files whose picture or contents Windows Explorer looks up as soon as it shows their folder. They
+/// can name a server for that, which then gets the user's login hash, although nobody opened them.
+/// Browsers do not save them under their own name either.
+pub(crate) fn is_shown_by_explorer(name: &str) -> bool {
+    const EXTENSIONS: [&str; 7] = ["lnk", "url", "scf", "library-ms", "searchconnector-ms", "search-ms", "local"];
+    let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+    EXTENSIONS.iter().any(|known| extension.eq_ignore_ascii_case(known))
 }
 
 /// Cut off the end of a name that is too long, but keep its extension.
@@ -135,6 +148,23 @@ mod tests {
             (".ABDM-hls-7.zip", "_.ABDM-hls-7.zip"),
             (".abd", ".abd"),
         ]);
+    }
+
+    #[test]
+    fn files_that_explorer_looks_into_become_harmless() {
+        check(&[
+            ("report.lnk", "report.lnk.download"),
+            ("Report.pdf.URL", "Report.pdf.URL.download"),
+            ("x.scf. ", "x.scf.download"),
+            ("Documents.library-ms", "Documents.library-ms.download"),
+            ("a.searchConnector-ms", "a.searchConnector-ms.download"),
+            ("app.exe.local", "app.exe.local.download"),
+            ("report.lnk.download", "report.lnk.download"),
+            ("lnk", "lnk"),
+            ("my.url.txt", "my.url.txt"),
+        ]);
+        let long = sanitize_file_name(&format!("{}.lnk", "a".repeat(300)));
+        assert_eq!(long, format!("{}.lnk.download", "a".repeat(196)));
     }
 
     #[test]
