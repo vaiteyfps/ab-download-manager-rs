@@ -1,4 +1,4 @@
-# AB Download Manager in Blood
+# Vaitex Blood
 
 > **Experimental.** The real app is the Rust version on the branch `rust-rewrite`. This one does the same, and is released only
 > as a pre-release, next to it.
@@ -15,8 +15,12 @@ another port in its settings.
 
 - **Installer** (`…-setup.exe`): for the current user, without administrator rights. It updates itself. It has the switches of
   the Rust version's installer: `/P`, `/S`, `/R`, `/UPDATE`, `/NS` and `/D=<folder>`.
-- **Portable** (`…-portable.zip`): unpack it anywhere and start `abdm-blood.exe`. The file `portable.txt` next to it makes the app
-  keep its data in a folder `data` there. It registers nothing by itself and does not update itself.
+- **Portable** (`…-portable.zip`): unpack it anywhere and start `vaitex-blood.exe`. The file `portable.txt` next to it makes the app
+  keep its data in a folder `data` there. It registers nothing by itself and does not update itself. Give it a folder of its
+  own, not the one for downloads: Windows loads libraries from the folder of a program, and in the downloads folder somebody
+  else's could lie.
+
+Until version 0.12.1, it was called AB Download Manager Blood. The installer takes the place of the old one and keeps its data.
 
 Neither has a code signature of Windows, so SmartScreen warns when a file from the internet is started for the first time.
 
@@ -46,17 +50,17 @@ blood --version
 **4. Get the code:**
 
 ```powershell
-git clone --single-branch -b blood-experimental https://github.com/vaiteyfps/ab-download-manager-rs.git abdm-blood
-cd abdm-blood\blood
+git clone --single-branch -b blood-experimental https://github.com/vaiteyfps/vaitex.git vaitex-blood
+cd vaitex-blood\blood
 ```
 
 **5. Build it.** This takes a minute or two.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File build-installer.ps1 -Out C:\abdm-blood-build
+powershell -ExecutionPolicy Bypass -File build-installer.ps1 -Out C:\vaitex-blood-build
 ```
 
-`C:\abdm-blood-build` then has the portable version: unpack the zip file and start `abdm-blood.exe`.
+`C:\vaitex-blood-build` then has the portable version: unpack the zip file and start `vaitex-blood.exe`.
 
 **An installer, too?** The script also makes `…-setup.exe` if it finds NSIS in `%LOCALAPPDATA%\tauri`. It gets there when you make
 the installer of the Rust version once (its README on the branch `rust-rewrite` says how).

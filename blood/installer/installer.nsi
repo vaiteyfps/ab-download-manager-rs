@@ -35,7 +35,7 @@ ${StrLoc}
 
 ; Tests have names of their own, so that they do not touch what is installed
 !define /ifndef MANUFACTURER "abdm-blood"
-!define /ifndef PRODUCTNAME "AB Download Manager Blood"
+!define /ifndef PRODUCTNAME "Vaitex Blood"
 !define HOMEPAGE ""
 !define INSTALLMODE "currentUser"
 !define LICENSE ""
@@ -44,7 +44,10 @@ ${StrLoc}
 !define HEADERIMAGE ""
 !define UNINSTALLERICON ""
 !define UNINSTALLERHEADERIMAGE ""
-!define MAINBINARYNAME "abdm-blood"
+!define MAINBINARYNAME "vaitex-blood"
+; What the app was called until 0.12.1
+!define /ifndef OLDPRODUCTNAME "AB Download Manager Blood"
+!define OLDBINARYNAME "abdm-blood"
 !define /ifndef BUNDLEID "dev.abdm-blood.app"
 !define COPYRIGHT ""
 !define ARCH "x64"

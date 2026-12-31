@@ -69,6 +69,29 @@ test "other sites only learn which site a link was on" {
     assert tells("https://x.com/", "file:///c:/page.html")? == "-"
 }
 
+priv fn told(from: str, to: str) -> str fails { abdm.failure.Error } {
+    let r = new(from, [h("Referer", "https://x.com/page?key=5")])?
+    match r.redirected(to)? { .Some(next) => next.header("referer") ?? "-", .None => "no redirect" }
+}
+
+test "another server does not learn the page" {
+    assert told("https://x.com/a", "https://x.com/b")? == "https://x.com/page?key=5"
+    assert told("https://x.com/a", "https://other.com/b")? == "https://x.com/"
+    // Back to where the page is.
+    assert told("https://dl.x.com/a", "https://x.com/b")? == "https://x.com/page?key=5"
+    let r = new("https://x.com/a", [h("Referer", "https://x.com/page?key=5")])?
+    assert r.for_url(std.url.parse("http://x.com/b")?).header("referer") is .None
+}
+
+test "secret headers are known" {
+    for name in ["Cookie", "Authorization", "X-Auth", "X-Session-Id", "x-api-key", "X-ApiKey", "X-CSRF-Token", "X-Amz-Signature"] { assert is_secret(name) }
+    for name in ["Accept", "Accept-Language", "User-Agent", "Referer", "Origin", "Sec-Fetch-Mode"] { assert !is_secret(name) }
+}
+
+test "a sign-in with every sign fits into an address" {
+    for secret in ["100%41", "%", "a@b:c/d?e#f", "é"] { assert sign_in_of(std.url.parse(with_sign_in("https://x.com/v", .Some(secret.clone()), .Some(secret.clone())))?) == (secret.clone(), secret.clone()) }
+}
+
 test "own headers win" {
     let r = new("https://x.com/", [h("User-Agent", "Mine"), h("Referer", "https://mine.example/")])?
     r.set_agent(.Some("Other"))?

@@ -1,6 +1,6 @@
-AB Download Manager Blood, portable version
+Vaitex Blood, portable version
 
-Start abdm-blood.exe. Nothing has to be installed.
+Start vaitex-blood.exe. Nothing has to be installed.
 
 - Your settings and the list of your downloads are in the folder "data" next to the program. To move the app, close it and copy
   the whole folder.

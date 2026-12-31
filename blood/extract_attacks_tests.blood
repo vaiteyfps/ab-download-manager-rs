@@ -26,6 +26,24 @@ test "a name of an archive with letters that become longer or shorter" {
     }
 }
 
+test "Explorer does not look into files from an archive" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows } {
+        let (dir, out) = (new_folder()?, Vec<u8>.new())
+        for name in ["Read me.lnk", "Read me.lnk.download", "a/b.SCF", "a/site.url", "a/url.txt"] { tar_entry(mut out, name, "0000644", "0", name) }
+        for _ in 0..1024u32 { out.push(0) }
+        std.sys.Fs.write("$dir\\x.tar", out)?
+        let e = match try unpack("$dir\\x.tar", 7, 0, .Some("[ZoneTransfer]\r\nZoneId=3\r\n"), { => false }) { .Ok(e) => e, .Err(why) => { check(why.text, false); return } }
+        let place = match try e.place() { .Ok(place) => place.clone(), .Err(why) => { check(why.text, false); return } }
+        for (now, before) in [("Read me.lnk.download", "Read me.lnk.download"), ("Read me.lnk (2).download", "Read me.lnk"), ("a\\b.SCF.download", "a/b.SCF"), ("a\\site.url.download", "a/site.url"), ("a\\url.txt", "a/url.txt")] {
+            check(now, (std.sys.Fs.read_text("$place\\$now") ?? "") == before)
+            check("$now is marked", (abdm.windows.read_stream("$place\\$now", "Zone.Identifier") ?? "").contains("ZoneId=3"))
+        }
+        for gone in ["Read me.lnk", "a\\b.SCF", "a\\site.url"] { check(gone, abdm.windows.attributes("$place\\$gone") is .None) }
+        clean_up(dir, 7)
+        abdm.windows.delete_folder(dir)?
+    }
+}
+
 test "Explorer ignores a desktop.ini from an archive" {
     provide { std.sys.Host, abdm.process.Processes, abdm.windows.Windows } {
         let dir = new_folder()?

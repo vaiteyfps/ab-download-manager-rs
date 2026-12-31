@@ -358,9 +358,28 @@ priv fn Extraction.clean(mut e: Extraction, mark: Option<str>) needs { abdm.wind
                 e.left_out.names.push("$before${one.name}")
             }
             else if one.is_folder() { folders.push((one.path.clone(), "$before${one.name}/")) }
-            else if mark is .Some(text) { let _ = abdm.windows.write_stream_at(one.path, "Zone.Identifier", text) }
+            else {
+                let path = made_harmless(folder, one)?
+                if mark is .Some(text) { let _ = abdm.windows.write_stream_at(path, "Zone.Identifier", text) }
+            }
         }
     }
+}
+
+/// Give a file that Windows Explorer would look into by itself a name with which it does not. Returns where the file is.
+priv fn made_harmless(folder: Vec<u16>, file: abdm.windows.Found) -> Vec<u16> needs { abdm.windows.Windows } fails { Why } {
+    if !abdm.names.is_shown_by_explorer(file.name) { return file.path.clone() }
+    let name = "${file.name}${abdm.names.HARMLESS}"
+    for attempt in 1..=MAX_ATTEMPTS {
+        let new = folder.clone()
+        for unit in std.sys.utf8_to_utf16_nul("\\${if attempt == 1 { name.clone() } else { abdm.names.numbered(name, attempt) }}") { if unit != 0 { new.push(unit) } }
+        let code = abdm.windows.rename_found(file, new)
+        // A virus scanner may hold it for a moment.
+        for _ in 1..15u32 { if !abdm.windows.is_busy(code) { break }; abdm.windows.Windows.sleep(100); code = abdm.windows.rename_found(file, new) }
+        if code == 0 { return new }
+        if !abdm.windows.is_taken(code) { fail Why { text: "a file could not get another name: Windows error $code" } }
+    }
+    fail Why { text: "no free name for one of the files" }
 }
 
 /// Move the contents next to the archive: the only file or folder it held, or else a new folder that is named after it.

@@ -87,7 +87,7 @@ priv fn look_for_update() -> Option<abdm.update.Info> needs { Tools } fails { Tr
     if is_late { fail Trouble { why: "the server took too long to answer" } }
     let found = match result { .Ok(found) => found, .Err(e) => fail Trouble { why: e.text() } }
     if found is .Some(info) {
-        if info.version != known { tell(.Notice { title: "AB Download Manager can be updated", text: "Version ${info.version} is ready to be installed. Open the app to see what is new." }) }
+        if info.version != known { tell(.Notice { title: "Vaitex can be updated", text: "Version ${info.version} is ready to be installed. Open the app to see what is new." }) }
     }
     change_update({ mut u => u = match found {
         .Some(info) => abdm.home.Update { step: .Checked, available: info.version.clone(), notes: info.notes.clone(), size: info.size }

@@ -231,6 +231,11 @@ pub fn Found.is_folder(f: Found) -> bool { f.attributes & FOLDER != 0 }
 /// gives one to every file that it keeps in sync.
 pub fn Found.is_link(f: Found) -> bool { f.attributes & REPARSE_POINT != 0 && f.tag & 0x2000_0000 != 0 }
 
+/// Like `rename_new`, for something that was found in a folder.
+pub fn rename_found(f: Found, new: Vec<u16>) -> u32 needs { Windows } {
+    if Windows.move_file(with_zero(f.path).view_of(), with_zero(new).view_of(), 0) != 0 { 0 } else { Windows.last_error() }
+}
+
 priv fn with_zero(path: Vec<u16>) -> Vec<u16> { let all = path.clone(); all.push(0); all }
 
 /// Everything in a folder. Fails with the error of Windows.

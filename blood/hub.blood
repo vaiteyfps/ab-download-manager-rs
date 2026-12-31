@@ -62,7 +62,7 @@ priv fn tray_menu(hwnd: u64) -> u64 needs { Shelter, Platform, Native } {
     let menu = Shelter.new_menu()
     if menu == 0 { return 0 }
     defer { let _ = Shelter.end_menu(menu) }
-    let entries: Vec<(u64, str)> = [(TRAY_OPEN, "Open AB Download Manager"), (TRAY_ADD, "Add new download…"), (0u64, ""), (TRAY_PAUSE, "Pause all downloads"), (0u64, ""), (TRAY_EXIT, "Exit")]
+    let entries: Vec<(u64, str)> = [(TRAY_OPEN, "Open Vaitex"), (TRAY_ADD, "Add new download…"), (0u64, ""), (TRAY_PAUSE, "Pause all downloads"), (0u64, ""), (TRAY_EXIT, "Exit")]
     for entry in entries {
         let (id, text) = entry
         let _ = Shelter.add_entry(menu, if id == 0 { 0x800 } else { 0 }, id, std.sys.utf8_to_utf16_nul(text).view_of())
@@ -150,7 +150,7 @@ priv fn hub_window(init: HubStart) -> u32 needs { Native, Border, Port, Shelter 
     if atom == 0 { return Port.error() }
     defer { let _ = Native.unregister(init.name, instance) }
     // A window for messages only would not hear that Windows shuts down.
-    let hwnd = Native.create(0x80, atom.to_u64(), std.sys.utf8_to_utf16_nul("AB Download Manager").view_of(), 0x80000000, 0, 0, 0, 0, 0, 0, instance, 0)
+    let hwnd = Native.create(0x80, atom.to_u64(), std.sys.utf8_to_utf16_nul("Vaitex").view_of(), 0x80000000, 0, 0, 0, 0, 0, 0, instance, 0)
     if hwnd == 0 { return Port.error() }
     let _ = Native.store(hwnd, 8, init.done)
     let _ = Native.store(hwnd, 16, Shelter.message_named(std.sys.utf8_to_utf16_nul("TaskbarCreated").view_of()).to_u64())
@@ -239,7 +239,7 @@ pub fn Hub.notify(h: Hub, tip: str, title: str, text: str) needs { Shelter } { l
 
 /// Say something in a box of its own, and wait until the user has read it. For what is important while there are no windows.
 pub fn alert(text: str) needs { Shelter } {
-    let _ = Shelter.say(0, std.sys.utf8_to_utf16_nul(text).view_of(), std.sys.utf8_to_utf16_nul("AB Download Manager").view_of(), 0x10010)
+    let _ = Shelter.say(0, std.sys.utf8_to_utf16_nul(text).view_of(), std.sys.utf8_to_utf16_nul("Vaitex").view_of(), 0x10010)
 }
 
 // -------------------------------------------------------------- one copy at a time

@@ -14,6 +14,7 @@
 namespace abdm.update
 
 /// Stands in every payload, so that a file signed for another app is of no use here.
+/// Not the name that users see: older versions only accept updates with this one.
 pub const APP_ID: str = "ab-download-manager-blood"
 const TARGET: str = "windows-x86_64"
 const TAG: str = "blood-v"
@@ -25,7 +26,7 @@ const MOST_RELEASES: u64 = 4_194_304
 const MOST_NOTES: u64 = 4000
 const MOST_INSTALLER: u64 = 536_870_912
 const MOST_NAME: u64 = 200
-const AGENT: str = "ab-download-manager-blood-updater"
+const AGENT: str = "vaitex-blood-updater"
 
 pub bundle Tools = { abdm.net.WinHttp, abdm.net.Post, abdm.windows.Windows, abdm.process.Processes, std.sys.Fs, std.sys.Clock }
 

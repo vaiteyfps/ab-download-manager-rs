@@ -3,8 +3,10 @@ namespace abdm.identity
 
 /// The same as that of the Rust version that it does everything of.
 pub const VERSION: str = "0.12.1"
-pub const NAME: str = "AB Download Manager Blood"
-pub const PROGRAM: str = "abdm-blood.exe"
+pub const NAME: str = "Vaitex Blood"
+pub const PROGRAM: str = "vaitex-blood.exe"
+/// What the program was called until 0.12.1.
+pub const OLD_PROGRAM: str = "abdm-blood.exe"
 /// What browsers start when the app is closed (see `abdm.host`).
 pub const HOST_PROGRAM: str = "abdm-blood-host.exe"
 const FOLDER: str = "dev.abdm-blood.app"

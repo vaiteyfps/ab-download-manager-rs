@@ -37,7 +37,7 @@ pub struct Options {
 
 pub fn main_options(dark: bool, test_copy: bool) -> Options {
     Options { kind: .Main, width: 1180.0, height: 740.0, min_width: 940, min_height: 580, dark,
-        title: if test_copy { "AB Download Manager (test copy)" } else { "AB Download Manager" } }
+        title: if test_copy { "Vaitex (test copy)" } else { "Vaitex" } }
 }
 
 pub fn Window.place(win: Window) -> Option<(i32,i32)> needs { Native } {

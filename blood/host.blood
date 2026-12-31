@@ -116,14 +116,14 @@ priv fn answer(request: Content) needs { Tools } fails { Why } {
 priv fn add(request: str) needs { Tools } fails { Why } {
     if !is_object(request) { fail Why { text: "invalid add request" } }
     let settings = load_settings()?
-    if !settings.enabled { fail Why { text: "browser integration is turned off in AB Download Manager" } }
+    if !settings.enabled { fail Why { text: "browser integration is turned off in Vaitex" } }
     if !is_running(settings)? {
         start()?
         wait_until_running(settings)?
     }
     // The app may have created its key only now. It has to prove itself again, right before the key and the cookies are sent.
     let settings = load_settings()?
-    if !is_running(settings)? { fail Why { text: "AB Download Manager stopped" } }
+    if !is_running(settings)? { fail Why { text: "Vaitex stopped" } }
     send(settings, request)?
 }
 
@@ -157,7 +157,7 @@ priv fn is_running(settings: abdm.settings.Integration) -> bool needs { Tools } 
     let .Some(answer) = post(settings.port, abdm.extension.PING, abdm.extension.CHALLENGE, challenge, "{}")? else { return false }
     let proof = answer.header(abdm.extension.PROOF) ?? ""
     if abdm.extension.secrets_match(proof, abdm.extension.key_proof(settings.api_key, challenge)) { return true }
-    fail Why { text: "another program is using port ${settings.port} and could not prove it is AB Download Manager; nothing was sent to it" }
+    fail Why { text: "another program is using port ${settings.port} and could not prove it is Vaitex; nothing was sent to it" }
 }
 
 /// Send the links, with the API key.
@@ -165,7 +165,7 @@ priv fn send(settings: abdm.settings.Integration, request: str) needs { Tools } 
     // A line break in the key would begin another header.
     let key = ""
     for i in 0..settings.api_key.len() { let b = settings.api_key.byte(i); if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { key.push(settings.api_key[i..i + 1]) } }
-    let .Some(answer) = post(settings.port, "/add", abdm.extension.API_KEY, key, request)? else { fail Why { text: "AB Download Manager stopped" } }
+    let .Some(answer) = post(settings.port, "/add", abdm.extension.API_KEY, key, request)? else { fail Why { text: "Vaitex stopped" } }
     let status = answer.status() ?? 0
     if status == 0 { fail Why { text: "invalid data" } }
     if status < 200 || status > 299 { fail Why { text: "the app refused the request (HTTP $status): ${answer.body()}" } }
@@ -174,9 +174,9 @@ priv fn send(settings: abdm.settings.Integration, request: str) needs { Tools } 
 /// Start the app, which is installed next to this program, without its window.
 priv fn start() needs { Tools } fails { Why } {
     let app = abdm.identity.neighbour(abdm.identity.PROGRAM) ?? abdm.identity.PROGRAM.clone()
-    if !(match abdm.windows.attributes(app) { .Some(a) => a & 0x10 == 0, .None => false }) { fail Why { text: "AB Download Manager not found at $app" } }
+    if !(match abdm.windows.attributes(app) { .Some(a) => a & 0x10 == 0, .None => false }) { fail Why { text: "Vaitex not found at $app" } }
     let code = abdm.process.start_apart(app, "--background")
-    if code != 0 { fail Why { text: "could not start AB Download Manager: Windows error $code" } }
+    if code != 0 { fail Why { text: "could not start Vaitex: Windows error $code" } }
 }
 
 priv fn wait_until_running(last_known: abdm.settings.Integration) needs { Tools } fails { Why } {
@@ -186,7 +186,7 @@ priv fn wait_until_running(last_known: abdm.settings.Integration) needs { Tools 
         // The app may be writing them at this moment.
         let settings = match try load_settings() { .Ok(s) => s, .Err(_) => last_known.clone() }
         if is_running(settings)? { return }
-        if std.sys.Clock.now() > due { fail Why { text: "AB Download Manager did not start in time" } }
+        if std.sys.Clock.now() > due { fail Why { text: "Vaitex did not start in time" } }
     }
 }
 
@@ -217,7 +217,7 @@ priv fn post(port: u16, path: str, name: str, value: str, body: str) -> Option<R
     let .Ok(fd) = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: CONNECT_TIMEOUT })) else { return .None }
     let result = try exchange(fd, "POST $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n$name: $value\r\n\r\n$body")
     std.sys.Net.close_quiet(move fd)
-    match result { .Ok(answer) => .Some(answer), .Err(e) => fail Why { text: "could not reach AB Download Manager: ${e.kind.message()}" } }
+    match result { .Ok(answer) => .Some(answer), .Err(e) => fail Why { text: "could not reach Vaitex: ${e.kind.message()}" } }
 }
 
 priv fn exchange(fd: std.os.Fd, request: str) -> Reply needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {

@@ -76,7 +76,7 @@ pub fn run(is_test: bool, update_from: Option<(str, str)>) -> u8 needs { Everyth
 priv fn is_listening() -> bool needs { Office } { let out = false; Office.state { mut s => out = s.listening }; out }
 
 /// Tell the user why the app cannot start.
-priv fn fail_to_start(why: str) -> u8 needs { abdm.desktop.Shelter } { abdm.desktop.alert("AB Download Manager could not start.\n\n$why"); 1 }
+priv fn fail_to_start(why: str) -> u8 needs { abdm.desktop.Shelter } { abdm.desktop.alert("Vaitex could not start.\n\n$why"); 1 }
 
 test "test copies have names of their own" {
     assert class_of("C:\\A", false) == CLASS && class_of("C:\\a", true) == class_of("C:\\A", true) && class_of("C:\\B", true) != class_of("C:\\A", true)

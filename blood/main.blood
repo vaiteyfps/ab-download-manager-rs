@@ -1,4 +1,4 @@
-/// AB Download Manager. `--background` starts it without its window, and an `abdm://` link opens the link (see `abdm.launch`).
+/// Vaitex. `--background` starts it without its window, and an `abdm://` link opens the link (see `abdm.launch`).
 namespace abdm
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random } {

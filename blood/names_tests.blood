@@ -51,6 +51,19 @@ test "windows rules" {
     safely(".abd", ".abd")
 }
 
+test "files that Explorer looks into become harmless" {
+    safely("report.lnk", "report.lnk.download")
+    safely("Report.pdf.URL", "Report.pdf.URL.download")
+    safely("x.scf. ", "x.scf.download")
+    safely("Documents.library-ms", "Documents.library-ms.download")
+    safely("a.searchConnector-ms", "a.searchConnector-ms.download")
+    safely("app.exe.local", "app.exe.local.download")
+    safely("report.lnk.download", "report.lnk.download")
+    safely("lnk", "lnk")
+    safely("my.url.txt", "my.url.txt")
+    assert safe("${std.text.repeat("a", 300)}.lnk") == "${std.text.repeat("a", 196)}.lnk.download"
+}
+
 test "extensions cannot be disguised" {
     safely("photo\u{202E}gpj.exe", "photo_gpj.exe")
     safely("a\u{061C}b.txt", "a_b.txt")

@@ -36,8 +36,8 @@ pub fn valid_link(link: str) -> std.url.Url fails { abdm.failure.Error } {
 /// are forgotten once a download finishes.
 pub fn is_secret(name: str) -> bool {
     let name = name.lower()
-    name == "cookie" || name == "authorization" || name == "proxy-authorization"
-        || name.contains("token") || name.contains("api-key") || name.contains("secret")
+    for word in ["cookie", "auth", "token", "secret", "session", "password", "passwd", "credential", "signature", "api-key", "apikey", "access-key", "csrf", "xsrf"] { if name.contains(word) { return true } }
+    false
 }
 
 /// Whether two addresses lead to the same server in the same way.
@@ -123,17 +123,27 @@ pub fn Request.set_agent(mut r: Request, name: Option<str>) fails { abdm.failure
 /// a link from https to http leads to nothing.
 pub fn Request.set_page(mut r: Request, page: Option<str>) {
     if r.header("referer") is .Some(_) { return }
-    let page = match try valid_link(page ?? "") { .Ok(page) => page, .Err(_) => return }
-    if page.scheme == "https" && r.url.scheme == "http" { return }
-    let shown = if is_same_server(page, r.url) { rebuilt(page, page.path, page.query, .None) } else { rebuilt(page, "/", .None, .None) }
-    r.headers.push(Header { name: "referer", value: shown.href() })
+    if page_for(page ?? "", r.url) is .Some(shown) { r.headers.push(Header { name: "referer", value: shown }) }
 }
 
-/// The same request for another address. Cookies and the sign-in only go along if it is on the same server.
+/// What a server may learn of the page that a link was on.
+priv fn page_for(page: str, url: std.url.Url) -> Option<str> {
+    let page = match try valid_link(page) { .Ok(page) => page, .Err(_) => return .None }
+    if page.scheme == "https" && url.scheme == "http" { return .None }
+    let shown = if is_same_server(page, url) { rebuilt(page, page.path, page.query, .None) } else { rebuilt(page, "/", .None, .None) }
+    .Some(shown.href())
+}
+
+/// The same request for another address. Cookies and the sign-in only go along if it is on the same server. Another one only
+/// learns which site the link was on, like in a browser: the full address of a page can hold secrets, too.
 pub fn Request.for_url(r: Request, url: std.url.Url) -> Request {
     if is_same_server(r.url, url) { return Request { url: url.clone(), headers: r.headers.clone(), sign_in: r.sign_in.clone() } }
     let headers: Vec<Header> = []
-    for h in r.headers { if !is_secret(h.name) { headers.push(h.clone()) } }
+    for h in r.headers {
+        if is_secret(h.name) { continue }
+        if h.name != "referer" { headers.push(h.clone()) }
+        else if page_for(h.value, url) is .Some(shown) { headers.push(Header { name: "referer", value: shown }) }
+    }
     Request { url: url.clone(), headers }
 }
 

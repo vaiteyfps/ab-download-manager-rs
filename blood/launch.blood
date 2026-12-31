@@ -17,7 +17,7 @@ pub enum Launch {
 
 /// Read the command line, which begins with the program itself.
 ///
-/// A link only counts as the first argument, where Windows puts it (`abdm-blood.exe "<link>"`). So a crafted link cannot
+/// A link only counts as the first argument, where Windows puts it (`vaitex-blood.exe "<link>"`). So a crafted link cannot
 /// smuggle in further options.
 pub fn read(arguments: Vec<str>) -> Launch {
     if arguments.len() > 1 { if abdm.extension.is_deep_link(arguments[1]) { return .Link { link: arguments[1].clone() } } }
@@ -66,7 +66,7 @@ priv fn take_within(patience: u32, folder: str) -> Option<u64> needs { abdm.wind
 // -------------------------------------------------------------- tests
 
 test "arguments" {
-    let app = "abdm-blood.exe"
+    let app = "vaitex-blood.exe"
     assert read([app.clone()]) == .Show && read([]) == .Show && read([app.clone(), "--background"]) == .InBackground
     assert read([app.clone(), "ABDM://add?data=x", "--background"]) == .Link { link: "ABDM://add?data=x" }
     // Nothing behind a link or an option counts.

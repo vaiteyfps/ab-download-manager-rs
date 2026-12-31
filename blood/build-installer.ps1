@@ -14,7 +14,7 @@ $makensis = Join-Path $tauri "NSIS-3.13\makensis.exe"
 $plugins = Join-Path $tauri "NSIS-plugins\nsis_tauri_utils-0.6.1\Plugins\x86-unicode"
 $hasNsis = (Test-Path $makensis) -and (Test-Path $plugins)
 if (-not $hasNsis -and ($Test -or $Signer)) { throw "NSIS was not found in $tauri" }
-$name = "AB Download Manager Blood" + $(if ($Test) { " Test" })
+$name = "Vaitex Blood" + $(if ($Test) { " Test" })
 $entry = if ($Test) { "abdm.trial.main" } else { "abdm.main" }
 if (-not $Version) { $Version = [regex]::Match((Get-Content (Join-Path $PSScriptRoot "identity.blood") -Raw), 'VERSION: str = "([^"]+)"').Groups[1].Value }
 if ($Version -notmatch '^\d+\.\d+\.\d+([-+].+)?$') { throw "no version" }
@@ -25,7 +25,7 @@ if (Test-Path $work) { Remove-Item -Recurse -Force $work }
 New-Item -ItemType Directory $work | Out-Null
 
 # 1. The programs
-$app = Join-Path $work "abdm-blood.exe"; $hostApp = Join-Path $work "abdm-blood-host.exe"; $runtime = Join-Path $work "vcruntime140.dll"
+$app = Join-Path $work "vaitex-blood.exe"; $hostApp = Join-Path $work "abdm-blood-host.exe"; $runtime = Join-Path $work "vcruntime140.dll"
 Push-Location $PSScriptRoot
 try {
     blood build $entry -o $app.Replace("\", "/") --release; if ($LASTEXITCODE) { throw "the app was not built" }
@@ -44,7 +44,7 @@ $file = $name.Replace(" ", "-") + "_${Version}_x64"
 $setup = Join-Path $Out "$file-setup.exe"
 $size = [int](($app, $hostApp, $runtime | ForEach-Object { (Get-Item $_).Length } | Measure-Object -Sum).Sum / 1024)
 $defines = @("VERSION=$Version", "VERSIONWITHBUILD=$($Version -replace '[-+].*$', '').0", "MAINBINARYSRCPATH=$app", "HOSTSRCPATH=$hostApp", "RUNTIMESRCPATH=$runtime", "OUTFILE=$setup", "ESTIMATEDSIZE=$size", "PLUGINS=$plugins")
-if ($Test) { $defines += "PRODUCTNAME=$name", "MANUFACTURER=abdm-blood-test", "BUNDLEID=dev.abdm-blood.test" }
+if ($Test) { $defines += "PRODUCTNAME=$name", "OLDPRODUCTNAME=AB Download Manager Blood Test", "MANUFACTURER=abdm-blood-test", "BUNDLEID=dev.abdm-blood.test" }
 if ($hasNsis) {
     & $makensis /V2 /WX /INPUTCHARSET UTF8 ($defines | ForEach-Object { "/D$_" }) (Join-Path $PSScriptRoot "installer\installer.nsi")
     if ($LASTEXITCODE) { throw "the installer was not built" }
@@ -60,7 +60,7 @@ if ($Signer) {
 }
 
 # 3. The portable version
-$portable = Join-Path $work "AB Download Manager Blood"
+$portable = Join-Path $work "Vaitex Blood"
 New-Item -ItemType Directory $portable | Out-Null
 Copy-Item $app, $hostApp, $runtime, (Join-Path $PSScriptRoot "installer\portable.txt") $portable
 $zip = Join-Path $Out "$file-portable.zip"

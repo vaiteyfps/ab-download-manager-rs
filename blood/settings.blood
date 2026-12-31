@@ -5,7 +5,9 @@ pub const MOST_CONNECTIONS: u32 = 32
 pub const MOST_RULES: u64 = 32
 const MOST_CATEGORIES: u64 = 64
 const LONGEST_EXTENSION: u64 = 16
-pub const REPO: str = "vaiteyfps/ab-download-manager-rs"
+pub const REPO: str = "vaiteyfps/vaitex"
+/// What it was called until 0.12.1. It is still in the settings of whoever used the app before.
+const OLD_REPO: str = "vaiteyfps/ab-download-manager-rs"
 const VERSION: u32 = 2
 
 @derive(std.Json, Eq, std.Show)
@@ -140,7 +142,7 @@ pub fn Settings.sanitize(mut s: Settings) {
     let repo = s.updates.repo.trim().clone()
     while repo.starts_with("/") { repo = repo[1..repo.len()].clone() }
     while repo.ends_with("/") { repo = repo[0..repo.len() - 1].clone() }
-    s.updates.repo = if repo.is_empty() { REPO.clone() } else { repo }
+    s.updates.repo = if repo.is_empty() || repo.lower() == OLD_REPO { REPO.clone() } else { repo }
     s.updates.token = s.updates.token.trim().clone()
     let categories: Vec<Category> = []
     for c in s.categories {
@@ -257,6 +259,10 @@ test "values are brought into range" {
     s.sanitize()
     assert s.default_connections == 32 && s.min_part_size == 1024 && s.updates.repo == REPO
     assert s.categories.len() == 1 && s.categories[0] == category("b_c", "zip")
+    // The repository has a new name.
+    let old = Settings { updates: Updates { repo: OLD_REPO.clone() } }
+    old.sanitize()
+    assert old.updates.repo == REPO && REPO != OLD_REPO
 }
 
 test "settings of the Rust version can be read" {

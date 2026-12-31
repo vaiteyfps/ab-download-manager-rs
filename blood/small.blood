@@ -42,7 +42,7 @@ priv fn Message.words_height(m: Message, mut p: abdm.pane.Pane) -> f64 needs { a
 pub fn Message.show(mut m: Message, mut p: abdm.pane.Pane) -> Reply needs { abdm.letters.Gdi } {
     let (q, th) = (m.question.clone(), p.theme)
     p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, p.w, p.h), 0.0, th.window)
-    let reply = title_bar(mut p, "AB Download Manager")
+    let reply = title_bar(mut p, "Vaitex")
     let y = TITLE + 24.0
     p.canvas.fill_plain(abdm.paint.rect(24.0, y, 48.0, 48.0), 15.0, abdm.paint.with_alpha(if q.danger { th.bad } else { th.accent }, 0.15))
     p.icon(q.glyph, 24.0, 36.0, y + 12.0, if q.danger { th.bad } else { th.accent_ink })
@@ -74,7 +74,7 @@ pub fn Countdown.show(mut c: Countdown, mut p: abdm.pane.Pane) -> Reply needs { 
     let seconds = std.f64.max(c.total.to_f64() - gone, 0.0)
     if seconds > 0.0 { p.again(std.f64.max(c.since + (gone + 1.0) * 1000.0 - p.now, 1.0)) }
     p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, p.w, p.h), 0.0, th.window)
-    let reply = title_bar(mut p, "AB Download Manager")
+    let reply = title_bar(mut p, "Vaitex")
     // The ring empties evenly, though the number goes down by one each second.
     let left = std.f64.clamp(p.go("left", seconds / c.total.to_f64(), 1000.0, .Linear), 0.0, 1.0)
     let middle = TITLE + (p.h - TITLE) / 2.0

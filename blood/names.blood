@@ -60,7 +60,7 @@ pub fn safe(raw: str) -> str {
     // Only what is left after cutting counts: it could be a special name that was not one before.
     let name = shortened(without_loose_ends(cleaned.trim()))
     if name.is_empty() { return FALLBACK.clone() }
-    if is_device(name) || is_read_by_explorer(name) || is_work_folder(name) { "_$name" } else { name }
+    if is_device(name) || is_read_by_explorer(name) || is_work_folder(name) { "_$name" } else if is_shown_by_explorer(name) { "$name$HARMLESS" } else { name }
 }
 
 /// Whether this is a complete path without "..".
@@ -106,6 +106,17 @@ priv fn is_device(name: str) -> bool {
 priv fn is_read_by_explorer(name: str) -> bool {
     let name = name.lower()
     name == "desktop.ini" || name == "autorun.inf" || name == "folder.htt" || name == "thumbs.db"
+}
+
+/// With this at its end, a file means nothing to Windows Explorer. Whoever wants it can take it off.
+pub const HARMLESS: str = ".download"
+
+/// Files whose picture or contents Windows Explorer looks up as soon as it shows their folder. They can name a server for that,
+/// which then gets the user's login hash, although nobody opened them. Browsers do not save them under their own name either.
+pub fn is_shown_by_explorer(name: str) -> bool {
+    let name = name.lower()
+    for ending in [".lnk", ".url", ".scf", ".library-ms", ".searchconnector-ms", ".search-ms", ".local"] { if name.ends_with(ending) { return true } }
+    false
 }
 
 /// Cut off the end of a name that is too long, but keep its extension.

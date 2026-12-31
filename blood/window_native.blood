@@ -249,7 +249,7 @@ priv fn serve(init: Launch) -> u32 needs { Native, Border, Port, Com, Shell } {
     let atom = Native.register(wc)
     if atom == 0 { return Port.error() }
     defer { let _ = Native.unregister(ptr,instance) }
-    let title = std.sys.utf8_to_utf16_nul("AB Download Manager")
+    let title = std.sys.utf8_to_utf16_nul("Vaitex")
     let hwnd = Native.create(init.ex,atom.to_u64(),title.view_of(),init.style,init.x,init.y,init.width,init.height,0,0,instance,0)
     if hwnd == 0 { return Port.error() }
     let _ = Native.store(hwnd,0,init.port)

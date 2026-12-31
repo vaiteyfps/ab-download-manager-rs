@@ -370,7 +370,7 @@ fn note_of(limit: (u64, bool), action: abdm.power.Action) -> str {
 
 /// What is shown when the mouse is on the icon.
 fn Windows.tip(ui: Windows) -> str {
-    let name = if ui.is_test { "AB Download Manager (test copy)" } else { "AB Download Manager" }
+    let name = if ui.is_test { "Vaitex (test copy)" } else { "Vaitex" }
     if ui.running.0 == 0 { name } else { "$name\n${ui.running.0} downloading, ${abdm.words.rate(ui.running.1)}" }
 }
 
@@ -380,7 +380,7 @@ fn Windows.open_small(mut ui: Windows, kind: abdm.desktop.Kind, width: f64, heig
     let offers = kind == .Clip
     let _ = ui.open_compact(abdm.desktop.Options {
         kind, entrance: if offers { .Offer } else { .InFront }, place: if offers { .Corner } else { .Centre { after: ui.small.len() } }
-        width, height, title: "AB Download Manager", dark: false, on_top: true
+        width, height, title: "Vaitex", dark: false, on_top: true
     }, move body)
 }
 

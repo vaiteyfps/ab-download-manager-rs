@@ -24,3 +24,48 @@
       DeleteRegKey HKCU "Software\Classes\abdm"
   ${EndIf}
 !macroend
+
+; Until 0.12.1, the app had another name, and so another folder. When the new one is in place, the old one uninstalls itself (it
+; keeps the user's data, which both use), and its shortcuts are made anew. Otherwise there would be two of it.
+!macro REMOVE_OLD_NAME
+  ReadRegStr $R3 HKCU "Software\${MANUFACTURER}\${OLDPRODUCTNAME}" ""
+  ${If} $R3 != ""
+    StrCpy $R4 0
+    StrCpy $R5 0
+    ${If} ${FileExists} "$SMPROGRAMS\${OLDPRODUCTNAME}.lnk"
+      StrCpy $R4 1
+    ${EndIf}
+    ${If} ${FileExists} "$DESKTOP\${OLDPRODUCTNAME}.lnk"
+      StrCpy $R5 1
+    ${EndIf}
+    ${If} $R3 == $INSTDIR
+      ; The new one was put into the same folder, and has replaced the uninstaller
+      !insertmacro CheckIfAppIsRunning "$INSTDIR\${OLDBINARYNAME}.exe" "${OLDPRODUCTNAME}"
+      Delete "$INSTDIR\${OLDBINARYNAME}.exe"
+      Delete "$SMPROGRAMS\${OLDPRODUCTNAME}.lnk"
+      Delete "$DESKTOP\${OLDPRODUCTNAME}.lnk"
+      DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${OLDPRODUCTNAME}"
+      DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${OLDPRODUCTNAME}"
+    ${ElseIf} ${FileExists} "$R3\uninstall.exe"
+      ; With _? it runs where it is, so that this can wait for its end, but it cannot delete itself
+      ExecWait '"$R3\uninstall.exe" /S _?=$R3'
+      Delete "$R3\uninstall.exe"
+      RMDir "$R3"
+    ${EndIf}
+    ${If} $R4 = 1
+    ${AndIfNot} ${FileExists} "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+      CreateShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+      !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+    ${EndIf}
+    ${If} $R5 = 1
+    ${AndIfNot} ${FileExists} "$DESKTOP\${PRODUCTNAME}.lnk"
+      CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+      !insertmacro SetLnkAppUserModelId "$DESKTOP\${PRODUCTNAME}.lnk"
+    ${EndIf}
+    DeleteRegKey HKCU "Software\${MANUFACTURER}\${OLDPRODUCTNAME}"
+  ${EndIf}
+!macroend
+
+!macro NSIS_HOOK_POSTINSTALL
+  !insertmacro REMOVE_OLD_NAME
+!macroend

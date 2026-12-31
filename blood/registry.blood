@@ -190,7 +190,8 @@ priv fn program_of(command: str) -> str {
 priv fn is_this_app(command: str) -> bool {
     let program = program_of(command)
     let from: Option<u64> = try program.rfind("\\")
-    is_same(program[(match from { .Some(at) => at + 1, .None => 0 })..program.len()], abdm.identity.PROGRAM)
+    let name = program[(match from { .Some(at) => at + 1, .None => 0 })..program.len()]
+    is_same(name, abdm.identity.PROGRAM) || is_same(name, abdm.identity.OLD_PROGRAM)
 }
 
 // -------------------------------------------------------------- tests
@@ -231,7 +232,7 @@ test "links of other programs are left alone" {
     provide { std.sys.Host, abdm.windows.Windows, Registry } {
         with_scratch("links") { p, dir =>
             let key = "$CLASSES\\$SCHEME"
-            let (app, ours) = ("C:\\Program Files\\x\\abdm-blood.exe", "\"C:\\Program Files\\x\\abdm-blood.exe\" \"%1\"")
+            let (app, ours) = ("C:\\Program Files\\x\\vaitex-blood.exe", "\"C:\\Program Files\\x\\vaitex-blood.exe\" \"%1\"")
             done(try p.sync_links_of(app, true))
             check("ours", p.command_of(key) == .Some(ours.clone()) && p.text(key, "URL Protocol") == .Some(""))
             done(try p.sync_links_of(app, false))
@@ -266,5 +267,5 @@ test "the app starts with Windows, or no longer" {
 
 test "programs in commands" {
     for (command, program) in [(" \"C:\\a b\\x.exe\" \"%1\"", "C:\\a b\\x.exe"), ("C:\\x.exe %1", "C:\\x.exe"), ("", "")] { assert program_of(command) == program }
-    assert is_this_app("\"C:\\old\\ABDM-Blood.exe\" \"%1\"") && !is_this_app("\"C:\\old\\abdm-app.exe\" \"%1\"")
+    assert is_this_app("\"C:\\old\\ABDM-Blood.exe\" \"%1\"") && is_this_app("\"C:\\new\\Vaitex-Blood.exe\" \"%1\"") && !is_this_app("\"C:\\old\\abdm-app.exe\" \"%1\"")
 }

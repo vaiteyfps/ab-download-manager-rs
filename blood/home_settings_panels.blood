@@ -13,7 +13,7 @@ fn Home.status_panel(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64)
     } }
     let mood: abdm.pane.Mood = if busy { .Busy } else if !video && (u.step is .Failed { .. }) { .Bad } else { .Plain }
     let text = if video { h.prefs.tools_text() } else { u.words(h.prefs.version) }
-    let title = if video { "Videos from YouTube and many other sites" } else if ready { "Version ${u.available} is ready" } else { "AB Download Manager ${h.prefs.version}" }
+    let title = if video { "Videos from YouTube and many other sites" } else if ready { "Version ${u.available} is ready" } else { "Vaitex ${h.prefs.version}" }
     let font = abdm.letters.strong().sized(if video { 14.0 } else { 16.0 }).weighing(600)
     let size: f64 = if video { 48.0 } else { 52.0 }
     let gap: f64 = if video { 8.0 } else { 6.0 }
