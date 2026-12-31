@@ -14,6 +14,12 @@ pub fn hide(path: &Path) {
     imp::hide(path);
 }
 
+/// Explorer obeys a `desktop.ini` only in folders that are read-only or belong to the system. It
+/// can point the folder's icon at a foreign server, which then gets the user's login hash.
+pub(crate) fn make_ordinary(folder: &Path) {
+    imp::make_ordinary(folder);
+}
+
 /// Give `from` the name `to`, or fail with `AlreadyExists` if something has it: nothing is ever
 /// replaced (`std::fs::rename` does that without a word). It is a single step, so after a crash the
 /// file has one of the two names, and never both.
@@ -52,7 +58,8 @@ mod imp {
     use std::path::{Component, Path, PathBuf, Prefix};
     use std::ptr::null_mut;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_HIDDEN, GetCompressedFileSizeW, GetDiskFreeSpaceExW, INVALID_FILE_SIZE, MoveFileExW, SetFileAttributesW,
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, GetCompressedFileSizeW, GetDiskFreeSpaceExW,
+        INVALID_FILE_SIZE, MoveFileExW, SetFileAttributesW,
     };
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -71,6 +78,19 @@ mod imp {
         let path = wide(path.as_os_str());
         // SAFETY: `path` ends with a zero.
         unsafe { SetFileAttributesW(path.as_ptr(), FILE_ATTRIBUTE_HIDDEN) };
+    }
+
+    pub(super) fn make_ordinary(folder: &Path) {
+        use std::os::windows::fs::MetadataExt as _;
+
+        let Ok(metadata) = std::fs::symlink_metadata(folder) else { return };
+        let now = metadata.file_attributes();
+        let wanted = now & !(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM);
+        if wanted != now {
+            let folder = wide(folder.as_os_str());
+            // SAFETY: `folder` ends with a zero.
+            unsafe { SetFileAttributesW(folder.as_ptr(), wanted) };
+        }
     }
 
     /// A path that may be longer than 260 characters.
@@ -162,6 +182,8 @@ mod imp {
         None
     }
     pub(super) fn hide(_: &Path) {}
+
+    pub(super) fn make_ordinary(_: &Path) {}
     pub(super) fn downloads_folder() -> Option<PathBuf> {
         None
     }

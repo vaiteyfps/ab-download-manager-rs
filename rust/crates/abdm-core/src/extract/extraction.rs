@@ -184,6 +184,7 @@ fn clean_folder(folder: PathBuf, origin: Option<&Origin>) -> io::Result<Vec<Stri
     let mut deleted = Vec::new();
     let mut folders = vec![top.clone()];
     while let Some(folder) = folders.pop() {
+        sys::make_ordinary(&folder);
         for entry in std::fs::read_dir(folder)? {
             let entry = entry?;
             let path = entry.path();
@@ -311,6 +312,27 @@ mod tests {
         let why = extraction.place().await.unwrap_err();
         assert!(why.starts_with("link (a link") && why.ends_with("a.txt"), "{why}");
         assert!(dir.path().join("a.txt").exists(), "everything else arrives");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn explorer_ignores_a_desktop_ini_from_an_archive() {
+        use std::os::windows::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut extraction = extracted(dir.path(), "x.zip", &["a.txt"]).await;
+        let (top, inner) = (extraction.temp().to_path_buf(), extraction.temp().join("pictures"));
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::write(inner.join("desktop.ini"), b"[.ShellClassInfo]").unwrap();
+        for (folder, sign) in [(&inner, "+r"), (&top, "+s")] {
+            assert!(sys::hidden_command("attrib.exe").arg(sign).arg(folder).status().unwrap().success());
+            assert_ne!(std::fs::metadata(folder).unwrap().file_attributes() & 5, 0);
+        }
+        extraction.clean(None).await.unwrap();
+        for folder in [&inner, &top] {
+            assert_eq!(std::fs::metadata(folder).unwrap().file_attributes() & 5, 0);
+        }
+        assert!(inner.join("desktop.ini").exists());
     }
 
     #[test]
