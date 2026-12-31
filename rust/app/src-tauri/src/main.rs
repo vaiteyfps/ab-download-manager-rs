@@ -47,6 +47,16 @@ fn main() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
+    // Network requests share async workers. File operations and blocking work
+    // still use Tokio's separate blocking pool. Respect explicit worker settings.
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        runtime.worker_threads(cores.min(4));
+    }
+    let runtime = runtime.enable_all().build().unwrap_or_else(|e| fail(&e));
+    tauri::async_runtime::set(runtime.handle().clone());
+
     let built = tauri::Builder::default()
         // Started a second time, the app hands over to the one that runs.
         .plugin(tauri_plugin_single_instance::init(|_, arguments, _| launch::again(&arguments)))
@@ -61,6 +71,8 @@ fn main() {
         Ok(tauri) => tauri.run(|_, event| on_event(&event)),
         Err(e) => fail(&e),
     }
+    // App::leave already waited for downloads. Avoid waiting again on blocking I/O.
+    runtime.shutdown_background();
 }
 
 /// Start everything. What fails here is what the app cannot do without.
