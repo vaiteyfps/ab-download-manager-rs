@@ -3,18 +3,22 @@
 //! ```text
 //! abdm-release keygen [--key FILE]       create the signing key (once)
 //! abdm-release pubkey [--key FILE]       print the public key to compile into the app
-//! abdm-release sign --installer FILE --version X.Y.Z [--notes TEXT] [--out latest.json] [--key FILE]
+//! abdm-release backup --out FILE [--key FILE]     lock a copy of the signing key with a password
+//! abdm-release restore --from FILE [--key FILE]  get the signing key back from such a copy
+//! abdm-release sign --installer FILE --version X.Y.Z [--app rust|blood] [--notes TEXT] [--out latest.json] [--key FILE]
 //! abdm-release check [--repo OWNER/NAME] [--current X.Y.Z]   verify the live release (token: ABDM_UPDATE_TOKEN)
 //! ```
 
+mod backup;
 mod signing_key;
 
 use abdm_core::http::build_client;
-use abdm_core::update::{self, APP_ID, ReleasePayload, Source, current_target, sign_manifest, verify_manifest};
+use abdm_core::update::{self, APP_ID, BLOOD_APP_ID, ReleasePayload, Source, current_target, sign_manifest, verify_manifest_of};
 use abdm_core::{DEFAULT_UPDATE_REPO, ProxySettings};
 use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::ffi::OsStr;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,7 +26,7 @@ use std::{env, fs};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: abdm-release keygen | pubkey | sign --installer FILE --version X.Y.Z [--notes TEXT] [--out FILE] | check [--repo O/N] [--current X.Y.Z] (token in ABDM_UPDATE_TOKEN)";
+const USAGE: &str = "usage: abdm-release keygen | pubkey | backup --out FILE | restore --from FILE | sign --installer FILE --version X.Y.Z [--app rust|blood] [--notes TEXT] [--out FILE] | check [--repo O/N] [--current X.Y.Z] (token in ABDM_UPDATE_TOKEN)";
 
 fn main() -> ExitCode {
     match run(&Arguments(env::args().skip(1).collect())) {
@@ -39,6 +43,8 @@ fn run(arguments: &Arguments) -> Result<()> {
     match arguments.command() {
         Some("keygen") => create_key(&key_file),
         Some("pubkey") => print_public_key(&key_file),
+        Some("backup") => back_up(arguments, &key_file),
+        Some("restore") => restore(arguments, &key_file),
         Some("sign") => sign(arguments, &key_file),
         Some("check") => check(arguments, &key_file),
         _ => Err(USAGE.into()),
@@ -76,18 +82,63 @@ fn print_public_key(key_file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Ask for a new password, and save a copy of the key that opens with it.
+fn back_up(arguments: &Arguments, key_file: &Path) -> Result<()> {
+    let output = Path::new(arguments.required("--out")?);
+    let key = signing_key::load(key_file)?;
+    println!("Choose a password for the backup of the signing key, with at least {} characters.", backup::MIN_LENGTH);
+    println!("Nothing is shown while you type. Without this password, the backup is of no use to anybody.");
+    let password = rpassword::prompt_password("Password: ")?;
+    if rpassword::prompt_password("The same once more: ")? != password {
+        return Err("the two passwords are not the same; nothing was saved".into());
+    }
+    let text = backup::lock(&key, &password)?;
+    let mut file =
+        fs::File::create_new(output).map_err(|e| format!("{}: {e} (an existing file is never overwritten)", output.display()))?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    println!("saved and checked: {}", output.display());
+    Ok(())
+}
+
+/// Ask for the password of a backup, and make its key the one of this Windows account.
+fn restore(arguments: &Arguments, key_file: &Path) -> Result<()> {
+    let text = fs::read_to_string(arguments.required("--from")?)?;
+    let key = backup::open(&text, &rpassword::prompt_password("Password of the backup: ")?)?;
+    signing_key::save(key_file, &key)?;
+    println!("signing key: {}", key_file.display());
+    println!("public key:  {}", hex::encode(key.verifying_key().to_bytes()));
+    Ok(())
+}
+
+/// Which version of the app an installer is for. Each only takes updates that name it.
+fn app_id(arguments: &Arguments, installer: &str) -> Result<&'static str> {
+    let is_blood = match arguments.value("--app") {
+        None | Some("rust") => false,
+        Some("blood") => true,
+        Some(other) => return Err(format!("--app is rust or blood, not {other}").into()),
+    };
+    // A mistake here would send one version to the users of the other.
+    if installer.to_ascii_lowercase().contains("blood") != is_blood {
+        return Err(format!("{installer} is not the installer of this version of the app (see --app)").into());
+    }
+    Ok(if is_blood { BLOOD_APP_ID } else { APP_ID })
+}
+
 /// Write the signed manifest for an installer.
 fn sign(arguments: &Arguments, key_file: &Path) -> Result<()> {
     let installer = Path::new(arguments.required("--installer")?);
     let version = arguments.required("--version")?;
     let output = arguments.value("--out").unwrap_or("latest.json");
+    let name = installer.file_name().and_then(OsStr::to_str).ok_or("bad installer name")?;
+    let app = app_id(arguments, name)?;
     let key = signing_key::load(key_file)?;
     let bytes = fs::read(installer).map_err(|e| format!("{}: {e}", installer.display()))?;
     let payload = ReleasePayload {
-        app: APP_ID.into(),
+        app: app.into(),
         version: version.into(),
         target: current_target().into(),
-        file: installer.file_name().and_then(OsStr::to_str).ok_or("bad installer name")?.into(),
+        file: name.into(),
         size: bytes.len() as u64,
         sha256: hex::encode(Sha256::digest(&bytes)),
         notes: arguments.value("--notes").unwrap_or_default().into(),
@@ -95,14 +146,17 @@ fn sign(arguments: &Arguments, key_file: &Path) -> Result<()> {
     };
     let manifest = sign_manifest(&payload, &key);
     // What the app would refuse must not be published.
-    verify_manifest(manifest.as_bytes(), &key.verifying_key())?;
+    verify_manifest_of(app, manifest.as_bytes(), &key.verifying_key())?;
     fs::write(output, manifest)?;
-    println!("signed {} {} -> {output}", payload.file, payload.version);
+    println!("signed {} {} for {app} -> {output}", payload.file, payload.version);
     Ok(())
 }
 
 /// Look for an update like the app does, to see that a published release works.
 fn check(arguments: &Arguments, key_file: &Path) -> Result<()> {
+    if arguments.value("--app").is_some_and(|app| app != "rust") {
+        return Err("check only knows the releases of the Rust version; the Blood app looks for its own".into());
+    }
     let repo = arguments.value("--repo").unwrap_or(DEFAULT_UPDATE_REPO);
     let current = arguments.value("--current").unwrap_or("0.0.0");
     let token = env::var("ABDM_UPDATE_TOKEN").unwrap_or_default();
@@ -120,6 +174,7 @@ fn check(arguments: &Arguments, key_file: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use abdm_core::update::verify_manifest;
 
     fn arguments(list: &[&str]) -> Arguments {
         Arguments(list.iter().map(|&argument| argument.to_owned()).collect())
@@ -156,5 +211,39 @@ mod tests {
         fs::remove_file(&manifest).unwrap();
         assert!(sign("one").is_err());
         assert!(!Path::new(&manifest).exists(), "a manifest that the app would refuse is not written");
+    }
+
+    #[test]
+    fn each_version_of_the_app_has_updates_of_its_own() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name).to_str().unwrap().to_owned();
+        let (key, manifest) = (path("test.key"), path("latest.json"));
+        run(&arguments(&["keygen", "--key", &key])).unwrap();
+        let public_key = signing_key::load(Path::new(&key)).unwrap().verifying_key();
+        let sign = |name: &str, app: &[&str]| {
+            fs::write(path(name), b"installer").unwrap();
+            let installer = path(name);
+            let mut list = vec!["sign", "--installer", &installer, "--version", "1.2.3", "--out", &manifest, "--key", &key];
+            list.extend(app);
+            run(&arguments(&list)).map_err(|e| e.to_string())
+        };
+        sign("App-Blood-setup.exe", &["--app", "blood"]).unwrap();
+        let json = fs::read(&manifest).unwrap();
+        assert_eq!(verify_manifest_of(BLOOD_APP_ID, &json, &public_key).unwrap().app, BLOOD_APP_ID);
+        assert!(verify_manifest(&json, &public_key).unwrap_err().to_string().contains("different app"));
+        sign("App-RS-setup.exe", &["--app", "rust"]).unwrap();
+        assert!(verify_manifest(&fs::read(&manifest).unwrap(), &public_key).is_ok());
+
+        fs::remove_file(&manifest).unwrap();
+        for (name, app) in [
+            ("App-Blood-setup.exe", &[][..]),
+            ("App-Blood-setup.exe", &["--app", "rust"]),
+            ("App-RS-setup.exe", &["--app", "blood"]),
+            ("App-RS-setup.exe", &["--app", "other"]),
+        ] {
+            assert!(sign(name, app).is_err(), "{name} {app:?}");
+        }
+        assert!(!Path::new(&manifest).exists());
+        assert!(run(&arguments(&["check", "--app", "blood", "--key", &key])).is_err());
     }
 }

@@ -1,7 +1,7 @@
 //! Writing the lists, the settings and the progress to the disk.
 
 use super::DownloadManager;
-use crate::model::{DownloadId, DownloadKind, Part};
+use crate::model::{DownloadId, DownloadItem, DownloadKind, Part};
 use crate::progress::Progress;
 use crate::sync::lock;
 use crate::{Result, files};
@@ -57,7 +57,9 @@ impl DownloadManager {
         self.unsaved.lists_requested.store(false, Ordering::SeqCst);
         let (items, queues) = {
             let state = self.state();
-            (state.items.values().cloned().collect::<Vec<_>>(), state.queues.values().cloned().collect::<Vec<_>>())
+            let under_way = state.before_closing.clone().unwrap_or_else(|| state.under_way());
+            let note = |item: &DownloadItem| DownloadItem { interrupted: under_way.get(&item.id).copied(), ..item.clone() };
+            (state.items.values().map(note).collect::<Vec<_>>(), state.queues.values().cloned().collect::<Vec<_>>())
         };
         let saved = self.storage.save_downloads(&items).and_then(|()| self.storage.save_queues(&queues));
         self.unsaved.lists.store(saved.is_err(), Ordering::SeqCst);

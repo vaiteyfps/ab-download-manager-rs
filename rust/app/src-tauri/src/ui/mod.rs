@@ -23,6 +23,7 @@ mod power;
 mod previews;
 mod progress;
 mod recovery;
+pub(crate) mod renew;
 #[cfg(test)]
 pub(crate) mod sample;
 mod status;

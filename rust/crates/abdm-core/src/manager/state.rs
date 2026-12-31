@@ -1,6 +1,6 @@
 //! What the manager knows: the lists, and what is running.
 
-use crate::model::{DownloadId, DownloadItem, DownloadStatus, MAIN_QUEUE_ID, Part, Queue, QueueId, Settings};
+use crate::model::{DownloadId, DownloadItem, DownloadStatus, Interrupted, MAIN_QUEUE_ID, Part, Queue, QueueId, Settings};
 use crate::progress::Progress;
 use crate::speed::{SpeedLimiter, SpeedMeter};
 use crate::storage::Storage;
@@ -24,6 +24,8 @@ pub(super) struct State {
     pub(super) held: HashSet<DownloadId>,
     /// Downloads that were last started by a queue.
     pub(super) by_queue: HashSet<DownloadId>,
+    /// What was running when the app began to close. From then on, everything is stopped.
+    pub(super) before_closing: Option<HashMap<DownloadId, Interrupted>>,
     next_id: DownloadId,
 }
 
@@ -60,6 +62,8 @@ impl State {
         for item in items.values_mut() {
             if item.status == DownloadStatus::Downloading {
                 item.status = DownloadStatus::Paused;
+                // Until 0.11.0, nothing else told that it was running.
+                item.interrupted.get_or_insert(Interrupted::Running);
             }
             if !queues.contains_key(&item.queue_id) {
                 item.queue_id = MAIN_QUEUE_ID;
@@ -86,6 +90,7 @@ impl State {
             saved_parts,
             held: HashSet::new(),
             by_queue: HashSet::new(),
+            before_closing: None,
         })
     }
 
@@ -139,6 +144,17 @@ impl State {
     pub(super) fn can_wait(&self, id: DownloadId) -> bool {
         let unfinished = |item: &DownloadItem| matches!(item.status, DownloadStatus::Added | DownloadStatus::Paused);
         !self.held.contains(&id) && !self.running.contains_key(&id) && self.items.get(&id).is_some_and(unfinished)
+    }
+
+    /// The downloads that run, and those that wait in a running queue.
+    pub(super) fn under_way(&self) -> HashMap<DownloadId, Interrupted> {
+        let waiting = self.queues.values().filter(|queue| queue.active).flat_map(|queue| &queue.items).filter(|id| self.can_wait(**id));
+        // One that was paused a moment ago may still be about to stop.
+        let running = self.running.iter().filter(|(_, running)| !running.cancel.is_cancelled()).map(|(id, _)| {
+            let in_queue = self.by_queue.contains(id) && self.items.get(id).is_some_and(|item| self.is_active(item.queue_id));
+            (*id, if in_queue { Interrupted::InQueue } else { Interrupted::Running })
+        });
+        waiting.map(|id| (*id, Interrupted::InQueue)).chain(running).collect()
     }
 
     /// Whether a running queue may start one more download now.

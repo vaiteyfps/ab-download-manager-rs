@@ -2,6 +2,7 @@
 //! window.
 
 use crate::app::app;
+use crate::incoming::is_web_link;
 use abdm_core::extract::ExtractResult;
 use abdm_core::scan::ScanResult;
 use abdm_core::{DownloadId, DownloadItem, DownloadStatus};
@@ -9,6 +10,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use tauri_plugin_opener::OpenerExt;
+use url::Url;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::UI::Shell::{OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO, SHOpenWithDialog};
 
@@ -119,6 +121,20 @@ fn open_path(path: &Path) -> Result<(), OpenError> {
     Ok(app().handle.opener().open_path(path.to_string_lossy(), None::<&str>)?)
 }
 
+/// Open a website in the user's browser. Only a web address: Windows would start programs, too.
+pub(crate) fn open_website(link: &str) -> Result<(), OpenError> {
+    let address = web_address(link).ok_or(OpenError::Gone)?;
+    Ok(app().handle.opener().open_url(address, None::<&str>)?)
+}
+
+/// A link as Windows gets it. Quotation marks and spaces are encoded in it, or the browser could take
+/// them for more options.
+fn web_address(link: &str) -> Option<String> {
+    let address = Url::parse(link.trim()).ok().filter(|_| is_web_link(link))?;
+    // The standard leaves these in some parts of an address.
+    Some(address.as_str().replace('"', "%22").replace(' ', "%20"))
+}
+
 fn reveal(path: &Path) -> Result<(), OpenError> {
     Ok(app().handle.opener().reveal_item_in_dir(path)?)
 }
@@ -126,6 +142,14 @@ fn reveal(path: &Path) -> Result<(), OpenError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_cannot_give_options_to_the_browser() {
+        let harmful = web_address(" https://a.b/x\" --evil \"y?q=\" z\"#\" f ");
+        assert_eq!(harmful.as_deref(), Some("https://a.b/x%22%20--evil%20%22y?q=%22%20z%22#%22%20f"));
+        assert_eq!(web_address("https://a.b/?a=1&b=%20c#d").as_deref(), Some("https://a.b/?a=1&b=%20c#d"));
+        assert_eq!(web_address("file:///C:/x"), None);
+    }
 
     #[test]
     fn windows_does_not_have_to_guess_a_program() {

@@ -109,11 +109,12 @@ impl Totals {
                 DownloadStatus::Downloading => {
                     totals.running += 1;
                     totals.finishing += usize::from(download.activity != Activity::Receiving);
-                    totals.speed += download.speed;
+                    // A server can claim any size.
+                    totals.speed = totals.speed.saturating_add(download.speed);
                     if let Some(size) = download.content_length {
-                        totals.sized_speed += download.speed;
-                        totals.size += size;
-                        totals.received += download.downloaded.min(size);
+                        totals.sized_speed = totals.sized_speed.saturating_add(download.speed);
+                        totals.size = totals.size.saturating_add(size);
+                        totals.received = totals.received.saturating_add(download.downloaded.min(size));
                     }
                 }
                 DownloadStatus::Completed => totals.done += 1,
@@ -203,6 +204,20 @@ mod tests {
         let numbers = curve(&points);
         let heights = numbers.split(['M', 'C', ' ']).filter_map(|number| number.parse::<f32>().ok());
         assert!(heights.skip(1).step_by(2).all(|y| (-100.0..=0.0).contains(&y)), "{numbers}");
+    }
+
+    #[test]
+    fn an_impossible_size_does_no_harm() {
+        let running = DownloadSnapshot {
+            status: DownloadStatus::Downloading,
+            content_length: Some(u64::MAX),
+            downloaded: u64::MAX,
+            speed: u64::MAX,
+            ..download()
+        };
+        let totals = Totals::of([&running, &running, &running].into_iter());
+        assert_eq!((totals.size, totals.speed, totals.progress()), (u64::MAX, u64::MAX, Some(1.0)));
+        assert!(totals.left().contains(" of "));
     }
 
     #[test]

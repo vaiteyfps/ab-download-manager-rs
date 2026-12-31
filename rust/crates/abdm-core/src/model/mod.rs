@@ -7,9 +7,9 @@ mod settings;
 mod snapshot;
 mod week;
 
-pub use download::{DownloadId, DownloadItem, DownloadKind, DownloadStatus, Part, StreamProgress};
+pub use download::{DownloadId, DownloadItem, DownloadKind, DownloadStatus, Interrupted, Part, StreamProgress};
 pub use queue::{MAIN_QUEUE_ID, Queue, QueueId, Schedule};
-pub use request::{DuplicateInfo, NewDownload, ProbeInfo};
+pub use request::{DuplicateInfo, NewAddress, NewDownload, ProbeInfo};
 pub use settings::{
     AppBehavior, Category, DEFAULT_UPDATE_REPO, ExtractSettings, IntegrationSettings, MAX_CONNECTIONS, MAX_SPEED_RULES, MediaSettings,
     ProxyMode, ProxySettings, Settings, SpeedRule, Theme, UpdateSettings,

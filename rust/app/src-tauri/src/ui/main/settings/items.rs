@@ -123,6 +123,12 @@ const GENERAL: &[Item] = &[
         |settings, on| settings.app.start_with_windows = on,
     ),
     Item::toggle(
+        "Go on with downloads after a restart",
+        "What was running when the app was closed goes on by itself. What you paused stays paused.",
+        |settings| settings.app.go_on_at_start,
+        |settings, on| settings.app.go_on_at_start = on,
+    ),
+    Item::toggle(
         "Offer to download links you copy",
         "Links to files and to videos. What you copy never leaves this PC.",
         |settings| settings.app.clipboard_watch,

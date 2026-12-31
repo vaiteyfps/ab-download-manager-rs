@@ -400,6 +400,8 @@ pub struct AppBehavior {
     pub progress_window: bool,
     /// The progress window turns into "Download complete" at the end (else it closes).
     pub complete_window: bool,
+    /// What was running when the app was closed goes on when it starts again.
+    pub go_on_at_start: bool,
     /// The colors of the windows.
     pub theme: Theme,
 }
@@ -416,6 +418,7 @@ impl Default for AppBehavior {
             clipboard_watch: true,
             progress_window: true,
             complete_window: true,
+            go_on_at_start: true,
             theme: Theme::System,
         }
     }

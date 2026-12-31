@@ -11,13 +11,15 @@ use serde_json::json;
 
 /// Stands in every payload, so that a file signed for another app is of no use here.
 pub const APP_ID: &str = "ab-download-manager-rs";
+/// The version in Blood, which has updates of its own. This app never takes them.
+pub const BLOOD_APP_ID: &str = "ab-download-manager-blood";
 const MAX_INSTALLER: u64 = 512 * 1024 * 1024;
 const MAX_FILE_NAME: usize = 200;
 
 /// The part of `latest.json` that is signed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleasePayload {
-    /// Always [`APP_ID`].
+    /// Which app it is: [`APP_ID`], or [`BLOOD_APP_ID`] for the other version.
     pub app: String,
     /// The version, like `1.2.3`.
     pub version: String,
@@ -69,8 +71,13 @@ pub fn sign_manifest(payload: &ReleasePayload, key: &SigningKey) -> String {
     format!("{:#}", json!({ "payload": BASE64.encode(payload), "signature": BASE64.encode(signature) }))
 }
 
-/// Check a `latest.json` with the publisher's key, and return what it says.
+/// Check a `latest.json` for this app with the publisher's key, and return what it says.
 pub fn verify_manifest(json: &[u8], key: &VerifyingKey) -> Result<ReleasePayload> {
+    verify_manifest_of(APP_ID, json, key)
+}
+
+/// The same for the app with this id (the publisher's side).
+pub fn verify_manifest_of(app: &str, json: &[u8], key: &VerifyingKey) -> Result<ReleasePayload> {
     let malformed = || failed("malformed update manifest");
     let manifest: Manifest = serde_json::from_slice(json).map_err(|_| malformed())?;
     let payload = BASE64.decode(manifest.payload.trim()).map_err(|_| malformed())?;
@@ -79,7 +86,7 @@ pub fn verify_manifest(json: &[u8], key: &VerifyingKey) -> Result<ReleasePayload
     // The signature comes first: what is in the payload is not even looked at without it.
     key.verify(&payload, &signature).map_err(|_| failed("the update is not signed by the publisher of this app; refusing it"))?;
     let payload: ReleasePayload = serde_json::from_slice(&payload).map_err(|_| malformed())?;
-    match problem(&payload) {
+    match problem(&payload, app) {
         Some(problem) => Err(failed(problem)),
         None => Ok(payload),
     }
@@ -92,8 +99,8 @@ pub(super) fn is_newer(candidate: &str, current: &str) -> bool {
 }
 
 /// What is wrong with a payload, although it is signed.
-fn problem(payload: &ReleasePayload) -> Option<&'static str> {
-    if payload.app != APP_ID {
+fn problem(payload: &ReleasePayload, app: &str) -> Option<&'static str> {
+    if payload.app != app {
         Some("the update manifest is for a different app")
     } else if !is_installer_name(&payload.file) {
         Some("invalid installer name in the update manifest")
@@ -183,6 +190,7 @@ mod tests {
         };
         assert!(change(|p| p.size = MAX_INSTALLER).is_ok());
         assert!(change(|p| p.app = "other".into()).unwrap_err().contains("different app"));
+        assert!(change(|p| p.app = BLOOD_APP_ID.into()).unwrap_err().contains("different app"));
         for (result, what) in [
             (change(|p| p.file = "..\\..\\evil.exe".into()), "name"),
             (change(|p| p.file = "a..exe".into()), "name"),

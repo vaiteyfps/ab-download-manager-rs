@@ -38,6 +38,7 @@ export enum Command {
     pause,
     toggle,
     restart,
+    renew,
     download-again,
     move-to-queue,
     delete,
@@ -266,6 +267,7 @@ export global Details {
     in property <bool> can-start;
     in property <bool> can-pause;
     in property <bool> can-restart;
+    in property <bool> can-renew;
     in property <bool> editable;
     in property <int> connections: 8;
     in property <string> limit;
@@ -422,6 +424,9 @@ export global Preferences {
     callback set-rule-start(row: int, text: string);
     callback set-rule-end(row: int, text: string);
     callback set-rule-limit(row: int, text: string);
+
+    // Open the shop of the browser where the extension is.
+    callback get-extension(for-firefox: bool);
 
     callback install-tools();
     callback remove-tools();

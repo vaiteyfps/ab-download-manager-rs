@@ -1,7 +1,7 @@
 //! What the buttons, keys and menu entries of the main window do.
 
 use super::super::failures::needs_restart;
-use super::super::{actions, add, progress, status};
+use super::super::{actions, add, progress, renew, status};
 use super::settings::choose_theme;
 use super::{Command, Glyph, KEPT, Main, Page, SortBy, to_index};
 use crate::app::app;
@@ -42,6 +42,7 @@ impl Main {
             Command::Pause => actions::pause(&self.those(&selected, status::can_pause)),
             Command::Toggle => self.toggle(&selected),
             Command::Restart => actions::restart(selected),
+            Command::Renew => selected.first().copied().into_iter().for_each(renew::ask),
             Command::DownloadAgain => download_again(&selected),
             Command::MoveToQueue => self.move_to_queue(&selected, argument),
             Command::Delete => actions::delete(selected),

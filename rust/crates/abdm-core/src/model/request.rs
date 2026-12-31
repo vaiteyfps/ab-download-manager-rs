@@ -6,6 +6,19 @@ use crate::media::MediaFormat;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+/// Where an unfinished download is found now. Only the link is needed.
+#[derive(Debug, Clone, Default)]
+pub struct NewAddress {
+    /// The new address of the file.
+    pub link: String,
+    /// Request headers to send, instead of those before.
+    pub headers: BTreeMap<String, String>,
+    /// The page the link was on.
+    pub download_page: Option<String>,
+    /// The browser's name to send instead of the app's.
+    pub user_agent: Option<String>,
+}
+
 /// A request for a new download. Only the link is needed.
 #[derive(Debug, Clone, Default)]
 pub struct NewDownload {

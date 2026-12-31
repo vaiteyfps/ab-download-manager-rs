@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/abdm-core", "crates/abdm-integration", "app/src-tauri", "app/native-host", "tools/abdm-release"]
 
 [workspace.package]
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -38,6 +38,10 @@ subtle = "2.6"
 rand = "0.8"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
+# Only for the backup of the publisher's signing key (tools/abdm-release).
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+rpassword = "7"
 # Only to verify yt-dlp's RSA release signature (no keys, no encryption).
 rsa = { version = "0.10", default-features = false, features = ["pkcs1v15", "std"] }
 

@@ -28,6 +28,16 @@ pub enum DownloadStatus {
     Error,
 }
 
+/// What a download was about to do when the app was closed, or crashed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Interrupted {
+    /// It was running because the user had started it.
+    Running,
+    /// It was its turn, or would have been soon, in a queue that was running.
+    InQueue,
+}
+
 /// How a download is fetched.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DownloadKind {
@@ -205,6 +215,14 @@ pub struct DownloadItem {
     /// What came of extracting it.
     #[serde(default)]
     pub extracted: Option<ExtractResult>,
+
+    /// What it was doing at the last save. It goes on with that when the app starts again (see
+    /// [`DownloadManager::go_on`](crate::DownloadManager::go_on)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<Interrupted>,
+    /// It has a new address, and nobody has checked yet whether the same file is there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub renewed: bool,
 }
 
 impl DownloadItem {
@@ -247,6 +265,8 @@ impl DownloadItem {
             media: None,
             extract: None,
             extracted: None,
+            interrupted: None,
+            renewed: false,
         }
     }
 

@@ -14,7 +14,7 @@ use super::{Main, to_i32, to_index, with};
 use crate::app::app;
 use crate::browser::BrowserStatus;
 use crate::updater::{self, Step, UpdateState};
-use crate::{prefs, sandbox};
+use crate::{files, prefs, sandbox};
 use abdm_core::media::ToolsStatus;
 use abdm_core::{ProxyMode, Settings, Theme};
 use items::{Control, Item, TextKind};
@@ -27,6 +27,16 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const REPORT_EVERY: Duration = Duration::from_millis(100);
+
+/// Where the browser extension of the original app is. Edge, Brave and the others take it from the shop
+/// of Chrome.
+const fn extension_page(for_firefox: bool) -> &'static str {
+    if for_firefox {
+        "https://addons.mozilla.org/firefox/addon/ab-download-manager/"
+    } else {
+        "https://chromewebstore.google.com/detail/bbobopahenonfdgjgaleledndnnfhooj"
+    }
+}
 /// So many lines of what is new are shown.
 const NEWS_LINES: usize = 12;
 
@@ -141,6 +151,11 @@ impl Main {
         });
         page.on_browse(self.handler_with(|main, _: i32| main.choose_downloads_folder()));
 
+        page.on_get_extension(self.handler_with(|main, for_firefox: bool| {
+            if let Err(e) = files::open_website(extension_page(for_firefox)) {
+                main.complain(&e.to_string());
+            }
+        }));
         page.on_install_tools(self.handler(Self::install_tools));
         page.on_remove_tools(self.handler(Self::remove_tools));
         page.on_copy_key(self.handler(|main| {

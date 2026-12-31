@@ -9,7 +9,7 @@ mod single;
 mod target;
 mod words;
 
-use super::message;
+use super::{message, renew};
 use crate::clipboard::Clipboard;
 use crate::incoming::{Incoming, is_web_link};
 use abdm_integration::LeftOut;
@@ -50,7 +50,13 @@ pub(super) fn offered(link: String) {
 
 /// Ask what should become of links from the browser or from an `abdm://` link.
 pub(super) fn incoming(links: Vec<Incoming>, left_out: LeftOut) {
-    ask(links, left_out, Layer::OnTop, Opener::Others);
+    match (renew::waiting(), <[Incoming; 1]>::try_from(links)) {
+        (Some(id), Ok([link])) => {
+            renew::receive(id, link, move |link| ask(vec![link], left_out, Layer::OnTop, Opener::Others));
+        }
+        (None, Ok([link])) => ask(vec![link], left_out, Layer::OnTop, Opener::Others),
+        (_, Err(links)) => ask(links, left_out, Layer::OnTop, Opener::Others),
+    }
 }
 
 /// Ask which of the links in the copied text to download.
@@ -72,7 +78,7 @@ fn ask(links: Vec<Incoming>, left_out: LeftOut, layer: Layer, opener: Opener) {
 }
 
 /// The copied link, if there is nothing else on the clipboard.
-fn copied_link() -> Option<String> {
+pub(super) fn copied_link() -> Option<String> {
     let text = Clipboard::text()?;
     let link = text.trim();
     (is_web_link(link) && !link.contains(char::is_whitespace)).then(|| link.to_owned())

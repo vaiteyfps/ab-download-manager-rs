@@ -5,7 +5,7 @@ use crate::app::app;
 use crate::ui::failures::{self, Explanation, WayOut};
 use crate::ui::generated::FailedWindow;
 use crate::ui::window::{self, Entrance, Place};
-use crate::ui::{actions, text};
+use crate::ui::{actions, renew, text};
 use abdm_core::DownloadSnapshot;
 use slint::{CloseRequestResponse, ComponentHandle};
 
@@ -31,6 +31,7 @@ pub(super) fn show(download: &DownloadSnapshot, place: Place, entrance: Entrance
             WayOut::None => {}
             WayOut::Retry => actions::start(&[id]),
             WayOut::Restart => actions::restart(vec![id]),
+            WayOut::Renew => renew::ask(id),
         }
     });
     window.on_dismiss(move || close(id));
@@ -48,5 +49,6 @@ fn name_of(way_out: WayOut) -> &'static str {
         WayOut::None => "",
         WayOut::Retry => "Try Again",
         WayOut::Restart => "Restart Download",
+        WayOut::Renew => "Get New Address",
     }
 }
