@@ -64,6 +64,8 @@ cd ab-download-manager-rs\rust
 rustup default stable
 ```
 
+An **experimental** second version of the app, written in Blood, is on the branch [`blood-experimental`](../../tree/blood-experimental). This one is the real app.
+
 **3. Build the app and start it.** The first time takes several minutes, later ones less.
 
 ```powershell
