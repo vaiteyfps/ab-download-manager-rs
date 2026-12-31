@@ -3,7 +3,7 @@
 > **Experimental.** The real app is the Rust version on the branch `rust-rewrite`. This one does the same, and is released only
 > as a pre-release, next to it.
 
-The app again, in [Blood](https://github.com/anomalyco/blood) 0.0.26, which is early pre-alpha. It has the windows, the
+The app again, in [Blood](https://github.com/anomalyco/blood) 0.0.28, which is early pre-alpha. It has the windows, the
 settings, the files, the browser extension and the updates of the Rust version, module by module and with the same tests.
 
 It can be installed next to the Rust version. Each has its own name, data (`%APPDATA%\dev.abdm-blood.app`) and updates. What
@@ -36,14 +36,14 @@ winget install LLVM.LLVM
 winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 ```
 
-**2. Get Blood 0.0.26,** exactly this version, as the language still changes with each one. Download
-[blood-0.0.26-windows-x86_64.zip](https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip)
-(128 MB) and unpack it, for example to `C:\blood-0.0.26`.
+**2. Get Blood 0.0.28,** exactly this version, as the language still changes with each one. Download
+[blood-0.0.28-windows-x86_64.zip](https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-windows-x86_64.zip)
+(129 MB) and unpack it, for example to `C:\blood-0.0.28`.
 
 **3. Open a new PowerShell window** and tell it where they are. This counts until you close the window:
 
 ```powershell
-$env:PATH = "C:\blood-0.0.26\bin;C:\Program Files\LLVM\bin;$env:PATH"
+$env:PATH = "C:\blood-0.0.28\bin;C:\Program Files\LLVM\bin;$env:PATH"
 blood --version
 ```
 
