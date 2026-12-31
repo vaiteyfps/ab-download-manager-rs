@@ -5,7 +5,7 @@ use super::generated::{
     PowerWindow, ProgressWindow,
 };
 use super::pace::Pace;
-use super::{glyphs, later, platform};
+use super::{glyphs, later, platform, rest};
 use crate::app::app;
 use abdm_core::Theme;
 use slint::language::ColorScheme;
@@ -211,6 +211,10 @@ pub(super) fn listen<W: AppWindow>(window: &W, heard: impl Fn(&WindowEvent) + 's
     });
 }
 
+pub(super) fn is_any_open() -> bool {
+    OPEN.with_borrow(|all| all.iter().any(|window| window.is_open()))
+}
+
 /// Give every open window the look of the moment.
 pub(super) fn dress_all() {
     OPEN.with_borrow(|all| all.iter().for_each(|window| window.dress()));
@@ -243,7 +247,10 @@ pub(super) fn close(window: impl ComponentHandle + 'static) {
     if let Err(e) = window.hide() {
         tracing::warn!("a window could not be hidden: {e}");
     }
-    later(move || drop(window));
+    later(move || {
+        drop(window);
+        rest::soon();
+    });
 }
 
 /// The first of these places where no window of the app is, so that none hides another one.

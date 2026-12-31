@@ -6,6 +6,7 @@
 
 mod clock;
 mod disk;
+mod memory;
 mod power;
 mod process;
 mod proxy;
@@ -15,6 +16,7 @@ pub use clock::{LocalDateTime, LocalMinute, days_from_civil, local_date_time, lo
 pub(crate) use disk::make_ordinary;
 pub(crate) use disk::{allocated_size, rename_new, set_sparse};
 pub use disk::{downloads_folder, free_space, hide};
+pub use memory::give_back_memory;
 pub use power::{keep_awake, notification_sound, shut_down, suspend};
 pub use process::{ProcessTree, hidden_command, system_dir};
 pub(crate) use proxy::{WindowsProxy, windows_proxy};

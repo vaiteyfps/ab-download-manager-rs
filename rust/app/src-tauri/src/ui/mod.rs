@@ -24,6 +24,7 @@ mod previews;
 mod progress;
 mod recovery;
 pub(crate) mod renew;
+mod rest;
 #[cfg(test)]
 pub(crate) mod sample;
 mod status;
@@ -74,7 +75,10 @@ pub(crate) fn start() -> Result<(), StartError> {
             recovery::run_windows();
         }
     })?;
-    started.recv()?
+    started.recv()??;
+    // Perhaps nothing else happens for hours.
+    post(|| {});
+    Ok(())
 }
 
 fn select_backend() -> Result<(), slint::PlatformError> {
@@ -202,6 +206,10 @@ fn hand_over(task: impl FnOnce() + Send + 'static) -> Result<(), NoWindows> {
     if recovery::are_gone() {
         return Err(NoWindows);
     }
+    let task = move || {
+        task();
+        rest::soon();
+    };
     slint::invoke_from_event_loop(task).map_err(|_| NoWindows)
 }
 

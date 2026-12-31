@@ -289,8 +289,9 @@ what had failed for such a passing reason.
 
 **Memory**: the windows are native (Slint, drawn on the CPU). Every window is created when it
 opens and freed when it closes; the main window comes back as you left it. A release build needs
-about 23 MB of private memory with the main window open and 9 MB in the notification area
-(Windows 11, a 4K screen at 150 %), and no processor time while nothing happens.
+about 23 MB of private memory with the main window open (Windows 11, a 4K screen at 150 %), and almost no
+processor time while nothing happens. In the notification area, with nothing to download, it gives its memory
+back to Windows five seconds later, and then less than 1 MB stays in use.
 
 ### Publishing an update
 
