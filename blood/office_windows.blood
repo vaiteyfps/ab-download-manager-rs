@@ -223,6 +223,7 @@ fn Windows.settings_changed(mut ui: Windows) needs { Screen } {
 
 fn MainWindow.settings(mut m: MainWindow, s: abdm.settings.Settings, dark: bool) needs { Screen } {
     dress(m.win, mut m.pane, dark)
+    m.pane.theme = theme_of(dark)
     m.home.theme_choice = theme_index(s.app.theme)
     m.home.list.categories_changed(s.categories)
     m.home.list_changed()
@@ -239,7 +240,7 @@ priv fn dress(win: abdm.desktop.Window, mut p: abdm.pane.Pane, dark: bool) needs
     p.canvas.forget_picture()
 }
 
-priv fn theme_index(t: abdm.settings.Theme) -> u64 { match t { .System => 0, .Light => 1, .Dark => 2 } }
+priv fn theme_index(t: abdm.settings.Theme) -> u64 { match t { .System => 0, .Light => 1, .Dark => 2, .Blood => 3, .Classic => 4 } }
 
 // -------------------------------------------------------------- drawing
 

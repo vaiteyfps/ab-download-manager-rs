@@ -14,11 +14,11 @@ test "menus and dialogs hold the keyboard and block the page" {
         frame(mut h,mut p,0.0)
         p.happen(.KeyDown { key: .Up, held: abdm.pane.Held {} })
         frame(mut h,mut p,180.0)
-        assert h.menu.current == 2
+        assert h.menu.current == 4
         p.happen(.KeyDown { key: .Return, held: abdm.pane.Held {} })
         frame(mut h,mut p,190.0)
         assert h.menu.kind == .None && h.asks.len() == 1
-        assert h.asks[0] is .Run { command: .Theme, argument: 2, ids: _ }
+        assert h.asks[0] is .Run { command: .Theme, argument: 4, ids: _ }
         h.put_question(Question { title: "Delete?", text: "Choose.", no: "Cancel", option: "Also remove the file", danger: true })
         frame(mut h,mut p,200.0)
         p.happen(.MouseDown { button: .Left, x: 40.0, y: 180.0, double: false, held: abdm.pane.Held {} })
@@ -151,5 +151,25 @@ test "later dismisses only this update and install opens the updates section" {
         h.ask_for(.InstallUpdate,0)
         assert h.page == .Settings && h.prefs.section == .Updates
         assert h.asks.len() == 1 && (h.asks[0] is .Run { command: .InstallUpdate, .. })
+    }
+}
+
+test "classic toolbar and sortable table share the download list at minimum size" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        let h = home(abdm.listing.new(abdm.listing.View {},[abdm.state.sample()],[abdm.queue.new(0,"Main",1)],[]))
+        let p = abdm.pane.pane(940.0,580.0,1.0,abdm.theme.light())
+        h.theme_choice = 4
+        frame(mut h,mut p,0.0)
+        frame(mut h,mut p,600.0)
+        for (x,y) in [(210.0f64,160.0f64),(211.0,133.0),(201.0,91.0)] {
+            p.happen(.MouseDown { button: .Left, x, y, double: false, held: abdm.pane.Held {} })
+            p.happen(.MouseUp { button: .Left, x, y })
+            frame(mut h,mut p,700.0+y)
+        }
+        assert h.list.selected().len() == 1 && h.list.view.sort == .Name
+        assert h.asks.len() == 1 && h.asks[0] is .Run { command: .Add, .. }
+        h.theme_choice = 3
+        frame(mut h,mut p,1200.0)
+        assert p.theme.dark && p.theme.accent == 0xFFFF365B
     }
 }

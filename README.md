@@ -11,6 +11,10 @@ the Rust version has registered with Windows and the browsers stays as it is: `a
 on leading to it. The extension reaches the version that was started first, because both use port 15151. You can give one of them
 another port in its settings.
 
+Choose **Settings → General → Theme**. Windows, Light and Dark use the Pulse layout. Blood adds a crimson palette.
+Classic shows a menu bar, toolbar, categories and a compact table. Click a column heading to sort and click again to reverse it.
+Right-click a row for file actions. The Theme menu switches back without restarting.
+
 ## Two ways to use it
 
 Both packages require the [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).

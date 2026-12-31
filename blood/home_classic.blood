@@ -1,0 +1,109 @@
+/// Desktop tree, command strip and sortable columns. Use the same list and commands as the card view.
+namespace abdm.home
+
+priv fn branch(mut p: abdm.pane.Pane, id: str, label: str, glyph: abdm.icons.Glyph, y: f64, current: bool, nested: bool) -> bool needs { abdm.letters.Gdi } {
+    let area = abdm.paint.rect(0.0, y, 165.0, 27.0)
+    let hit = p.press(id, area, true)
+    if current || p.hover(id) { p.canvas.fill_plain(area, 0.0, if current { 0xFFD5EAFF } else { 0xFFEDF5FC }) }
+    let x = if nested { 22.0f64 } else { 7.0f64 }
+    p.icon(if glyph == .None { .Folder } else { glyph },16.0,x,y+5.0,p.theme.accent)
+    p.line(label,abdm.letters.small().weighing(if current { 600 } else { 400 }),abdm.paint.rect(x+22.0,y,138.0-x,27.0),.Left,p.theme.text)
+    hit
+}
+
+fn Home.classic_tree(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, std.sys.Clock } {
+    p.canvas.fill_plain(abdm.paint.rect(0.0,64.0,165.0,p.h-64.0),0.0,0xFFFFFFFF)
+    p.icon(.Logo,30.0,12.0,17.0,0)
+    p.write("Vaitex",abdm.letters.display(19.0,700),51.0,18.0,0xFF183759)
+    p.canvas.fill_plain(abdm.paint.rect(0.0,64.0,165.0,29.0),0.0,0xFFDAE5F1)
+    p.write("Categories",abdm.letters.body().weighing(600),9.0,70.0,0xFF233F60)
+    let shelves: Vec<(str,abdm.icons.Glyph,abdm.listing.Shelf)> = [("All Downloads", .Inbox, .All), ("Active", .Download, .Active), ("Finished", .CheckCircle, .Done), ("Queues", .Layers, .Queues)]
+    for i in 0..shelves.len() {
+        let (label, glyph, shelf) = shelves[i].clone()
+        if branch(mut p,"shelf/$i",label,glyph,93.0+i.to_f64()*27.0,h.list.view.shelf == shelf,false) { h.list.show_shelf(shelf); h.list_changed() }
+    }
+    let s = p.scroll("tree",abdm.paint.rect(0.0,202.0,165.0,p.h-256.0),h.chips.len().to_f64()*27.0)
+    let choice: Option<u64> = .None
+    for i in 0..h.chips.len() {
+        let y = s.y + i.to_f64()*27.0
+        if y > p.h-54.0 { break }
+        if y > 175.0 && branch(mut p,"branch/$i",h.chips[i].title,h.chips[i].glyph,y,h.chips[i].selected,true) { choice = .Some(i) }
+    }
+    p.scrolled("tree",s)
+    if choice is .Some(i) { h.list.show_chip(i); h.list_changed(); p.set_focus("list") }
+    if branch(mut p,"appearance","Appearance",.Monitor,p.h-54.0,false,false) { h.open_menu(mut p,.Theme,158.0,p.h-54.0) }
+    if branch(mut p,"more-classic","More",.More,p.h-27.0,false,false) { h.open_menu(mut p,.More,158.0,p.h-27.0) }
+}
+
+fn Home.classic_tools(mut h: Home, mut p: abdm.pane.Pane, a: abdm.paint.Rect) needs { abdm.letters.Gdi, std.sys.Clock } {
+    let selected = h.list.selected()
+    let tools: Vec<(str,abdm.icons.Glyph,abdm.menus.Command,u32,bool)> = [
+        ("Add URL", .Plus, .Add, 0xFF0874ba, true)
+        ("Resume", .Play, .Resume, 0xFF138458, h.list.any(selected, { d => abdm.state.can_start(d) }))
+        ("Stop", .Pause, .Pause, 0xFFbf3d32, h.list.any(selected, { d => abdm.state.can_pause(d) }))
+        ("Stop All", .ListStop, .PauseAll, 0xFFaf3445, true)
+        ("Delete", .Trash, .Delete, 0xFFab3939, !selected.is_empty())
+        ("Properties", .Info, .Details, 0xFF365a86, selected.len() == 1)
+        ("Scheduler", .Calendar, .ShowSchedule, 0xFF8154a3, true)
+        ("Start Queue", .ListPlay, .StartQueue, 0xFF148052, true)
+        ("Stop Queue", .ListStop, .StopQueue, 0xFFb86612, true)
+        ("Options", .Settings, .ShowSettings, 0xFF31668c, true)
+    ]
+    p.canvas.fill(abdm.paint.rect(a.x,a.y,a.w,56.0),0.0,.Linear { angle: 180.0, stops: [(0.0,0xFFFFFFFF),(1.0,0xFFE2EBF6)] })
+    let wide = a.w / tools.len().to_f64()
+    for i in 0..tools.len() {
+        let (label,glyph,cmd,ink,enabled) = tools[i].clone()
+        let id = "tool/$i"
+        let x = a.x + wide*i.to_f64()
+        let button_area = abdm.paint.rect(x,a.y,wide,56.0)
+        if p.press(id,button_area,enabled) { h.ask_for(cmd,0) }
+        if enabled && p.hover(id) { p.canvas.fill_plain(button_area,0.0,if p.is_down(id) { 0xFFBEDBFA } else { 0xFFDAECFF }) }
+        p.icon(glyph,24.0,x+wide/2.0-12.0,a.y+6.0,if enabled { ink } else { 0xFF99A7B8 })
+        p.line(label,abdm.letters.small().sized(11.0),abdm.paint.rect(x,a.y+34.0,wide,17.0),.Middle,if enabled { p.theme.text } else { p.theme.faint })
+    }
+    let headers: Vec<(str,f64,abdm.listing.SortBy)> = [("File name",a.w-489.0,.Name),("Size",98.0,.Size),("Status",104.0,.Progress),("Time left",86.0,.TimeLeft),("Transfer rate",91.0,.Speed),("Date",96.0,.Date)]
+    let x = a.x
+    for i in 0..headers.len() {
+        let (label,w,sort) = headers[i].clone()
+        let cell = abdm.paint.rect(x,a.y+56.0,w-1.0,27.0)
+        if p.press("column/$i",cell,true) { h.list.sort_by(sort); h.list_changed() }
+        p.canvas.fill_plain(cell,0.0,if p.hover("column/$i") { 0xFFCFE7FF } else { 0xFFE6EDF5 })
+        p.write(label,abdm.letters.small().weighing(600),x+6.0,a.y+61.0,p.theme.text)
+        x += w
+    }
+    let bottom = a.bottom()-26.0
+    p.canvas.fill_plain(abdm.paint.rect(a.x,bottom,a.w,26.0),0.0,0xFFE4EBF4)
+    let speed = abdm.words.rate(h.totals.speed)
+    p.write("${h.rows.len()} items    |    ${selected.len()} selected    |    $speed",abdm.letters.small(),a.x+9.0,bottom+5.0,p.theme.muted)
+    let arrow: abdm.icons.Glyph = if h.list.view.ascending { .ChevronUp } else { .ChevronDown }
+    if p.button("sort",abdm.paint.rect(a.right()-145.0,bottom,140.0,26.0),h.list.view.sort.name(),arrow,.Quiet,true) { h.open_menu(mut p,.Sort,a.right(),bottom) }
+}
+
+fn classic_line(mut p: abdm.pane.Pane, r: abdm.listing.Row, area: abdm.paint.Rect, index: u64, hovered: bool) needs { abdm.letters.Gdi } {
+    let th = p.theme
+    p.canvas.fill_plain(area,0.0,if r.selected { 0xFFCCE5FF } else if hovered { 0xFFEAF4FE } else if index % 2 == 1 { 0xFFF6F9FC } else { 0xFFFFFFFF })
+    p.icon(if r.state == .Done { .CheckCircle } else { .File },15.0,area.x+6.0,area.y+6.0,th.state(r.state))
+    let x = area.x+27.0
+    let columns: Vec<(str,f64)> = [(r.name.clone(),area.w-502.0),(r.amount.clone(),98.0),(if r.state == .Running { r.percent.clone() } else { r.status.clone() },104.0),(r.eta.clone(),86.0),(r.rate.clone(),91.0),(r.date.clone(),96.0)]
+    for i in 0..columns.len() {
+        let width = columns[i].1
+        p.line(columns[i].0,abdm.letters.small(),abdm.paint.rect(x,area.y,width-4.0,27.0),.Left,th.text)
+        if i == 2 && r.progress > 0.0 { p.canvas.fill_plain(abdm.paint.rect(x,area.y+22.0,94.0*std.f64.min(1.0,r.progress),3.0),0.0,th.state(r.state)) }
+        x += width
+    }
+}
+
+fn Home.classic_menu(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi } {
+    let entries: Vec<(str,abdm.menus.Menu,f64)> = [("Tasks",.More,52.0),("File",.Download,42.0),("Sort by",.Sort,60.0),("When done",.WhenDone,82.0),("Theme",.Theme,58.0),("Help",.Help,46.0)]
+    let x = 171.0f64
+    for i in 0..entries.len() {
+        let (title,menu,width) = entries[i].clone()
+        let enabled = menu != .Download || !h.list.selected().is_empty()
+        let cell = abdm.paint.rect(x,38.0,width,26.0)
+        if p.press("bar/$i",cell,enabled) { h.open_menu(mut p,menu,x + if menu == .Sort { 240.0 } else { 0.0 },64.0) }
+        if enabled && p.hover("bar/$i") { p.canvas.fill_plain(cell,0.0,0xFFCCE5FF) }
+        p.line(title,abdm.letters.small(),cell,.Middle,if enabled { p.theme.text } else { p.theme.faint })
+        x += width
+    }
+    if !h.new_version.is_empty() && p.button("available",abdm.paint.rect(p.w-180.0,38.0,170.0,26.0),"Update ${h.new_version}",.Sparkle,.Quiet,true) { h.ask_for(.ShowAbout,0) }
+}

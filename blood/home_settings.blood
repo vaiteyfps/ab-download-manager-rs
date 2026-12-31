@@ -15,7 +15,7 @@ priv fn Home.setting_row(mut h: Home, mut p: abdm.pane.Pane, row: Item, first: b
     let (th,key,id) = (p.theme,row.key,"setting/${row.key}")
     let width: f64 = match row.kind {
         .Toggle => 42.0
-        .Choice => 318.0
+        .Choice => if row.options.len() > 3 { 366.0 } else { 318.0 }
         .Stepper => 116.0
         .Number => 150.0
         .Folder => p.button_width("Change…",.Folder,.Plain)
@@ -40,7 +40,7 @@ priv fn Home.setting_row(mut h: Home, mut p: abdm.pane.Pane, row: Item, first: b
     let (left,at) = (x+w-18.0-width,y+height/2.0-18.0)
     match row.kind {
         .Toggle => if p.switch(id,left,at+6.0,row.value != 0,true) { h.set_setting(key,1-row.value,"") }
-        .Choice => if p.segments(id,left,at,row.options,row.value.to_u64(),104.0,true) is .Some(n) { h.set_setting(key,n.to_u32(),"") }
+        .Choice => if p.segments(id,left,at,row.options,row.value.to_u64(),if row.options.len() > 3 { 72.0 } else { 104.0 },true) is .Some(n) { h.set_setting(key,n.to_u32(),"") }
         .Stepper => if p.stepper(id,left,at,row.value,row.minimum,row.maximum,true) is .Some(n) { h.set_setting(key,n,"") }
         .Folder => if p.button(id,abdm.paint.rect(left,at+1.0,width,34.0),"Change…",.Folder,.Plain,true) {
             h.asks.push(.Browse { category: .None, start: row.hint.clone() })

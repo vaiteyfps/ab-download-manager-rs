@@ -90,7 +90,7 @@ pub struct Home {
     toast: Toast = Toast {}
     menu: OpenMenu
     lights: Option<abdm.lights.Lights> = .None
-    lit_for: (bool, f64)
+    lit_for: (bool, bool, f64)
     /// When another view was opened.
     arrived: f64 = 0.0
     view_title: str = ""
@@ -103,7 +103,7 @@ pub struct Home {
 }
 
 pub fn home(move list: abdm.listing.List) -> Home needs { std.sys.Clock } {
-    let h = Home { list, lit_for: (false, 0.0), menu: OpenMenu { at: (0.0, 0.0) } }
+    let h = Home { list, lit_for: (false, false, 0.0), menu: OpenMenu { at: (0.0, 0.0) } }
     h.list_changed()
     h
 }
@@ -164,6 +164,7 @@ fn Home.is_covered(h: Home) -> bool { h.is_asking || h.details.picking || h.menu
 
 /// Describe the window.
 pub fn Home.show(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, std.sys.Clock } {
+    if h.theme_choice >= 3 { p.theme = abdm.theme.alternate(h.theme_choice == 3) }
     h.tick(mut p)
     if h.is_asking && !p.focus.starts_with("question") { p.set_focus("question") }
     if !h.is_covered() {
@@ -172,16 +173,18 @@ pub fn Home.show(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, s
         if p.shortcut(188) { h.page = .Settings }
     }
     let th = p.theme
-    if h.lit_for != (th.dark, p.canvas.scale) || h.lights.is_none() { h.lights = .Some(abdm.lights.new(th, p.canvas.scale)); h.lit_for = (th.dark, p.canvas.scale) }
+    if h.lit_for != (th.dark, h.theme_choice == 3, p.canvas.scale) || h.lights.is_none() { h.lights = .Some(abdm.lights.new(th, p.canvas.scale)); h.lit_for = (th.dark, h.theme_choice == 3, p.canvas.scale) }
     p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, p.w, p.h), 0.0, th.window)
-    if h.lights is .Some(l) {
+    if h.theme_choice < 3 && h.lights is .Some(l) {
         p.canvas.show(l.above, 0, 0)
         p.canvas.show(l.below, p.canvas.w.to_i64() - l.below.w.to_i64(), p.canvas.h.to_i64() - l.below.h.to_i64())
     }
-    h.show_rail(mut p)
+    let classic = h.theme_choice == 4 && h.page == .Downloads
+    if classic { h.classic_tree(mut p) } else { h.show_rail(mut p) }
     h.show_title(mut p)
     let press: Option<Press> = .None
-    let area = abdm.paint.rect(84.0, 64.0, p.w - 84.0, p.h - 64.0)
+    let left = if classic { 166.0f64 } else { 84.0f64 }
+    let area = abdm.paint.rect(left, 64.0, p.w - left, p.h - 64.0)
     match h.page {
         .Downloads => press = h.show_downloads(mut p, area)
         .Schedule => { let (y, old) = h.begin_page(mut p, "schedule"); h.show_schedule(mut p, abdm.paint.rect(area.x, area.y + y, area.w, area.h)); p.canvas.opacity = old }
@@ -217,8 +220,7 @@ priv fn Home.show_rail(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.
     p.canvas.fill_plain(abdm.paint.rect(83.0, 0.0, 1.0, p.h), 0.0, th.line)
     let badge = abdm.paint.rect(20.0, 20.0, 44.0, 44.0)
     p.canvas.shadow(abdm.paint.rect(20.0, 24.0, 44.0, 44.0), 18.0, abdm.paint.with_alpha(th.accent, 0.5))
-    p.canvas.fill(badge, 14.0, th.gradient())
-    p.icon_in(.Download, 24.0, badge, 0xFFFFFFFF)
+    p.icon_in(.Logo, 44.0, badge, 0)
 
     let (top, step) = (92.0f64, 66.0f64)
     let bottom = p.h - 3.0 * step - 10.0
@@ -298,9 +300,12 @@ priv fn Home.show_title(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters
     p.region("move", abdm.paint.rect(84.0, 0.0, p.w - 84.0, 64.0))
     if p.double_clicked("move") { h.asks.push(.ToggleMaximized) } else if p.pressed("move") { h.asks.push(.MoveWindow); p.release() }
     let title = match h.page { .Settings => "Settings", .Schedule => "Queues and schedule", .Downloads => h.list.title() }
-    let font = abdm.letters.display(22.0, 600)
-    let find = abdm.paint.rect(p.w - 138.0 - 250.0 - 18.0, 18.0, 250.0, 36.0)
-    p.line(title, font, abdm.paint.rect(110.0, 4.0, (if h.page == .Downloads { find.x } else { p.w - 138.0 }) - 124.0, 64.0), .Left, th.text)
+    let classic = h.theme_choice == 4 && h.page == .Downloads
+    let font = abdm.letters.display(if classic { 16.0 } else { 22.0 }, 600)
+    let find = abdm.paint.rect(p.w - 138.0 - 250.0 - 18.0, if classic { 1.0 } else { 18.0 }, 250.0, 36.0)
+    let x = if h.theme_choice == 4 && h.page == .Downloads { 192.0f64 } else { 110.0f64 }
+    p.line(title, font, abdm.paint.rect(x, if classic { 0.0 } else { 4.0 }, (if h.page == .Downloads { find.x } else { p.w - 138.0 }) - x - 14.0, if classic { 38.0 } else { 64.0 }), .Left, th.text)
+    if classic { h.classic_menu(mut p) }
     if h.page == .Downloads {
         let news = p.field("find", find, "", abdm.pane.FieldLook { placeholder: "Search downloads", glyph: .Search, pill: true, clearable: true })
         if news.edited { h.list.search_for(news.text); h.list_changed() }

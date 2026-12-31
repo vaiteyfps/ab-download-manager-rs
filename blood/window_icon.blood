@@ -8,8 +8,8 @@ struct IconInfo {
 
 priv fn logo(size: u64) -> Vec<u32> {
     let scale = size.to_f64()/32.0
-    let arrow = abdm.vector.path("M16 8v12M10.5 15 16 20.5 21.5 15M10 24h12")
-    let coverage = abdm.vector.stroked(abdm.vector.placed(arrow,scale,0.0,0.0),size,size,2.6*scale)
+    let coverage = abdm.vector.filled(abdm.vector.placed(abdm.vector.path("M3 8 L10 8 L16 19 L22 8 L29 8 L18 26 L14 26 Z"),scale,0.0,0.0),size,size,false)
+    let spark = abdm.vector.filled(abdm.vector.placed(abdm.vector.path("M17 4 L23 4 L16 15 L12 8 L16 8 Z"),scale,0.0,0.0),size,size,false)
     let pixels = Vec.filled<u32>(size*size,0)
     for row in 0..size {
         for col in 0..size {
@@ -17,9 +17,9 @@ priv fn logo(size: u64) -> Vec<u32> {
             let dx = std.f64.max(0.0,std.f64.abs(x-16.0*scale)-7.0*scale)
             let dy = std.f64.max(0.0,std.f64.abs(y-16.0*scale)-7.0*scale)
             let a = std.f64.clamp(9.0*scale+0.5-std.f64.sqrt(dx*dx+dy*dy),0.0,1.0)
-            let gradient = abdm.paint.mix(0xFF3B8CFF,0xFF7A5CFF,(x+y)/(64.0*scale))
+            let gradient = abdm.paint.mix(0xFFC71744,0xFF300D24,(x+y)/(64.0*scale))
             let i = row*size+col
-            let colour = abdm.paint.mix(gradient,0xFFFFFFFF,coverage[i])
+            let colour = abdm.paint.mix(abdm.paint.mix(gradient,0xFFFFFFFF,coverage[i]),0xFFFFB757,spark[i])
             let rgb = abdm.paint.mix(0xFF000000,colour,a)
             pixels[i] = abdm.paint.with_alpha(rgb,a)
         }
@@ -58,12 +58,12 @@ fn WindowIcons.set(mut icons: WindowIcons, hwnd: u64, dpi: u32) needs { Native, 
     icons = next
 }
 
-test "logo uses the white arrow, diagonal gradient and transparent corners from the SVG" {
+test "logo uses the white V and amber spark, diagonal gradient and transparent corners from the SVG" {
     let px = logo(32)
     assert px[0] == 0 && px[1023] == 0
-    assert px[10*32+16] == 0xFFFFFFFF && px[24*32+12] == 0xFFFFFFFF
-    assert px[6*32+6] == abdm.paint.mix(0xFF3B8CFF,0xFF7A5CFF,13.0/64.0)
-    assert px[25*32+25] == abdm.paint.mix(0xFF3B8CFF,0xFF7A5CFF,51.0/64.0)
+    assert px[10*32+16] == 0xFFFFB757 && px[24*32+16] == 0xFFFFFFFF
+    assert px[6*32+6] == abdm.paint.mix(0xFFC71744,0xFF300D24,13.0/64.0)
+    assert px[25*32+25] == abdm.paint.mix(0xFFC71744,0xFF300D24,51.0/64.0)
 }
 
 test "Windows accepts and releases both sizes at 100 and 150 percent" {

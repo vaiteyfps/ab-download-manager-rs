@@ -34,6 +34,27 @@ pub fn light() -> Theme {
     }
 }
 
+pub fn alternate(crimson: bool) -> Theme {
+    let t = if crimson { dark() } else { light() }
+    t.window = if crimson { 0xFF100a10 } else { 0xFFedf1f6 }
+    t.panel = if crimson { 0xFF1b1018 } else { 0xFFe4eaf2 }
+    t.surface = if crimson { 0xFF24151e } else { 0xFFffffff }
+    t.surface_2 = if crimson { 0xFF321c27 } else { 0xFFf3f7fb }
+    t.surface_3 = if crimson { 0xFF492435 } else { 0xFFdbe6f1 }
+    t.floating = if crimson { 0xFF2e1823 } else { 0xFFffffff }
+    t.text = if crimson { 0xFFfff3f1 } else { 0xFF172438 }
+    t.muted = if crimson { 0xFFd1aeb8 } else { 0xFF465970 }
+    t.faint = if crimson { 0xFFbe96a2 } else { 0xFF60748b }
+    t.accent = if crimson { 0xFFff365b } else { 0xFF1967af }
+    t.accent_2 = if crimson { 0xFFff9857 } else { 0xFF128979 }
+    t.accent_ink = if crimson { 0xFFff7184 } else { 0xFF095c9e }
+    t.fill = if crimson { 0xFFc41740 } else { 0xFF125c98 }
+    t.busy = if crimson { 0xFFff9c83 } else { 0xFF624ba6 }
+    t.bad = if crimson { 0xFFff8491 } else { 0xFFb32630 }
+    t.fill_2 = if crimson { 0xFFA73516 } else { t.accent_2 }
+    t
+}
+
 pub fn Theme.gradient(t: Theme) -> abdm.paint.Brush { .Linear { angle: 120.0, stops: [(0.0, t.accent), (1.0, t.accent_2)] } }
 pub fn Theme.gradient_fill(t: Theme) -> abdm.paint.Brush { .Linear { angle: 120.0, stops: [(0.0, t.fill), (1.0, t.fill_2)] } }
 

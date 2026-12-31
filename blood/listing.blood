@@ -53,6 +53,8 @@ pub struct Row {
     pub progress: f64
     pub percent: str
     pub status: str
+    pub amount: str = ""
+    pub eta: str = ""
     pub detail: str
     pub rate: str
     pub date: str
@@ -508,6 +510,7 @@ pub fn row(d: abdm.manager.Snapshot) -> Row needs { std.sys.Clock } {
     let kind = abdm.state.of_download(d)
     Row {
         id: d.id, name: d.name.clone(), kind, state, progress: abdm.state.progress(d) ?? -1.0, percent: abdm.state.percent(d), status: abdm.state.words(d)
+        amount: abdm.state.amount(d), eta: match d.eta_seconds { .Some(seconds) => abdm.words.left(seconds), .None => "" }
         detail: joined(details), rate: if state == .Running { abdm.words.rate(d.speed) } else { "" }, date: abdm.words.date(date_of(d))
         has_preview: state == .Done && (kind == .Picture || kind == .Video)
     }

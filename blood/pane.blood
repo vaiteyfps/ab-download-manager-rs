@@ -366,9 +366,11 @@ pub fn Pane.icon(mut p: Pane, g: abdm.icons.Glyph, size: f64, x: f64, y: f64, co
     let area = abdm.paint.rect(x, y, size, size)
     if p.canvas.is_hidden(area) { return }
     if g == .Logo {
-        p.canvas.fill(area, size * 9.0 / 32.0, .Linear { angle: 135.0, stops: [(0.0, 0xFF3B8CFF), (1.0, 0xFF7A5CFF)] })
-        let lines = abdm.vector.placed(abdm.vector.path("M16 8v12M10.5 15 16 20.5 21.5 15M10 24h12"), pixels.to_f64() / 32.0, 0.0, 0.0)
-        p.canvas.stamp(abdm.vector.mask(abdm.vector.stroked(lines, pixels, pixels, pixels.to_f64() * 2.6 / 32.0), pixels, pixels), left, top, 0xFFFFFFFF)
+        p.canvas.fill(area, size * 9.0 / 32.0, .Linear { angle: 135.0, stops: [(0.0, 0xFFC71744), (1.0, 0xFF300D24)] })
+        let lines = abdm.vector.placed(abdm.vector.path("M3 8 L10 8 L16 19 L22 8 L29 8 L18 26 L14 26 Z"), pixels.to_f64() / 32.0, 0.0, 0.0)
+        p.canvas.stamp(abdm.vector.mask(abdm.vector.filled(lines, pixels, pixels, false), pixels, pixels), left, top, 0xFFFFFFFF)
+        let spark = abdm.vector.placed(abdm.vector.path("M17 4 L23 4 L16 15 L12 8 L16 8 Z"),pixels.to_f64()/32.0,0.0,0.0)
+        p.canvas.stamp(abdm.vector.mask(abdm.vector.filled(spark,pixels,pixels,false),pixels,pixels),left,top,0xFFFFB757)
         return
     }
     let key = "$g/$pixels"

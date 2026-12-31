@@ -11,6 +11,16 @@ priv fn keep(a: u32, b: u32, keep: f64) -> u32 { abdm.paint.mix(a, b, 1.0 - keep
 fn Home.show_downloads(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect) -> Option<Press> needs { abdm.letters.Gdi, std.sys.Clock } {
     let title = h.list.title()
     if h.view_title != title { h.view_title = title; h.arrived = p.now; h.coming.clear(); p.scroll_to("list", 0.0, 0.0) }
+    if h.theme_choice == 4 {
+        h.classic_tools(mut p, area)
+        let list = abdm.paint.rect(area.x,area.y+83.0,area.w,area.h-109.0)
+        p.canvas.fill_plain(list,0.0,0xFFFFFFFF)
+        let focus = p.focusable("list")
+        let press = h.show_cards(mut p,list)
+        if h.rows.is_empty() { h.show_nothing(mut p,list) }
+        if focus && !h.is_covered() { h.list_keys(mut p,list) }
+        return press
+    }
     let (x, right, y) = (area.x + 24.0, area.right() - 24.0, area.y)
     if h.new_version.len() > 0 { h.show_banner(mut p, x, y, right - x); y += 66.0 }
     y += h.show_live(mut p, x, y, right - x) + 14.0
@@ -29,7 +39,7 @@ fn Home.show_downloads(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect
 priv fn Home.list_keys(mut h: Home, mut p: abdm.pane.Pane, list: abdm.paint.Rect) needs { std.sys.Clock } {
     for (key, by) in [(abdm.pane.Key.Up, -1i64), (abdm.pane.Key.Down, 1), (abdm.pane.Key.PageUp, 0), (abdm.pane.Key.PageDown, 0), (abdm.pane.Key.Home, -1000000), (abdm.pane.Key.End, 1000000)] {
         while p.take(key) is .Some(held) {
-            let by = if key == .PageUp { h.list.page(list.h, false) } else if key == .PageDown { h.list.page(list.h, true) } else { by }
+            let by = if h.theme_choice == 4 && by == 0 { std.f64.max(1.0,list.h/27.0).to_i64() * if key == .PageUp { -1 } else { 1 } } else if key == .PageUp { h.list.page(list.h, false) } else if key == .PageDown { h.list.page(list.h, true) } else { by }
             let row = h.list.move_by(by, held.shift)
             h.list_changed()
             if row is .Some(row) { h.show_row(mut p, row, list.h) }
@@ -141,9 +151,9 @@ priv fn full_height(r: abdm.listing.Row) -> f64 { let (a, b, c, d) = height_of(r
 /// Scroll so far that a row is in view.
 priv fn Home.show_row(mut h: Home, mut p: abdm.pane.Pane, row: u64, height: f64) {
     let top: f64 = 0.0
-    for i in 0..std.num.min(row, h.rows.len()) { top += full_height(h.rows[i]) }
+    for i in 0..std.num.min(row, h.rows.len()) { top += if h.theme_choice == 4 { 27.0 } else { full_height(h.rows[i]) } }
     if row >= h.rows.len() { return }
-    let bottom = top + full_height(h.rows[row])
+    let bottom = top + if h.theme_choice == 4 { 27.0 } else { full_height(h.rows[row]) }
     let at = p.scroll_place("list")
     if top < at { p.scroll_to("list", top, 0.0) } else if bottom > at + height { p.scroll_to("list", bottom - height, 0.0) }
 }
@@ -151,7 +161,7 @@ priv fn Home.show_row(mut h: Home, mut p: abdm.pane.Pane, row: u64, height: f64)
 priv fn Home.show_cards(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect) -> Option<Press> needs { abdm.letters.Gdi, std.sys.Clock } {
     let heights = Vec.with_capacity<f64>(h.rows.len())
     let all: f64 = 0.0
-    for r in h.rows { let v = full_height(r); heights.push(v); all += v }
+    for r in h.rows { let v = if h.theme_choice == 4 { 27.0 } else { full_height(r) }; heights.push(v); all += v }
     let s = p.scroll("list", area, all)
     let press: Option<Press> = .None
     let y = s.y
@@ -179,6 +189,17 @@ priv fn Home.show_cards(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rec
 /// Returns how high it is now.
 priv fn Home.show_card(mut h: Home, mut p: abdm.pane.Pane, r: abdm.listing.Row, index: u64, area: abdm.paint.Rect, y: f64, start: f64, mut press: Option<Press>) -> f64 needs { abdm.letters.Gdi, std.sys.Clock } {
     let (th, id) = (p.theme, "card/${r.id}")
+    if h.theme_choice == 4 {
+        let cell = abdm.paint.rect(area.x,y,area.w-14.0,27.0)
+        p.region(id,cell)
+        if p.pressed(id) || p.right_pressed(id) {
+            press = .Some(Press { id: r.id, right: p.right_pressed(id), x: p.press_at.0, y: p.press_at.1, keys: abdm.listing.Keys { control: p.press_held.control, shift: p.press_held.shift } })
+            p.set_focus("list")
+        }
+        if p.double_clicked(id) { h.run_for([r.id], .Activate, 0) }
+        classic_line(mut p,r,cell,index,p.hover(id))
+        return 27.0
+    }
     // A card becomes a row in the block of its day.
     let flat = p.go("$id/flat", if r.joined { 1.0 } else { 0.0 }, if p.calm { 0.0 } else { 340.0 }, .Settle)
     let (head, above, body, below) = height_of(r, flat)
