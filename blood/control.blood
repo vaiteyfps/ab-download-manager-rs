@@ -53,7 +53,6 @@ priv fn launch(id: u64, queue: Option<u64>) needs { Core } fails { abdm.failure.
     abdm.live.begin(id, run, d.speed_limit, clock)
     Store.change { mut w => w.to_run.push((id, run)) }
     Store.ring()
-    Store.ring_saver()
 }
 
 /// Tell a download to stop, if it runs. Returns that run.
@@ -290,7 +289,6 @@ pub fn shutdown() needs { Core } {
     save_settings_or_log()
     Store.change { mut w => { w.closed = true; w.lists_due = .None; w.settings_due = false } }
     Store.ring()
-    Store.ring_saver()
 }
 
 /// Change a download's own speed limit (bytes per second; 0 = no limit). Applies at once.
@@ -313,7 +311,7 @@ priv fn change_item(id: u64, f: (mut abdm.item.Item) -> ()) -> abdm.item.Item ne
         w.save_soon(now)
         w.emit(.Changed { id })
     } }
-    Store.ring_saver()
+    Store.ring()
     let .Some(d) = out else { fail .NotFound { id } }
     d
 }

@@ -16,15 +16,13 @@ pub shareable service Store {
     fn change(f: (mut World) -> ())
     fn lock(which: u64)
     fn unlock(which: u64)
-    /// Something is to be done: for the task that starts downloads, and for the one that saves.
+    /// Something is to be done: wake the dispatcher for downloads or pending saves.
     fn ring()
-    fn ring_saver()
     /// Get one of the places for a virus scan, if there is one within 50 ms.
     fn enter_scan() -> bool
     fn leave_scan()
     /// Wait until it rings, or for this time.
     fn wait(ns: u64)
-    fn wait_saver(ns: u64)
     /// Wait for the next event, or for this time.
     fn wait_event(ns: u64)
 }
@@ -39,7 +37,6 @@ pub layer Store.Live: Store {
     let state: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(empty())
     let locks: Vec<std.sync.Semaphore> = locks()
     let bell: std.sync.Semaphore = std.sync.Semaphore.new(0)
-    let saver: std.sync.Semaphore = std.sync.Semaphore.new(0)
     let scans: std.sync.Semaphore = std.sync.Semaphore.new(2)
     let events: std.sync.Semaphore = std.sync.Semaphore.new(0)
     fn change(f: (mut World) -> ()) {
@@ -51,9 +48,7 @@ pub layer Store.Live: Store {
     fn enter_scan() -> bool { scans.acquire_timeout(1, std.time.millis(50)) }
     fn leave_scan() { scans.release(1) }
     fn ring() { bell.release(1) }
-    fn ring_saver() { saver.release(1) }
     fn wait(ns: u64) { if bell.acquire_timeout(1, std.time.nanos(ns)) { while bell.try_acquire_one() {} } }
-    fn wait_saver(ns: u64) { if saver.acquire_timeout(1, std.time.nanos(ns)) { while saver.try_acquire_one() {} } }
     fn wait_event(ns: u64) { if events.acquire_timeout(1, std.time.nanos(ns)) { while events.try_acquire_one() {} } }
 }
 
@@ -309,7 +304,7 @@ priv fn save_settings_or_log() needs { Core } {
 /// Save the settings in the background: the window that was just clicked in does not wait for the disk.
 priv fn save_settings_soon() needs { Store } {
     Store.change { mut w => w.settings_due = true }
-    Store.ring_saver()
+    Store.ring()
 }
 
 /// Save the lists now, and wait for the disk. If that does not work, it is tried again soon.
@@ -342,27 +337,51 @@ priv fn save_lists_or_log() needs { Core } { let _ = try save_lists() }
 priv fn save_soon() needs { Store, std.sys.Clock } {
     let now = std.sys.Clock.now()
     Store.change { mut w => w.save_soon(now) }
-    Store.ring_saver()
+    Store.ring()
 }
 
-/// The task that saves in the background.
-priv fn save_when_due() needs { Core } {
-    let closed = false
-    while !closed {
-        let (now, lists, some_settings, parts, wait) = (std.sys.Clock.now(), false, false, false, 1_000_000_000u64)
-        Store.change { mut w =>
-            closed = w.closed
-            some_settings = w.settings_due
+/// Reserve at most one writer. Leave deadlines in the dispatcher so an idle
+/// manager needs no sleeping writer and slow disk I/O never blocks dispatch.
+priv fn World.plan_save(mut w: World, now: u64, mut wait: u64) -> bool {
+    if w.closed || w.saving { return false }
+    let due = w.settings_due || w.parts_due
+    if w.lists_due is .Some(at) { if at <= now { due = true } else { wait = std.num.min(wait, at - now) } }
+    w.saving = due
+    due
+}
+
+priv fn save_pending() needs { Core } {
+    let (lists, settings, parts, now) = (false, false, false, std.sys.Clock.now())
+    Store.change { mut w =>
+        if !w.closed {
+            settings = w.settings_due
             parts = w.parts_due
             w.parts_due = false
-            if w.lists_due is .Some(due) { if due <= now { lists = true } else { wait = std.num.min(wait, due - now) } }
+            if w.lists_due is .Some(at) { lists = at <= now }
         }
-        if closed { return }
-        if lists { save_lists_or_log() }
-        if some_settings { save_settings_or_log() }
-        if parts { save_progress() }
-        if !lists && !some_settings && !parts { Store.wait_saver(wait) }
     }
+    if lists { save_lists_or_log() }
+    if settings { save_settings_or_log() }
+    if parts { save_progress() }
+    Store.change { mut w => w.saving = false }
+    Store.ring()
+}
+
+test "idle dispatcher sleeps until a save is due and permits one writer" {
+    let w = empty()
+    let wait = 500u64
+    assert !w.plan_save(0, mut wait) && wait == 500
+    w.lists_due = .Some(120)
+    assert !w.plan_save(20, mut wait) && wait == 100
+    assert w.plan_save(120, mut wait)
+    w.settings_due = true
+    assert !w.plan_save(121, mut wait)
+    w.saving = false
+    w.lists_due = .None
+    assert w.plan_save(122, mut wait)
+    w.saving = false
+    w.closed = true
+    assert !w.plan_save(123, mut wait)
 }
 
 /// Write a file's data from the system's cache to the disk.
@@ -408,8 +427,7 @@ priv fn running_parts(id: u64) -> Vec<abdm.parts.Part> needs { abdm.live.Jobs } 
 pub fn run() needs { Core } {
     scope {
         let post = fork { abdm.net.run() }
-        let clock = fork { tick() }
-        let saver = fork { save_when_due() }
+        let (last, count, deadline) = (abdm.clock.local_minute(), 0u64, std.sys.Clock.now() + TICK)
         let tasks = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let closed = false
         while !closed {
@@ -419,11 +437,20 @@ pub fn run() needs { Core } {
             for pair in next { let (id, run) = pair; std.Vec.push_linear(mut tasks, fork { run_download(id, run) }) }
             // Those that are done need not be kept.
             tasks = still_running(move tasks)
-            if next.is_empty() && !closed { Store.wait(1_000_000_000) }
+            if closed { break }
+            let now = std.sys.Clock.now()
+            if now >= deadline {
+                tick(mut last, mut count)
+                deadline = std.sys.Clock.now() + TICK
+            }
+            let current = std.sys.Clock.now()
+            let wait = if current < deadline { deadline - current } else { 0u64 }
+            let save = false
+            Store.change { mut w => save = w.plan_save(current, mut wait) }
+            if save { std.Vec.push_linear(mut tasks, fork { save_pending() }) }
+            if next.is_empty() && wait > 0 { Store.wait(wait) }
         }
         std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
-        std.tasks.Task.join_ok(move clock)
-        std.tasks.Task.join_ok(move saver)
         // Windows keeps connections for later as long as somebody might use them.
         let last: Option<abdm.net.Client> = .None
         Store.change { mut w => { last = w.client.clone(); w.client = .None } }
@@ -452,43 +479,31 @@ const TICK: u64 = 500_000_000
 const CATCH_UP_MINUTES: i64 = 5
 
 /// What happens regularly: measuring speeds, saving progress, looking after the queues, and watching the clock.
-priv fn tick() needs { Core } {
-    let (last, count, closed) = (abdm.clock.local_minute(), 0u64, false)
-    while true {
-        let next = std.sys.Clock.now() + TICK
-        while !closed && std.sys.Clock.now() < next {
-            Store.change { mut w => closed = w.closed }
-            let _ = try std.tasks.sleep(std.time.nanos(100_000_000))
-        }
-        if closed { return }
-        count += 1
-        let now = abdm.clock.local_minute()
-        if now != last {
-            minute_passed(last, now)
-            last = now
-        }
-        advance_queues()
-        let running = measure_speeds()
-        if count % 4 == 0 {
-            // Try again what could not be saved (another program was reading the file, for example).
-            let (lists, some_settings, awake) = (false, false, false)
-            Store.change { mut w =>
-                lists = w.lists_failed
-                some_settings = w.settings_failed
-                w.lists_failed = false
-                w.settings_failed = false
-                awake = w.settings.prevent_sleep
-                w.parts_due = !running.is_empty()
-            }
-            if lists { save_soon() }
-            if some_settings { save_settings_soon() }
-            if !running.is_empty() {
-                if awake { abdm.windows.stay_awake() }
-                Store.ring_saver()
-            }
-        }
-        Store.change { mut w => for id in running { w.emit(.Changed { id }) } }
+priv fn tick(mut last: abdm.clock.Minute, mut count: u64) needs { Core } {
+    count += 1
+    let now = abdm.clock.local_minute()
+    if now != last {
+        minute_passed(last, now)
+        last = now
     }
+    advance_queues()
+    let running = measure_speeds()
+    if count % 4 == 0 {
+        // Try again what could not be saved (another program was reading the file, for example).
+        let (lists, some_settings, awake) = (false, false, false)
+        Store.change { mut w =>
+            lists = w.lists_failed
+            some_settings = w.settings_failed
+            w.lists_failed = false
+            w.settings_failed = false
+            awake = w.settings.prevent_sleep
+            w.parts_due = !running.is_empty()
+        }
+        if lists { save_soon() }
+        if some_settings { save_settings_soon() }
+        if awake && !running.is_empty() { abdm.windows.stay_awake() }
+    }
+    Store.change { mut w => for id in running { w.emit(.Changed { id }) } }
 }
 
 /// The clock went from `last` to `now`.

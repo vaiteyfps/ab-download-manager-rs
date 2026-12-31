@@ -64,6 +64,7 @@ pub struct World {
     last_saved: Option<u64> = .None
     /// The regular save of all progress is due.
     parts_due: bool = false
+    saving: bool = false
 
     /// A download has finished since nothing was running the last time.
     finished_since_idle: bool = false
