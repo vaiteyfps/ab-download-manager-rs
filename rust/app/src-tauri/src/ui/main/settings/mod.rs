@@ -207,11 +207,7 @@ impl Main {
             BrowserStatus::Off if sandbox::is_test_copy() => "This is a test copy: the extension reaches the real app.".into(),
             BrowserStatus::Off => "Turned off.".into(),
             BrowserStatus::Ready { port } => format!("Ready for the extension on port {port}."),
-            BrowserStatus::Failed { port, why } => {
-                format!(
-                    "Port {port} cannot be used: {why}. The app keeps trying. You can also choose another one, here and in the extension."
-                )
-            }
+            BrowserStatus::Failed { port, why } => BrowserStatus::port_warning(*port, why),
         };
         let page = self.window.global::<Preferences>();
         page.set_browser_status(text.into());

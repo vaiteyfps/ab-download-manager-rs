@@ -93,13 +93,14 @@ impl Browser {
 }
 
 impl BrowserStatus {
+    pub(crate) fn port_warning(port: u16, why: &str) -> String {
+        format!("Pause the extension. Another app could receive links and cookies. Port {port} is unavailable ({why}). Vaitex will retry.")
+    }
+
     /// Tell the user if the extension cannot reach the app.
     fn tell(&self) {
         if let Self::Failed { port, why } = self {
-            notifications::show(
-                "The browser extension cannot reach the app",
-                format!("Port {port} cannot be used: {why}. The app keeps trying."),
-            );
+            notifications::show("The browser extension cannot reach the app", Self::port_warning(*port, why));
         }
     }
 }
@@ -239,6 +240,7 @@ mod tests {
         let mut server = None;
         let status = listen(&mut server, on(port), Arc::default()).await;
         assert_eq!(status, BrowserStatus::Failed { port, why: "another program uses it".into() });
+        assert!(BrowserStatus::port_warning(port, TAKEN).contains("links and cookies"));
         assert!(server.is_none() && may_work_now(server.as_ref(), &status).await);
         drop(other);
         let status = listen(&mut server, on(port), Arc::default()).await;

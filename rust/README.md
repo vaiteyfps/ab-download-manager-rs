@@ -62,8 +62,10 @@ that belong to another installed program are never overwritten; the uninstaller 
 Before sending the API key or any cookies, the host makes the app prove it knows the key
 (keyed hash of a random challenge on `/ping`), so a program squatting on the port while the
 app is closed receives nothing from it. The extension itself, however, tries the port first and
-sends the click with its cookies to whoever is there. This app cannot change that; if you share
-the PC with people you do not trust, let it start with Windows, so that the port is taken.
+sends the click with its cookies to whoever is there. If Vaitex reports that the port is
+unavailable, pause the browser extension until Settings → Browser shows it is ready.
+Starting Vaitex with Windows reduces the time the port is free. It cannot guarantee
+that the extension reaches Vaitex.
 
 ## Security
 
