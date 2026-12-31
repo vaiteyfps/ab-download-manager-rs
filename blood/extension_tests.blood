@@ -287,6 +287,7 @@ test "the port is taken as soon as it is free" {
         let port = std.sys.Net.local_port(other) ?? 0
         let (server, status) = listen(on(port))
         assert server is .None && status == .Failed { port, why: "another program uses it" } && may_work_now(false, status)
+        assert match status.warning() { .Some((_, text)) => text.contains("links and cookies"), .None => false }
         close_server(move server)
         std.sys.Net.close_quiet(move other)
         let (server, status) = listen(on(port))

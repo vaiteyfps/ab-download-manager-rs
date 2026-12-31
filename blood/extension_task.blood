@@ -17,9 +17,13 @@ pub enum Status {
     Failed { port: u16, why: str }
 }
 
+pub fn port_warning(port: u16, why: str) -> str {
+    "Pause the extension. Another app could receive links and cookies. Port $port is unavailable ($why). Vaitex will retry."
+}
+
 /// What the user is told if the extension cannot reach the app: a title and a text.
 pub fn Status.warning(s: Status) -> Option<(str, str)> {
-    match s { .Failed { port, why } => .Some(("The browser extension cannot reach the app", "Port $port cannot be used: $why. The app keeps trying.")), _ => .None }
+    match s { .Failed { port, why } => .Some(("The browser extension cannot reach the app", port_warning(port, why))), _ => .None }
 }
 
 @derive(Eq, Copy)

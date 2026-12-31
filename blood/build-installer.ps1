@@ -25,25 +25,28 @@ if (Test-Path $work) { Remove-Item -Recurse -Force $work }
 New-Item -ItemType Directory $work | Out-Null
 
 # 1. The programs
-$app = Join-Path $work "vaitex-blood.exe"; $hostApp = Join-Path $work "abdm-blood-host.exe"; $runtime = Join-Path $work "vcruntime140.dll"
+$app = Join-Path $work "vaitex-blood.exe"; $hostApp = Join-Path $work "abdm-blood-host.exe"
+# Limit startup dependencies to System32 for both executables.
+$previousLink = $env:_LINK_
 Push-Location $PSScriptRoot
 try {
+    $env:_LINK_ = "/DEPENDENTLOADFLAG:0x800"
     blood build $entry -o $app.Replace("\", "/") --release; if ($LASTEXITCODE) { throw "the app was not built" }
     blood build abdm.host.main -o $hostApp.Replace("\", "/") --release; if ($LASTEXITCODE) { throw "the host was not built" }
-} finally { Pop-Location }
+} finally { $env:_LINK_ = $previousLink; Pop-Location }
 & (Join-Path $PSScriptRoot "installer\add-resources.ps1") -Program $app -Version $Version -Name $name -Work $work
-# The library of Visual C++ that Blood's programs need, which not every PC has. Microsoft lets apps bring it along.
-$redist = Get-ChildItem (Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\2022\*\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT\vcruntime140.dll") | Sort-Object { [version]$_.VersionInfo.ProductVersion } | Select-Object -Last 1
-if (-not $redist) { throw "vcruntime140.dll was not found: install the Visual Studio Build Tools" }
-$signature = Get-AuthenticodeSignature $redist.FullName
-if ($signature.Status -ne "Valid" -or $signature.SignerCertificate.Subject -notmatch "O=Microsoft Corporation") { throw "vcruntime140.dll is not signed by Microsoft" }
-Copy-Item $redist.FullName $runtime
-
+# Check the final binaries, including cached builds, before packaging or signing.
+foreach ($program in $app, $hostApp) {
+    $config = & llvm-readobj.exe --coff-load-config $program
+    if ($LASTEXITCODE -ne 0 -or -not ($config -match '^\s*DependentLoadFlags:\s*0x800\s*$')) {
+        throw "Missing System32-only dependency loading in $program"
+    }
+}
 # 2. The installer
 $file = $name.Replace(" ", "-") + "_${Version}_x64"
 $setup = Join-Path $Out "$file-setup.exe"
-$size = [int](($app, $hostApp, $runtime | ForEach-Object { (Get-Item $_).Length } | Measure-Object -Sum).Sum / 1024)
-$defines = @("VERSION=$Version", "VERSIONWITHBUILD=$($Version -replace '[-+].*$', '').0", "MAINBINARYSRCPATH=$app", "HOSTSRCPATH=$hostApp", "RUNTIMESRCPATH=$runtime", "OUTFILE=$setup", "ESTIMATEDSIZE=$size", "PLUGINS=$plugins")
+$size = [int](($app, $hostApp | ForEach-Object { (Get-Item $_).Length } | Measure-Object -Sum).Sum / 1024)
+$defines = @("VERSION=$Version", "VERSIONWITHBUILD=$($Version -replace '[-+].*$', '').0", "MAINBINARYSRCPATH=$app", "HOSTSRCPATH=$hostApp", "OUTFILE=$setup", "ESTIMATEDSIZE=$size", "PLUGINS=$plugins")
 if ($Test) { $defines += "PRODUCTNAME=$name", "OLDPRODUCTNAME=AB Download Manager Blood Test", "MANUFACTURER=abdm-blood-test", "BUNDLEID=dev.abdm-blood.test" }
 if ($hasNsis) {
     & $makensis /V2 /WX /INPUTCHARSET UTF8 ($defines | ForEach-Object { "/D$_" }) (Join-Path $PSScriptRoot "installer\installer.nsi")
@@ -62,7 +65,7 @@ if ($Signer) {
 # 3. The portable version
 $portable = Join-Path $work "Vaitex Blood"
 New-Item -ItemType Directory $portable | Out-Null
-Copy-Item $app, $hostApp, $runtime, (Join-Path $PSScriptRoot "installer\portable.txt") $portable
+Copy-Item $app, $hostApp, (Join-Path $PSScriptRoot "installer\portable.txt") $portable
 $zip = Join-Path $Out "$file-portable.zip"
 if (Test-Path $zip) { Remove-Item $zip }
 Compress-Archive $portable $zip

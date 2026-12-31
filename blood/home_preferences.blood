@@ -132,7 +132,7 @@ pub fn Preferences.browser_status(mut page: Preferences, port: Option<u16>, why:
     page.ready = port.is_some() && why.is_empty()
     page.browser = match port {
         .None => if test_copy { "This is a test copy: the extension reaches the real app." } else { "Turned off." }
-        .Some(n) => if page.ready { "Ready for the extension on port $n." } else { "Port $n cannot be used: $why. The app keeps trying. You can also choose another one, here and in the extension." }
+        .Some(n) => if page.ready { "Ready for the extension on port $n." } else { abdm.extension.port_warning(n, why) }
     }
 }
 

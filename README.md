@@ -13,6 +13,10 @@ another port in its settings.
 
 ## Two ways to use it
 
+Both packages require the [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+For startup dependencies the packaged programs use System32. They no longer ship their own runtime DLL.
+If the port is unavailable, pause the extension until Vaitex is ready. Another app could receive links and cookies.
+
 - **Installer** (`…-setup.exe`): for the current user, without administrator rights. It updates itself. It has the switches of
   the Rust version's installer: `/P`, `/S`, `/R`, `/UPDATE`, `/NS` and `/D=<folder>`.
 - **Portable** (`…-portable.zip`): unpack it anywhere and start `vaitex-blood.exe`. The file `portable.txt` next to it makes the app
@@ -68,7 +72,7 @@ the installer of the Rust version once (its README on the branch `rust-rewrite` 
 **If it does not work:**
 
 - `blood` was not found, or `llvm-rc` failed: do step 3 again, with the folder where you unpacked Blood.
-- `vcruntime140.dll was not found`: the Visual Studio Build Tools are missing, or "Desktop development with C++" was not chosen in them.
+- `vcruntime140.dll was not found`: install the x64 Redistributable linked above.
 
 ## For changes to the code
 

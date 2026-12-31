@@ -273,6 +273,12 @@ FunctionEnd
 !include "English.nsh"
 
 Function .onInit
+  ; NSIS is 32-bit. Check the native x64 runtime before changing an existing install.
+  IfFileExists "$WINDIR\Sysnative\vcruntime140.dll" runtime_ready
+  MessageBox MB_OK|MB_ICONSTOP "Install the Microsoft Visual C++ x64 Redistributable first. Visit https://aka.ms/vs/17/release/vc_redist.x64.exe" /SD IDOK
+  SetErrorLevel 1
+  Abort
+  runtime_ready:
   ${GetParameters} $InstallerArgs
   ${GetOptions} $InstallerArgs "/P" $PassiveMode
   ${IfNot} ${Errors}
@@ -371,9 +377,9 @@ Section Install
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
 
-  ; What browsers start, and the runtime library of Visual C++ that both programs need
+  ; What browsers start
   File "${HOSTSRCPATH}"
-  File "${RUNTIMESRCPATH}"
+  ; Older releases installed an app-local copy. The new programs only use System32.
 
   ; Create uninstaller
   WriteUninstaller "$INSTDIR\uninstall.exe"
