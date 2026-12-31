@@ -21,7 +21,9 @@ mod manifest;
 
 pub use github::{Source, validate_repo};
 pub use installer::{download, verify_file};
-pub use manifest::{APP_ID, ReleasePayload, current_target, parse_public_key, sign_manifest, verify_manifest};
+pub use manifest::{
+    APP_ID, BLOOD_APP_ID, ReleasePayload, current_target, parse_public_key, sign_manifest, verify_manifest, verify_manifest_of,
+};
 
 use crate::{Error, Result};
 use ed25519_dalek::VerifyingKey;
