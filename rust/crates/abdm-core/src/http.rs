@@ -498,21 +498,29 @@ mod tests {
         let readable = request.for_url(&Url::parse("http://cdn.example.com:443/v/1.ts").unwrap());
         assert!(readable.sign_in.is_none() && !readable.headers.contains_key("cookie"), "the same port, but not encrypted");
         let log = format!("{request:?}");
-        assert!(!log.contains("hunter2") && !log.contains("session"), "{log}");
+        assert!(!log.contains("hunter2") && !log.contains("session"), "a secret is in the log");
     }
 
     #[test]
     fn redirects_are_checked() {
-        let client = Client::new();
+        // Nothing is sent here: these are only the rules for the next request.
         let headers_left = |from: &str, to: &str| {
-            let request = client.get(from).header("Cookie", "a").header("X-Auth-Token", "b").header("Accept", "c");
-            redirected(request.build().unwrap(), Url::parse(to).unwrap()).map(|request| request.headers().len())
+            let mut request = Request::new(reqwest::Method::GET, Url::parse(from).unwrap());
+            for (name, value) in [("Cookie", "a"), ("X-Auth-Token", "b"), ("Accept", "c")] {
+                request.headers_mut().insert(name, HeaderValue::from_static(value));
+            }
+            let request = redirected(request, Url::parse(to).unwrap())?;
+            assert_eq!(request.url().as_str(), to);
+            let mut names: Vec<String> = request.headers().keys().map(ToString::to_string).collect();
+            names.sort_unstable();
+            Ok(names)
         };
-        assert_eq!(headers_left("https://x.com/a?b=c", "https://x.com/b").unwrap(), 3);
-        for other in ["https://cdn.x.com/a", "https://x.com:8443/a"] {
-            assert_eq!(headers_left("https://x.com/a", other).unwrap(), 1, "{other}");
+        assert_eq!(headers_left("https://x.com/a?b=c", "https://x.com/b").unwrap(), ["accept", "cookie", "x-auth-token"]);
+        for (from, to) in
+            [("https://x.com/a", "https://cdn.x.com/a"), ("https://x.com/a", "https://x.com:8443/a"), ("http://x.com/a", "https://x.com/a")]
+        {
+            assert_eq!(headers_left(from, to).unwrap(), ["accept"], "{from} to {to}");
         }
-        assert_eq!(headers_left("http://x.com/a", "https://x.com/a").unwrap(), 1);
         assert!(matches!(headers_left("https://x.com/a", "http://x.com/a"), Err(Error::Redirect(_))));
     }
 
@@ -535,12 +543,10 @@ mod tests {
 
     #[test]
     fn secret_headers_are_known() {
-        for secret in ["Cookie", "Authorization", "X-Auth", "X-Session-Id", "x-api-key", "X-ApiKey", "X-CSRF-Token", "X-Amz-Signature"] {
-            assert!(is_secret_header(secret), "{secret}");
-        }
-        for open in ["Accept", "Accept-Language", "User-Agent", "Referer", "Origin", "Sec-Fetch-Mode"] {
-            assert!(!is_secret_header(open), "{open}");
-        }
+        let secret = ["Cookie", "Authorization", "X-Auth", "X-Session-Id", "x-api-key", "X-ApiKey", "X-CSRF-Token", "X-Amz-Signature"];
+        assert_eq!(secret.iter().position(|name| !is_secret_header(name)), None, "taken for an open one");
+        let open = ["Accept", "Accept-Language", "User-Agent", "Referer", "Origin", "Sec-Fetch-Mode"];
+        assert_eq!(open.iter().position(|name| is_secret_header(name)), None, "taken for a secret one");
     }
 
     #[test]

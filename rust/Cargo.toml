@@ -99,6 +99,12 @@ must_use_candidate = "allow"
 # Settings are switches.
 struct_excessive_bools = "allow"
 
+# Opening a backup of the signing key is slow on purpose; without this its tests take more than a minute.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

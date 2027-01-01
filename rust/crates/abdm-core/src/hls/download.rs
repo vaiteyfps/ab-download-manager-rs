@@ -390,10 +390,11 @@ mod tests {
     #[tokio::test]
     async fn encrypted_segments_and_a_busy_server() {
         let dir = tempfile::tempdir().unwrap();
+        let key: [u8; 16] = rand::random();
         let encrypt = |plain: &[u8], number: u128| {
-            cbc::Encryptor::<Aes128>::new(&[9; 16].into(), &number.to_be_bytes().into()).encrypt_padded_vec_mut::<Pkcs7>(plain)
+            cbc::Encryptor::<Aes128>::new(&key.into(), &number.to_be_bytes().into()).encrypt_padded_vec_mut::<Pkcs7>(plain)
         };
-        let files = vec![("key", vec![9; 16]), ("s0", encrypt(b"Hello, ", 7)), ("s1", encrypt(b"world", 8))];
+        let files = vec![("key", key.to_vec()), ("s0", encrypt(b"Hello, ", 7)), ("s1", encrypt(b"world", 8))];
         let url = Server { files, busy_at_first: true, ..Server::default() }.start().await;
         let tracks = tracks("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\ns0\ns1\n#EXT-X-ENDLIST\n", &url);
         let job = job(&url, dir.path());

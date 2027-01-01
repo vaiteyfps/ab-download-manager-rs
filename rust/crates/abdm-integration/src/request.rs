@@ -1,8 +1,16 @@
 //! What the extension and scripts send: the JSON of the original app.
+//!
+//! It is read straight into the types below, and what is over a limit is skipped on the way
+//! instead of being collected first.
 
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+
+/// Hundreds of links, each with the cookies of its site. The native-messaging host takes as much.
+pub(crate) const MAX_BODY: usize = 4 * 1024 * 1024;
 
 /// So many links fit into the window that shows them.
 const MAX_ITEMS: usize = 500;
@@ -39,10 +47,11 @@ pub struct DownloadSource {
     /// What it leads to.
     #[serde(rename = "type", default)]
     pub kind: SourceKind,
-    /// The address.
+    /// The address. Empty if it was too long.
+    #[serde(deserialize_with = "link")]
     pub link: String,
     /// The headers the browser would send, with its cookies.
-    #[serde(default, deserialize_with = "null_is_empty")]
+    #[serde(default, deserialize_with = "headers")]
     pub headers: BTreeMap<String, String>,
     /// The page the link was on.
     #[serde(default)]
@@ -52,8 +61,58 @@ pub struct DownloadSource {
     pub suggested_name: Option<String>,
 }
 
-fn null_is_empty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error> {
-    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+/// A link. One that is too long is not kept (see [`DownloadSource::is_within_limits`]).
+fn link<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    struct Link;
+
+    impl Visitor<'_> for Link {
+        type Value = String;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a link")
+        }
+
+        fn visit_str<E: Error>(self, link: &str) -> Result<String, E> {
+            Ok(if link.len() <= MAX_LINK_LENGTH { link.to_owned() } else { String::new() })
+        }
+    }
+
+    deserializer.deserialize_str(Link)
+}
+
+/// Headers, where `null` is none at all. Of too many, one more than allowed is kept (see
+/// [`DownloadSource::is_within_limits`]).
+fn headers<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error> {
+    struct Headers;
+
+    impl<'de> Visitor<'de> for Headers {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("headers or null")
+        }
+
+        fn visit_none<E: Error>(self) -> Result<Self::Value, E> {
+            Ok(BTreeMap::new())
+        }
+
+        fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_map(self)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut headers = BTreeMap::new();
+            while headers.len() <= MAX_HEADERS
+                && let Some((name, value)) = map.next_entry()?
+            {
+                headers.insert(name, value);
+            }
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(headers)
+        }
+    }
+
+    deserializer.deserialize_option(Headers)
 }
 
 impl fmt::Debug for DownloadSource {
@@ -89,60 +148,137 @@ pub struct LeftOut {
 }
 
 /// Links from the browser.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct AddDownloadsRequest {
     /// The links.
     pub items: Vec<DownloadSource>,
     /// How they are to be added.
-    #[serde(default)]
     pub options: AddOptions,
     /// The same for every try to send this request (see
     /// [`RecentRequests`](crate::RecentRequests)).
-    #[serde(default)]
     pub request_id: Option<String>,
     /// What was left out of the links.
-    #[serde(skip)]
     pub left_out: LeftOut,
 }
 
-/// The two forms of an [`AddDownloadsRequest`].
+/// The JSON of an [`AddDownloadsRequest`].
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum AddBody {
-    Full(AddDownloadsRequest),
-    /// The older one: only the list of links.
-    Links(Vec<DownloadSource>),
+#[serde(rename_all = "camelCase")]
+struct FullBody {
+    items: Links,
+    #[serde(default)]
+    options: AddOptions,
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+/// The same, or the older form: only the list of links.
+struct AddBody(FullBody);
+
+impl<'de> Deserialize<'de> for AddBody {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Body;
+
+        impl<'de> Visitor<'de> for Body {
+            type Value = AddBody;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a request or a list of links")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<AddBody, A::Error> {
+                FullBody::deserialize(MapAccessDeserializer::new(map)).map(AddBody)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, list: A) -> Result<AddBody, A::Error> {
+                Ok(AddBody(FullBody { items: Links::read(list)?, options: AddOptions::default(), request_id: None }))
+            }
+        }
+
+        deserializer.deserialize_any(Body)
+    }
+}
+
+/// The first links that can be used, and how many others there were.
+#[derive(Default)]
+struct Links {
+    items: Vec<DownloadSource>,
+    left_out: LeftOut,
+}
+
+impl Links {
+    fn read<'de, A: SeqAccess<'de>>(mut list: A) -> Result<Self, A::Error> {
+        let (mut links, mut seen) = (Self::default(), HashSet::new());
+        while let Some(item) = list.next_element::<DownloadSource>()? {
+            if !item.is_within_limits() || seen.contains(&item.link) {
+                links.left_out.unusable += 1;
+            } else if links.items.len() < MAX_ITEMS {
+                seen.insert(item.link.clone());
+                links.items.push(item);
+            } else {
+                seen.insert(item.link);
+                links.left_out.too_many += 1;
+            }
+        }
+        Ok(links)
+    }
+}
+
+impl<'de> Deserialize<'de> for Links {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct List;
+
+        impl<'de> Visitor<'de> for List {
+            type Value = Links;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a list of links")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, list: A) -> Result<Links, A::Error> {
+                Links::read(list)
+            }
+        }
+
+        deserializer.deserialize_seq(List)
+    }
+}
+
+const TOO_LARGE: &str = "the request is too large";
+const INVALID: &str = "invalid request body";
+
+/// Read JSON that somebody sent. The errors never say what was in it.
+fn read<'a, T: Deserialize<'a>>(json: &'a str) -> Result<T, &'static str> {
+    if json.len() > MAX_BODY {
+        return Err(TOO_LARGE);
+    }
+    serde_json::from_str(json).map_err(|_| INVALID)
 }
 
 /// Read and check the JSON of an [`AddDownloadsRequest`]: the body of `/add`, which is also
 /// what an `abdm://add` link carries. A link that cannot be used, one that is there twice and what
 /// is too much are left out, because the user wants the others.
 pub fn parse_add_request(json: &str) -> Result<AddDownloadsRequest, &'static str> {
-    let body = serde_json::from_str(json).or_else(|_| serde_json::from_str(&without_half_characters(json)));
-    let mut request = match body.map_err(|_| "invalid request body")? {
-        AddBody::Full(request) => request,
-        AddBody::Links(items) => {
-            AddDownloadsRequest { items, options: AddOptions::default(), request_id: None, left_out: LeftOut::default() }
-        }
+    let body = match read(json) {
+        // Only this can be repaired, and only if there is something to repair.
+        Err(INVALID) => read(&without_half_characters(json).ok_or(INVALID)?),
+        body => body,
     };
-    let count = request.items.len();
-    let mut seen = HashSet::new();
-    request.items.retain(|item| item.is_within_limits() && seen.insert(item.link.clone()));
-    let usable = request.items.len();
-    request.items.truncate(MAX_ITEMS);
-    request.left_out = LeftOut { unusable: count - usable, too_many: usable - request.items.len() };
-    if request.items.len() < count {
-        tracing::warn!("left out {} of {count} links", count - request.items.len());
+    let AddBody(FullBody { items: Links { items, left_out }, options, request_id }) = body?;
+    let missing = left_out.unusable + left_out.too_many;
+    if missing > 0 {
+        tracing::warn!("left out {missing} of {} links", items.len() + missing);
     }
-    if request.items.is_empty() { Err("no usable links") } else { Ok(request) }
+    if items.is_empty() { Err("no usable links") } else { Ok(AddDownloadsRequest { items, options, request_id, left_out }) }
 }
 
-/// The same JSON with `\ufffd` in place of every half of a character. Pages cut off long titles,
-/// also in the middle of an emoji, and browsers then write its first half (`\ud83d`).
-fn without_half_characters(json: &str) -> String {
+/// The same JSON with `\ufffd` in place of every half of a character, if there is one. Pages cut
+/// off long titles, also in the middle of an emoji, and browsers then write its first half
+/// (`\ud83d`). The result is as long as before.
+fn without_half_characters(json: &str) -> Option<String> {
     let mut out = String::with_capacity(json.len());
     let mut rest = json;
+    let mut is_changed = false;
     while let Some((before, escape)) = rest.split_once('\\') {
         out.push_str(before);
         let after = escape.get(5..).unwrap_or_default();
@@ -150,6 +286,7 @@ fn without_half_characters(json: &str) -> String {
             (Some(0xD800..=0xDBFF), Some(0xDC00..=0xDFFF)) => 11,
             (Some(0xD800..=0xDFFF), _) => {
                 out.push_str("\\ufffd");
+                is_changed = true;
                 rest = after;
                 continue;
             }
@@ -161,7 +298,7 @@ fn without_half_characters(json: &str) -> String {
         out.push_str(kept);
         rest = after;
     }
-    out + rest
+    is_changed.then(|| out + rest)
 }
 
 /// The number in `uXXXX`.
@@ -197,7 +334,7 @@ pub struct NewDownloadTask {
 
 /// Read and check the JSON of a [`NewDownloadTask`].
 pub(crate) fn parse_task(json: &str) -> Result<NewDownloadTask, &'static str> {
-    let task: NewDownloadTask = serde_json::from_str(json).map_err(|_| "invalid request body")?;
+    let task: NewDownloadTask = read(json)?;
     if task.download_source.is_within_limits() { Ok(task) } else { Err("invalid item") }
 }
 
@@ -261,6 +398,91 @@ mod tests {
         assert_eq!(usable(&headers(MAX_HEADERS + 1)), Err("no usable links"));
     }
 
+    /// What is too much is counted, but not kept.
+    #[test]
+    fn what_is_left_out_is_counted() {
+        let list = |numbers: &[usize]| {
+            let list: Vec<String> = numbers.iter().map(|number| format!(r#"{{"link":"https://x/{number}"}}"#)).collect();
+            format!(r#"[{{"link":""}},{}]"#, list.join(","))
+        };
+        // One link is there twice among those that are kept, one among the others, and one in both.
+        let mut numbers: Vec<usize> = (0..MAX_ITEMS + 7).collect();
+        numbers.insert(3, 1);
+        numbers.extend([MAX_ITEMS + 2, 5]);
+        for json in [list(&numbers), format!(r#"{{"requestId":"r1","items":{}}}"#, list(&numbers))] {
+            let request = parse_add_request(&json).unwrap();
+            assert_eq!(request.left_out, LeftOut { unusable: 4, too_many: 7 });
+            let kept = request.items.into_iter().map(|item| item.link);
+            assert!(kept.eq((0..MAX_ITEMS).map(|number| format!("https://x/{number}"))), "the first ones, in their order");
+        }
+    }
+
+    #[test]
+    fn too_many_headers_do_not_spoil_the_other_links() {
+        let headers = |names: &mut dyn Iterator<Item = usize>| {
+            let list: Vec<String> = names.map(|number| format!(r#""X-{number}":"{number}""#)).collect();
+            format!("{{{}}}", list.join(","))
+        };
+        let (many, same) = (headers(&mut (0..5000)), headers(&mut (0..5000).map(|number| number % MAX_HEADERS)));
+        let json = format!(
+            r#"[{{"link":"https://x/a","headers":{many},"suggestedName":"a"}},{{"link":"https://x/b","headers":{same}}},{{"link":"https://x/c","headers":null}}]"#
+        );
+        let request = parse_add_request(&json).unwrap();
+        let kept: Vec<_> = request.items.iter().map(|item| (item.link.as_str(), item.headers.len())).collect();
+        assert_eq!(kept, [("https://x/b", MAX_HEADERS), ("https://x/c", 0)]);
+        assert_eq!(request.left_out, LeftOut { unusable: 1, too_many: 0 });
+        assert_eq!(parse_task(&format!(r#"{{"downloadSource":{{"link":"https://x/a","headers":{many}}}}}"#)).unwrap_err(), "invalid item");
+    }
+
+    #[test]
+    fn lengths_are_counted_in_bytes() {
+        let link = |text: &str| format!(r#"{{"link":"{text}"}}"#);
+        let fits = "é".repeat(MAX_LINK_LENGTH / 2);
+        assert_eq!(parse_add_request(&format!("[{}]", link(&fits))).unwrap().items[0].link, fits);
+        assert_eq!(parse_add_request(&format!("[{}]", link(&format!("{fits}x")))).unwrap_err(), "no usable links");
+        assert!(parse_task(&format!(r#"{{"downloadSource":{}}}"#, link(&fits))).is_ok());
+        assert_eq!(parse_task(&format!(r#"{{"downloadSource":{}}}"#, link(&format!("{fits}x")))).unwrap_err(), "invalid item");
+
+        // The second one has to be repaired first.
+        for name in ["a", r"a \ud83d"] {
+            let json = |title: &str| format!(r#"[{{"link":"https://x/a","suggestedName":"{name}","description":"{title}"}}]"#);
+            let space = MAX_BODY - json("").len();
+            let title = format!("{}{}", "é".repeat(space / 2), "x".repeat(space % 2));
+            for (title, result) in [(&title[2..], Ok(1)), (&title, Ok(1)), (&format!("{title}x"), Err(TOO_LARGE))] {
+                assert_eq!(parse_add_request(&json(title)).map(|request| request.items.len()), result);
+            }
+        }
+        let task = r#"{"downloadSource":{"link":"https://x/b"}}"#;
+        let spaces = " ".repeat(MAX_BODY - task.len());
+        assert!(parse_task(&format!("{task}{spaces}")).is_ok());
+        assert_eq!(parse_task(&format!("{task}{spaces} ")).unwrap_err(), TOO_LARGE);
+    }
+
+    #[test]
+    fn only_whole_requests_are_read() {
+        let item = r#"{"link":"https://x/a"}"#;
+        for json in [
+            &format!("[{item}] []"),
+            &format!("[{item}"),
+            &format!("[{item},]"),
+            &format!(r#"{{"items":[{item}]}}x"#),
+            &format!(r#"{{"items":{item}}}"#),
+            &format!(r#"{{"items":[{item}],"items":[]}}"#),
+            r#"{"options":{}}"#,
+            r#"[{"headers":{}}]"#,
+            r#"[{"link":"https://x/a","headers":[]}]"#,
+            r#"[{"link":"https://x/a","headers":{"A":1}}]"#,
+            r#""https://x/a""#,
+            "null",
+            "",
+        ] {
+            assert_eq!(parse_add_request(json).unwrap_err(), INVALID, "{json}");
+        }
+        assert_eq!(parse_task(&format!(r#"{{"downloadSource":{item}}} {{}}"#)).unwrap_err(), INVALID);
+        // Only what the browser sends is repaired.
+        assert_eq!(parse_task(r#"{"downloadSource":{"link":"https://x/a"},"name":"\ud83d"}"#).unwrap_err(), INVALID);
+    }
+
     /// In a selection, a picture and its title lead to the same file, and a `data:` link is far too long.
     #[test]
     fn one_odd_link_does_not_spoil_the_others() {
@@ -297,6 +519,6 @@ mod tests {
     fn secrets_stay_out_of_logs() {
         let request = parse_add_request(r#"[{"link":"https://x/a?token=hunter2","headers":{"Cookie":"session"}}]"#).unwrap();
         let log = format!("{request:?}");
-        assert!(!log.contains("hunter2") && !log.contains("session"), "{log}");
+        assert!(!log.contains("hunter2") && !log.contains("session"), "a secret is in the log");
     }
 }

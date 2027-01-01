@@ -16,11 +16,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const KEY: [u8; 16] = [9; 16];
-const IV: [u8; 16] = *b"0123456789abcdef";
 const FIRST_NUMBER: usize = 5;
 const SEGMENTS: usize = 24;
-/// From this segment on, its number is the IV.
+/// From this segment on, its number is the IV; before, the playlist names one.
 const NUMBERED: usize = 12;
 /// From this segment on, nothing is encrypted.
 const PLAIN: usize = 22;
@@ -45,6 +43,9 @@ const DRM: &str = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://k\"\n#EXTIN
 
 #[derive(Default)]
 struct Shared {
+    /// What the segments of this server are encrypted with.
+    key: [u8; 16],
+    iv: [u8; 16],
     /// Milliseconds before a segment is sent.
     delay: AtomicU64,
     segment_requests: AtomicUsize,
@@ -55,15 +56,15 @@ struct Shared {
 }
 
 async fn start_server() -> (String, Arc<Shared>) {
-    let shared = Arc::<Shared>::default();
+    let shared = Arc::new(Shared { key: rand::random(), iv: rand::random(), ..Shared::default() });
     let app = Router::new().route("/{name}", get(playlist)).route("/seg/{name}", get(segment)).with_state(Arc::clone(&shared));
     (listen(app).await, shared)
 }
 
 /// The best quality. Every second segment is on "another server", which is this one under
 /// another name.
-fn high(port: &str) -> String {
-    let iv = hex::encode(IV);
+fn high(port: &str, iv: [u8; 16]) -> String {
+    let iv = hex::encode(iv);
     let mut list = format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{FIRST_NUMBER}\n");
     for index in 0..SEGMENTS {
         match index {
@@ -82,9 +83,9 @@ fn plain_segment(index: usize) -> Vec<u8> {
     bytes(40_000 + index * 997).into_iter().map(|byte| byte ^ index as u8).collect()
 }
 
-fn encrypted_segment(index: usize) -> Vec<u8> {
-    let iv = if index < NUMBERED { IV } else { ((FIRST_NUMBER + index) as u128).to_be_bytes() };
-    cbc::Encryptor::<aes::Aes128>::new(&KEY.into(), &iv.into()).encrypt_padded_vec_mut::<Pkcs7>(&plain_segment(index))
+fn encrypted_segment(index: usize, shared: &Shared) -> Vec<u8> {
+    let iv = if index < NUMBERED { shared.iv } else { ((FIRST_NUMBER + index) as u128).to_be_bytes() };
+    cbc::Encryptor::<aes::Aes128>::new(&shared.key.into(), &iv.into()).encrypt_padded_vec_mut::<Pkcs7>(&plain_segment(index))
 }
 
 fn whole_video() -> Vec<u8> {
@@ -107,11 +108,11 @@ async fn playlist(State(shared): State<Arc<Shared>>, Path(name): Path<String>, h
         // The second one can only be recognised by its content type.
         "master.m3u8" | "watch" => list(MASTER),
         "tokens.m3u8" => list(&MASTER.replace(".m3u8", &format!(".m3u8?token={}", shared.tokens.fetch_add(1, Ordering::SeqCst)))),
-        "high.m3u8" => list(&high(&port)),
+        "high.m3u8" => list(&high(&port, shared.iv)),
         "low.m3u8" => list(LOW),
         "live.m3u8" => list(LIVE),
         "drm.m3u8" => list(DRM),
-        "key.bin" => KEY.into_response(),
+        "key.bin" => shared.key.into_response(),
         "init.mp4" => "INIT".into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
@@ -122,7 +123,7 @@ async fn segment(State(shared): State<Arc<Shared>>, Path(name): Path<String>, he
     shared.segment_requests.fetch_add(1, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(shared.delay.load(Ordering::SeqCst))).await;
     let index = name.split_once('.').unwrap().0.parse().unwrap();
-    if index < PLAIN { encrypted_segment(index) } else { plain_segment(index) }
+    if index < PLAIN { encrypted_segment(index, &shared) } else { plain_segment(index) }
 }
 
 /// A request with a cookie.

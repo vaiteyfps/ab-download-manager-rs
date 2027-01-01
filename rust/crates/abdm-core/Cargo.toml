@@ -56,6 +56,7 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 axum = { workspace = true, features = ["query"] }
+rand.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

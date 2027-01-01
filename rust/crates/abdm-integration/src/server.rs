@@ -2,7 +2,7 @@
 
 use crate::guard::{Guard, HEADLESS, PING, Refusal, Sender, guard};
 use crate::recent::RecentRequests;
-use crate::request::{AddDownloadsRequest, AddOptions, NewDownloadTask, parse_add_request, parse_task};
+use crate::request::{AddDownloadsRequest, AddOptions, MAX_BODY, NewDownloadTask, parse_add_request, parse_task};
 use crate::visits::Entrance;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::routing::{get, post};
@@ -18,8 +18,6 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-/// Hundreds of links, each with the cookies of its site. The native-messaging host takes as much.
-const MAX_BODY: usize = 4 * 1024 * 1024;
 /// How long [`ServerHandle::stop`] waits for requests that are not answered yet.
 const PATIENCE: Duration = Duration::from_secs(2);
 

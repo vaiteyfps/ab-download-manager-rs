@@ -33,7 +33,8 @@ pub(crate) fn parse(link: &str) -> Result<AddDownloadsRequest, String> {
     // The action is the host in `abdm://add?...` and the path in `abdm:add?...`.
     let action = url.host_str().unwrap_or_else(|| url.path().trim_matches('/'));
     if !action.eq_ignore_ascii_case("add") {
-        return Err(format!("unsupported action {action:?}"));
+        // Not which one: it goes into the log, and any page can write something there.
+        return Err("it asks for something this app cannot do".into());
     }
     let value = |name: &str| url.query_pairs().filter(|(key, _)| key == name).last().map(|(_, value)| value.into_owned());
     let data = value("data").ok_or("it has no data")?;
@@ -99,6 +100,7 @@ mod tests {
         for link in ["abdm://delete?data=x", "abdm://add", "abdm://add?data=notjson", no_links, "https://add?data=x", &too_long] {
             assert!(parse(link).is_err(), "{link:.60}");
         }
+        assert!(!parse("abdm://SECRET?data=x").unwrap_err().to_ascii_uppercase().contains("SECRET"));
         assert!(is_deep_link("AbDm://x"));
         assert!(!is_deep_link("abdm") && !is_deep_link("abdm:") && !is_deep_link("é"));
     }

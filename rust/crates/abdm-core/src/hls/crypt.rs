@@ -55,6 +55,8 @@ mod tests {
     use crate::Error;
     use aes::cipher::BlockEncryptMut;
 
+    /// The keys are fixed on purpose: about one wrong key in 256 leads to valid padding by chance,
+    /// so with random ones this test would fail now and then. They protect nothing.
     #[test]
     fn segments_are_decrypted() {
         let cipher = Cipher { key: [7; 16], iv: 42u128.to_be_bytes() };

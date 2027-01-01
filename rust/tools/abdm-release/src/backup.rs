@@ -26,9 +26,7 @@ pub(crate) fn lock(key: &SigningKey, password: &str) -> Result<String> {
     if password.chars().count() < MIN_LENGTH {
         return Err(format!("the password needs at least {MIN_LENGTH} characters").into());
     }
-    let (mut salt, mut nonce) = ([0; SALT], [0; NONCE]);
-    OsRng.fill_bytes(&mut salt);
-    OsRng.fill_bytes(&mut nonce);
+    let (salt, nonce) = (random::<SALT>()?, random::<NONCE>()?);
     let seed = key.to_bytes();
     let locked = cipher(password, &salt)?
         .encrypt(XNonce::from_slice(&nonce), Payload { msg: &seed, aad: HEADER.as_bytes() })
@@ -59,6 +57,13 @@ pub(crate) fn open(text: &str, password: &str) -> Result<SigningKey> {
     Ok(SigningKey::from_bytes(&seed))
 }
 
+/// New random bytes from Windows, or an error: never the zeros they are written over.
+fn random<const LENGTH: usize>() -> Result<[u8; LENGTH]> {
+    let mut bytes = [0; LENGTH];
+    OsRng.try_fill_bytes(&mut bytes).map_err(|e| format!("Windows gave no random numbers: {e}"))?;
+    Ok(bytes)
+}
+
 fn cipher(password: &str, salt: &[u8]) -> Result<XChaCha20Poly1305> {
     let params = Params::new(MEMORY_KIB, ROUNDS, 1, Some(32)).map_err(|e| e.to_string())?;
     let mut key = [0; 32];
@@ -72,27 +77,40 @@ fn cipher(password: &str, salt: &[u8]) -> Result<XChaCha20Poly1305> {
 mod tests {
     use super::*;
 
+    /// The same words with different endings, new for every test.
+    fn password(ending: &str) -> String {
+        format!("{} {ending}", hex::encode(rand::random::<[u8; 8]>()))
+    }
+
     #[test]
     fn a_backup_opens_with_its_password_only() {
         let key = SigningKey::from_bytes(&[7; 32]);
-        let password = "correct horse Übung";
+        let password = &password("Übung");
         let text = lock(&key, password).unwrap();
         assert!(!text.contains(&hex::encode([7; 32])));
         assert_eq!(open(&text, password).unwrap(), key);
         assert_eq!(open(&text.replace('\n', "\r\n"), password).unwrap(), key);
-        assert!(open(&text, "correct horse Ubung").unwrap_err().to_string().starts_with("wrong password"));
+        assert!(open(&text, &password.replace('Ü', "U")).unwrap_err().to_string().starts_with("wrong password"));
 
         let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
         let other = if lines[3].starts_with('0') { "1" } else { "0" };
         lines[3].replace_range(0..1, other);
         assert!(open(&lines.join("\n"), password).is_err(), "every change is noticed");
+
+        let second = lock(&key, password).unwrap();
+        assert_eq!(open(&second, password).unwrap(), key);
+        for (line, (old, new)) in text.lines().zip(second.lines()).enumerate().skip(1) {
+            assert!(old != new, "line {line}: the salt, the nonce and the locked key are never the same again");
+        }
     }
 
     #[test]
     fn other_files_and_short_passwords_are_refused() {
-        assert!(lock(&SigningKey::from_bytes(&[7; 32]), "short").unwrap_err().to_string().contains("at least 12"));
+        let password = password("battery");
+        let short = &password[..MIN_LENGTH - 1];
+        assert!(lock(&SigningKey::from_bytes(&[7; 32]), short).unwrap_err().to_string().contains("at least 12"));
         for text in ["", "dpapi:00ff", HEADER, &format!("{HEADER}\n00\n00\n00")] {
-            assert!(open(text, "correct horse battery").is_err(), "{text}");
+            assert!(open(text, &password).is_err(), "{text}");
         }
     }
 }

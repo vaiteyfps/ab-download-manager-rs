@@ -168,16 +168,16 @@ async fn secrets_are_encrypted_on_the_disk() {
     if cfg!(windows) {
         for name in ["downloads.json", "settings.json"] {
             let saved = std::fs::read_to_string(app.data(name)).unwrap();
-            for secret in ["SECRETCOOKIE", "SECRETPW", "APIKEY-0123456789", "PROXYPASS"] {
-                assert!(!saved.contains(secret), "{secret} is in {name}");
-            }
+            let secrets = ["SECRETCOOKIE", "SECRETPW", "APIKEY-0123456789", "PROXYPASS"];
+            assert_eq!(secrets.iter().position(|secret| saved.contains(secret)), None, "{name}: one of them is readable");
         }
     }
     let app = app.reopen().await;
     let (item, settings) = (app.item(id).unwrap(), app.settings());
-    assert_eq!(item.password.as_deref(), Some("SECRETPW"));
-    assert_eq!(item.headers["Cookie"], "session=SECRETCOOKIE");
-    assert_eq!((settings.integration.api_key.as_str(), settings.proxy.password.as_str()), ("APIKEY-0123456789", "PROXYPASS"));
+    assert!(item.password.as_deref() == Some("SECRETPW"), "the password");
+    assert!(item.headers["Cookie"] == "session=SECRETCOOKIE", "the cookie");
+    assert!(settings.integration.api_key == "APIKEY-0123456789", "the key for scripts");
+    assert!(settings.proxy.password == "PROXYPASS", "the password of the proxy");
 }
 
 #[cfg(windows)]
