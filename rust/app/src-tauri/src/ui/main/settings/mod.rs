@@ -2,6 +2,11 @@
 //! user goes on.
 
 mod items;
+pub(crate) use items::{accent, toolbar};
+
+pub(super) fn save_columns(widths: Vec<u32>) {
+    with(|main| main.change_settings(move |s| s.app.columns.clone_from(&widths)));
+}
 mod lists;
 
 use super::super::generated::{Glyph, Preferences, Section, Setting, SettingKind};

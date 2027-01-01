@@ -3,17 +3,20 @@
 import { Palette } from "std-widgets.slint";
 
 export global Theme {
+    in property <bool> oled;
+    in property <bool> custom;
+    in property <color> tint;
     in property <bool> blood;
     in property <bool> classic;
     out property <bool> dark: Palette.color-scheme != ColorScheme.light;
 
     // Surfaces, from the window up to what floats above it.
-    out property <color> window: blood ? #100a10 : classic ? #edf1f6 : dark ? #0b0c12 : #f4f5fb;
-    out property <color> panel: blood ? #1b1018 : classic ? #e4eaf2 : dark ? #101219 : #eceef7;
-    out property <color> surface: blood ? #24151e : classic ? #ffffff : dark ? #151822 : #ffffff;
-    out property <color> surface-2: blood ? #321c27 : classic ? #f3f7fb : dark ? #1c202d : #f5f6fc;
-    out property <color> surface-3: blood ? #492435 : classic ? #dbe6f1 : dark ? #282d3d : #e3e6f1;
-    out property <color> floating: blood ? #2e1823 : classic ? #ffffff : dark ? #1a1e2a : #ffffff;
+    out property <color> window: oled ? #000000 : blood ? #100a10 : classic ? #edf1f6 : dark ? #0b0c12 : #f4f5fb;
+    out property <color> panel: oled ? #000000 : blood ? #1b1018 : classic ? #e4eaf2 : dark ? #101219 : #eceef7;
+    out property <color> surface: oled ? #09090b : blood ? #24151e : classic ? #ffffff : dark ? #151822 : #ffffff;
+    out property <color> surface-2: oled ? #121214 : blood ? #321c27 : classic ? #f3f7fb : dark ? #1c202d : #f5f6fc;
+    out property <color> surface-3: oled ? #232327 : blood ? #492435 : classic ? #dbe6f1 : dark ? #282d3d : #e3e6f1;
+    out property <color> floating: oled ? #161619 : blood ? #2e1823 : classic ? #ffffff : dark ? #1a1e2a : #ffffff;
     out property <color> line: dark ? #ffffff12 : #1018281a;
     out property <color> line-2: dark ? #ffffff24 : #1018282e;
 
@@ -21,15 +24,15 @@ export global Theme {
     out property <color> muted: blood ? #d1aeb8 : classic ? #465970 : dark ? #a5abbe : #535a70;
     out property <color> faint: blood ? #be96a2 : classic ? #60748b : dark ? #82889e : #666d84;
 
-    out property <color> accent: blood ? #ff365b : classic ? #1967af : dark ? #8b5cf6 : #6d28d9;
-    out property <color> accent-2: blood ? #ff9857 : classic ? #128979 : dark ? #22d3ee : #0e7490;
+    out property <color> accent: custom ? tint : oled ? #20d6bb : blood ? #ff365b : classic ? #1967af : dark ? #8b5cf6 : #6d28d9;
+    out property <color> accent-2: custom ? (dark ? tint.brighter(0.24) : tint.darker(0.12)) : oled ? #49b6ff : blood ? #ff9857 : classic ? #128979 : dark ? #22d3ee : #0e7490;
     // The accent as text or a line icon on a surface.
-    out property <color> accent-ink: blood ? #ff7184 : classic ? #095c9e : dark ? #a98bfa : #6d28d9;
+    out property <color> accent-ink: custom ? (dark ? tint.mix(#ffffff, 1 - 0.43) : tint.mix(#000000, 1 - 0.44)) : oled ? #51e4ca : blood ? #ff7184 : classic ? #095c9e : dark ? #a98bfa : #6d28d9;
     out property <color> on-accent: #ffffff;
     out property <brush> gradient: @linear-gradient(120deg, accent 0%, accent-2 100%);
     // Behind white words. The right end of `gradient` is too bright for them.
-    out property <color> fill: blood ? #c41740 : classic ? #125c98 : dark ? #8250f0 : accent;
-    out property <brush> gradient-fill: @linear-gradient(120deg, fill 0%, (blood ? #a73516 : dark ? #0a7fa6 : accent-2) 100%);
+    out property <color> fill: custom ? tint.mix(#000000, 1 - 0.48) : oled ? #00675c : blood ? #c41740 : classic ? #125c98 : dark ? #8250f0 : accent;
+    out property <brush> gradient-fill: @linear-gradient(120deg, fill 0%, (custom ? fill.darker(0.15) : oled ? #07558e : blood ? #a73516 : dark ? #0a7fa6 : accent-2) 100%);
     out property <color> fill-bad: #e11d48;
     out property <color> accent-soft: accent.with-alpha(dark ? 0.16 : 0.1);
 

@@ -9,18 +9,18 @@ import { Tone } from "model.slint";
 export global Compact {
     out property <bool> dark: Theme.dark;
 
-    out property <color> background: dark ? #16161e : #e5e5e5;
-    out property <color> surface: dark ? #22222a : #d9d9d9;
+    out property <color> background: Theme.oled ? Theme.window : dark ? #16161e : #e5e5e5;
+    out property <color> surface: Theme.oled ? Theme.surface-2 : dark ? #22222a : #d9d9d9;
     out property <color> text: dark ? #aaaaaa : #353535;
     out property <color> line: text.with-alpha(0.1);
     out property <color> field: surface.with-alpha(0.5);
     out property <color> hover: text.with-alpha(0.07);
     out property <color> press: text.with-alpha(0.14);
 
-    out property <color> blue: #4791bf;
+    out property <color> blue: Theme.oled || Theme.custom ? Theme.accent : #4791bf;
     // The blue as text.
-    out property <color> link: dark ? #4f9bca : #2a6a93;
-    out property <color> violet: #b85dff;
+    out property <color> link: Theme.oled || Theme.custom ? Theme.accent-ink : dark ? #4f9bca : #2a6a93;
+    out property <color> violet: Theme.oled || Theme.custom ? Theme.accent-2 : #b85dff;
     out property <color> good: dark ? #14a600 : #0d6b00;
     out property <color> caution: #ffbe56;
     out property <color> bad: dark ? #ff5757 : #c22626;

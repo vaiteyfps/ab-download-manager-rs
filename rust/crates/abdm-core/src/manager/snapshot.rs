@@ -12,7 +12,7 @@ struct Position {
     downloaded: u64,
     /// The size, if it is known.
     size: Option<u64>,
-    parts: Vec<(Part, bool)>,
+    parts: Vec<(Part, bool, u64)>,
     segments: Option<SegmentProgress>,
     speed: u64,
     connections: u32,
@@ -85,10 +85,10 @@ impl State {
                 activity: live.activity,
             };
         }
-        let parts: Vec<_> = self.saved_parts.get(&item.id).into_iter().flatten().map(|part| (*part, false)).collect();
+        let parts: Vec<_> = self.saved_parts.get(&item.id).into_iter().flatten().map(|part| (*part, false, 0)).collect();
         let media = item.media.as_ref();
         Position {
-            downloaded: parts.iter().map(|(part, _)| part.downloaded()).sum::<u64>()
+            downloaded: parts.iter().map(|(part, ..)| part.downloaded()).sum::<u64>()
                 + item.hls_progress.map_or(0, |progress| progress.bytes)
                 + media.map_or(0, |media| media.downloaded),
             size: media.map_or(item.content_length, |media| media.total),
@@ -121,9 +121,9 @@ impl Position {
         };
         // Without ranges the size is only what the server said before, and the end is not known.
         let fraction = |position: u64| position.min(size) as f32 / size as f32;
-        let progress = |&(part, busy): &(Part, bool)| {
+        let progress = |&(part, busy, rate): &(Part, bool, u64)| {
             let to = part.to.map_or(size, |to| to + 1);
-            PartProgress { from: fraction(part.from), to: fraction(to), current: fraction(part.current), busy }
+            PartProgress { from: fraction(part.from), to: fraction(to), current: fraction(part.current), busy, rate }
         };
         self.parts.iter().map(progress).collect()
     }
@@ -148,16 +148,16 @@ mod tests {
 
     #[test]
     fn parts_as_fractions() {
-        let parts = vec![(Part { from: 0, to: Some(49), current: 25 }, true), (Part::new(50, Some(99)), false)];
+        let parts = vec![(Part { from: 0, to: Some(49), current: 25 }, true, 80), (Part::new(50, Some(99)), false, 0)];
         let position = Position { size: Some(100), parts, ..Position::default() };
         let expected = [
-            PartProgress { from: 0.0, to: 0.5, current: 0.25, busy: true },
-            PartProgress { from: 0.5, to: 1.0, current: 0.5, busy: false },
+            PartProgress { from: 0.0, to: 0.5, current: 0.25, busy: true, rate: 80 },
+            PartProgress { from: 0.5, to: 1.0, current: 0.5, busy: false, rate: 0 },
         ];
         assert_eq!(position.fractions(), expected);
         assert!(Position::default().fractions().is_empty(), "the size is not known");
-        let longer = vec![(Part { from: 0, to: None, current: 110 }, true)];
-        let whole = PartProgress { from: 0.0, to: 1.0, current: 1.0, busy: true };
+        let longer = vec![(Part { from: 0, to: None, current: 110 }, true, 0)];
+        let whole = PartProgress { from: 0.0, to: 1.0, current: 1.0, busy: true, rate: 0 };
         assert_eq!(Position { size: Some(100), parts: longer, ..Position::default() }.fractions(), [whole]);
     }
 }

@@ -21,24 +21,31 @@ pub(super) struct Lights {
     pub(super) above: Image,
     /// In its bottom right corner.
     pub(super) below: Image,
-    /// At the left of the panel about what is going on.
-    pub(super) panel: Image,
 }
 
 impl Lights {
     /// Paint them for a screen with `scale` physical pixels for each logical one.
-    pub(super) fn new(colours: &Colours, scale: f32) -> Self {
-        let Colours { window, surface, accent, accent_2, dark } = *colours;
+    pub(super) fn new(colours: &Colours, scale: f32, background: bool) -> Self {
+        let Colours { window, accent, accent_2, dark, .. } = *colours;
         let light = |colour, x, y, reach, strength| Light { x, y, reach, colour, strength: if dark { strength } else { strength * 0.42 } };
         let above = [light(accent, 60.0, -40.0, 500.0, 0.34), light(accent_2, 520.0, -120.0, 300.0, 0.16)];
-        let below = [light(accent_2, 640.0, 460.0, 420.0, 0.2), light(accent, 330.0, 520.0, 320.0, 0.2)];
-        let panel = [light(accent, 0.0, 30.0, 440.0, 0.44), light(accent_2, 250.0, 260.0, 210.0, 0.2)];
+        let below = [light(accent_2, 630.0, 420.0, 420.0, 0.2), light(accent, 320.0, 480.0, 320.0, 0.2)];
         Self {
-            above: paint((820.0, 460.0), scale, &above, Some(window)),
+            above: if background { paint((820.0, 460.0), scale, &above, Some(window)) } else { Image::default() },
             // In a small window it reaches over the first one, so the rest of it is clear.
-            below: paint((640.0, 420.0), scale, &below, None),
-            panel: paint((470.0, 198.0), scale, &panel, Some(surface)),
+            below: if background { paint((630.0, 380.0), scale, &below, None) } else { Image::default() },
         }
+    }
+
+    /// Only the active speed graph needs this texture.
+    pub(super) fn panel(colours: &Colours, scale: f32) -> Image {
+        let Colours { surface, accent, accent_2, dark, .. } = *colours;
+        let k = if dark { 1.0 } else { 0.42 };
+        let panel = [
+            Light { colour: accent, x: 0.0, y: 30.0, reach: 440.0, strength: 0.44 * k },
+            Light { colour: accent_2, x: 250.0, y: 260.0, reach: 210.0, strength: 0.2 * k },
+        ];
+        paint((470.0, 198.0), scale, &panel, Some(surface))
     }
 }
 

@@ -60,6 +60,10 @@ export enum Command {
 // ---------------------------------------------------------------- the window
 
 export global Shell {
+    in property <[int]> tools;
+    in-out property <[int]> columns: [98,104,86,91,96];
+    callback save-columns();
+    out property <int> used: columns[0] + columns[1] + columns[2] + columns[3] + columns[4];
     in-out property <Page> page;
     // Soft light, painted by Rust: in the top left corner of the window, in the bottom right
     // one, and at the left of the panel about what is going on.

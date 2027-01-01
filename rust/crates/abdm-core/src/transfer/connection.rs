@@ -44,7 +44,11 @@ pub(super) async fn download(transfer: &Transfer, part: usize, stop: &Cancellati
     let _connected = transfer.progress.connected();
     let response = unless_stopped(stop, http::send(&transfer.client, request(transfer, from, to))).await??;
     check(transfer, &response, from)?;
-    let file = OpenOptions::new().write(true).open(&transfer.file).await?;
+    // This connection owns the handle. Sequential writes already advance its cursor.
+    let mut file = OpenOptions::new().write(true).open(&transfer.file).await?;
+    if from != 0 {
+        file.seek(SeekFrom::Start(from)).await?;
+    }
     let mut connection = Connection {
         transfer,
         part,
@@ -107,7 +111,10 @@ impl Connection<'_> {
         let parts = &self.transfer.progress.parts;
         while let Some(mut chunk) = unless_stopped(stop, response.chunk()).await?? {
             parts.heard(self.part, chunk.len(), Instant::now());
-            unless_stopped(stop, self.transfer.limits.acquire(chunk.len())).await?;
+            let limits = &self.transfer.limits;
+            if limits.own.rate() != 0 || limits.global.rate() != 0 {
+                unless_stopped(stop, limits.acquire(chunk.len())).await?;
+            }
             let Kept { bytes, last } = parts.keep(self.part, chunk.len());
             chunk.truncate(bytes);
             self.buffer.extend_from_slice(&chunk);
@@ -128,7 +135,6 @@ impl Connection<'_> {
         if self.buffer.is_empty() {
             return Ok(());
         }
-        self.file.seek(SeekFrom::Start(self.position)).await?;
         self.file.write_all(&self.buffer).await?;
         self.file.flush().await?;
         self.position += self.buffer.len() as u64;

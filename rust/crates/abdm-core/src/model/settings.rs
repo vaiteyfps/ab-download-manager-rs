@@ -382,6 +382,8 @@ pub enum Theme {
     Blood,
     /// Compact desktop toolbar, tree and table.
     Classic,
+    /// Black backgrounds with minimal lighting.
+    Oled,
 }
 
 /// How the desktop app behaves. The engine only stores this.
@@ -410,6 +412,12 @@ pub struct AppBehavior {
     pub go_on_at_start: bool,
     /// The colors of the windows.
     pub theme: Theme,
+    /// Optional six-digit hex accent.
+    pub accent: String,
+    /// Ordered names of visible Classic commands.
+    pub toolbar: String,
+    /// Widths of the five trailing Classic columns in logical pixels.
+    pub columns: Vec<u32>,
 }
 
 impl Default for AppBehavior {
@@ -426,6 +434,9 @@ impl Default for AppBehavior {
             complete_window: true,
             go_on_at_start: true,
             theme: Theme::System,
+            accent: String::new(),
+            toolbar: String::new(),
+            columns: Vec::new(),
         }
     }
 }
@@ -436,7 +447,7 @@ mod tests {
 
     #[test]
     fn alternate_themes_round_trip_with_the_same_names_as_blood() {
-        for (theme, name) in [(Theme::Blood, "blood"), (Theme::Classic, "classic")] {
+        for (theme, name) in [(Theme::Blood, "blood"), (Theme::Classic, "classic"), (Theme::Oled, "oled")] {
             let mut settings = Settings::default();
             settings.app.theme = theme;
             let json = serde_json::to_value(&settings).unwrap();

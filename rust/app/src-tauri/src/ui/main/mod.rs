@@ -11,7 +11,7 @@ mod live;
 mod menus;
 mod models;
 mod schedule;
-mod settings;
+pub(super) mod settings;
 
 use super::backdrop::{Colours, Lights};
 use super::frame::{self, MaximizeButton};
@@ -78,7 +78,7 @@ struct Main {
     limit: Cell<SpeedLimitNow>,
     taskbar: Taskbar,
     /// What the light was painted for: dark or not, and the scale of the screen (its bits).
-    lit: Cell<Option<(bool, bool, u32)>>,
+    lit: Cell<Option<(bool, bool, u32, u32)>>,
     /// The download the mouse has just been pressed on.
     touched: Cell<Option<DownloadId>>,
     /// The download in the details, if they are open.
@@ -117,9 +117,26 @@ pub(super) fn show() {
 
 pub(super) fn downloads_changed(changed: Vec<DownloadSnapshot>, removed: &[DownloadId]) {
     with(|main| {
-        let finished = main.list.borrow_mut().downloads_changed(changed, removed);
-        main.let_settle(finished);
-        main.show_list();
+        if removed.is_empty() && main.list.borrow().progress_only(&changed) {
+            for download in changed {
+                let id = download.id;
+                let row = main.list.borrow_mut().update_progress(download);
+                let index = main.list.borrow().row_of(id);
+                if let (Some(mut row), Some(index)) = (row, index)
+                    && let Some(old) = main.rows.row_data(index)
+                {
+                    row.selected = old.selected;
+                    row.heading = old.heading;
+                    row.first = old.first;
+                    row.last = old.last;
+                    main.rows.set_row_data(index, row);
+                }
+            }
+        } else {
+            let finished = main.list.borrow_mut().downloads_changed(changed, removed);
+            main.let_settle(finished);
+            main.show_list();
+        }
         main.show_live();
         main.show_details();
     });
@@ -241,6 +258,12 @@ impl Main {
     }
 
     fn connect(self: &Rc<Self>) {
+        let weak = self.window.as_weak();
+        self.window.global::<Shell>().on_save_columns(move || {
+            if let Some(w) = weak.upgrade() {
+                settings::save_columns(w.global::<Shell>().get_columns().iter().map(|n| n as u32).collect());
+            }
+        });
         let shell = self.window.global::<Shell>();
         let main = Rc::downgrade(self);
         shell.on_run(move |command, argument| {
@@ -363,8 +386,21 @@ impl Main {
     fn paint_lights(&self) {
         let theme = self.window.global::<Theme>();
         let scale = self.window.window().scale_factor();
-        let now = Some((theme.get_dark(), theme.get_blood(), scale.to_bits()));
-        if self.lit.replace(now) == now {
+        let shell = self.window.global::<Shell>();
+        let prefs = app().manager.settings().app;
+        let order = settings::toolbar(&prefs.toolbar).unwrap_or_else(|| (0..10).collect());
+        if !shell.get_tools().iter().eq(order.iter().copied()) {
+            shell.set_tools(super::list(order));
+        }
+        let widths = if prefs.columns.is_empty() { vec![98, 104, 86, 91, 96] } else { prefs.columns };
+        if widths.len() == 5 && widths.iter().all(|w| (56..=300).contains(w)) && widths.iter().sum::<u32>() <= 620 {
+            shell.set_columns(super::list(widths.into_iter().map(|n| n as i32)));
+        }
+        if theme.get_oled() || theme.get_classic() {
+            self.lit.set(None);
+            shell.set_light_above(Image::default());
+            shell.set_light_below(Image::default());
+            shell.set_light_panel(Image::default());
             return;
         }
         let colours = Colours {
@@ -374,11 +410,20 @@ impl Main {
             accent_2: theme.get_accent_2(),
             dark: theme.get_dark(),
         };
-        let lights = Lights::new(&colours, scale);
-        let shell = self.window.global::<Shell>();
+        let now = Some((theme.get_dark(), theme.get_blood(), scale.to_bits(), theme.get_accent().as_argb_encoded()));
+        let changed = self.lit.replace(now) != now;
+        let active = self.window.global::<Live>().get_active();
+        if !active {
+            shell.set_light_panel(Image::default());
+        } else if changed || shell.get_light_panel().size().width == 0 {
+            shell.set_light_panel(Lights::panel(&colours, scale));
+        }
+        if !changed {
+            return;
+        }
+        let lights = Lights::new(&colours, scale, !theme.get_blood());
         shell.set_light_above(lights.above);
         shell.set_light_below(lights.below);
-        shell.set_light_panel(lights.panel);
     }
 
     // ---------------------------------------------------------------- the list
@@ -460,6 +505,9 @@ impl Main {
         let live = self.window.global::<Live>();
         let was_active = live.get_active();
         live.set_active(totals.is_active());
+        if was_active != totals.is_active() {
+            self.paint_lights();
+        }
         live.set_headline(totals.headline().into());
         live.set_summary(totals.summary().into());
         live.set_left(totals.left().into());

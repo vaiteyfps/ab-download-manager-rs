@@ -1,7 +1,7 @@
 //! The transfer of one file over several connections, into its temp file.
 //!
 //! Each connection gets a part of the file and writes it to its place. When there are no parts
-//! left, a connection takes over half of what the busiest other one still has to do, so that
+//! left, a connection shares what the busiest other one still has to do, so that
 //! all of them stay busy until the end. At the very end, one that is free takes over the whole
 //! rest of a part whose connection is too slow for it.
 
@@ -104,12 +104,39 @@ impl Transfer {
         let count = if self.resumable { self.connections.max(1) } else { 1 };
         let stop = self.cancel.child_token();
         let mut connections = JoinSet::new();
-        for _ in 0..count {
+        let mut received = self.progress.parts.received();
+        let size = self.size.unwrap_or(0);
+        let mut target = if self.split.is_some() && size.saturating_sub(received) >= 4 * 1024 * 1024 { count.min(2) } else { count };
+        let mut sampled = Instant::now();
+        let mut previous = 0.0;
+        for _ in 0..target {
             let (transfer, stop) = (Arc::clone(self), stop.clone());
             connections.spawn(async move { transfer.work(&stop).await });
         }
         let (mut failure, mut refused) = (None, None);
-        while let Some(result) = connections.join_next().await {
+        while !connections.is_empty() {
+            // Only probe while every previous worker is still useful. A refusal
+            // or an idle worker ending permanently stops expansion for this round.
+            let result = tokio::select! {
+                biased;
+                result = connections.join_next() => result,
+                () = tokio::time::sleep(PROBE), if target < count && connections.len() == target as usize && !stop.is_cancelled() => {
+                    let total = self.progress.parts.received();
+                    let rate = total.saturating_sub(received) as f64 / sampled.elapsed().as_secs_f64();
+                    let limits = &self.limits;
+                    let next = if should_expand(previous, rate, size.saturating_sub(total), limits.global.rate(), limits.own.rate()) {
+                        (target * 2).min(count)
+                    } else { target };
+                    for _ in target..next {
+                        let (transfer, stop) = (Arc::clone(self), stop.clone());
+                        connections.spawn(async move { transfer.work(&stop).await });
+                    }
+                    (sampled, received, previous) = (Instant::now(), total, rate);
+                    target = if target == next { count } else { next };
+                    continue;
+                }
+            };
+            let Some(result) = result else { break };
             match result.unwrap_or_else(|e| Err(Error::Storage(format!("a connection crashed: {e}")))) {
                 Ok(None) | Err(Error::Cancelled) => {}
                 Ok(Some(r)) => {
@@ -221,4 +248,27 @@ impl Transfer {
 /// The server sent less than it was asked for, and said so, which it may do.
 fn is_short_answer(error: &Error) -> bool {
     matches!(error, Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof)
+}
+
+const PROBE: Duration = Duration::from_millis(400);
+
+/// A new wave is useful only with substantial work left, spare bandwidth
+/// and a measurable gain from the last wave. Never cancel a productive range.
+fn should_expand(previous: f64, rate: f64, remaining: u64, global: u64, own: u64) -> bool {
+    rate > previous * 1.10 && remaining as f64 > rate * 0.75 && [global, own].iter().all(|&limit| limit == 0 || rate < limit as f64 * 0.9)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_expand;
+
+    #[test]
+    fn stop_probing_when_saturated_near_the_end_or_rate_limited() {
+        assert!(should_expand(100.0, 160.0, 1000, 0, 0));
+        assert!(!should_expand(100.0, 105.0, 1000, 0, 0));
+        assert!(!should_expand(0.0, 0.0, 1000, 0, 0));
+        assert!(!should_expand(0.0, 100.0, 70, 0, 0));
+        assert!(!should_expand(0.0, 95.0, 1000, 100, 0));
+        assert!(!should_expand(0.0, 95.0, 1000, 0, 100));
+    }
 }

@@ -197,6 +197,34 @@ impl List {
         &self.queues
     }
 
+    /// Can the visible rows and their order stay unchanged for this batch?
+    pub(super) fn progress_only(&self, changes: &[DownloadSnapshot]) -> bool {
+        !changes.is_empty()
+            && changes.len() <= 32
+            && self.day == today()
+            && matches!(self.view.sort, SortBy::Date | SortBy::Name | SortBy::Site)
+            && changes.iter().all(|d| {
+                self.downloads.get(&d.id).is_some_and(|entry| {
+                    let old = &entry.download;
+                    entry.row.state == DownloadState::Running
+                        && status::state(d) == DownloadState::Running
+                        && old.name == d.name
+                        && old.link == d.link
+                        && old.folder == d.folder
+                        && old.queue_id == d.queue_id
+                        && entry.date == date(d)
+                })
+            })
+    }
+
+    /// A speed tick cannot change group headings, selection, filters or the sort key here.
+    pub(super) fn update_progress(&mut self, d: DownloadSnapshot) -> Option<DownloadRow> {
+        let entry = self.downloads.get_mut(&d.id)?;
+        entry.row = row(&d, false);
+        entry.download = d;
+        Some(entry.row.clone())
+    }
+
     /// Returns the downloads that have just finished. They stay where they are, for the moment of
     /// finishing, until [`List::settle`] is called.
     pub(super) fn downloads_changed(&mut self, changed: Vec<DownloadSnapshot>, removed: &[DownloadId]) -> Vec<DownloadId> {
@@ -427,7 +455,7 @@ impl List {
 
     /// The downloads that are shown, with their rows.
     pub(super) fn rows(&self) -> Vec<(DownloadId, DownloadRow)> {
-        let entries: Vec<&Entry> = self.order.iter().filter_map(|id| self.downloads.get(id)).collect();
+        let entries = self.order.iter().filter_map(|id| self.downloads.get(id));
         let is_by_day = self.view.sort == SortBy::Date;
         // What an entry is under, if the list has headings. Finished ones under the same heading are joined.
         let heading = |entry: &Entry| match entry {
@@ -435,7 +463,7 @@ impl List {
             entry if entry.is_now() => NOW.into(),
             entry => entry.heading.clone(),
         };
-        let mut rows: Vec<(DownloadId, DownloadRow)> = Vec::with_capacity(entries.len());
+        let mut rows: Vec<(DownloadId, DownloadRow)> = Vec::with_capacity(self.order.len());
         let mut above: Option<(SharedString, bool)> = None;
         for entry in entries {
             let id = entry.download.id;
@@ -471,6 +499,9 @@ impl List {
 
     /// The selected downloads, from the top.
     pub(super) fn selected(&self) -> Vec<DownloadId> {
+        if self.selected.is_empty() {
+            return Vec::new();
+        }
         self.order.iter().copied().filter(|id| self.selected.contains(id)).collect()
     }
 
@@ -656,6 +687,23 @@ mod tests {
 
     fn names(list: &List) -> Vec<String> {
         list.rows().into_iter().map(|(_, row)| row.name.into()).collect()
+    }
+
+    #[test]
+    fn progress_in_a_large_list_preserves_layout_and_falls_back_for_new_sort_keys() {
+        let mut list = list(&vec!["movie.mp4"; 10_000]);
+        let mut d = list.get(6789).unwrap().clone();
+        d.status = DownloadStatus::Downloading;
+        list.downloads_changed(vec![d.clone()], &[]);
+        list.select_only(d.id);
+        let index = list.row_of(d.id);
+        d.speed = 1234;
+        assert!(list.progress_only(&[d.clone()]));
+        list.update_progress(d.clone()).unwrap();
+        assert_eq!(list.row_of(d.id), index);
+        assert_eq!(list.selected(), [d.id]);
+        list.sort_by(SortBy::Speed);
+        assert!(!list.progress_only(&[d]));
     }
 
     #[test]

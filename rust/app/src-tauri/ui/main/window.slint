@@ -51,7 +51,7 @@ export component MainWindow inherits Window {
         y: 0;
         width: self.source.width * 1phx;
         height: self.source.height * 1phx;
-        visible: !Theme.blood && !Theme.classic;
+        visible: !Theme.blood && !Theme.classic && !Theme.oled;
         source: Shell.light-above;
         accessible-role: none;
     }
@@ -60,7 +60,7 @@ export component MainWindow inherits Window {
         y: parent.height - self.height;
         width: self.source.width * 1phx;
         height: self.source.height * 1phx;
-        visible: !Theme.blood && !Theme.classic;
+        visible: !Theme.blood && !Theme.classic && !Theme.oled;
         source: Shell.light-below;
         accessible-role: none;
     }

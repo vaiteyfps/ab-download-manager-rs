@@ -124,7 +124,12 @@ macro_rules! app_windows {
             fn dress(&self) {
                 self.global::<Palette>().set_color_scheme(if is_dark() { ColorScheme::Dark } else { ColorScheme::Light });
                 let style = self.global::<super::generated::Theme>();
-                let choice = app().manager.settings().app.theme;
+                let behavior = app().manager.settings().app;
+                let choice = behavior.theme;
+                style.set_oled(choice == Theme::Oled);
+                let custom = super::main::settings::accent(&behavior.accent);
+                style.set_custom(custom.is_some());
+                style.set_tint(slint::Color::from_argb_encoded(0xff00_0000 | custom.unwrap_or_default()));
                 style.set_blood(choice == Theme::Blood);
                 style.set_classic(choice == Theme::Classic);
                 self.global::<Motion>().set_calm(!platform::animations_are_on());
@@ -285,7 +290,7 @@ pub(super) fn position(place: Place, width: f32, height: f32) -> Option<(i32, i3
 /// Whether the windows are dark now.
 pub(super) fn is_dark() -> bool {
     match app().manager.settings().app.theme {
-        Theme::Dark | Theme::Blood => true,
+        Theme::Dark | Theme::Blood | Theme::Oled => true,
         Theme::Light | Theme::Classic => false,
         Theme::System => platform::prefers_dark(),
     }

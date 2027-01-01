@@ -172,23 +172,41 @@ impl PartTable {
         *lock(&self.0) = parts.into_iter().map(Slot::new).collect();
     }
 
-    /// The parts in the order of the file, and whether a connection is working on each.
-    pub(crate) fn list_busy(&self) -> Vec<(Part, bool)> {
+    /// The parts in the order of the file, and its activity and recent bytes per second.
+    pub(crate) fn list_busy(&self) -> Vec<(Part, bool, u64)> {
         let slots = lock(&self.0);
-        let mut parts: Vec<_> = slots.iter().filter(|slot| !slot.taken).map(|slot| (slot.part, slot.busy && !slot.done())).collect();
+        let now = Instant::now();
+        let mut parts: Vec<_> = slots
+            .iter()
+            .filter(|slot| !slot.taken)
+            .map(|slot| {
+                let busy = slot.busy && !slot.done();
+                let rate = if busy && now.duration_since(slot.pace.begun) >= Duration::from_millis(250) {
+                    slot.pace.newest(now) as u64
+                } else {
+                    0
+                };
+                (slot.part, busy, rate)
+            })
+            .collect();
         drop(slots);
-        parts.sort_unstable_by_key(|(part, _)| part.from);
+        parts.sort_unstable_by_key(|(part, ..)| part.from);
         parts
     }
 
     /// The parts in the order of the file.
     pub(crate) fn list(&self) -> Vec<Part> {
-        self.list_busy().into_iter().map(|(part, _)| part).collect()
+        self.list_busy().into_iter().map(|(part, ..)| part).collect()
     }
 
     /// Bytes on the disk.
     pub(crate) fn downloaded(&self) -> u64 {
         lock(&self.0).iter().map(|slot| slot.part.downloaded()).sum()
+    }
+
+    /// Count buffered data as well as completed writes when sampling throughput.
+    pub(super) fn received(&self) -> u64 {
+        lock(&self.0).iter().map(|slot| slot.received - slot.part.from).sum()
     }
 
     /// Whether every part is there.
@@ -197,7 +215,7 @@ impl PartTable {
     }
 
     /// Find work for a connection, which stops when `cut` is cancelled: a part that nobody works
-    /// on or, if parts may be split (into pieces of `min_size` or more), the second half of the one
+    /// on or, if parts may be split (into pieces of `min_size` or more), a share of the one
     /// with the most left to do. When there is nothing left to split, it is the whole rest of a part
     /// whose connection is too slow. `pace`: how fast this one was before, in bytes per second.
     pub(super) fn assign(&self, min_size: Option<u64>, pace: f64, cut: &CancellationToken, now: Instant) -> Work {
@@ -207,7 +225,7 @@ impl PartTable {
             return Work::Part(index);
         }
         let Some(min_size) = min_size else { return Work::Nothing };
-        let Some(mut new) = split_longest(&mut slots, min_size).or_else(|| take_over(&mut slots, pace, now)) else {
+        let Some(mut new) = split_longest(&mut slots, min_size, pace, now).or_else(|| take_over(&mut slots, pace, now)) else {
             return if slots.iter().all(Slot::done) { Work::Nothing } else { Work::Later };
         };
         new.hand_to(cut, now);
@@ -295,12 +313,19 @@ impl PartTable {
     }
 }
 
-/// Cut the part with the most left to do in two. Returns the second half.
-fn split_longest(slots: &mut [Slot], min_size: u64) -> Option<Slot> {
-    let (_, middle, slot) = slots
+/// Share the longest range in proportion to the two observed rates.
+fn split_longest(slots: &mut [Slot], min_size: u64, helper: f64, now: Instant) -> Option<Slot> {
+    let (missing, mut middle, slot) = slots
         .iter_mut()
         .filter_map(|slot| Some((slot.missing()?, middle_of(slot.received, slot.part.to?, min_size)?, slot)))
         .max_by_key(|(missing, ..)| *missing)?;
+    let rate = slot.pace.newest(now);
+    if helper > 0.0 && rate > 0.0 && !slot.waits && now.duration_since(slot.pace.begun) >= Duration::from_millis(250) {
+        // Bound noisy samples and respect both minimum sizes, even for very large files.
+        let share = (rate / (rate + helper)).clamp(0.25, 0.75);
+        let least = min_size.max(1);
+        middle = slot.received + ((missing as f64 * share) as u64).clamp(least, missing - least);
+    }
     let end = slot.part.to.replace(middle - 1);
     Some(Slot::new(Part::new(middle, end)))
 }
@@ -375,6 +400,22 @@ mod tests {
     }
 
     #[test]
+    fn faster_helper_takes_a_larger_tail_after_buffered_bytes() {
+        let table = PartTable::default();
+        table.set(vec![Part::new(0, Some(1099))]);
+        let start = Instant::now();
+        let now = start + Duration::from_secs(1);
+        let stop = CancellationToken::new();
+        assert_eq!(table.assign(None, 0.0, &stop, start), Work::Part(0));
+        table.heard(0, 100, now);
+        table.keep(0, 100);
+        assert_eq!(table.assign(Some(300), 400.0, &stop, now), Work::Part(1));
+        assert_eq!(table.list()[1].from, 400);
+        assert_eq!(table.received(), 100);
+        assert!(cover(&table.list(), 1100));
+    }
+
+    #[test]
     fn files_are_split_evenly() {
         assert_eq!(ranges(&initial_parts(Some(100), true, 4, 1)), [(0, 24), (25, 49), (50, 74), (75, 99)]);
         assert_eq!(ranges(&initial_parts(Some(10), true, 3, 1)), [(0, 3), (4, 6), (7, 9)]);
@@ -431,7 +472,7 @@ mod tests {
         table.end(1).unwrap();
         assert!(!table.all_done());
         assert_eq!(table.downloaded(), 600);
-        assert_eq!(table.list_busy().iter().map(|(_, busy)| *busy).collect::<Vec<_>>(), [true, false, true]);
+        assert_eq!(table.list_busy().iter().map(|(_, busy, _)| *busy).collect::<Vec<_>>(), [true, false, true]);
     }
 
     #[test]

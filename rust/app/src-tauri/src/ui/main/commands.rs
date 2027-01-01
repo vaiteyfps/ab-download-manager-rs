@@ -188,10 +188,11 @@ pub(super) const WHEN_DONE: [(PowerAction, &str, Glyph); 4] = [
     (PowerAction::ShutDown, "Shut down", Glyph::Power),
 ];
 
-pub(super) const THEMES: [(Theme, &str, Glyph); 5] = [
+pub(super) const THEMES: [(Theme, &str, Glyph); 6] = [
     (Theme::System, "Same as Windows", Glyph::Monitor),
     (Theme::Light, "Light", Glyph::Sun),
     (Theme::Dark, "Dark", Glyph::Moon),
     (Theme::Blood, "Blood", Glyph::Sparkle),
     (Theme::Classic, "Classic", Glyph::Layers),
+    (Theme::Oled, "OLED", Glyph::Moon),
 ];

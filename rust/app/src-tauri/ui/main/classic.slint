@@ -12,7 +12,7 @@ component Branch inherits Pressable {
     height: 27px;
     ring-radius: 2px;
     Rectangle {
-        background: root.current ? #d5eaff : root.has-hover ? #edf5fc : transparent;
+        background: root.current ? Theme.custom ? Theme.accent-soft : #d5eaff : root.has-hover ? #edf5fc : transparent;
         Icon { x: root.nested ? 22px : 7px; glyph: root.glyph; size: 16px; tint: root.current ? Theme.accent : #466789; }
         Text { x: root.nested ? 44px : 29px; width: parent.width - self.x - 3px; text: root.label; color: Theme.text; overflow: elide; font-size: 12px; font-weight: root.current ? 600 : 400; }
     }
@@ -62,28 +62,45 @@ component Tool inherits Pressable {
 export component Toolbar inherits Rectangle {
     height: 56px;
     background: @linear-gradient(180deg, #ffffff 0%, #e2ebf6 100%);
-    HorizontalLayout {
-        Tool { label: "Add URL"; glyph: Glyph.plus; ink: #0874ba; clicked => { Shell.run(Command.add, 0); } }
-        Tool { label: "Resume"; glyph: Glyph.play; ink: #138458; enabled: Downloads.can-resume; clicked => { Shell.run(Command.resume, 0); } }
-        Tool { label: "Stop"; glyph: Glyph.pause; ink: #bf3d32; enabled: Downloads.can-pause; clicked => { Shell.run(Command.pause, 0); } }
-        Tool { label: "Stop All"; glyph: Glyph.list-stop; ink: #af3445; clicked => { Shell.run(Command.pause-all, 0); } }
-        Tool { label: "Delete"; glyph: Glyph.trash; ink: #ab3939; enabled: Downloads.selected-count > 0; clicked => { Shell.run(Command.delete, 0); } }
-        Tool { label: "Properties"; glyph: Glyph.info; ink: #365a86; enabled: Downloads.selected-count == 1; clicked => { Shell.run(Command.details, 0); } }
-        Tool { label: "Scheduler"; glyph: Glyph.calendar; ink: #8154a3; clicked => { Shell.run(Command.show-schedule, 0); } }
-        Tool { label: "Start Queue"; glyph: Glyph.list-play; ink: #148052; clicked => { Shell.run(Command.start-queue, 0); } }
-        Tool { label: "Stop Queue"; glyph: Glyph.list-stop; ink: #b86612; clicked => { Shell.run(Command.stop-queue, 0); } }
-        Tool { label: "Options"; glyph: Glyph.settings; ink: #31668c; clicked => { Shell.run(Command.show-settings, 0); } }
+    for tool[i] in Shell.tools: Tool {
+            width: root.width / max(1,Shell.tools.length);
+            x: i * self.width;
+            height: root.height;
+            label: tool == 0 ? "Add URL" : tool == 1 ? "Resume" : tool == 2 ? "Stop" : tool == 3 ? "Stop All" : tool == 4 ? "Delete" : tool == 5 ? "Properties" : tool == 6 ? "Scheduler" : tool == 7 ? "Start Queue" : tool == 8 ? "Stop Queue" : "Options";
+            glyph: tool == 0 ? Glyph.plus : tool == 1 ? Glyph.play : tool == 2 ? Glyph.pause : tool == 3 ? Glyph.list-stop : tool == 4 ? Glyph.trash : tool == 5 ? Glyph.info : tool == 6 ? Glyph.calendar : tool == 7 ? Glyph.list-play : tool == 8 ? Glyph.list-stop : Glyph.settings;
+            ink: tool == 0 ? #0874ba : tool == 1 ? #138458 : tool == 2 ? #bf3d32 : tool == 3 ? #af3445 : tool == 4 ? #ab3939 : tool == 5 ? #365a86 : tool == 6 ? #8154a3 : tool == 7 ? #148052 : tool == 8 ? #b86612 : #31668c;
+            enabled: tool == 1 ? Downloads.can-resume : tool == 2 ? Downloads.can-pause : tool == 4 ? Downloads.selected-count > 0 : tool == 5 ? Downloads.selected-count == 1 : true;
+            clicked => { Shell.run(tool == 0 ? Command.add : tool == 1 ? Command.resume : tool == 2 ? Command.pause : tool == 3 ? Command.pause-all : tool == 4 ? Command.delete : tool == 5 ? Command.details : tool == 6 ? Command.show-schedule : tool == 7 ? Command.start-queue : tool == 8 ? Command.stop-queue : Command.show-settings,0); }
     }
 }
 
 component Column inherits Pressable {
     in property <int> sort;
+    in property <int> slot: -1;
     ring-radius: 0px;
     clicked => { Shell.run(Command.sort-by, root.sort); }
     Rectangle {
         background: root.has-hover ? #cfe7ff : #e6edf5;
-        Text { x: 6px; text: root.label; color: Theme.text; font-size: 12px; font-weight: 600; }
+        Text { x: 6px; width: parent.width - 10px; overflow: elide; text: root.label; color: Theme.text; font-size: 12px; font-weight: 600; }
         Rectangle { x: parent.width - 1px; width: 1px; background: #bdccdb; }
+        if root.slot >= 0: TouchArea {
+            x: 0px; width: 7px; mouse-cursor: col-resize;
+            private property <length> start;
+            private property <int> original;
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) {
+                    self.start = self.absolute-position.x + self.mouse-x;
+                    self.original = Shell.columns[root.slot];
+                }
+                if (e.kind == PointerEventKind.up) { Shell.save-columns(); }
+            }
+            moved => {
+                if (self.pressed) {
+                    Shell.columns[root.slot] = clamp(round(self.original + (self.start - self.absolute-position.x - self.mouse-x) / 1px), 56, min(300,620 - Shell.used + Shell.columns[root.slot]));
+                }
+            }
+            Rectangle { width: 2px; background: parent.has-hover || parent.pressed ? Theme.accent : transparent; }
+        }
     }
 }
 export component TableHead inherits Rectangle {
@@ -92,11 +109,11 @@ export component TableHead inherits Rectangle {
     HorizontalLayout {
         padding-right: 14px;
         Column { label: "File name"; sort: 1; horizontal-stretch: 1; }
-        Column { label: "Size"; sort: 2; width: 98px; }
-        Column { label: "Status"; sort: 3; width: 104px; }
-        Column { label: "Time left"; sort: 4; width: 86px; }
-        Column { label: "Transfer rate"; sort: 5; width: 91px; }
-        Column { label: "Date"; sort: 0; width: 96px; }
+        Column { label: "Size"; sort: 2; slot: 0; width: Shell.columns[self.slot] * 1px; }
+        Column { label: "Status"; sort: 3; slot: 1; width: Shell.columns[self.slot] * 1px; }
+        Column { label: "Time left"; sort: 4; slot: 2; width: Shell.columns[self.slot] * 1px; }
+        Column { label: "Transfer rate"; sort: 5; slot: 3; width: Shell.columns[self.slot] * 1px; }
+        Column { label: "Date"; sort: 0; slot: 4; width: Shell.columns[self.slot] * 1px; }
     }
 }
 component Cell inherits Text { color: Theme.text; font-size: 12px; overflow: elide; vertical-alignment: center; }
@@ -104,21 +121,21 @@ export component TableLine inherits Rectangle {
     in property <DownloadRow> item;
     in property <bool> hovered;
     in property <int> line-index;
-    background: item.selected ? #cce5ff : hovered ? #eaf4fe : Math.mod(line-index,2) == 1 ? #f6f9fc : #ffffff;
+    background: item.selected ? Theme.custom ? Theme.accent-soft : #cce5ff : hovered ? #eaf4fe : Math.mod(line-index,2) == 1 ? #f6f9fc : #ffffff;
     HorizontalLayout {
         padding-left: 6px;
         padding-right: 8px;
         Icon { glyph: root.item.state == DownloadState.done ? Glyph.check-circle : Glyph.file; tint: States.tint(root.item.state); size: 15px; }
         Rectangle { width: 6px; }
         Cell { text: root.item.name; horizontal-stretch: 1; }
-        Cell { width: 98px; text: root.item.amount; }
-        Rectangle { width: 104px;
-            Cell { width: 99px; text: root.item.state == DownloadState.running ? root.item.percent : root.item.status; }
-            if root.item.progress > 0: Rectangle { y: 22px; height: 3px; width: 94px * min(1,root.item.progress); background: States.tint(root.item.state); }
+        Cell { width: Shell.columns[0] * 1px; text: root.item.amount; }
+        Rectangle { width: Shell.columns[1] * 1px;
+            Cell { width: parent.width - 5px; text: root.item.state == DownloadState.running ? root.item.percent : root.item.status; }
+            if root.item.progress > 0: Rectangle { y: 22px; height: 3px; width: (parent.width - 10px) * min(1,root.item.progress); background: States.tint(root.item.state); }
         }
-        Cell { width: 86px; text: root.item.eta; }
-        Cell { width: 91px; text: root.item.rate; }
-        Cell { width: 96px; text: root.item.date; }
+        Cell { width: Shell.columns[2] * 1px; text: root.item.eta; }
+        Cell { width: Shell.columns[3] * 1px; text: root.item.rate; }
+        Cell { width: Shell.columns[4] * 1px; text: root.item.date; }
     }
 }
 export component Footer inherits Rectangle {

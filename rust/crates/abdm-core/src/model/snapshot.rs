@@ -41,6 +41,8 @@ pub struct PartProgress {
     pub current: f32,
     /// A connection is working on it right now.
     pub busy: bool,
+    /// Recent bytes per second from this connection, zero when idle.
+    pub rate: u64,
 }
 
 /// The segments of a video stream.

@@ -148,6 +148,8 @@ component TableRow inherits Rectangle {
     in property <string> status;
     in property <string> received;
     in property <string> size;
+    in property <string> rate;
+    in property <float> share;
     in property <color> ink: Compact.text;
     height: 18px;
     Cell {
@@ -173,6 +175,19 @@ component TableRow inherits Rectangle {
         width: 76px;
         text: root.size;
         color: root.ink;
+    }
+    Cell {
+        x: 320px;
+        width: 80px;
+        text: root.rate;
+        color: root.ink;
+    }
+    Rectangle {
+        x: 320px;
+        y: parent.height - 2px;
+        width: 80px * root.share;
+        height: 2px;
+        background: Compact.gradient;
     }
 }
 
@@ -208,6 +223,7 @@ component PieceTable inherits Rectangle {
             status: "Status";
             received: "Downloaded";
             size: "Total";
+            rate: "Speed";
             for x in [128px, 221px, 314px]: Rectangle {
                 x: x;
                 y: 4px;
@@ -223,6 +239,8 @@ component PieceTable inherits Rectangle {
                 status: piece.state == PieceState.receiving ? "Receiving Data" : piece.state == PieceState.connecting ? "Send Get" : piece.state == PieceState.disconnected ? "Disconnected" : piece.state == PieceState.finished ? "Completed" : "IDLE";
                 received: piece.received;
                 size: piece.size;
+                rate: piece.rate;
+                share: piece.share;
             }
         }
     }

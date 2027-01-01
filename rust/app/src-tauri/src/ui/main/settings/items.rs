@@ -92,26 +92,76 @@ pub(super) fn of(section: Section) -> &'static [Item] {
     }
 }
 
+const TOOLS: &str = "add resume stop all delete info schedule startq stopq options";
+
+pub(crate) fn toolbar(value: &str) -> Option<Vec<i32>> {
+    let mut ids = Vec::new();
+    if value.len() > 256 {
+        return None;
+    }
+    for word in value.split_ascii_whitespace() {
+        let index = i32::try_from(TOOLS.split_ascii_whitespace().position(|t| t.eq_ignore_ascii_case(word))?).ok()?;
+        if ids.contains(&index) {
+            return None;
+        }
+        ids.push(index);
+    }
+    Some(if ids.is_empty() { (0..10).collect() } else { ids })
+}
+
+pub(crate) fn accent(value: &str) -> Option<u32> {
+    let hex = value.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
 const GENERAL: &[Item] = &[
     Item::new(
         "Theme",
         "",
         Control::Choice {
-            options: &["Windows", "Light", "Dark", "Blood", "Classic"],
+            options: &["Windows", "Light", "Dark", "Blood", "Classic", "OLED"],
             get: |settings| match settings.app.theme {
                 Theme::System => 0,
                 Theme::Light => 1,
                 Theme::Dark => 2,
                 Theme::Blood => 3,
                 Theme::Classic => 4,
+                Theme::Oled => 5,
             },
             set: |settings, choice| {
-                settings.app.theme =
-                    [Theme::System, Theme::Light, Theme::Dark, Theme::Blood, Theme::Classic].get(choice).copied().unwrap_or_default();
+                settings.app.theme = [Theme::System, Theme::Light, Theme::Dark, Theme::Blood, Theme::Classic, Theme::Oled]
+                    .get(choice)
+                    .copied()
+                    .unwrap_or_default();
             },
         },
     )
     .under("Look"),
+    Item::new(
+        "Accent color",
+        "Use #RRGGBB or clear to restore the theme color.",
+        Control::Text {
+            kind: TextKind::Plain,
+            placeholder: "#00B8A9",
+            get: |s| s.app.accent.clone(),
+            check: |v| if v.trim().is_empty() || accent(v).is_some() { Ok(()) } else { Err("Enter a color like #00B8A9.") },
+            set: |s, v| v.trim().clone_into(&mut s.app.accent),
+        },
+    ),
+    Item::new(
+        "Classic toolbar",
+        "Choose and order buttons from add resume stop all delete info schedule startq stopq options. Clear to reset.",
+        Control::Text {
+            kind: TextKind::Plain,
+            placeholder: "add resume stop options",
+            get: |s| s.app.toolbar.clone(),
+            check: |v| toolbar(v).map(|_| ()).ok_or("Use each button name at most once."),
+            set: |s, v| v.trim().clone_into(&mut s.app.toolbar),
+        },
+    ),
     Item::toggle(
         "Keep running when the window is closed",
         "The app stays in the notification area, ready for your browser.",
@@ -483,6 +533,17 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_order_and_color_are_validated() {
+        assert_eq!(toolbar("options Add stop"), Some(vec![9, 0, 2]));
+        assert_eq!(toolbar(""), Some((0..10).collect()));
+        assert_eq!(toolbar("add ADD"), None);
+        assert_eq!(toolbar("unknown"), None);
+        assert_eq!(accent("#00B8a9"), Some(0x0000_b8a9));
+        assert_eq!(accent("#12a"), None);
+        assert_eq!(accent("#ggffff"), None);
+    }
+
+    #[test]
     fn every_setting_changes_only_itself() {
         let start = Settings::default();
         let mut seen: Vec<Settings> = vec![start.clone()];
@@ -509,6 +570,8 @@ mod tests {
                     let text = match kind {
                         TextKind::Number(_) => "4321",
                         _ if item.title == "Address" => "http://proxy:8080",
+                        _ if item.title == "Accent color" => "#22CCAA",
+                        _ if item.title == "Classic toolbar" => "resume add options",
                         _ => "some text",
                     };
                     assert_eq!(check(text), Ok(()), "{}", item.title);

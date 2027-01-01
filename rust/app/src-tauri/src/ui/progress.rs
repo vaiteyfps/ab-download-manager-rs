@@ -343,6 +343,7 @@ fn no_pieces(download: &DownloadSnapshot) -> &'static str {
 fn piece_rows(download: &DownloadSnapshot, states: &[PieceState]) -> Vec<PieceRow> {
     let size = download.content_length.unwrap_or(0) as f64;
     let bytes = |fraction: f32| text::size((f64::from(fraction.max(0.0)) * size) as u64);
+    let fastest = download.parts.iter().map(|part| part.rate).max().unwrap_or(0).max(1);
     let is_shown = |state: &PieceState| matches!(state, PieceState::Receiving | PieceState::Connecting | PieceState::Disconnected);
     (1..)
         .zip(download.parts.iter().zip(states))
@@ -350,6 +351,8 @@ fn piece_rows(download: &DownloadSnapshot, states: &[PieceState]) -> Vec<PieceRo
         .map(|(number, (part, state))| PieceRow {
             number,
             state: *state,
+            rate: if part.busy { text::rate(part.rate).into() } else { SharedString::default() },
+            share: part.rate as f32 / fastest as f32,
             received: bytes(part.current - part.from).into(),
             size: if size > 0.0 { bytes(part.to - part.from) } else { "Unknown".into() }.into(),
         })
@@ -363,7 +366,7 @@ mod tests {
     use abdm_core::{Failure, FailureKind, SegmentProgress};
 
     fn running() -> DownloadSnapshot {
-        let part = |from, to, current, busy| PartProgress { from, to, current, busy };
+        let part = |from, to, current, busy| PartProgress { from, to, current, busy, rate: if busy { 1024 } else { 0 } };
         DownloadSnapshot {
             name: "film.mp4".into(),
             status: DownloadStatus::Downloading,
@@ -455,7 +458,14 @@ mod tests {
 
         // The table has only those that somebody works on.
         let rows = piece_rows(&running(), &states(true));
-        let first = PieceRow { number: 2, state: PieceState::Receiving, received: "512 B".into(), size: "1 KB".into() };
+        let first = PieceRow {
+            number: 2,
+            state: PieceState::Receiving,
+            received: "512 B".into(),
+            size: "1 KB".into(),
+            rate: text::rate(1024).into(),
+            share: 1.0,
+        };
         assert_eq!((rows.len(), &rows[0], rows[1].number), (2, &first, 3));
     }
 
