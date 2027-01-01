@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/abdm-core", "crates/abdm-integration", "app/src-tauri", "app/native-host", "tools/abdm-release"]
+members = ["crates/abdm-core", "crates/abdm-integration", "app/src-tauri", "app/native-host", "tools/abdm-release", "vendor/spin_on"]
 
 [workspace.package]
 version = "0.12.6"
@@ -98,6 +98,10 @@ missing_errors_doc = "allow"
 must_use_candidate = "allow"
 # Settings are switches.
 struct_excessive_bools = "allow"
+
+# Slint 1.19 needs this one only while it compiles the windows. See vendor/spin_on/README.md: why, and when to delete it.
+[patch.crates-io]
+spin_on = { path = "vendor/spin_on" }
 
 # Opening a backup of the signing key is slow on purpose; without this its tests take more than a minute.
 [profile.dev.package.argon2]

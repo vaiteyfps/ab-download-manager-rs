@@ -1,0 +1,13 @@
+[package]
+name = "spin_on"
+version = "0.1.1"
+authors = ["paulkernfeld <me@paulkernfeld.com>"]
+edition = "2018"
+description = "A simple, inefficient Future executor"
+license = "Apache-2.0 OR MIT"
+categories = ["asynchronous", "no-std"]
+publish = false
+
+# The code and its comments stay as they were published.
+[lints.clippy]
+all = "allow"
