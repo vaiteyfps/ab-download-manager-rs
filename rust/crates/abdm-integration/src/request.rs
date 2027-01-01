@@ -17,6 +17,10 @@ const MAX_ITEMS: usize = 500;
 const MAX_LINK_LENGTH: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
 
+/// Only for distinguishing duplicates from excess links in the summary. Remember at
+/// most one more list and 64 KiB of its text, even if the body has many tiny links.
+const MAX_OVERFLOW_BYTES: usize = 64 * 1024;
+
 /// What a link leads to. In JSON it is a text; upper and lower case are the same.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(from = "String")]
@@ -143,7 +147,7 @@ pub struct AddOptions {
 pub struct LeftOut {
     /// They cannot be used, or were there twice.
     pub unusable: usize,
-    /// There were too many.
+    /// There were too many. This includes repeats of excess links we stopped tracking.
     pub too_many: usize,
 }
 
@@ -209,6 +213,7 @@ struct Links {
 impl Links {
     fn read<'de, A: SeqAccess<'de>>(mut list: A) -> Result<Self, A::Error> {
         let (mut links, mut seen) = (Self::default(), HashSet::new());
+        let mut remaining = MAX_OVERFLOW_BYTES;
         while let Some(item) = list.next_element::<DownloadSource>()? {
             if !item.is_within_limits() || seen.contains(&item.link) {
                 links.left_out.unusable += 1;
@@ -216,7 +221,12 @@ impl Links {
                 seen.insert(item.link.clone());
                 links.items.push(item);
             } else {
-                seen.insert(item.link);
+                // The first MAX_ITEMS entries in seen belong to accepted downloads.
+                // Never evict those or let a long tail grow the set without a bound.
+                if seen.len() < 2 * MAX_ITEMS && item.link.len() <= remaining {
+                    remaining -= item.link.len();
+                    seen.insert(item.link);
+                }
                 links.left_out.too_many += 1;
             }
         }
@@ -276,29 +286,31 @@ pub fn parse_add_request(json: &str) -> Result<AddDownloadsRequest, &'static str
 /// off long titles, also in the middle of an emoji, and browsers then write its first half
 /// (`\ud83d`). The result is as long as before.
 fn without_half_characters(json: &str) -> Option<String> {
-    let mut out = String::with_capacity(json.len());
+    // Malformed input usually has nothing to repair. Copy only on the first replacement.
+    let mut out = String::new();
+    let mut uncopied = json;
     let mut rest = json;
-    let mut is_changed = false;
-    while let Some((before, escape)) = rest.split_once('\\') {
-        out.push_str(before);
+    while let Some((_, escape)) = rest.split_once('\\') {
         let after = escape.get(5..).unwrap_or_default();
         let kept = match (utf16_unit(escape), after.strip_prefix('\\').and_then(utf16_unit)) {
             (Some(0xD800..=0xDBFF), Some(0xDC00..=0xDFFF)) => 11,
             (Some(0xD800..=0xDFFF), _) => {
+                if out.is_empty() {
+                    out.reserve(json.len());
+                }
+                // 'escape' is the suffix just after the backslash.
+                out.push_str(uncopied.get(..uncopied.len() - escape.len() - 1)?);
                 out.push_str("\\ufffd");
-                is_changed = true;
+                uncopied = after;
                 rest = after;
                 continue;
             }
             // What follows the backslash belongs to it, also another backslash.
             _ => escape.chars().next().map_or(0, char::len_utf8),
         };
-        let (kept, after) = escape.split_at(kept);
-        out.push('\\');
-        out.push_str(kept);
-        rest = after;
+        rest = escape.get(kept..)?;
     }
-    is_changed.then(|| out + rest)
+    (!out.is_empty()).then(|| out + uncopied)
 }
 
 /// The number in `uXXXX`.
@@ -418,6 +430,30 @@ mod tests {
     }
 
     #[test]
+    fn overflow_tracking_stops_after_one_extra_page() {
+        let links = (0..20_000).map(|i| format!(r#"{{"link":"https://x/{i}"}}"#)).collect::<Vec<_>>().join(",");
+        // Repeat an accepted link, the last remembered overflow, and one past that budget.
+        let more = [0, MAX_ITEMS * 2 - 1, MAX_ITEMS * 2].map(|i| format!(r#"{{"link":"https://x/{i}"}}"#)).join(",");
+        for json in [format!("[{links},{more}]"), format!(r#"{{"items":[{links},{more}],"requestId":"batch"}}"#)] {
+            let request = parse_add_request(&json).unwrap();
+            assert_eq!(request.items.len(), MAX_ITEMS);
+            assert!(request.items.iter().enumerate().all(|(i, item)| item.link == format!("https://x/{i}")));
+            assert_eq!(request.left_out, LeftOut { unusable: 2, too_many: 20_000 - MAX_ITEMS + 1 });
+        }
+    }
+
+    #[test]
+    fn overflow_tracking_also_has_a_byte_limit() {
+        let kept = (0..MAX_ITEMS).map(|i| format!(r#"{{"link":"{i}"}}"#)).collect::<Vec<_>>().join(",");
+        // Four links of 16 KiB each take up the whole 64 KiB budget. Each character is two bytes.
+        let extra = ["é", "ü", "ñ", "ø"].map(|c| format!(r#"{{"link":"{}"}}"#, c.repeat(MAX_LINK_LENGTH / 2)));
+        let last = extra.last().unwrap();
+        let json = format!(r#"[{kept},{},{last},{{"link":"z"}},{{"link":"z"}}]"#, extra.join(","));
+        let request = parse_add_request(&json).unwrap();
+        assert_eq!(request.left_out, LeftOut { unusable: 1, too_many: 6 });
+    }
+
+    #[test]
     fn too_many_headers_do_not_spoil_the_other_links() {
         let headers = |names: &mut dyn Iterator<Item = usize>| {
             let list: Vec<String> = names.map(|number| format!(r#""X-{number}":"{number}""#)).collect();
@@ -492,6 +528,14 @@ mod tests {
         let links: Vec<&str> = request.items.iter().map(|item| item.link.as_str()).collect();
         assert_eq!(links, ["https://x/a.zip", "https://x/b.zip"]);
         assert_eq!(request.left_out, LeftOut { unusable: 2, too_many: 0 });
+    }
+
+    #[test]
+    fn repair_preserves_the_text_between_unpaired_surrogates() {
+        assert_eq!(without_half_characters(r#"{"broken":"\\ud800 \ud83d\ude00"} trailing"#), None);
+        let mixed = r#"{"name":"é\\ud800\ud800\n\ud83d\ude00中\udfff!"}"#;
+        let repaired = r#"{"name":"é\\ud800\ufffd\n\ud83d\ude00中\ufffd!"}"#;
+        assert_eq!(without_half_characters(mixed).as_deref(), Some(repaired));
     }
 
     #[test]
