@@ -32,7 +32,7 @@ pub fn add_samples(folder: str) needs { abdm.manager.Core } fails { abdm.failure
 fn main_home(view: abdm.listing.View) -> abdm.home.Home needs { abdm.manager.Store, abdm.live.Jobs, std.sys.Clock } {
     let settings = abdm.manager.settings()
     let h = abdm.home.home(abdm.listing.new(view.clone(),abdm.manager.list(),abdm.manager.queues(),settings.categories))
-    h.theme_choice = match settings.app.theme { .System => 0, .Light => 1, .Dark => 2, .Blood => 3, .Classic => 4 }
+    h.theme_choice = match settings.app.theme { .System => 0, .Light => 1, .Dark => 2, .Blood => 3, .Classic => 4, .Oled => 5 }
     h.prefs.keep(settings)
     h
 }

@@ -1,7 +1,7 @@
 /// Tests of the progress window.
 namespace abdm.progress
 
-priv fn part(from: f64, to: f64, current: f64, busy: bool) -> abdm.manager.PartProgress { abdm.manager.PartProgress { from, to, current, busy } }
+priv fn part(from: f64, to: f64, current: f64, busy: bool) -> abdm.manager.PartProgress { abdm.manager.PartProgress { from, to, current, busy, rate: if busy { 1024 } else { 0 } } }
 
 priv fn running() -> abdm.manager.Snapshot {
     let d = abdm.state.sample()
@@ -74,7 +74,7 @@ test "pieces have a state" {
     assert states(true) == going && states(false) == stopped
     // The table has only those that somebody works on.
     let all = rows(running(), states(true))
-    assert all.len() == 2 && all[0] == Row { number: 2, state: .Receiving, received: "512 B", size: "1 KB" } && all[1].number == 3
+    assert all.len() == 2 && all[0] == Row { number: 2, state: .Receiving, received: "512 B", size: "1 KB", rate: abdm.words.rate(1024), percent: 100 } && all[1].number == 3
 }
 
 test "a file of unknown size comes in one piece" {

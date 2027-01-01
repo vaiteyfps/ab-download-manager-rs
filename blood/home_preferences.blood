@@ -2,6 +2,7 @@
 namespace abdm.home
 
 pub enum Edit {
+    Columns { widths: Vec<u32> }
     Value { key: Setting, value: u32, text: str }
     AddCategory
     RemoveCategory { index: u64 }
@@ -18,6 +19,7 @@ pub enum Edit {
 
 pub fn Edit.apply(e: Edit, mut s: abdm.settings.Settings) {
     match e {
+        .Columns { widths } => s.app.columns = widths.clone()
         .Value { key,value,text } => apply_setting(mut s,key,value,text)
         .AddCategory => add_category(mut s)
         .RemoveCategory { index } => if index < s.categories.len() { let _ = try s.categories.remove(index) }

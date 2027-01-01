@@ -50,9 +50,10 @@ fn Home.classic_tools(mut h: Home, mut p: abdm.pane.Pane, a: abdm.paint.Rect) ne
         ("Options", .Settings, .ShowSettings, 0xFF31668c, true)
     ]
     p.canvas.fill(abdm.paint.rect(a.x,a.y,a.w,56.0),0.0,.Linear { angle: 180.0, stops: [(0.0,0xFFFFFFFF),(1.0,0xFFE2EBF6)] })
-    let wide = a.w / tools.len().to_f64()
-    for i in 0..tools.len() {
-        let (label,glyph,cmd,ink,enabled) = tools[i].clone()
+    let order = button_order(h.prefs.settings.app.toolbar) ?? [0,1,2,3,4,5,6,7,8,9]
+    let wide = a.w / order.len().to_f64()
+    for i in 0..order.len() {
+        let (label,glyph,cmd,ink,enabled) = tools[order[i]].clone()
         let id = "tool/$i"
         let x = a.x + wide*i.to_f64()
         let button_area = abdm.paint.rect(x,a.y,wide,56.0)
@@ -61,14 +62,43 @@ fn Home.classic_tools(mut h: Home, mut p: abdm.pane.Pane, a: abdm.paint.Rect) ne
         p.icon(glyph,24.0,x+wide/2.0-12.0,a.y+6.0,if enabled { ink } else { 0xFF99A7B8 })
         p.line(label,abdm.letters.small().sized(11.0),abdm.paint.rect(x,a.y+34.0,wide,17.0),.Middle,if enabled { p.theme.text } else { p.theme.faint })
     }
-    let headers: Vec<(str,f64,abdm.listing.SortBy)> = [("File name",a.w-489.0,.Name),("Size",98.0,.Size),("Status",104.0,.Progress),("Time left",86.0,.TimeLeft),("Transfer rate",91.0,.Speed),("Date",96.0,.Date)]
+    if h.sizing is .None && h.prefs.settings.app.columns.len() == 5 {
+        let sum = 0u64
+        for w in h.prefs.settings.app.columns { sum += if w < 56 || w > 300 { 621u64 } else { w.to_u64() } }
+        if sum <= 620 { h.widths = h.prefs.settings.app.columns.clone() }
+    }
+    for i in 0..h.widths.len() {
+        if p.pressed("grip/$i") { h.sizing = .Some((i, h.widths[i].to_f64())) }
+    }
+    if h.sizing is .Some(pair) {
+        let (i,old) = pair
+        let grip = "grip/$i"
+        let room = 620.0 - total_width(h.widths) + h.widths[i].to_f64()
+        if p.held(grip) {
+            // A mouse-leave packet carries a sentinel, not a position.
+            if p.mouse != (-1.0, -1.0) { h.widths[i] = std.f64.clamp(old-p.dragged(grip).0,56.0,std.f64.min(300.0,room)).to_u32() }
+        } else {
+            h.widths[i] = std.f64.clamp(old-(p.released_dx ?? 0.0),56.0,std.f64.min(300.0,room)).to_u32()
+            h.sizing = .None
+            if old != h.widths[i].to_f64() { h.edit(.Columns { widths: h.widths.clone() }) }
+        }
+    }
+    let headers: Vec<(str,abdm.listing.SortBy)> = [("File name",.Name),("Size",.Size),("Status",.Progress),("Time left",.TimeLeft),("Transfer rate",.Speed),("Date",.Date)]
     let x = a.x
     for i in 0..headers.len() {
-        let (label,w,sort) = headers[i].clone()
-        let cell = abdm.paint.rect(x,a.y+56.0,w-1.0,27.0)
+        let (label,sort) = headers[i].clone()
+        let w = if i == 0 { a.w-14.0-total_width(h.widths) } else { h.widths[i-1].to_f64() }
+        let gap = if i == 0 { 0.0f64 } else { 7.0f64 }
+        let cell = abdm.paint.rect(x+gap,a.y+56.0,w-gap-1.0,27.0)
+        if i > 0 {
+            let grip = "grip/${i-1}"
+            let bar = abdm.paint.rect(x,a.y+56.0,gap,27.0)
+            p.region(grip,bar)
+            p.canvas.fill_plain(bar,0.0,if p.hover(grip) || p.held(grip) { p.theme.accent } else { 0xFFE6EDF5 })
+        }
         if p.press("column/$i",cell,true) { h.list.sort_by(sort); h.list_changed() }
         p.canvas.fill_plain(cell,0.0,if p.hover("column/$i") { 0xFFCFE7FF } else { 0xFFE6EDF5 })
-        p.write(label,abdm.letters.small().weighing(600),x+6.0,a.y+61.0,p.theme.text)
+        p.line(label,abdm.letters.small().weighing(600),abdm.paint.rect(x+7.0,a.y+56.0,w-10.0,27.0),.Left,p.theme.text)
         x += w
     }
     let bottom = a.bottom()-26.0
@@ -79,16 +109,22 @@ fn Home.classic_tools(mut h: Home, mut p: abdm.pane.Pane, a: abdm.paint.Rect) ne
     if p.button("sort",abdm.paint.rect(a.right()-145.0,bottom,140.0,26.0),h.list.view.sort.name(),arrow,.Quiet,true) { h.open_menu(mut p,.Sort,a.right(),bottom) }
 }
 
-fn classic_line(mut p: abdm.pane.Pane, r: abdm.listing.Row, area: abdm.paint.Rect, index: u64, hovered: bool) needs { abdm.letters.Gdi } {
+priv fn total_width(widths: Vec<u32>) -> f64 {
+    let sum = 0.0f64
+    for w in widths { sum += w.to_f64() }
+    sum
+}
+
+fn classic_line(widths: Vec<u32>, mut p: abdm.pane.Pane, r: abdm.listing.Row, area: abdm.paint.Rect, index: u64, hovered: bool) needs { abdm.letters.Gdi } {
     let th = p.theme
-    p.canvas.fill_plain(area,0.0,if r.selected { 0xFFCCE5FF } else if hovered { 0xFFEAF4FE } else if index % 2 == 1 { 0xFFF6F9FC } else { 0xFFFFFFFF })
+    p.canvas.fill_plain(area,0.0,if r.selected { abdm.paint.mix(0xFFFFFFFF,th.accent,0.17) } else if hovered { 0xFFEAF4FE } else if index % 2 == 1 { 0xFFF6F9FC } else { 0xFFFFFFFF })
     p.icon(if r.state == .Done { .CheckCircle } else { .File },15.0,area.x+6.0,area.y+6.0,th.state(r.state))
     let x = area.x+27.0
-    let columns: Vec<(str,f64)> = [(r.name.clone(),area.w-502.0),(r.amount.clone(),98.0),(if r.state == .Running { r.percent.clone() } else { r.status.clone() },104.0),(r.eta.clone(),86.0),(r.rate.clone(),91.0),(r.date.clone(),96.0)]
+    let columns: Vec<(str,f64)> = [(r.name.clone(),area.w-27.0-total_width(widths)),(r.amount.clone(),widths[0].to_f64()),(if r.state == .Running { r.percent.clone() } else { r.status.clone() },widths[1].to_f64()),(r.eta.clone(),widths[2].to_f64()),(r.rate.clone(),widths[3].to_f64()),(r.date.clone(),widths[4].to_f64())]
     for i in 0..columns.len() {
         let width = columns[i].1
         p.line(columns[i].0,abdm.letters.small(),abdm.paint.rect(x,area.y,width-4.0,27.0),.Left,th.text)
-        if i == 2 && r.progress > 0.0 { p.canvas.fill_plain(abdm.paint.rect(x,area.y+22.0,94.0*std.f64.min(1.0,r.progress),3.0),0.0,th.state(r.state)) }
+        if i == 2 && r.progress > 0.0 { p.canvas.fill_plain(abdm.paint.rect(x,area.y+22.0,(width-10.0)*std.f64.min(1.0,r.progress),3.0),0.0,th.state(r.state)) }
         x += width
     }
 }

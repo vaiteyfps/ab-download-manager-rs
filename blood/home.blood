@@ -60,6 +60,7 @@ pub struct Home {
     pub list: abdm.listing.List
     /// The rows of the list as they are now.
     rows: Vec<abdm.listing.Row> = []
+    offsets: Vec<f64> = [0.0]
     chips: Vec<abdm.listing.Chip> = []
     pub totals: abdm.totals.Totals = abdm.totals.Totals {}
     transitions: Vec<Transition> = []
@@ -73,6 +74,8 @@ pub struct Home {
     /// Of the choices in the menus.
     pub when_done: u64 = 0
     pub theme_choice: u64 = 0
+    sizing: Option<(u64, f64)> = .None
+    widths: Vec<u32> = [98,104,86,91,96]
     pub is_maximized: bool = false
     /// Windows answers for the maximize button, so that it can offer its snap layouts there.
     pub maximize_hover: bool = false
@@ -90,7 +93,8 @@ pub struct Home {
     toast: Toast = Toast {}
     menu: OpenMenu
     lights: Option<abdm.lights.Lights> = .None
-    lit_for: (bool, bool, f64)
+    live_panel: Option<abdm.paint.Picture> = .None
+    lit_for: (bool, u32, f64)
     /// When another view was opened.
     arrived: f64 = 0.0
     view_title: str = ""
@@ -103,7 +107,7 @@ pub struct Home {
 }
 
 pub fn home(move list: abdm.listing.List) -> Home needs { std.sys.Clock } {
-    let h = Home { list, lit_for: (false, false, 0.0), menu: OpenMenu { at: (0.0, 0.0) } }
+    let h = Home { list, lit_for: (false, 0, 0.0), menu: OpenMenu { at: (0.0, 0.0) } }
     h.list_changed()
     h
 }
@@ -111,9 +115,9 @@ pub fn home(move list: abdm.listing.List) -> Home needs { std.sys.Clock } {
 /// The list is another one: show it.
 pub fn Home.list_changed(mut h: Home) {
     h.rows = h.list.rows()
+    h.offsets = row_offsets(h.rows)
     h.chips = h.list.chips()
-    let t = abdm.totals.Totals {}
-    for id in h.list.all() { if h.list.view_of(id) is .Some(d) { t.add(d) } }
+    let t = h.list.totals()
     if t.is_active() && !h.totals.is_active() { h.speeds = abdm.totals.Speeds {}; h.speeds.add(t.speed) }
     if !t.is_active() { h.sample_at = -1.0 }
     h.totals = t
@@ -164,7 +168,7 @@ fn Home.is_covered(h: Home) -> bool { h.is_asking || h.details.picking || h.menu
 
 /// Describe the window.
 pub fn Home.show(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, std.sys.Clock } {
-    if h.theme_choice >= 3 { p.theme = abdm.theme.alternate(h.theme_choice == 3) }
+    p.theme = abdm.theme.styled(p.theme.dark, h.prefs.settings.app)
     h.tick(mut p)
     if h.is_asking && !p.focus.starts_with("question") { p.set_focus("question") }
     if !h.is_covered() {
@@ -173,7 +177,15 @@ pub fn Home.show(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, s
         if p.shortcut(188) { h.page = .Settings }
     }
     let th = p.theme
-    if h.lit_for != (th.dark, h.theme_choice == 3, p.canvas.scale) || h.lights.is_none() { h.lights = .Some(abdm.lights.new(th, p.canvas.scale)); h.lit_for = (th.dark, h.theme_choice == 3, p.canvas.scale) }
+    if h.theme_choice >= 3 {
+        h.lights = .None
+        h.live_panel = .None
+    } else if h.lit_for != (th.dark, th.accent, p.canvas.scale) || h.lights.is_none() {
+        h.lights = .Some(abdm.lights.new(th, p.canvas.scale))
+        h.lit_for = (th.dark, th.accent, p.canvas.scale)
+        h.live_panel = .None
+    }
+    if h.page != .Downloads { h.live_panel = .None }
     p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, p.w, p.h), 0.0, th.window)
     if h.theme_choice < 3 && h.lights is .Some(l) {
         p.canvas.show(l.above, 0, 0)

@@ -30,7 +30,7 @@ fn Home.open_menu(mut h: Home, mut p: abdm.pane.Pane, kind: abdm.menus.Menu, x: 
         .WhenDone | .Theme => {
             let power = kind == .WhenDone
             m.title = if power { "When all downloads finish" } else { "Theme" }
-            let items: Vec<(str, abdm.icons.Glyph)> = if power { [("Do nothing", .Monitor), ("Sleep", .Moon), ("Hibernate", .Clock), ("Shut down", .Power)] } else { [("Same as Windows", .Monitor), ("Light", .Sun), ("Dark", .Moon), ("Blood", .Sparkle), ("Classic", .Layers)] }
+            let items: Vec<(str, abdm.icons.Glyph)> = if power { [("Do nothing", .Monitor), ("Sleep", .Moon), ("Hibernate", .Clock), ("Shut down", .Power)] } else { [("Same as Windows", .Monitor), ("Light", .Sun), ("Dark", .Moon), ("Blood", .Sparkle), ("Classic", .Layers), ("OLED", .Moon)] }
             for i in 0..items.len() { m.entries.push(abdm.menus.choice(items[i].1, items[i].0, if power { .WhenDone } else { .Theme }, i, i == (if power { h.when_done } else { h.theme_choice }))) }
         }
     }

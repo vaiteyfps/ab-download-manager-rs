@@ -18,7 +18,7 @@ pub fn Kind.look(k: Kind) -> Look {
 pub enum Place { Centre { after: u64 }, Corner }
 
 pub fn is_dark(theme: abdm.settings.Theme) -> bool needs { Platform } {
-    match theme { .Dark | .Blood => true, .Light | .Classic => false, .System => prefers_dark() }
+    match theme { .Dark | .Blood | .Oled => true, .Light | .Classic => false, .System => prefers_dark() }
 }
 
 /// DWM uses COLORREF (BGR), not an ARGB pixel.

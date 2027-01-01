@@ -14,11 +14,11 @@ test "menus and dialogs hold the keyboard and block the page" {
         frame(mut h,mut p,0.0)
         p.happen(.KeyDown { key: .Up, held: abdm.pane.Held {} })
         frame(mut h,mut p,180.0)
-        assert h.menu.current == 4
+        assert h.menu.current == 5
         p.happen(.KeyDown { key: .Return, held: abdm.pane.Held {} })
         frame(mut h,mut p,190.0)
         assert h.menu.kind == .None && h.asks.len() == 1
-        assert h.asks[0] is .Run { command: .Theme, argument: 4, ids: _ }
+        assert h.asks[0] is .Run { command: .Theme, argument: 5, ids: _ }
         h.put_question(Question { title: "Delete?", text: "Choose.", no: "Cancel", option: "Also remove the file", danger: true })
         frame(mut h,mut p,200.0)
         p.happen(.MouseDown { button: .Left, x: 40.0, y: 180.0, double: false, held: abdm.pane.Held {} })
@@ -71,6 +71,24 @@ test "details follow a single selection and schedule falls back when a queue dis
         h.list.queues_changed([abdm.queue.new(0,"Main",1)])
         frame(mut h,mut p,800.0)
         assert h.schedule.current == 0
+    }
+}
+
+test "all six theme choices fit and OLED can be selected at the minimum size" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        let p = abdm.pane.pane(940.0,580.0,1.0,abdm.theme.dark())
+        let h = home(abdm.listing.new(abdm.listing.View {},[],[],[]))
+        h.page = .Settings
+        frame(mut h,mut p,0.0)
+        frame(mut h,mut p,600.0)
+        let key = Setting.Theme
+        let last = p.area_of("setting/${key}/5")
+        assert last.w > 0.0 && last.right() <= 940.0 - 18.0
+        let (x,y) = (last.x+last.w/2.0,last.y+last.h/2.0)
+        p.happen(.MouseDown { button: .Left, x, y, double: false, held: abdm.pane.Held {} })
+        p.happen(.MouseUp { button: .Left, x, y })
+        frame(mut h,mut p,700.0)
+        assert h.prefs.settings.app.theme == .Oled
     }
 }
 
@@ -159,6 +177,7 @@ test "classic toolbar and sortable table share the download list at minimum size
         let h = home(abdm.listing.new(abdm.listing.View {},[abdm.state.sample()],[abdm.queue.new(0,"Main",1)],[]))
         let p = abdm.pane.pane(940.0,580.0,1.0,abdm.theme.light())
         h.theme_choice = 4
+        h.prefs.settings.app.theme = .Classic
         frame(mut h,mut p,0.0)
         frame(mut h,mut p,600.0)
         for (x,y) in [(210.0f64,160.0f64),(211.0,133.0),(201.0,91.0)] {
@@ -168,7 +187,19 @@ test "classic toolbar and sortable table share the download list at minimum size
         }
         assert h.list.selected().len() == 1 && h.list.view.sort == .Name
         assert h.asks.len() == 1 && h.asks[0] is .Run { command: .Add, .. }
+        p.happen(.MouseDown { button: .Left, x: 453.0, y: 130.0, double: false, held: abdm.pane.Held {} })
+        frame(mut h,mut p,900.0)
+        p.happen(.MouseMoved { x: 423.0, y: 130.0 })
+        frame(mut h,mut p,920.0)
+        assert h.widths[0] == 128
+        p.happen(.MouseLeft)
+        frame(mut h,mut p,930.0)
+        assert h.widths[0] == 128
+        p.happen(.MouseUp { button: .Left, x: 413.0, y: 130.0 })
+        frame(mut h,mut p,940.0)
+        assert h.widths[0] == 138 && h.prefs.settings.app.columns[0] == 138
         h.theme_choice = 3
+        h.prefs.settings.app.theme = .Blood
         frame(mut h,mut p,1200.0)
         assert p.theme.dark && p.theme.accent == 0xFFFF365B
     }

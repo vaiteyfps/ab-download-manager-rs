@@ -82,7 +82,7 @@ fn Windows.run_command(mut ui: Windows, command: abdm.menus.Command, ids: Vec<u6
             if argument < sorts.len() { ui.mains[0].home.list.sort_by(sorts[argument]); ui.mains[0].home.list_changed(); ui.mains[0].win.dirty = true }
         }
         .WhenDone => if abdm.power.action_at(argument) is .Some(action) { ui.set_when_done(action) }
-        .Theme => change(.Theme { theme: match argument { 0 => .System, 1 => .Light, 3 => .Blood, 4 => .Classic, _ => .Dark } })
+        .Theme => change(.Theme { theme: match argument { 0 => .System, 1 => .Light, 3 => .Blood, 4 => .Classic, 5 => .Oled, _ => .Dark } })
         .CheckForUpdates => Office.give(.CheckForUpdates)
         .InstallUpdate => Office.give(.InstallUpdate)
         .Quit => ui.leaving = true

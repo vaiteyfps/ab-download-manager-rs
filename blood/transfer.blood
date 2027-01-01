@@ -78,14 +78,40 @@ pub fn Transfer.run(t: Transfer) needs { Tools } fails { abdm.failure.Error } {
 priv fn Transfer.connect_all(t: Transfer) -> Option<Refused> needs { Tools } fails { abdm.failure.Error } {
     let count = if t.resumable { std.num.max(1, t.connections).to_u64() } else { 1u64 }
     abdm.live.change(t.id) { mut j => j.failure = .None }
-    let ends = std.tasks.for_n_bounded(count, count) { _ =>
-        let end: Option<Refused> = .None
-        match try t.work() {
-            .Ok(refused) => { end = refused.clone() }
-            .Err(.Cancelled) => ()
-            .Err(error) => abdm.live.change(t.id) { mut j => if j.failure is .None { j.failure = .Some(error.clone()) } }
+    let ends: Vec<Option<Refused>> = []
+    let size = t.size ?? 0
+    let received = abdm.live.downloaded(t.id)
+    if count <= 2 || t.split is .None || size <= received || size - received < 4_194_304 {
+        ends = std.tasks.for_n_bounded(count, count) { _ => t.worker() }
+    } else {
+        // Allocate tasks only for waves that actually run. Each worker keeps
+        // taking ranges until the table is exhausted or the server refuses it.
+        scope {
+            let jobs: Vec<std.tasks.Task<Option<Refused>, std.tasks.NoError>> = []
+            let (target, previous) = (2u64, 0.0f64)
+            loop {
+                let start = std.sys.Clock.now()
+                while jobs.len() < target { jobs.push(fork { t.worker() }) }
+                if target == count { break }
+                if (try abdm.live.pause(400_000_000, { => t.is_over() || std.tasks.Task.is_finished(jobs[0]) })) is .Err(_) { break }
+                let ended = false
+                for i in 0..jobs.len() { if std.tasks.Task.is_finished(jobs[i]) { ended = true } }
+                if ended { break }
+                let (total, global, own) = (0u64, 0u64, 0u64)
+                abdm.live.Jobs.change { mut all => if all.place(t.id) is .Some(i) {
+                    total = all.jobs[i].parts.received()
+                    global = all.limiter.rate
+                    own = all.jobs[i].limiter.rate
+                } }
+                if total <= received || total >= size { break }
+                let rate = (total - received).to_f64() * 1e9 / std.num.max(1, std.sys.Clock.now() - start).to_f64()
+                if !should_expand(previous, rate, size - total, global, own) { break }
+                previous = rate
+                received = total
+                target = std.num.min(count, target * 2)
+            }
+            for job in move jobs { ends.push(std.tasks.Task.join_ok(move job)) }
         }
-        end
     }
     let failure: Option<abdm.failure.Error> = .None
     abdm.live.change(t.id) { mut j => failure = j.failure.clone() }
@@ -94,6 +120,25 @@ priv fn Transfer.connect_all(t: Transfer) -> Option<Refused> needs { Tools } fai
     let last: Option<Refused> = .None
     for end in move ends { if end is .Some(_) { last = end } }
     last
+}
+
+priv fn should_expand(previous: f64, rate: f64, remaining: u64, global: u64, own: u64) -> bool {
+    rate > previous * 1.10 && remaining.to_f64() > rate * 0.75 && (global == 0 || rate < global.to_f64() * 0.9) && (own == 0 || rate < own.to_f64() * 0.9)
+}
+
+test "stop probing when saturated near the end or limited" {
+    assert should_expand(100.0,160.0,1000,0,0)
+    assert !should_expand(100.0,105.0,1000,0,0) && !should_expand(0.0,100.0,70,0,0)
+    assert !should_expand(0.0,95.0,1000,100,0) && !should_expand(0.0,95.0,1000,0,100)
+}
+
+priv fn Transfer.worker(t: Transfer) -> Option<Refused> needs { Tools } {
+    match try t.work() {
+        .Ok(refused) => return refused.clone()
+        .Err(.Cancelled) => ()
+        .Err(error) => abdm.live.change(t.id) { mut j => if j.failure is .None { j.failure = .Some(error.clone()) } }
+    }
+    .None
 }
 
 /// Whether all connections are to stop.
@@ -262,13 +307,21 @@ priv fn Transfer.fill(t: Transfer, mut r: abdm.net.Response, part: u64, file: st
         let got = r.read(mut buffer, { => t.is_cut(part) })?
         if got == 0 { return }
         let now = std.sys.Clock.now()
-        abdm.live.change(t.id) { mut j => j.parts.heard(part, got, now) }
-        if (try abdm.live.acquire(t.id, got, { => t.is_cut(part) })) is .Err(e) { buffer.truncate(begun); fail e }
-        let kept: (u64, bool) = (0, true)
-        abdm.live.change(t.id) { mut j => kept = j.parts.keep(part, got) }
+        // No limit: record and keep the bytes under one lock, with no extra
+        // clock calls or trips through either token bucket.
+        let (kept, limited): ((u64, bool), bool) = ((0, true), false)
+        abdm.live.Jobs.change { mut all => if all.place(t.id) is .Some(i) {
+            all.jobs[i].parts.heard(part, got, now)
+            limited = all.limiter.rate != 0 || all.jobs[i].limiter.rate != 0
+            if !limited { kept = all.jobs[i].parts.keep(part, got) }
+        } }
+        if limited {
+            if (try abdm.live.acquire(t.id, got, { => t.is_cut(part) })) is .Err(e) { buffer.truncate(begun); fail e }
+            abdm.live.change(t.id) { mut j => kept = j.parts.keep(part, got) }
+            now = std.sys.Clock.now()
+        }
         buffer.truncate(begun + kept.0)
         if kept.1 { return }
-        now = std.sys.Clock.now()
         if buffer.len() >= WRITE_SIZE || now - last_write >= WRITE_INTERVAL {
             t.write(part, file, mut buffer, mut position)?
             last_write = now

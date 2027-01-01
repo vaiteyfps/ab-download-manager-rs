@@ -93,7 +93,7 @@ pub struct Media { pub auto_update: bool = true }
 
 @derive(std.Json, Eq, std.Show, Copy)
 @std.Json(rename_all: "snake_case")
-pub enum Theme { System, Dark, Light, Blood, Classic }
+pub enum Theme { System, Dark, Light, Blood, Classic, Oled }
 
 @derive(std.Json, Eq, std.Show)
 pub struct Behavior {
@@ -108,6 +108,9 @@ pub struct Behavior {
     pub complete_window: bool = true
     pub go_on_at_start: bool = true
     pub theme: Theme = .System
+    pub accent: str = ""
+    pub toolbar: str = ""
+    pub columns: Vec<u32> = []
 }
 
 pub fn category(name: str, extensions: str) -> Category { Category { name: name.clone(), extensions: extensions.split(" ") } }
@@ -276,7 +279,7 @@ test "settings of the Rust version can be read" {
 pub fn Settings.extracts(s: Settings, choice: Option<bool>, name: str) -> bool { (choice ?? s.extract.enabled) && abdm.extract.is_archive(name) }
 
 test "Blood and Classic use the same names as Rust in saved settings" {
-    for (name,choice) in [("blood",Theme.Blood),("classic",Theme.Classic)] {
+    for (name,choice) in [("blood",Theme.Blood),("classic",Theme.Classic),("oled",Theme.Oled)] {
         let s = Settings {}
         s.app.theme = choice
         let json = std.json.encode(s)

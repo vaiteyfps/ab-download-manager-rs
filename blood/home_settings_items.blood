@@ -5,7 +5,7 @@ namespace abdm.home
 pub enum Section { General, Folders, Downloads, Speed, Connection, Video, Browser, Updates }
 
 @derive(Copy, Eq, std.Show)
-pub enum Setting { Theme, CloseToTray, StartWithWindows, GoOnAtStart, ClipboardWatch, DeepLinks, ProgressWindow, CompleteWindow, NotifyOnComplete, NotifyOnError, SoundWhenDone, Folder, CategorySubfolders, DefaultConnections, DynamicPartCreation, Extract, DeleteArchive, ScanDownloads, MarkOfTheWeb, Preallocate, FreeSpace, PreventSleep, Limit, MaxRetries, Part, Agent, Proxy, Address, Username, Password, AutoUpdate, Integration, Port, ApiKeyEnforced, AutoCheck, Repo, Token }
+pub enum Setting { Theme, Accent, Toolbar, CloseToTray, StartWithWindows, GoOnAtStart, ClipboardWatch, DeepLinks, ProgressWindow, CompleteWindow, NotifyOnComplete, NotifyOnError, SoundWhenDone, Folder, CategorySubfolders, DefaultConnections, DynamicPartCreation, Extract, DeleteArchive, ScanDownloads, MarkOfTheWeb, Preallocate, FreeSpace, PreventSleep, Limit, MaxRetries, Part, Agent, Proxy, Address, Username, Password, AutoUpdate, Integration, Port, ApiKeyEnforced, AutoCheck, Repo, Token }
 
 @derive(Copy, Eq, std.Show)
 enum Control { Toggle, Choice, Stepper, Folder, Number, Entry, Secret }
@@ -25,7 +25,9 @@ fn scaled(text: str, unit: u64) -> u64 {
 fn items(section: Section, s: abdm.settings.Settings) -> Vec<Item> {
     match section {
         .General => [
-            Item { key: .Theme, title: "Theme", hint: "", kind: .Choice, group: "Look", options: ["Windows","Light","Dark","Blood","Classic"], value: match s.app.theme { .System => 0, .Light => 1, .Dark => 2, .Blood => 3, .Classic => 4 } },
+            Item { key: .Theme, title: "Theme", hint: "", kind: .Choice, group: "Look", options: ["Windows","Light","Dark","Blood","Classic","OLED"], value: match s.app.theme { .System => 0, .Light => 1, .Dark => 2, .Blood => 3, .Classic => 4, .Oled => 5 } },
+            Item { key: .Accent, title: "Accent color", hint: "Use #RRGGBB or clear to restore the theme color.", kind: .Entry, text: s.app.accent.clone(), placeholder: "#00B8A9", unit: "" },
+            Item { key: .Toolbar, title: "Classic toolbar", hint: "Choose and order buttons from add resume stop all delete info schedule startq stopq options. Clear to reset.", kind: .Entry, text: s.app.toolbar.clone(), placeholder: "add resume stop options", unit: "" },
             Item { key: .CloseToTray, title: "Keep running when the window is closed", hint: "The app stays in the notification area, ready for your browser.", kind: .Toggle, group: "Start and close", value: if s.app.close_to_tray { 1 } else { 0 } },
             Item { key: .StartWithWindows, title: "Start with Windows", hint: "Quietly, in the notification area.", kind: .Toggle, value: if s.app.start_with_windows { 1 } else { 0 } },
             Item { key: .GoOnAtStart, title: "Go on with downloads after a restart", hint: "What was running when the app was closed goes on by itself. What you paused stays paused.", kind: .Toggle, value: if s.app.go_on_at_start { 1 } else { 0 } },
@@ -89,6 +91,33 @@ fn enabled(key: Setting, s: abdm.settings.Settings) -> bool {
     }
 }
 
+const BUTTONS: str = "add resume stop all delete info schedule startq stopq options"
+
+fn button_order(text: str) -> Option<Vec<u64>> {
+    if text.len() > 256 { return .None }
+    let order: Vec<u64> = []
+    let names = BUTTONS.split(" ")
+    for word in text.lower().split(" ") {
+        if word.is_empty() { continue }
+        let i = names.find_index { name => name == word }?
+        if order.contains(i) { return .None }
+        order.push(i)
+    }
+    if order.is_empty() { for i in 0..10u64 { order.push(i) } }
+    .Some(order)
+}
+
+test "custom toolbar order and OLED accents" {
+    let order = button_order("options Add stop") ?? []
+    assert order.len() == 3 && order[0] == 9 && order[1] == 0 && order[2] == 2
+    assert (button_order("") ?? []).len() == 10
+    assert button_order("add ADD").is_none() && button_order("unknown").is_none()
+    let app = abdm.settings.Behavior { theme: .Oled, accent: "#00B8a9" }
+    let th = abdm.theme.styled(true, app)
+    assert th.window == 0xFF000000 && th.accent == 0xFF00B8A9 && th.dark && th.custom
+    assert abdm.theme.hex_color("#12a").is_none() && abdm.theme.hex_color("#ggffff").is_none()
+}
+
 fn problem(key: Setting, text: str) -> str {
     match key {
         .FreeSpace | .Limit => if abdm.words.parse_number(text).is_none() { return "A whole number." }
@@ -97,6 +126,8 @@ fn problem(key: Setting, text: str) -> str {
             let port = abdm.words.parse_number(text) ?? 0
             if port < 1024 || port > 65535 { return "A number from 1024 to 65535." }
         }
+        .Accent => if !text.trim().is_empty() && abdm.theme.hex_color(text.trim()) is .None { return "Enter a color like #00B8A9." }
+        .Toolbar => if button_order(text) is .None { return "Use each button name at most once." }
         .Agent => {
             for c in text.chars() { let n: u32 = c; if n < 32 || (n >= 127 && n <= 159) { return "One line of text." } }
         }
@@ -116,7 +147,9 @@ fn problem(key: Setting, text: str) -> str {
 /// Replay a validated change on the latest settings, including after an asynchronous save.
 pub fn apply_setting(mut s: abdm.settings.Settings, key: Setting, value: u32, text: str) {
     match key {
-        .Theme => s.app.theme = match value { 1 => .Light, 2 => .Dark, 3 => .Blood, 4 => .Classic, _ => .System }
+        .Theme => s.app.theme = match value { 1 => .Light, 2 => .Dark, 3 => .Blood, 4 => .Classic, 5 => .Oled, _ => .System }
+        .Accent => s.app.accent = text.trim().clone()
+        .Toolbar => s.app.toolbar = text.trim().clone()
         .CloseToTray => s.app.close_to_tray = value != 0
         .StartWithWindows => s.app.start_with_windows = value != 0
         .GoOnAtStart => s.app.go_on_at_start = value != 0
@@ -185,7 +218,7 @@ test "every setting changes only itself" {
                     assert read_item(section,row.key,s).value == row.maximum
                 }
                 _ => {
-                    let text = if row.kind == .Number { "4321" } else if row.key == .Address { "http://proxy:8080" } else { "some text" }
+                    let text = if row.kind == .Number { "4321" } else if row.key == .Address { "http://proxy:8080" } else if row.key == .Accent { "#22CCAA" } else if row.key == .Toolbar { "resume add options" } else { "some text" }
                     assert problem(row.key,text) == ""
                     apply_setting(mut s,row.key,0,text)
                     assert read_item(section,row.key,s).text == text
@@ -195,7 +228,7 @@ test "every setting changes only itself" {
             seen.push(s)
         }
     }
-    assert seen.len() == 37
+    assert seen.len() == 39
 }
 
 test "the browser page says that Firefox needs the key" {

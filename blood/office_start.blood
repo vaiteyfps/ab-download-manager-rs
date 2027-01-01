@@ -51,7 +51,6 @@ pub fn run(is_test: bool, update_from: Option<(str, str)>) -> u8 needs { Everyth
     let _ = hub.watch_clipboard()
     scope {
         let engine = fork { abdm.manager.run() }
-        let news = fork { forward() }
         let jobs = fork { work() }
         let browser = fork { clean_up(); if !is_test { if !is_portable { register() }; serve() } }
         // Otherwise the end of a small download could be missed.
@@ -67,7 +66,6 @@ pub fn run(is_test: bool, update_from: Option<(str, str)>) -> u8 needs { Everyth
         Process.exit(0)
         std.tasks.Task.join_ok(move browser)
         std.tasks.Task.join_ok(move jobs)
-        std.tasks.Task.join_ok(move news)
         std.tasks.Task.join_ok(move engine)
     }
     0

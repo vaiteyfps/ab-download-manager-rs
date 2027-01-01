@@ -75,6 +75,8 @@ pub struct Pane {
     tip_shown: bool
     tip_at: (f64, f64)
     drag_from: (f64, f64)
+    /// Distance at button-up, even if the last move and release shared one frame.
+    pub released_dx: Option<f64> = .None
 
     // The keyboard.
     pub focus: str
@@ -146,6 +148,7 @@ pub fn Pane.end(mut p: Pane) needs { abdm.letters.Gdi } {
     if p.click.len() + p.press.len() + p.right.len() + p.typed.len() > 0 || p.keys.len() + p.ups.len() > 0 || p.wheel.1 != 0.0 { p.again(0.0) }
     if p.press.len() > 0 { p.double_from = p.double.clone() }
     p.click = ""
+    p.released_dx = .None
     p.press = ""
     p.double = ""
     p.right = ""
@@ -178,6 +181,7 @@ pub fn Pane.happen(mut p: Pane, e: Event) {
             if button == .Right { p.right = on; return }
             p.held_on = on.clone()
             p.drag_from = (x, y)
+            p.released_dx = .None
             if double { p.double = on.clone() }
             p.press = on.clone()
             // Everything that is pressed takes the keyboard away from a field.
@@ -188,6 +192,7 @@ pub fn Pane.happen(mut p: Pane, e: Event) {
             p.mouse = (x, y)
             p.find_hot()
             if button == .Left {
+                p.released_dx = .Some(x - p.drag_from.0)
                 if p.held_on.len() > 0 && p.held_on == p.hot { p.click = p.held_on.clone() }
                 p.held_on = ""
             }

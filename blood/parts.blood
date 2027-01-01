@@ -123,7 +123,7 @@ priv fn Slot.is_too_slow(s: Slot, other: f64, now: u64) -> bool {
 }
 
 /// The parts of one file while it is being downloaded.
-pub struct Table { priv slots: Vec<Slot> = [] }
+pub struct Table { priv slots: Vec<Slot> = [], pub sampled: u64 = 0 }
 
 /// What there is to do for a connection: this part, nothing right now, or nothing any more.
 @derive(Copy, Eq, std.Show)
@@ -135,10 +135,16 @@ pub fn table(parts: Vec<Part>, now: u64) -> Table {
     Table { slots }
 }
 
-/// The parts in the order of the file, and whether a connection is working on each.
-pub fn Table.list_busy(t: Table) -> Vec<(Part, bool)> {
-    let out: Vec<(Part, bool)> = []
-    for s in t.slots { if !s.taken { out.push((s.part, s.busy && !s.is_done())) } }
+/// The parts in the order of the file, with activity and recent bytes per second.
+pub fn Table.list_busy(t: Table) -> Vec<(Part, bool, u64)> {
+    let out: Vec<(Part, bool, u64)> = []
+    for s in t.slots {
+        if s.taken { continue }
+        let busy = s.busy && !s.is_done()
+        let now = std.num.max(t.sampled, s.pace.last)
+        let rate = if busy && passed(now, s.pace.begun) >= 250_000_000 { s.pace.newest(now).to_u64() } else { 0u64 }
+        out.push((s.part, busy, rate))
+    }
     out.sort_by_key { entry => entry.0.from }
     out
 }
@@ -156,13 +162,20 @@ pub fn Table.downloaded(t: Table) -> u64 {
     sum
 }
 
+/// Include buffered bytes while measuring a new wave of connections.
+pub fn Table.received(t: Table) -> u64 {
+    let total = 0u64
+    for s in t.slots { total += s.received - s.part.from }
+    total
+}
+
 pub fn Table.all_done(t: Table) -> bool {
     for s in t.slots { if !s.is_done() { return false } }
     true
 }
 
 /// Find work for a connection: a part that nobody works on or, if parts may be split (into pieces of `least` or
-/// more), the second half of the one with the most left to do. When there is nothing left to split, it is the
+/// more), a share of the one with the most left to do. When there is nothing left to split, it is the
 /// whole rest of a part whose connection is too slow. `pace`: how fast this one was before.
 pub fn Table.assign(mut t: Table, least: Option<u64>, pace: f64, now: u64) -> Work {
     for i in 0..t.slots.len() {
@@ -172,7 +185,7 @@ pub fn Table.assign(mut t: Table, least: Option<u64>, pace: f64, now: u64) -> Wo
         }
     }
     let .Some(least) = least else { return .Nothing }
-    let found = t.split_longest(least, now)
+    let found = t.split_longest(least, pace, now)
     if found is .None { found = t.take_over(pace, now) }
     let .Some(new) = found else { return if t.all_done() { Work.Nothing } else { Work.Later } }
     let added = new
@@ -181,8 +194,8 @@ pub fn Table.assign(mut t: Table, least: Option<u64>, pace: f64, now: u64) -> Wo
     .Part(t.slots.len() - 1)
 }
 
-/// Cut the part with the most left to do in two, and return the second half.
-priv fn Table.split_longest(mut t: Table, least: u64, now: u64) -> Option<Slot> {
+/// Share the longest remaining range in proportion to the observed rates.
+priv fn Table.split_longest(mut t: Table, least: u64, helper: f64, now: u64) -> Option<Slot> {
     let (best, most, cut_at) = (0u64, 0u64, 0u64)
     for i in 0..t.slots.len() {
         let s = t.slots[i]
@@ -192,6 +205,13 @@ priv fn Table.split_longest(mut t: Table, least: u64, now: u64) -> Option<Slot> 
         }
     }
     if cut_at == 0 { return .None }
+    let source = t.slots[best]
+    let rate = source.pace.newest(now)
+    if helper > 0.0 && rate > 0.0 && !source.waits && passed(now, source.pace.begun) >= 250_000_000 {
+        let share = std.f64.clamp(rate / (rate + helper), 0.25, 0.75)
+        let minimum = std.num.max(1, least)
+        cut_at = source.received + std.num.clamp((most.to_f64() * share).to_u64(), minimum, most - minimum)
+    }
     let end = t.slots[best].part.to
     t.slots[best].part.to = .Some(cut_at - 1)
     .Some(slot(part(cut_at, end), now))
@@ -303,4 +323,13 @@ priv fn middle_of(next: u64, to: u64, least: u64) -> Option<u64> {
     if to == std.u64.MAX || to + 1 < next { return .None }
     let left = to + 1 - next
     if left / 2 >= std.num.max(1, least) { .Some(next + left / 2) } else { .None }
+}
+
+test "faster helper takes a larger tail after buffered bytes" {
+    let t = table([part(0, .Some(1099))], 0)
+    assert t.assign(.None, 0.0, 0) == .Part(0)
+    t.heard(0, 100, SECOND)
+    let _ = t.keep(0, 100)
+    assert t.assign(.Some(300), 400.0, SECOND) == .Part(1)
+    assert t.list()[1].from == 400 && t.received() == 100 && cover(t.list(), 1100)
 }

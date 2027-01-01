@@ -43,7 +43,9 @@ pub fn Known.update(mut k: Known, changed: Vec<abdm.manager.Snapshot>, removed: 
 
 fn Known.missing_in(k: Known, downloads: Vec<abdm.manager.Snapshot>) -> Vec<u64> {
     let out: Vec<u64> = []
-    for id in k.all.keys() { if downloads.find_index({ d => d.id == id }) is .None { out.push(id) } }
+    let present = Map.new<u64, bool>()
+    for d in downloads { present.insert(d.id, true) }
+    for id in k.all.keys() { if !present.contains(id) { out.push(id) } }
     out
 }
 
@@ -54,21 +56,26 @@ pub fn Known.running(k: Known) -> (u64, u64) {
     (count, speed)
 }
 
-/// Runs until the app ends.
-pub fn forward() needs { Office, abdm.manager.Core, abdm.desktop.Port } {
-    let (seen, known, last) = (abdm.manager.event_count(), known(abdm.manager.list()), 0u64)
+/// Share the job dispatcher's wait instead of retaining a task for notifications.
+struct Feed { seen: u64, known: Known, last: u64 = 0, due: u64 = 0 }
+
+fn feed() -> Feed needs { Office, abdm.manager.Core } {
+    let f = Feed { seen: abdm.manager.event_count(), known: known(abdm.manager.list()) }
     Office.state { mut s => s.listening = true }
-    while !is_leaving() {
-        if abdm.manager.event_count() == seen { abdm.manager.Store.wait_event(LOOK_EVERY); continue }
-        let _ = try std.tasks.sleep(std.time.millis(COLLECT_MS.to_i64()))
-        let passed = std.sys.Clock.now() - last
-        if last > 0 && passed < AT_MOST_EVERY { let _ = try std.tasks.sleep(std.time.nanos(AT_MOST_EVERY - passed)) }
-        let before = seen
-        let events = abdm.manager.events_since(mut seen)
-        // If some events were missed, look at everything again.
-        report(events, seen - before > events.len(), mut known)
-        last = std.sys.Clock.now()
-    }
+    f
+}
+
+/// Coalesce events without sleeping through jobs. Returns the next wait in ns.
+fn Feed.poll(mut f: Feed, now: u64) -> u64 needs { Office, abdm.manager.Core, abdm.desktop.Port } {
+    if f.seen == abdm.manager.event_count() { return LOOK_EVERY }
+    if f.due == 0 { f.due = std.num.max(now + COLLECT_MS * 1_000_000, f.last + AT_MOST_EVERY) }
+    if now < f.due { return f.due - now }
+    let before = f.seen
+    let events = abdm.manager.events_since(mut f.seen)
+    report(events, f.seen - before > events.len(), mut f.known)
+    f.due = 0
+    f.last = now
+    LOOK_EVERY
 }
 
 priv fn report(events: Vec<abdm.manager.Event>, everything: bool, mut known: Known) needs { Office, abdm.manager.Store, abdm.live.Jobs, abdm.desktop.Port } {

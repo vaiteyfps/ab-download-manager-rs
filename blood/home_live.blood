@@ -25,10 +25,12 @@ fn Home.show_live(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) ->
     let area = abdm.paint.rect(x, y, w, high)
     p.canvas.shadow(abdm.paint.rect(x, y + 6.0, w, high), 28.0, abdm.paint.with_alpha(th.accent, (if th.dark { 0.22 } else { 0.16 }) * lit))
     p.canvas.fill_plain(area, 20.0, th.surface)
-    if lit > 0.0 && h.lights is .Some(l) {
+    if lit <= 0.0 { h.live_panel = .None }
+    else if h.lights.is_some() && h.live_panel.is_none() { h.live_panel = .Some(abdm.lights.panel(th, p.canvas.scale)) }
+    if h.live_panel is .Some(panel) {
         let old = p.canvas.opacity
         p.canvas.opacity = old * lit
-        p.canvas.show_round(l.panel, area, 20.0)
+        p.canvas.show_round(panel, area, 20.0)
         p.canvas.opacity = old
     }
     p.canvas.border(area, 20.0, 1.0, abdm.paint.mix(th.line, th.line_2, lit))

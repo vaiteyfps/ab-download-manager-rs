@@ -1,7 +1,7 @@
 namespace abdm.app
 
 test "what a window asks for is taken once and nothing in it is lost" {
-    provide { std.sys.Host, Office.Live } {
+    provide { std.sys.Host, abdm.manager.Store.Live, Office.Live } {
         let w = abdm.adding.adding(abdm.adding.just("https://example.com/a.zip"), abdm.settings.Settings {}, [], [], false)
         let b: Body = .Add { w }
         let all = b.requests()

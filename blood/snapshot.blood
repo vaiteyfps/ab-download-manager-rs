@@ -7,7 +7,7 @@ pub struct Failure { pub kind: abdm.failure.Kind, pub message: str }
 
 /// One part of a file, as fractions (0 to 1) of the whole.
 @derive(Copy, std.Show)
-pub struct PartProgress { pub from: f64, pub to: f64, pub current: f64, pub busy: bool }
+pub struct PartProgress { pub from: f64, pub to: f64, pub current: f64, pub busy: bool, pub rate: u64 = 0 }
 
 pub struct Snapshot {
     pub id: u64
@@ -49,7 +49,7 @@ pub struct Position {
     downloaded: u64 = 0
     /// The size, if it is known.
     size: Option<u64> = .None
-    parts: Vec<(abdm.parts.Part, bool)> = []
+    parts: Vec<(abdm.parts.Part, bool, u64)> = []
     segments: Option<(u32, u32)> = .None
     speed: u64 = 0
     connections: u32 = 0
@@ -116,7 +116,7 @@ pub fn World.position(w: World, d: abdm.item.Item, seen: Vec<Seen>) -> Position 
         return p
     } }
     let p = Position { size: d.content_length, segments: saved_segments, activity }
-    for part in w.saved_parts.get_cloned(d.id) ?? [] { p.downloaded += part.downloaded(); p.parts.push((part, false)) }
+    for part in w.saved_parts.get_cloned(d.id) ?? [] { p.downloaded += part.downloaded(); p.parts.push((part, false, 0)) }
     if d.hls_progress is .Some(progress) { if is_progress(progress) { p.downloaded += progress[2] } }
     if d.media is .Some(m) { p.downloaded += m.downloaded; p.size = m.total }
     p
@@ -141,7 +141,7 @@ priv fn Position.fractions(p: Position) -> Vec<PartProgress> {
         let part = pair.0
         // Without ranges the size is only what the server said before, and the end is not known.
         let to = match part.to { .Some(to) => to + 1, .None => size }
-        out.push(PartProgress { from: fraction(part.from, size), to: fraction(to, size), current: fraction(part.current, size), busy: pair.1 })
+        out.push(PartProgress { from: fraction(part.from, size), to: fraction(to, size), current: fraction(part.current, size), busy: pair.1, rate: pair.2 })
     }
     out
 }
@@ -160,10 +160,10 @@ test "time left" {
 
 test "parts as fractions" {
     let first = abdm.parts.Part { from: 0, to: .Some(49), current: 25 }
-    let p = Position { size: .Some(100), parts: [(first, true), (abdm.parts.part(50, .Some(99)), false)] }.fractions()
-    assert p.len() == 2 && p[0].to == 0.5f64 && p[0].current == 0.25f64 && p[0].busy && p[1].from == 0.5f64 && p[1].to == 1.0f64 && !p[1].busy
+    let p = Position { size: .Some(100), parts: [(first, true, 80), (abdm.parts.part(50, .Some(99)), false, 0)] }.fractions()
+    assert p.len() == 2 && p[0].to == 0.5f64 && p[0].current == 0.25f64 && p[0].busy && p[0].rate == 80 && p[1].from == 0.5f64 && p[1].to == 1.0f64 && !p[1].busy
     assert Position {}.fractions().is_empty()
-    let longer = Position { size: .Some(100), parts: [(abdm.parts.Part { from: 0, current: 110 }, true)] }.fractions()
+    let longer = Position { size: .Some(100), parts: [(abdm.parts.Part { from: 0, current: 110 }, true, 0)] }.fractions()
     assert longer[0].to == 1.0f64 && longer[0].current == 1.0f64
 }
 

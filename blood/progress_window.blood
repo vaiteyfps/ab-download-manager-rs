@@ -37,7 +37,7 @@ pub enum PieceState {
 
 /// A piece as a row of the table.
 @derive(Eq, std.Show)
-pub struct Row { pub number: u64, pub state: PieceState, pub received: str, pub size: str }
+pub struct Row { pub number: u64, pub state: PieceState, pub received: str, pub size: str, pub rate: str = "", pub percent: u64 = 0 }
 
 pub struct Progress {
     pub id: u64
@@ -164,10 +164,14 @@ fn no_pieces(d: abdm.manager.Snapshot) -> str {
 /// The pieces that somebody works on or, once the download has stopped, has worked on.
 fn rows(d: abdm.manager.Snapshot, states: Vec<PieceState>) -> Vec<Row> {
     let (size, rows): (f64, Vec<Row>) = ((d.content_length ?? 0).to_f64(), [])
+    let fastest = 1u64
+    for part in d.parts { fastest = std.num.max(fastest, part.rate) }
     for i in 0..d.parts.len() {
         let (part, state) = (d.parts[i], states[i])
         if state == .Idle || state == .Finished { continue }
         rows.push(Row {
+            rate: if part.busy { abdm.words.rate(part.rate) } else { "" }
+            percent: (100.0 * part.rate.to_f64() / fastest.to_f64()).to_u64()
             number: i + 1, state, received: abdm.words.size((std.f64.max(part.current - part.from, 0.0) * size + 1e-6).to_u64())
             size: if size > 0.0 { abdm.words.size((std.f64.max(part.to - part.from, 0.0) * size + 1e-6).to_u64()) } else { "Unknown" }
         })
@@ -332,10 +336,10 @@ priv fn bar(mut p: abdm.pane.Pane, area: abdm.paint.Rect, value: f64, state: abd
     }
 }
 
-const COLUMNS: [(f64, f64); 4] = [(15.0, 22.0), (39.0, 88.0), (142.0, 76.0), (236.0, 76.0)]
+const COLUMNS: [(f64, f64); 5] = [(15.0, 22.0), (39.0, 88.0), (142.0, 76.0), (236.0, 76.0), (320.0, 80.0)]
 
 priv fn cells(mut p: abdm.pane.Pane, x: f64, y: f64, h: f64, texts: Vec<str>, ink: u32) needs { abdm.letters.Gdi } {
-    for i in 0..4u64 { p.line(texts[i], abdm.compact.body(), abdm.paint.rect(x + COLUMNS[i].0, y, COLUMNS[i].1, h), .Left, ink) }
+    for i in 0..5u64 { p.line(texts[i], abdm.compact.body(), abdm.paint.rect(x + COLUMNS[i].0, y, COLUMNS[i].1, h), .Left, ink) }
 }
 
 fn name_of(state: PieceState) -> str { match state { .Receiving => "Receiving Data", .Connecting => "Send Get", .Disconnected => "Disconnected", .Finished => "Completed", .Idle => "IDLE" } }
@@ -354,7 +358,7 @@ priv fn Progress.show_table(w: Progress, mut p: abdm.pane.Pane, area: abdm.paint
         if wide > 0.0 { p.canvas.fill_part(whole, 6.0, abdm.paint.rect(area.x + area.w * part.from, area.y, wide, 8.0), abdm.paint.plain(abdm.paint.with_alpha(colour, 0.5))) }
     }
     let head = area.y + 8.0
-    cells(mut p, area.x, head, 25.0, ["#", "Status", "Downloaded", "Total"], c.faded(0.75))
+    cells(mut p, area.x, head, 25.0, ["#", "Status", "Downloaded", "Total", "Speed"], c.faded(0.75))
     for x in [128.0f64, 221.0, 314.0] { p.canvas.fill_plain(abdm.paint.rect(area.x + x, head + 4.0, 1.0, 17.0), 0.0, c.line) }
     let list = abdm.paint.rect(area.x, head + 25.0, area.w, area.h - 33.0)
     if w.rows.is_empty() {
@@ -366,7 +370,10 @@ priv fn Progress.show_table(w: Progress, mut p: abdm.pane.Pane, area: abdm.paint
     let s = abdm.compact.scroll(mut p, "table", list, w.rows.len().to_f64() * 18.0, 25.0)
     for i in 0..w.rows.len() {
         let (row, y) = (w.rows[i].clone(), s.y + i.to_f64() * 18.0)
-        if !p.canvas.is_hidden(abdm.paint.rect(list.x, y, list.w, 18.0)) { cells(mut p, area.x, y, 18.0, ["${row.number}", name_of(row.state), row.received.clone(), row.size.clone()], c.text) }
+        if !p.canvas.is_hidden(abdm.paint.rect(list.x, y, list.w, 18.0)) {
+            cells(mut p, area.x, y, 18.0, ["${row.number}", name_of(row.state), row.received.clone(), row.size.clone(), row.rate.clone()], c.text)
+            if row.percent > 0 { p.canvas.fill_plain(abdm.paint.rect(area.x + 320.0, y + 16.0, 0.8 * row.percent.to_f64(), 2.0), 1.0, p.theme.accent) }
+        }
     }
     abdm.compact.scrolled(mut p, "table", s, 12.0, 25.0)
 }

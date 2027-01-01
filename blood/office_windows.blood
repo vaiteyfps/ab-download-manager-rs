@@ -216,14 +216,14 @@ fn Windows.settings_changed(mut ui: Windows) needs { Screen } {
     let s = abdm.manager.settings()
     let dark = abdm.desktop.is_dark(s.app.theme)
     for i in 0..ui.mains.len() { ui.mains[i].settings(s, dark) }
-    for i in 0..ui.small.len() { ui.small[i].dress(dark); ui.small[i].body.settings_changed(s) }
+    for i in 0..ui.small.len() { ui.small[i].dress(dark); ui.small[i].pane.theme = abdm.theme.styled(dark,s.app); ui.small[i].body.settings_changed(s) }
     ui.tell_progress(.Some(s.app.complete_window), .None)
     if !s.app.clipboard_watch { ui.hide_offer() }
 }
 
 fn MainWindow.settings(mut m: MainWindow, s: abdm.settings.Settings, dark: bool) needs { Screen } {
     dress(m.win, mut m.pane, dark)
-    m.pane.theme = theme_of(dark)
+    m.pane.theme = abdm.theme.styled(dark,s.app)
     m.home.theme_choice = theme_index(s.app.theme)
     m.home.list.categories_changed(s.categories)
     m.home.list_changed()
@@ -240,7 +240,7 @@ priv fn dress(win: abdm.desktop.Window, mut p: abdm.pane.Pane, dark: bool) needs
     p.canvas.forget_picture()
 }
 
-priv fn theme_index(t: abdm.settings.Theme) -> u64 { match t { .System => 0, .Light => 1, .Dark => 2, .Blood => 3, .Classic => 4 } }
+priv fn theme_index(t: abdm.settings.Theme) -> u64 { match t { .System => 0, .Light => 1, .Dark => 2, .Blood => 3, .Classic => 4, .Oled => 5 } }
 
 // -------------------------------------------------------------- drawing
 
@@ -324,10 +324,11 @@ fn Windows.show_main(mut ui: Windows) needs { Screen } {
     home.theme_choice = theme_index(s.app.theme)
     home.dismissed = ui.kept.dismissed.clone()
     home.show_update(update_state())
+    let palette = abdm.theme.styled(o.dark,s.app)
     home.prefs.keep(s)
     home.prefs.tools = abdm.manager.media_tools_status()
     home.prefs.changing = ui.changing.clone()
-    let pane = abdm.pane.pane(1.0, 1.0, 1.0, theme_of(o.dark))
+    let pane = abdm.pane.pane(1.0, 1.0, 1.0, palette)
     pane.calm = !abdm.desktop.animations_are_on()
     win.resize(mut pane)
     pane.set_focus("list")
@@ -390,7 +391,7 @@ fn Windows.open_compact(mut ui: Windows, move o: abdm.desktop.Options, move body
     let (o, body) = (move o, move body)
     o.dark = is_dark_now()
     o.port = ui.port
-    let pane = abdm.pane.pane(o.width, o.height, 1.0, theme_of(o.dark))
+    let pane = abdm.pane.pane(o.width, o.height, 1.0, abdm.theme.styled(o.dark,abdm.manager.settings().app))
     pane.calm = !abdm.desktop.animations_are_on()
     pane.compact = o.kind.look() == .Compact
     pane.active = o.entrance == .InFront

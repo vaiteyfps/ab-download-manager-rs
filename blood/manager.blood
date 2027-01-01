@@ -25,6 +25,7 @@ pub shareable service Store {
     fn wait(ns: u64)
     /// Wait for the next event, or for this time.
     fn wait_event(ns: u64)
+    fn signal_event()
 }
 
 priv fn locks() -> Vec<std.sync.Semaphore> {
@@ -49,6 +50,7 @@ pub layer Store.Live: Store {
     fn leave_scan() { scans.release(1) }
     fn ring() { bell.release(1) }
     fn wait(ns: u64) { if bell.acquire_timeout(1, std.time.nanos(ns)) { while bell.try_acquire_one() {} } }
+    fn signal_event() { events.release(1) }
     fn wait_event(ns: u64) { if events.acquire_timeout(1, std.time.nanos(ns)) { while events.try_acquire_one() {} } }
 }
 
@@ -523,7 +525,8 @@ priv fn measure_speeds() -> Vec<u64> needs { Store, abdm.live.Jobs, std.sys.Cloc
     let (now, ids): (u64, Vec<u64>) = (std.sys.Clock.now(), [])
     Store.change { mut w => for r in w.running { ids.push(r.id) } }
     for id in ids {
-        let total = abdm.live.downloaded(id)
+        let total = 0u64
+        abdm.live.change(id) { mut j => j.parts.sampled = now; total = j.downloaded() }
         Store.change { mut w => if w.run_of(id) is .Some(r) { w.running[r].meter.add(now, total) } }
     }
     ids

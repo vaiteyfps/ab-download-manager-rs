@@ -22,7 +22,20 @@ pub fn colours(dark: bool) -> Colours {
         good: if dark { 0xFF14A600 } else { 0xFF0D6B00 }, caution: 0xFFFFBE56, bad: if dark { 0xFFFF5757 } else { 0xFFC22626 }, busy: 0xFF2F77D4
     }
 }
-pub fn of(p: abdm.pane.Pane) -> Colours { colours(p.theme.dark) }
+pub fn of(p: abdm.pane.Pane) -> Colours {
+    let c = colours(p.theme.dark)
+    if p.theme.oled {
+        c.background = p.theme.window
+        c.surface = p.theme.surface_2
+        c.field = abdm.paint.with_alpha(c.surface, 0.5)
+    }
+    if p.theme.oled || p.theme.custom {
+        c.blue = p.theme.accent
+        c.violet = p.theme.accent_2
+        c.link = p.theme.accent_ink
+    }
+    c
+}
 
 /// The text again, as strong as this.
 pub fn Colours.faded(c: Colours, alpha: f64) -> u32 { abdm.paint.with_alpha(c.text, alpha) }

@@ -154,6 +154,34 @@ pub fn List.those(l: List, ids: Vec<u64>, are: abdm.manager.Snapshot -> bool) ->
     found
 }
 
+/// An ordinary progress tick cannot affect grouping, visibility or ordering under these sorts.
+pub fn List.progress_only(l: List, changes: Vec<abdm.manager.Snapshot>) -> bool needs { std.sys.Clock } {
+    if changes.is_empty() || changes.len() > 32 || l.day != today() { return false }
+    if l.view.sort != .Date && l.view.sort != .Name && l.view.sort != .Site { return false }
+    for d in changes {
+        if l.entries.get_view(d.id) is .Some(e) {
+            let old = e.download
+            if e.row.state != .Running || abdm.state.of(d) != .Running || old.name != d.name || old.link != d.link ||
+               old.folder != d.folder || old.queue_id != d.queue_id || e.date != date_of(d) { return false }
+        } else { return false }
+    }
+    true
+}
+
+pub fn List.update_progress(mut l: List, move d: abdm.manager.Snapshot) -> Row needs { std.sys.Clock } {
+    let id = d.id
+    let e = entry(d)
+    let row = e.row.clone()
+    l.entries.insert(id, e)
+    row
+}
+
+pub fn List.totals(l: List) -> abdm.totals.Totals {
+    let t = abdm.totals.Totals {}
+    for e in l.entries.values_view() { t.add(e.download) }
+    t
+}
+
 /// Returns the downloads that have just finished. They stay where they are, for the moment of finishing, until `settle` is called.
 pub fn List.downloads_changed(mut l: List, move changed: Vec<abdm.manager.Snapshot>, removed: Vec<u64>) -> Vec<u64> needs { std.sys.Clock } {
     let finished: Vec<u64> = []
@@ -404,6 +432,7 @@ pub fn List.rows(l: List) -> Vec<Row> {
 
 /// The selected downloads, from the top.
 pub fn List.selected(l: List) -> Vec<u64> {
+    if l.chosen.len() == 0 { return [] }
     let ids: Vec<u64> = []
     for id in l.order { if l.chosen.contains(id) { ids.push(id) } }
     ids

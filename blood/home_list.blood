@@ -148,28 +148,69 @@ priv fn height_of(r: abdm.listing.Row, flat: f64) -> (f64, f64, f64, f64) {
 
 priv fn full_height(r: abdm.listing.Row) -> f64 { let (a, b, c, d) = height_of(r, if r.joined { 1.0 } else { 0.0 }); a + b + c + d }
 
+/// Prefix heights are rebuilt with the rows, never for a mouse move or scroll.
+fn row_offsets(rows: Vec<abdm.listing.Row>) -> Vec<f64> {
+    let offsets = Vec.with_capacity<f64>(rows.len()+1)
+    let at = 0.0f64
+    offsets.push(at)
+    for row in rows { at += full_height(row); offsets.push(at) }
+    offsets
+}
+
+priv fn Home.offset(h: Home, row: u64) -> f64 { if h.theme_choice == 4 { row.to_f64()*27.0 } else { h.offsets[row] } }
+
+test "seek directly to the visible cards or Classic rows in a long list" {
+    provide { std.sys.Host } {
+        let ds: Vec<abdm.manager.Snapshot> = []
+        for i in 0..10_000u64 {
+            let d = abdm.state.sample()
+            d.id = i + 1
+            if i == 6788 { d.status = .Downloading; d.activity = .Receiving }
+            ds.push(d)
+        }
+        let h = home(abdm.listing.new(abdm.listing.View {}, ds, [], []))
+        assert h.first_visible(h.offset(9500)) == 9500
+        assert h.first_visible(h.offset(9500) - 0.5) == 9499
+        let d = h.list.get(6789) ?? abdm.state.sample()
+        d.speed = 54321
+        assert h.list.progress_only([d.clone()])
+        h.downloads_changed([d.clone()], [], 100.0, false)
+        assert h.totals.speed == 54321
+        assert h.rows[h.list.row_of(6789) ?? 0].rate == abdm.words.rate(54321)
+        h.list.sort_by(.Speed)
+        assert !h.list.progress_only([d])
+        h.theme_choice = 4
+        assert h.first_visible(9500.0 * 27.0 + 1.0) == 9500
+    }
+}
+
+priv fn Home.first_visible(h: Home, offset: f64) -> u64 {
+    let (low,high) = (0u64,h.rows.len())
+    while low < high {
+        let mid = low + (high-low)/2
+        if h.offset(mid+1) <= offset { low = mid+1 } else { high = mid }
+    }
+    low
+}
+
 /// Scroll so far that a row is in view.
 priv fn Home.show_row(mut h: Home, mut p: abdm.pane.Pane, row: u64, height: f64) {
-    let top: f64 = 0.0
-    for i in 0..std.num.min(row, h.rows.len()) { top += if h.theme_choice == 4 { 27.0 } else { full_height(h.rows[i]) } }
     if row >= h.rows.len() { return }
-    let bottom = top + if h.theme_choice == 4 { 27.0 } else { full_height(h.rows[row]) }
+    let (top,bottom) = (h.offset(row),h.offset(row+1))
     let at = p.scroll_place("list")
     if top < at { p.scroll_to("list", top, 0.0) } else if bottom > at + height { p.scroll_to("list", bottom - height, 0.0) }
 }
 
 priv fn Home.show_cards(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect) -> Option<Press> needs { abdm.letters.Gdi, std.sys.Clock } {
-    let heights = Vec.with_capacity<f64>(h.rows.len())
-    let all: f64 = 0.0
-    for r in h.rows { let v = if h.theme_choice == 4 { 27.0 } else { full_height(r) }; heights.push(v); all += v }
-    let s = p.scroll("list", area, all)
+    let s = p.scroll("list",area,h.offset(h.rows.len()))
     let press: Option<Press> = .None
-    let y = s.y
+    let first = h.first_visible(area.y-s.y)
+    let y = s.y+h.offset(first)
     let coming = Map.new<u64, f64>()
     let rows = std.mem.replace(mut h.rows, [])
-    for i in 0..rows.len() {
+    for i in first..rows.len() {
         if y >= area.bottom() { break }
-        if y + heights[i] > area.y {
+        if y + h.offset(i+1)-h.offset(i) > area.y {
             let r = rows[i].clone()
             // The cards come in one after the other when another view opens.
             let start = h.coming.lookup(r.id) ?? if p.now - h.arrived < 500.0 { p.now + 16.0 + std.num.min(i, 9).to_f64() * 28.0 } else if r.settling { p.now + 16.0 } else { -1.0e9 }
@@ -178,7 +219,7 @@ priv fn Home.show_cards(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rec
             let high = h.show_card(mut p, r, i, area, y, start, mut press)
             // While a card becomes flat, those below it come closer.
             y += high
-        } else { y += heights[i] }
+        } else { y += h.offset(i+1)-h.offset(i) }
     }
     if h.rows.is_empty() { h.rows = rows }
     h.coming = coming
@@ -197,7 +238,7 @@ priv fn Home.show_card(mut h: Home, mut p: abdm.pane.Pane, r: abdm.listing.Row, 
             p.set_focus("list")
         }
         if p.double_clicked(id) { h.run_for([r.id], .Activate, 0) }
-        classic_line(mut p,r,cell,index,p.hover(id))
+        classic_line(h.widths,mut p,r,cell,index,p.hover(id))
         return 27.0
     }
     // A card becomes a row in the block of its day.

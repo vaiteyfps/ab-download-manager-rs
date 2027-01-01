@@ -5,6 +5,7 @@ namespace abdm.theme
 @derive(Copy)
 pub struct Theme {
     pub dark: bool
+    pub oled: bool = false, pub custom: bool = false
     // Surfaces, from the window up to what floats above it.
     pub window: u32, pub panel: u32, pub surface: u32, pub surface_2: u32, pub surface_3: u32, pub floating: u32, pub line: u32, pub line_2: u32
     pub text: u32, pub muted: u32, pub faint: u32
@@ -14,6 +15,42 @@ pub struct Theme {
     pub fill: u32, pub fill_2: u32, pub fill_bad: u32
     pub good: u32, pub caution: u32, pub bad: u32, pub info: u32, pub busy: u32
     pub hover: u32, pub press: u32, pub scrim: u32, pub shadow: u32
+}
+
+pub fn hex_color(text: str) -> Option<u32> {
+    if text.len() != 7 || !text.starts_with("#") { return .None }
+    let rgb = 0u32
+    for i in 1..7u64 {
+        let digit = abdm.names.hex(text.byte(i))
+        if digit > 15 { return .None }
+        rgb = rgb * 16 + digit.to_u32()
+    }
+    .Some(rgb | 0xFF000000)
+}
+
+pub fn styled(dark_mode: bool, app: abdm.settings.Behavior) -> Theme {
+    let t = match app.theme {
+        .Blood => alternate(true)
+        .Classic => alternate(false)
+        .Oled => {
+            let o = dark()
+            o.oled = true; o.window = 0xFF000000; o.panel = o.window
+            o.surface = 0xFF09090B; o.surface_2 = 0xFF121214; o.surface_3 = 0xFF232327; o.floating = 0xFF161619
+            o.accent = 0xFF20D6BB; o.accent_2 = 0xFF49B6FF; o.accent_ink = 0xFF51E4CA
+            o.fill = 0xFF00675C; o.fill_2 = 0xFF07558E
+            o
+        }
+        _ => if dark_mode { dark() } else { light() }
+    }
+    if hex_color(app.accent) is .Some(c) {
+        t.custom = true
+        t.accent = c
+        t.accent_2 = abdm.paint.mix(c, if t.dark { 0xFFFFFFFF } else { 0xFF000000 },0.24)
+        t.accent_ink = abdm.paint.mix(c, if t.dark { 0xFFFFFFFF } else { 0xFF000000 },0.44)
+        t.fill = abdm.paint.mix(c,0xFF000000,0.48)
+        t.fill_2 = abdm.paint.mix(t.fill,0xFF000000,0.15)
+    }
+    t
 }
 
 pub fn dark() -> Theme {

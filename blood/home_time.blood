@@ -5,6 +5,21 @@ struct Transition { ids: Vec<u64>, at: f64, arriving: bool = false }
 
 /// The app supplies changes as they arrive, on the same time base as Pane.begin.
 pub fn Home.downloads_changed(mut h: Home, move changed: Vec<abdm.manager.Snapshot>, removed: Vec<u64>, now: f64, calm: bool) needs { std.sys.Clock } {
+    if removed.is_empty() && h.list.progress_only(changed) {
+        for d in move changed {
+            let row = h.list.update_progress(d)
+            if h.list.row_of(row.id) is .Some(i) {
+                row.selected = h.rows[i].selected
+                row.heading = h.rows[i].heading.clone()
+                row.first = h.rows[i].first
+                row.last = h.rows[i].last
+                h.rows[i] = row
+            }
+        }
+        h.totals = h.list.totals()
+        h.update_details()
+        return
+    }
     let ids = h.list.downloads_changed(changed,removed)
     if !ids.is_empty() {
         if calm { h.list.settle(ids); h.list.end_settling(ids) }

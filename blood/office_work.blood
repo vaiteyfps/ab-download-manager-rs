@@ -19,18 +19,22 @@ pub fn work() needs { Tools } {
     scope {
         // Each job gets a task of its own. Tasks that only wait for jobs would cost a megabyte each.
         let busy: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let news = feed()
         let updates = plan_from(std.sys.Clock.now())
         while !is_leaving() {
-            let has_room = busy.len() < AT_ONCE
-            if !has_room { let _ = try std.tasks.sleep(std.time.millis(20)) }
-            let is_wanted = has_room && Office.is_wanted(if busy.is_empty() { 1_000_000_000 } else { 200_000_000 })
+            let wait = news.poll(std.sys.Clock.now())
             if updates.is_time(std.sys.Clock.now(), { => abdm.manager.settings().updates.auto_check }) { Office.give(.CheckForUpdates) }
             let i = 0u64
             while i < busy.len() {
                 if !std.tasks.Task.is_finished(busy[i]) { i += 1; continue }
                 if busy.try_remove(i) is .Some(done) { std.tasks.Task.join_ok(move done) }
             }
-            if is_wanted { busy.push(fork { if Office.take() is .Some(job) { carry_out(job) } }) }
+            if busy.len() < AT_ONCE && Office.is_wanted(0) {
+                busy.push(fork { if Office.take() is .Some(job) { carry_out(job) } })
+            } else {
+                let timeout = if busy.len() == AT_ONCE { 20_000_000u64 } else if busy.is_empty() { wait } else { 200_000_000u64 }
+                abdm.manager.Store.wait_event(std.num.min(wait, timeout))
+            }
         }
         for t in move busy { std.tasks.Task.join_ok(move t) }
     }

@@ -118,7 +118,7 @@ pub shareable service Office {
     fn unlock_settings()
 }
 
-pub layer Office.Live: Office {
+pub layer Office.Live: Office needs { abdm.manager.Store } {
     let messages: std.sync.Shared<std.sync.Mutex<Vec<News>>> = std.sync.Shared.new_mutex<Vec<News>>([])
     let jobs: std.sync.Shared<std.sync.Mutex<Vec<Work>>> = std.sync.Shared.new_mutex<Vec<Work>>([])
     let common: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
@@ -129,8 +129,9 @@ pub layer Office.Live: Office {
     fn give(item: Work) {
         std.sync.Shared.with_mutex<Vec<Work>, ()>(jobs) { mut all => all.push(item.clone()) }
         bell.release(1)
+        abdm.manager.Store.signal_event()
     }
-    fn is_wanted(ns: u64) -> bool { bell.acquire_timeout(1, std.time.nanos(ns)) }
+    fn is_wanted(ns: u64) -> bool { if ns == 0 { bell.try_acquire_one() } else { bell.acquire_timeout(1, std.time.nanos(ns)) } }
     fn take() -> Option<Work> { std.sync.Shared.with_mutex<Vec<Work>, Option<Work>>(jobs) { mut all => (try all.remove(0)).ok() } }
     fn state(f: (mut State) -> ()) { std.sync.Shared.with_mutex<State, ()>(common) { mut s => f(mut s) } }
     fn lock_settings() { turn.acquire(1) }
@@ -188,7 +189,7 @@ pub fn waiting() -> Option<u64> needs { Office, std.sys.Clock } {
 }
 
 test "news and work keep their order, and changes wait for their turn" {
-    provide { std.sys.Host, Office.Live, abdm.desktop.Port } {
+    provide { std.sys.Host, abdm.manager.Store.Live, Office.Live, abdm.desktop.Port } {
         tell(.Show)
         tell(.Queues)
         let news = Office.collect()
@@ -202,7 +203,7 @@ test "news and work keep their order, and changes wait for their turn" {
 }
 
 test "news wake the windows" {
-    provide { std.sys.Host, Office.Live, abdm.desktop.Port } {
+    provide { std.sys.Host, abdm.manager.Store.Live, Office.Live, abdm.desktop.Port } {
         let port = abdm.desktop.open_port()
         defer { let _ = abdm.desktop.Port.close(port) }
         Office.state { mut s => s.port = port }
@@ -213,7 +214,7 @@ test "news wake the windows" {
 }
 
 test "a download waits for its new address, until it has one" {
-    provide { std.sys.Host, Office.Live } {
+    provide { std.sys.Host, abdm.manager.Store.Live, Office.Live } {
         assert waiting() is .None
         wait_for_address(.Some(7))
         assert waiting() == .Some(7)
