@@ -183,7 +183,8 @@ pub fn read_deep_link(link: str) -> Request fails { Refusal } {
     if url.scheme != "abdm" { fail bad_request("it is not an abdm:// link") }
     // The action is the host in `abdm://add?...` and the path in `abdm:add?...`.
     let action = if url.host.is_empty() { url.path.replace("/", "") } else { url.host.clone() }
-    if action.lower() != "add" { fail bad_request("unsupported action \"$action\"") }
+    // Not which one: the refusal is shown, and any page can write something there.
+    if action.lower() != "add" { fail bad_request("it asks for something this app cannot do") }
     let query = url.query ?? ""
     let .Some(data) = last_value(query, "data") else { fail bad_request("it has no data") }
     let coded = (last_value(query, "b64") ?? "").lower()
@@ -317,5 +318,8 @@ test "the extension's link keeps its request id" {
 
 test "bad links are refused" {
     for link in ["abdm://delete?data=x", "abdm://add", "abdm://add?data=notjson", "abdm://add?data=%7B%22items%22%3A%5B%5D%7D", "https://add?data=x", "abdm://add?data=${"a".repeat(LONGEST_DEEP_LINK)}"] { assert (try read_deep_link(link)) is .Err(_) }
+    for link in ["abdm://SECRET?data=x", "abdm:SECRET?data=x"] {
+        assert match try read_deep_link(link) { .Ok(_) => false, .Err(refusal) => refusal.reason == "it asks for something this app cannot do" }
+    }
     assert is_deep_link("AbDm://x") && !is_deep_link("abdm") && !is_deep_link("abdm:") && !is_deep_link("\u{e9}")
 }
