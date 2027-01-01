@@ -1,10 +1,11 @@
 //! The entries of the main window's menus.
 
-use super::super::{renew, status};
-use super::commands::{THEMES, WHEN_DONE};
+use super::super::{file_kind, renew, status, text};
+use super::commands::{CONNECTIONS, LIMITS, THEMES, WHEN_DONE};
+use super::list::Pick;
 use super::{Command, Glyph, Main, MenuEntry, MenuKind, SortBy, to_i32, to_index};
 use crate::app::app;
-use abdm_core::{DownloadSnapshot, DownloadStatus};
+use abdm_core::{DownloadSnapshot, DownloadStatus, Settings};
 
 fn entry(glyph: Glyph, title: &str, command: Command) -> MenuEntry {
     MenuEntry { glyph, title: title.into(), command, ..MenuEntry::default() }
@@ -72,6 +73,21 @@ impl Main {
                 };
                 ("Move to queue", queues.map(entry).collect())
             }
+            MenuKind::MoveToFolder => ("Move to folder", folder_menu(&app().manager.settings())),
+            MenuKind::Limit => ("Speed limit for each", limit_menu(list.in_common(|download| download.speed_limit))),
+            MenuKind::Connections => {
+                let current = list.in_common(|download| download.connections);
+                ("Connections, from the next start on", connections_menu(current))
+            }
+            MenuKind::Copy => (
+                "Copy",
+                vec![
+                    key(entry(Glyph::Link, "Addresses", Command::CopyLink), "Ctrl+C"),
+                    entry(Glyph::Document, "File names", Command::CopyNames),
+                    entry(Glyph::Folder, "File locations", Command::CopyPlaces),
+                ],
+            ),
+            MenuKind::Select => ("Select", select_menu()),
             MenuKind::WhenDone => {
                 let current = app().power.when_done();
                 let choices = WHEN_DONE.iter().enumerate();
@@ -97,15 +113,21 @@ fn download_menu(selected: &[&DownloadSnapshot], has_queues: bool) -> Vec<MenuEn
     let any = |can: fn(&DownloadSnapshot) -> bool| selected.iter().any(|download| can(download));
     let is_one = selected.len() == 1;
     let mut entries = Vec::new();
-    if any(|download| download.status == DownloadStatus::Completed) {
-        entries.push(enabled(key(entry(Glyph::Open, "Open", Command::Open), "Enter"), is_one));
-        entries.push(enabled(entry(Glyph::Program, "Open with…", Command::OpenWith), is_one));
+    let has_finished = any(|download| download.status == DownloadStatus::Completed);
+    let has_unfinished = any(|download| download.status != DownloadStatus::Completed);
+    if is_one && has_finished {
+        entries.push(key(entry(Glyph::Open, "Open", Command::Open), "Enter"));
+        entries.push(entry(Glyph::Program, "Open with…", Command::OpenWith));
     }
-    entries.push(enabled(entry(Glyph::Folder, "Show in folder", Command::ShowInFolder), is_one));
+    entries.push(entry(Glyph::Folder, if is_one { "Show in folder" } else { "Show in their folders" }, Command::ShowInFolder));
     if is_one && any(status::is_extracted) {
         entries.push(entry(Glyph::BoxOpen, "Show extracted files", Command::ShowExtracted));
     }
-    entries.push(key(entry(Glyph::Link, if is_one { "Copy address" } else { "Copy addresses" }, Command::CopyLink), "Ctrl+C"));
+    entries.push(if is_one {
+        key(entry(Glyph::Link, "Copy address", Command::CopyLink), "Ctrl+C")
+    } else {
+        more(Glyph::Copy, "Copy", MenuKind::Copy)
+    });
 
     let mut running = Vec::new();
     if any(status::can_start) {
@@ -122,15 +144,72 @@ fn download_menu(selected: &[&DownloadSnapshot], has_queues: bool) -> Vec<MenuEn
         running.push(entry(Glyph::Link, "Get a new address…", Command::Renew));
     }
     running.push(entry(Glyph::Download, "Download again…", Command::DownloadAgain));
-    if has_queues && any(|download| download.status != DownloadStatus::Completed) {
-        running.push(more(Glyph::Layers, "Move to queue", MenuKind::MoveToQueue));
+    let mut moving = Vec::new();
+    if any(|download| download.status != DownloadStatus::Downloading) {
+        moving.push(more(Glyph::Folder, "Move to folder", MenuKind::MoveToFolder));
     }
-    entries.extend(running.into_iter().enumerate().map(|(index, entry)| if index == 0 { apart(entry) } else { entry }));
-
-    entries.push(apart(enabled(key(entry(Glyph::Info, "Details", Command::Details), "Alt+Enter"), is_one)));
-    let delete = key(entry(Glyph::Trash, "Delete…", Command::Delete), "Del");
-    entries.push(apart(MenuEntry { danger: true, ..delete }));
+    if has_queues && has_unfinished {
+        moving.push(more(Glyph::Layers, "Move to queue", MenuKind::MoveToQueue));
+    }
+    if has_unfinished {
+        moving.push(more(Glyph::Gauge, "Speed limit", MenuKind::Limit));
+        moving.push(more(Glyph::Link, "Connections", MenuKind::Connections));
+    }
+    let mut last = vec![more(Glyph::List, "Select", MenuKind::Select)];
+    if is_one {
+        last.push(key(entry(Glyph::Info, "Details", Command::Details), "Alt+Enter"));
+    }
+    let mut delete = vec![key(entry(Glyph::Trash, "Delete…", Command::Delete), "Del")];
+    if has_finished {
+        delete.push(key(entry(Glyph::TrashDone, "Delete with files…", Command::DeleteWithFiles), "Shift+Del"));
+    }
+    let delete = delete.into_iter().map(|entry| MenuEntry { danger: true, ..entry }).collect();
+    for group in [running, moving, last, delete] {
+        entries.extend(group.into_iter().enumerate().map(|(index, entry)| if index == 0 { apart(entry) } else { entry }));
+    }
     entries
+}
+
+/// Where the files can go: a folder to choose, or that of a category.
+fn folder_menu(settings: &Settings) -> Vec<MenuEntry> {
+    let other = choice(Glyph::Folder, "Choose a folder…", Command::MoveToFolder, 0, false);
+    let categories = (1..).zip(&settings.categories).map(|(index, category)| {
+        let glyph = super::list::kind_glyph(file_kind::of_category(category));
+        let entry = choice(glyph, &category.name, Command::MoveToFolder, index, false);
+        if index == 1 { apart(entry) } else { entry }
+    });
+    [other].into_iter().chain(categories).collect()
+}
+
+fn limit_menu(current: Option<u64>) -> Vec<MenuEntry> {
+    let entry = |(index, limit): (usize, &u64)| {
+        let title = if *limit == 0 { "No limit".to_owned() } else { text::rate(*limit) };
+        choice(Glyph::Gauge, &title, Command::SetLimit, index, current == Some(*limit))
+    };
+    LIMITS.iter().enumerate().map(entry).collect()
+}
+
+fn connections_menu(current: Option<u32>) -> Vec<MenuEntry> {
+    let entry =
+        |(index, count): (usize, &u32)| choice(Glyph::Link, &count.to_string(), Command::SetConnections, index, current == Some(*count));
+    CONNECTIONS.iter().enumerate().map(entry).collect()
+}
+
+fn select_menu() -> Vec<MenuEntry> {
+    let entry = |(index, pick): (usize, &Pick)| {
+        let glyph = match pick {
+            Pick::All => Glyph::List,
+            Pick::None => Glyph::Close,
+            Pick::Others => Glyph::Refresh,
+            Pick::SameKind => Glyph::Tag,
+            Pick::SameSite => Glyph::Globe,
+            Pick::Finished => Glyph::CheckCircle,
+            Pick::Unfinished => Glyph::Clock,
+        };
+        let entry = choice(glyph, pick.name(), Command::SelectSome, index, false);
+        if *pick == Pick::All { key(entry, "Ctrl+A") } else { entry }
+    };
+    Pick::ALL.iter().enumerate().map(entry).collect()
 }
 
 fn more_menu(is_running: bool, has_finished: bool) -> Vec<MenuEntry> {
@@ -170,29 +249,62 @@ mod tests {
         let new = download();
         let finished = DownloadSnapshot { status: DownloadStatus::Completed, ..download() };
         let running = DownloadSnapshot { status: DownloadStatus::Downloading, downloaded: 5, ..download() };
-        let common = ["Copy address", "Details", "Delete…"];
+        let common = ["Copy address", "Details", "Select", "Delete…"];
         for (download, offered, missing) in [
-            (&new, vec!["Start", "Get a new address…", "Move to queue"], vec!["Open", "Pause", "Start over"]),
+            (
+                &new,
+                vec!["Start", "Get a new address…", "Move to queue", "Move to folder", "Speed limit"],
+                vec!["Open", "Pause", "Start over", "Delete with files…"],
+            ),
             (
                 &finished,
-                vec!["Open", "Open with…", "Download again…"],
-                vec!["Start", "Pause", "Start over", "Get a new address…", "Move to queue"],
+                vec!["Open", "Open with…", "Download again…", "Move to folder", "Delete with files…"],
+                vec!["Start", "Pause", "Start over", "Get a new address…", "Move to queue", "Speed limit"],
             ),
-            (&running, vec!["Pause", "Start over"], vec!["Open", "Resume", "Start"]),
+            (&running, vec!["Pause", "Start over", "Connections"], vec!["Open", "Resume", "Start", "Move to folder"]),
         ] {
             let titles = titles(&[download]);
             assert!(offered.iter().chain(&common).all(|title| titles.iter().any(|shown| shown == title)), "{titles:?}");
             assert!(!missing.iter().any(|title| titles.iter().any(|shown| shown == title)), "{titles:?}");
         }
         let both = titles(&[&finished, &running]);
-        assert!(both.contains(&"Copy addresses".into()) && !both.contains(&"Details".into()) && !both.contains(&"Open".into()));
+        let expected = [
+            "Show in their folders",
+            "Copy",
+            "Pause",
+            "Start over",
+            "Download again…",
+            "Move to folder",
+            "Move to queue",
+            "Speed limit",
+            "Connections",
+            "Select",
+            "Delete…",
+            "Delete with files…",
+        ];
+        assert_eq!(both, expected);
+    }
+
+    #[test]
+    fn the_menus_behind_it_offer_the_same_as_the_commands_do() {
+        let folders = folder_menu(&Settings::default());
+        assert_eq!(
+            (folders[0].title.as_str(), folders[0].argument, folders[1].argument, folders[1].apart),
+            ("Choose a folder…", 0, 1, true)
+        );
+        assert_eq!(folders.len(), Settings::default().categories.len() + 1);
+        let limits = limit_menu(Some(1 << 20));
+        let chosen: Vec<&str> = limits.iter().filter(|entry| entry.checked).map(|entry| entry.title.as_str()).collect();
+        assert_eq!((limits[0].title.as_str(), chosen), ("No limit", vec!["1 MB/s"]));
+        assert!(!connections_menu(None).iter().any(|entry| entry.checked) && connections_menu(Some(8))[3].checked);
+        assert_eq!(select_menu()[0].shortcut, "Ctrl+A");
     }
 
     #[test]
     fn groups_begin_where_the_kind_of_entry_changes() {
         let entries = download_menu(&[&download()], false);
         let first: Vec<&str> = entries.iter().filter(|entry| entry.apart).map(|entry| entry.title.as_str()).collect();
-        assert_eq!(first, ["Start", "Details", "Delete…"]);
+        assert_eq!(first, ["Start", "Move to folder", "Select", "Delete…"]);
     }
 
     #[test]

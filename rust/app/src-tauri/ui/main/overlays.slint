@@ -11,7 +11,9 @@ component MenuRow inherits Rectangle {
     callback chosen();
     property <color> ink: root.entry.disabled ? Theme.faint.with-alpha(0.7) : root.entry.danger ? Theme.bad : Theme.text;
 
-    height: root.entry.apart ? 45px : 36px;
+    // The Classic look is denser, like the menus of Windows.
+    property <length> high: Theme.classic ? 28px : 36px;
+    height: root.entry.apart ? root.high + 9px : root.high;
     accessible-role: button;
     accessible-label: root.entry.title;
     accessible-enabled: !root.entry.disabled;
@@ -27,8 +29,8 @@ component MenuRow inherits Rectangle {
     }
     Rectangle {
         y: root.height - self.height;
-        height: 36px;
-        border-radius: 9px;
+        height: root.high;
+        border-radius: Theme.classic ? 5px : 9px;
         background: touch.pressed ? Theme.press : root.current && !root.entry.disabled ? (root.entry.danger ? Theme.bad.with-alpha(0.14) : Theme.hover) : transparent;
         touch := TouchArea {
             enabled: !root.entry.disabled;
@@ -151,7 +153,7 @@ export component MenuLayer inherits Rectangle {
         width: max(236px, column.min-width);
         height: column.min-height;
         opacity: root.here;
-        border-radius: 14px;
+        border-radius: Theme.classic ? 8px : 14px;
         background: Theme.floating;
         border-width: 1px;
         border-color: Theme.line-2;

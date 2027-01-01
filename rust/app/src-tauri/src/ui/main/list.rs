@@ -159,6 +159,39 @@ pub(super) struct List {
     selected: HashSet<DownloadId>,
     /// Where a selection with the shift key begins, and where the arrow keys are.
     anchor: Option<DownloadId>,
+    /// What stays selected while the mouse is dragged over the rows.
+    kept: HashSet<DownloadId>,
+}
+
+/// What the menu "Select" chooses from the downloads that are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pick {
+    All,
+    None,
+    /// Everything that is not selected now.
+    Others,
+    /// Everything of the same kind as what is selected, or from the same site.
+    SameKind,
+    SameSite,
+    Finished,
+    Unfinished,
+}
+
+impl Pick {
+    pub(super) const ALL: [Self; 7] =
+        [Self::All, Self::None, Self::Others, Self::SameKind, Self::SameSite, Self::Finished, Self::Unfinished];
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::None => "None",
+            Self::Others => "All others instead",
+            Self::SameKind => "Same file type",
+            Self::SameSite => "Same website",
+            Self::Finished => "All finished",
+            Self::Unfinished => "All unfinished",
+        }
+    }
 }
 
 impl List {
@@ -173,6 +206,7 @@ impl List {
             order: Vec::new(),
             selected: HashSet::new(),
             anchor: None,
+            kept: HashSet::new(),
         };
         list.arrange();
         list
@@ -518,6 +552,34 @@ impl List {
         self.selected.clear();
     }
 
+    pub(super) fn pick(&mut self, pick: Pick) {
+        let of_selected = |what: fn(&Entry) -> String| -> HashSet<String> {
+            self.selected.iter().filter_map(|id| self.downloads.get(id)).map(what).collect()
+        };
+        let kind = |entry: &Entry| format!("{:?}", entry.row.kind);
+        let site = |entry: &Entry| entry.site.clone();
+        let (kinds, sites) = (of_selected(kind), of_selected(site));
+        let fits = |id: &DownloadId| {
+            self.downloads.get(id).is_some_and(|entry| match pick {
+                Pick::All => true,
+                Pick::None => false,
+                Pick::Others => !self.selected.contains(id),
+                Pick::SameKind => kinds.contains(&kind(entry)),
+                Pick::SameSite => sites.contains(&site(entry)),
+                Pick::Finished => entry.download.status == DownloadStatus::Completed,
+                Pick::Unfinished => entry.download.status != DownloadStatus::Completed,
+            })
+        };
+        self.selected = self.order.iter().copied().filter(fits).collect();
+    }
+
+    /// What all selected downloads have in common, if it is the same for all of them.
+    pub(super) fn in_common<T: PartialEq>(&self, what: impl Fn(&DownloadSnapshot) -> T) -> Option<T> {
+        let mut all = self.selected.iter().filter_map(|id| self.get(*id)).map(what);
+        let first = all.next()?;
+        all.all(|other| other == first).then_some(first)
+    }
+
     /// The row where a download is shown.
     pub(super) fn row_of(&self, id: DownloadId) -> Option<usize> {
         self.order.iter().position(|shown| *shown == id)
@@ -541,6 +603,33 @@ impl List {
             }
             Keys { .. } => self.select_only(id),
         }
+        self.kept = if keys.control { self.selected.clone() } else { HashSet::new() };
+    }
+
+    /// The mouse was pressed below the last row.
+    pub(super) fn press_nothing(&mut self, keys: Keys) {
+        if !keys.control && !keys.shift {
+            self.selected.clear();
+        }
+        self.anchor = None;
+        self.kept = self.selected.clone();
+    }
+
+    /// The mouse is dragged from where it was pressed to this row: everything between is selected, and no
+    /// more when it comes back. Returns whether that changed something.
+    pub(super) fn drag(&mut self, row: i32) -> bool {
+        let Some(last) = self.order.len().checked_sub(1) else { return false };
+        let to = usize::try_from(row).unwrap_or(0);
+        let from = self.anchor.and_then(|anchor| self.row_of(anchor));
+        let mut selected = self.kept.clone();
+        // From below the last row, it only begins once it gets to that one.
+        if from.is_some() || to <= last {
+            let (from, to) = (from.unwrap_or(last), to.min(last));
+            selected.extend(self.order.get(from.min(to)..=from.max(to)).unwrap_or_default());
+        }
+        let has_changed = selected != self.selected;
+        self.selected = selected;
+        has_changed
     }
 
     /// The menu of a row is about it alone, unless it belongs to the selection.
@@ -660,7 +749,7 @@ pub(super) fn row(download: &DownloadSnapshot, selected: bool) -> DownloadRow {
         progress: status::progress(download).unwrap_or(-1.0),
         percent: status::percent(download).unwrap_or_default().into(),
         status: status::words(download).into(),
-        amount: status::amount(download).into(),
+        amount: status::whole(download).into(),
         eta: download.eta_seconds.map_or_default(text::left).into(),
         detail: details.join("  ·  ").into(),
         rate: if state == DownloadState::Running { text::rate(download.speed).into() } else { SharedString::default() },
@@ -866,6 +955,61 @@ mod tests {
         assert_eq!(rows(&list), [2]);
         list.press(9, plain);
         assert_eq!(rows(&list), [2]);
+    }
+
+    #[test]
+    fn selecting_by_dragging() {
+        let mut list = list(&["a", "b", "c", "d", "e"]);
+        let rows = |list: &List| list.selected().into_iter().filter_map(|id| list.row_of(id)).collect::<Vec<_>>();
+        let (plain, control) = (Keys::default(), Keys { control: true, shift: false });
+        list.press(1, plain);
+        assert!(list.drag(3));
+        assert_eq!(rows(&list), [1, 2, 3]);
+        assert!(!list.drag(3), "the same row again");
+        assert!(list.drag(2));
+        assert_eq!(rows(&list), [1, 2], "it shrinks when the mouse comes back");
+        list.drag(-4);
+        assert_eq!(rows(&list), [0, 1], "also to the other side, and above the list");
+        list.drag(99);
+        assert_eq!(rows(&list), [1, 2, 3, 4]);
+        // With Ctrl, what was selected stays.
+        list.press(0, plain);
+        list.press(3, control);
+        list.drag(4);
+        assert_eq!(rows(&list), [0, 3, 4]);
+        // From the empty place below.
+        list.press_nothing(plain);
+        list.drag(7);
+        assert_eq!(rows(&list), [0; 0]);
+        list.drag(3);
+        assert_eq!(rows(&list), [3, 4]);
+        // The menu of one of them is about all of them.
+        list.press_right(4);
+        assert_eq!(rows(&list), [3, 4]);
+        // What the drag began at is gone.
+        list.press(2, plain);
+        let gone = list.at(2).unwrap();
+        list.downloads_changed(Vec::new(), &[gone]);
+        list.drag(3);
+        assert_eq!(rows(&list), [3]);
+    }
+
+    #[test]
+    fn the_menu_selects_by_what_downloads_have_in_common() {
+        let mut downloads = files(&["a.zip", "b.mp4", "c.zip", "d.mp4"]);
+        downloads[1].link = "https://other.example.org/b".into();
+        downloads[2].status = DownloadStatus::Completed;
+        let mut list =
+            List::new(View { sort: SortBy::Name, ascending: true, ..View::default() }, downloads, Vec::new(), &Settings::default());
+        let mut picked = |pick| {
+            list.press(0, Keys::default());
+            list.pick(pick);
+            list.selected().into_iter().filter_map(|id| list.row_of(id)).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            Pick::ALL.map(&mut picked),
+            [vec![0, 1, 2, 3], vec![], vec![1, 2, 3], vec![0, 2], vec![0, 2, 3], vec![2], vec![0, 1, 3]]
+        );
     }
 
     #[test]

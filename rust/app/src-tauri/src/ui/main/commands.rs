@@ -1,7 +1,8 @@
 //! What the buttons, keys and menu entries of the main window do.
 
 use super::super::failures::needs_restart;
-use super::super::{actions, add, progress, renew, status};
+use super::super::{actions, add, background, message, progress, renew, spawn, status, text, window};
+use super::list::Pick;
 use super::settings::choose_theme;
 use super::{Command, Glyph, KEPT, Main, Page, SortBy, to_index};
 use crate::app::app;
@@ -9,10 +10,15 @@ use crate::files;
 use crate::incoming::Incoming;
 use crate::power::PowerAction;
 use abdm_core::{DownloadId, DownloadSnapshot, DownloadStatus, QueueId, Theme};
+use slint::ComponentHandle;
+use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Only so many windows open when many downloads are to be downloaded again.
 const MAX_AGAIN: usize = 6;
+/// Only so many folders open at once.
+const MAX_FOLDERS: usize = 5;
 
 impl Main {
     /// Do what a button, a key or a menu asks for, with the selected downloads.
@@ -34,9 +40,13 @@ impl Main {
             Command::Activate => self.activate(selected.first().copied()),
             Command::Open => self.each_finished(&selected, actions::open),
             Command::OpenWith => self.each_finished(&selected, |id| actions::with_file(id, files::open_with)),
-            Command::ShowInFolder => selected.first().copied().into_iter().for_each(actions::show_in_folder),
+            Command::ShowInFolder => self.one_of_each_folder(&selected).into_iter().for_each(actions::show_in_folder),
             Command::ShowExtracted => selected.first().into_iter().for_each(|id| actions::with_file(*id, files::show_extracted)),
-            Command::CopyLink => self.copy_links(&selected),
+            Command::CopyLink => self.copy(&selected, ("Address copied", "Addresses copied"), |download| download.link.clone()),
+            Command::CopyNames => self.copy(&selected, ("Name copied", "Names copied"), |download| download.name.clone()),
+            Command::CopyPlaces => self.copy(&selected, ("Location copied", "Locations copied"), |download| {
+                download.folder.join(&download.name).to_string_lossy().into_owned()
+            }),
             Command::Details => self.open_details(selected.first().copied()),
             Command::Resume => self.resume(&selected),
             Command::Pause => actions::pause(&self.those(&selected, status::can_pause)),
@@ -45,7 +55,17 @@ impl Main {
             Command::Renew => selected.first().copied().into_iter().for_each(renew::ask),
             Command::DownloadAgain => download_again(&selected),
             Command::MoveToQueue => self.move_to_queue(&selected, argument),
+            Command::MoveToFolder => self.move_to_folder(selected, argument),
+            Command::SetLimit => {
+                let Some(limit) = LIMITS.get(to_index(argument)) else { return };
+                self.change_each(&selected, |id| app().manager.set_speed_limit(id, *limit));
+            }
+            Command::SetConnections => {
+                let Some(count) = CONNECTIONS.get(to_index(argument)) else { return };
+                self.change_each(&selected, |id| app().manager.set_connections(id, *count));
+            }
             Command::Delete => actions::delete(selected),
+            Command::DeleteWithFiles => actions::delete_with_files(selected),
             Command::DeleteFinished => {
                 let list = self.list.borrow();
                 let finished = list.all().filter(|download| download.status == DownloadStatus::Completed);
@@ -53,6 +73,11 @@ impl Main {
             }
             Command::SelectAll => self.change_list(super::List::select_all),
             Command::SelectNone => self.change_list(super::List::select_none),
+            Command::SelectSome => {
+                if let Some(pick) = Pick::ALL.get(to_index(argument)) {
+                    self.change_list(|list| list.pick(*pick));
+                }
+            }
 
             Command::SortBy => {
                 if let Some(sort) = SortBy::ALL.get(to_index(argument)) {
@@ -131,13 +156,82 @@ impl Main {
         }
     }
 
-    fn copy_links(&self, selected: &[DownloadId]) {
+    /// Copy something about each download, one in a line. The words say so, for one and for several.
+    fn copy(&self, selected: &[DownloadId], (one, many): (&str, &str), what: impl Fn(&DownloadSnapshot) -> String) {
         let list = self.list.borrow();
-        let links: Vec<&str> = selected.iter().filter_map(|id| Some(list.get(*id)?.link.as_str())).collect();
-        if !links.is_empty() {
-            app().clipboard.copy(&links.join("\r\n"));
-            self.toast(Glyph::Copy, if links.len() == 1 { "Address copied" } else { "Addresses copied" });
+        let lines: Vec<String> = selected.iter().filter_map(|id| list.get(*id)).map(what).collect();
+        if !lines.is_empty() {
+            app().clipboard.copy(&lines.join("\r\n"));
+            self.toast(Glyph::Copy, if lines.len() == 1 { one } else { many });
         }
+    }
+
+    /// The first download in each folder, as far as so many folders should open.
+    fn one_of_each_folder(&self, selected: &[DownloadId]) -> Vec<DownloadId> {
+        let list = self.list.borrow();
+        let mut seen = HashSet::new();
+        let first = selected.iter().copied().filter(|id| list.get(*id).is_some_and(|download| seen.insert(download.folder.clone())));
+        first.take(MAX_FOLDERS).collect()
+    }
+
+    /// Change something about every unfinished download.
+    fn change_each(&self, selected: &[DownloadId], change: impl Fn(DownloadId) -> abdm_core::Result<()>) {
+        let unfinished = self.those(selected, |download| download.status != DownloadStatus::Completed);
+        if let Some(e) = unfinished.iter().filter_map(|id| change(*id).err()).last() {
+            self.complain(&e.to_string());
+        } else if !unfinished.is_empty() {
+            self.toast(Glyph::Check, &format!("{} changed", text::count(unfinished.len(), "download")));
+        }
+    }
+
+    /// Move downloads with their files: `choice` is 0 to ask for the folder, or the number of a category.
+    fn move_to_folder(self: &Rc<Self>, selected: Vec<DownloadId>, choice: i32) {
+        let Some(&first) = selected.first() else { return };
+        let main = Rc::clone(self);
+        spawn(async move {
+            let settings = app().manager.settings();
+            let folder = if let Some(index) = to_index(choice).checked_sub(1) {
+                settings.categories.get(index).map(|category| settings.folder_of(category))
+            } else {
+                let start = main.list.borrow().get(first).map_or(settings.default_folder, |download| download.folder.clone());
+                window::choose_folder(main.window.window(), &start).await
+            };
+            let Some(folder) = folder else { return };
+            // What runs stays where it is.
+            let (still, running): (Vec<_>, Vec<_>) = selected
+                .into_iter()
+                .partition(|id| main.list.borrow().get(*id).is_some_and(|download| download.status != DownloadStatus::Downloading));
+            if !still.is_empty() {
+                main.toast(Glyph::Folder, &format!("Moving {}…", text::count(still.len(), "download")));
+            }
+            let (mut moved, mut problems) = (0, Vec::new());
+            for id in still {
+                let (manager, to) = (Arc::clone(&app().manager), folder.clone());
+                match background(async move { manager.move_to_folder(id, &to).await }).await {
+                    Ok(()) => moved += 1,
+                    Err(e) => problems.push(e),
+                }
+            }
+            if !running.is_empty() {
+                problems.push(match running.len() {
+                    1 => "1 download still runs and stays where it is. Pause it first.".into(),
+                    many => format!("{many} downloads still run and stay where they are. Pause them first."),
+                });
+            }
+            if moved > 0 {
+                let name = folder.file_name().map_or_else(|| folder.display().to_string(), |name| name.to_string_lossy().into_owned());
+                main.toast(Glyph::Folder, &format!("{} moved to \"{name}\"", text::count(moved, "download")));
+            }
+            if !problems.is_empty() {
+                problems.dedup();
+                let more = problems.len().saturating_sub(4);
+                problems.truncate(4);
+                if more > 0 {
+                    problems.push(format!("…and {more} more."));
+                }
+                message::show("Not everything was moved", problems.join("\n"));
+            }
+        });
     }
 
     fn run_queue(&self, start: bool) {
@@ -179,6 +273,12 @@ fn download_again(selected: &[DownloadId]) {
         add::open(Some(Incoming::again(item)));
     }
 }
+
+/// What the menu offers as the speed limit of a download, in bytes per second. 0 is no limit.
+pub(super) const LIMITS: [u64; 8] = [0, 128 << 10, 256 << 10, 512 << 10, 1 << 20, 2 << 20, 5 << 20, 10 << 20];
+
+/// And as its number of connections.
+pub(super) const CONNECTIONS: [u32; 6] = [1, 2, 4, 8, 16, 32];
 
 /// What the PC can do when all downloads are finished.
 pub(super) const WHEN_DONE: [(PowerAction, &str, Glyph); 4] = [

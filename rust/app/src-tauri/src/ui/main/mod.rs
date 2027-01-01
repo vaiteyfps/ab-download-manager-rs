@@ -287,9 +287,20 @@ impl Main {
         let main = Rc::downgrade(self);
         downloads.on_press(move |control, shift| {
             if let Some(main) = main.upgrade() {
-                main.press(|list, row| list.press(row, Keys { control, shift }));
+                let keys = Keys { control, shift };
+                if main.touched.get().is_none() {
+                    main.change_list(|list| list.press_nothing(keys));
+                }
+                main.press(|list, row| list.press(row, keys));
             }
         });
+        downloads.on_drag(self.handler_with(|main, row: i32| {
+            let has_changed = main.list.borrow_mut().drag(row);
+            if has_changed {
+                main.show_list();
+                main.show_details();
+            }
+        }));
         let main = Rc::downgrade(self);
         downloads.on_move(move |by, extend| {
             if let Some(main) = main.upgrade() {
@@ -455,6 +466,7 @@ impl Main {
         downloads.set_shelf(list.view.shelf);
         downloads.set_title(list.title().into());
         downloads.set_sort_name(list.view.sort.name().into());
+        downloads.set_sort(SortBy::ALL.iter().position(|sort| *sort == list.view.sort).map_or(-1, to_i32));
         downloads.set_ascending(list.view.ascending);
         downloads.set_searching(list.is_searching());
         downloads.set_has_any(list.all().next().is_some());
@@ -508,6 +520,9 @@ impl Main {
         if was_active != totals.is_active() {
             self.paint_lights();
         }
+        let whole = totals.progress().filter(|_| totals.is_active());
+        live.set_progress(whole.map_or(-1.0, |progress| progress as f32));
+        live.set_percent(whole.map_or_default(|progress| format!("{:.0}%", (progress * 100.0).clamp(0.0, 100.0).floor())).into());
         live.set_headline(totals.headline().into());
         live.set_summary(totals.summary().into());
         live.set_left(totals.left().into());

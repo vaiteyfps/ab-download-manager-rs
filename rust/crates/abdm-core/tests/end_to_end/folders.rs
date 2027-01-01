@@ -93,3 +93,42 @@ async fn downloads_with_the_same_name_do_not_meet() {
     assert_eq!(app.names(), expected);
     assert!(expected.iter().all(|name| app.read(name) == file));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_move_with_their_files() {
+    let file = bytes(3 * 1024 * 1024);
+    let (app, server) = (App::new(), Server::start(&file).await);
+    let other = app.path("Other");
+    let finished = app.download(server.link("a.bin")).await.id;
+    app.write("Other/a.bin", b"the user's own file");
+    app.move_to_folder(finished, &other).await.unwrap();
+    let moved = app.get(finished).unwrap();
+    assert_eq!((moved.folder, moved.name.as_str()), (other.clone(), "a (1).bin"));
+    assert_eq!(app.read("Other/a (1).bin"), file);
+    assert_eq!(app.read("Other/a.bin"), b"the user's own file");
+    assert!(!app.path("a.bin").exists());
+    // There already.
+    app.move_to_folder(finished, &other).await.unwrap();
+    assert_eq!(app.get(finished).unwrap().name, "a (1).bin");
+
+    // What runs stays. Once it is paused, it moves with what there is of it, and goes on there.
+    let half = app.begin_slowly(server.link("b.bin"));
+    app.receiving(half).await;
+    assert!(app.move_to_folder(half, &other).await.unwrap_err().to_string().contains("while it runs"));
+    let before = app.paused(half).await.downloaded;
+    assert!(before > 0);
+    app.move_to_folder(half, &other).await.unwrap();
+    assert!(app.path("Other/b.bin.abdm-part").exists() && !app.path("b.bin.abdm-part").exists());
+    assert_eq!(app.get(half).unwrap().downloaded, before, "nothing is lost");
+    app.start(half).unwrap();
+    app.finished(half).await;
+    assert_eq!(app.read("Other/b.bin"), file);
+
+    // One that has not started only gets another folder, and that is saved.
+    let new = app.add(NewDownload { start: false, ..app.request(server.link("c.bin")) }).unwrap();
+    app.move_to_folder(new, &app.path("Not there yet")).await.unwrap();
+    assert!(app.move_to_folder(new, "not a full path".as_ref()).await.is_err());
+    let app = app.reopen().await;
+    assert_eq!(app.get(new).unwrap().folder, app.path("Not there yet"));
+    assert_eq!(app.get(finished).unwrap().folder, other);
+}

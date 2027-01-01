@@ -6,7 +6,7 @@ import { FileKind, KindTile } from "../kinds.slint";
 import { DownloadState, States } from "../state.slint";
 import { Pressable, Button, ButtonKind, IconButton, Bar, ListView } from "../controls.slint";
 import { Shell, Page, Command, Downloads, DownloadRow, Chip, Menus, MenuKind } from "model.slint";
-import { Toolbar, TableHead, TableLine, Footer } from "classic.slint";
+import { Desk, Toolbar, TableHead, TableLine, Footer } from "classic.slint";
 import { LivePanel } from "live.slint";
 
 component ChipButton inherits Pressable {
@@ -194,6 +194,9 @@ component Card inherits Rectangle {
     callback pressed-at(event: PointerEvent, at: Point);
     callback opened();
     callback more(at: Point);
+    // In the Classic view, one area over the whole list hears the mouse: a row that scrolls out of view
+    // while the mouse is dragged would be gone.
+    in property <bool> pointed;
 
     property <bool> hovered: touch.has-hover || main-button.has-hover || folder-button.has-hover || more-button.has-hover;
     property <bool> running: root.download.state == DownloadState.running || root.download.state == DownloadState.busy;
@@ -234,7 +237,7 @@ component Card inherits Rectangle {
         easing: ease-out;
     }
 
-    height: Theme.classic ? 27px : root.head + root.above + root.body + root.below;
+    height: Theme.classic ? Desk.row : root.head + root.above + root.body + root.below;
     accessible-role: list-item;
     accessible-label: root.download.name + ", " + root.download.status;
     accessible-item-selectable: true;
@@ -270,8 +273,9 @@ component Card inherits Rectangle {
         font-weight: 600;
         opacity: root.here;
     }
-    if Theme.classic: TableLine { item: root.download; hovered: touch.has-hover; line-index: root.index; }
+    if Theme.classic: TableLine { item: root.download; hovered: root.pointed; line-index: root.index; }
     touch := TouchArea {
+        enabled: !Theme.classic;
         y: Theme.classic ? 0px : root.head;
         height: parent.height - self.y;
         pointer-event(event) => {
@@ -696,7 +700,7 @@ export component DownloadsPage inherits Rectangle {
         if (root.press.button == PointerEventButton.right) {
             Downloads.press-right();
             Menus.at = root.pressed-point;
-            Menus.open(MenuKind.download);
+            Menus.open(Theme.classic && hand.from >= Downloads.rows.length ? MenuKind.more : MenuKind.download);
         } else if (root.press.button == PointerEventButton.left) {
             Downloads.press(root.press.modifiers.control, root.press.modifiers.shift);
         }
@@ -757,15 +761,15 @@ export component DownloadsPage inherits Rectangle {
                     } else if (event.text == Key.DownArrow) {
                         Downloads.move(1, event.modifiers.shift);
                     } else if (event.text == Key.PageUp) {
-                        if (Theme.classic) { Downloads.move(-max(1, floor(rows.visible-height / 27px)), event.modifiers.shift); } else { Downloads.page(rows.visible-height, false, event.modifiers.shift); }
+                        if (Theme.classic) { Downloads.move(-max(1, floor(rows.visible-height / Desk.row)), event.modifiers.shift); } else { Downloads.page(rows.visible-height, false, event.modifiers.shift); }
                     } else if (event.text == Key.PageDown) {
-                        if (Theme.classic) { Downloads.move(max(1, floor(rows.visible-height / 27px)), event.modifiers.shift); } else { Downloads.page(rows.visible-height, true, event.modifiers.shift); }
+                        if (Theme.classic) { Downloads.move(max(1, floor(rows.visible-height / Desk.row)), event.modifiers.shift); } else { Downloads.page(rows.visible-height, true, event.modifiers.shift); }
                     } else if (event.text == Key.Home) {
                         Downloads.move(-1000000, event.modifiers.shift);
                     } else if (event.text == Key.End) {
                         Downloads.move(1000000, event.modifiers.shift);
                     } else if (event.text == Key.Delete) {
-                        Shell.run(Command.delete, 0);
+                        Shell.run(event.modifiers.shift ? Command.delete-with-files : Command.delete, 0);
                     } else if (event.text == Key.Return) {
                         Shell.run(event.modifiers.alt ? Command.details : Command.activate, 0);
                     } else if (event.text == " ") {
@@ -791,6 +795,7 @@ export component DownloadsPage inherits Rectangle {
                         download: row;
                         index: i;
                         arriving: root.arriving;
+                        pointed: hand.has-hover && !hand.dragging && hand.at == i;
                         pressed-at(event, at) => {
                             Downloads.touch(i);
                             keys.focus();
@@ -805,6 +810,51 @@ export component DownloadsPage inherits Rectangle {
                             Menus.at = at;
                             Menus.open(MenuKind.download);
                         }
+                    }
+                }
+                hand := TouchArea {
+                    // The row under the mouse. It can be one that is not there.
+                    property <int> at: floor((self.mouse-y - rows.content-y) / Desk.row);
+                    property <int> from;
+                    property <bool> dragging;
+                    function follow() {
+                        // Not before the press itself has been heard.
+                        if (self.pressed && root.settled == root.presses && (self.dragging || self.at != self.from)) {
+                            self.dragging = true;
+                            Downloads.drag(self.at);
+                        }
+                    }
+                    x: 0;
+                    width: Theme.classic ? parent.width - 14px : 0px;
+                    enabled: Theme.classic;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down) {
+                            self.from = self.at;
+                            self.dragging = false;
+                            root.press = event;
+                            root.pressed-point = { x: self.absolute-position.x + self.mouse-x, y: self.absolute-position.y + self.mouse-y };
+                            Downloads.touch(self.at);
+                            keys.focus();
+                            root.presses += 1;
+                        } else if (event.kind != PointerEventKind.move) {
+                            self.dragging = false;
+                        }
+                    }
+                    moved => { self.follow(); }
+                    double-clicked => {
+                        if (self.at >= 0 && self.at < Downloads.rows.length) {
+                            Shell.run(Command.activate, 0);
+                        }
+                    }
+                }
+                // Beyond the upper or lower end, the list comes along.
+                Timer {
+                    property <length> beyond: hand.mouse-y < 0px ? hand.mouse-y : max(0px, hand.mouse-y - rows.visible-height);
+                    interval: 30ms;
+                    running: Theme.classic && hand.dragging && self.beyond != 0px;
+                    triggered => {
+                        rows.content-y = clamp(rows.content-y - clamp(self.beyond / 3, -Desk.row, Desk.row), min(0px, rows.visible-height - rows.content-height), 0px);
+                        hand.follow();
                     }
                 }
             }

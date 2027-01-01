@@ -70,6 +70,11 @@ pub(super) fn amount(download: &DownloadSnapshot) -> String {
     }
 }
 
+/// How large it is, or how much of it there is while nobody knows: "4.5 GB".
+pub(super) fn whole(download: &DownloadSnapshot) -> String {
+    download.content_length.map_or_else(|| amount(download), text::size)
+}
+
 /// Where it comes from, or what is special about it.
 pub(super) fn origin(download: &DownloadSnapshot) -> String {
     match (download.media_format, download.kind) {
@@ -135,6 +140,8 @@ mod tests {
         assert_eq!((progress(&running), percent(&running), amount(&running)), (None, None, "250 B".into()));
         running.content_length = Some(1000);
         assert_eq!((progress(&running), amount(&running)), (Some(0.25), "250 B of 1000 B".into()));
+        assert_eq!(whole(&running), "1000 B");
+        assert_eq!(whole(&DownloadSnapshot { content_length: None, ..running.clone() }), "250 B");
         running.downloaded = 1000;
         running.content_length = Some(1001);
         assert_eq!(percent(&running).as_deref(), Some("99.9%"));

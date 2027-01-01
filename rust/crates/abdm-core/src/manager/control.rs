@@ -38,6 +38,7 @@ impl DownloadManager {
     }
 
     fn launch(self: &Arc<Self>, mut state: MutexGuard<'_, State>, id: DownloadId) -> Result<()> {
+        not_moving(&state, id)?;
         let item = state.item_mut(id)?;
         if item.status == DownloadStatus::Completed && item.final_path().exists() {
             return Ok(());
@@ -170,6 +171,7 @@ impl DownloadManager {
         {
             let mut state = self.state();
             state.item_mut(id)?;
+            not_moving(&state, id)?;
             state.held.insert(id);
         }
         self.stop(id).await;
@@ -311,6 +313,14 @@ impl DownloadManager {
         self.emit(ManagerEvent::Changed(id));
         Ok(item)
     }
+}
+
+/// Fails while the files of a download are on their way to another folder.
+fn not_moving(state: &State, id: DownloadId) -> Result<()> {
+    if state.moving.contains(&id) {
+        return Err(Error::InvalidArgument("the download is being moved; try again in a moment".into()));
+    }
+    Ok(())
 }
 
 /// Delete the files of a download that have their final names: the file itself, and the sound of a

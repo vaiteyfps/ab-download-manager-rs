@@ -41,10 +41,17 @@ export enum Command {
     renew,
     download-again,
     move-to-queue,
+    move-to-folder,
+    set-limit,
+    set-connections,
+    copy-names,
+    copy-places,
     delete,
+    delete-with-files,
     delete-finished,
     select-all,
     select-none,
+    select-some,
     sort-by,
     when-done,
     theme,
@@ -88,6 +95,11 @@ export enum MenuKind {
     more,
     sort,
     move-to-queue,
+    move-to-folder,
+    limit,
+    connections,
+    copy,
+    select,
     when-done,
     theme,
 }
@@ -193,6 +205,8 @@ export global Downloads {
     in property <Shelf> shelf;
     in property <string> title: "All downloads";
     in property <string> sort-name;
+    // Which of the ways to sort that is, in the order of their menu.
+    in property <int> sort;
     in property <bool> ascending;
     in property <int> selected-count;
     in property <bool> can-resume;
@@ -210,6 +224,8 @@ export global Downloads {
     callback press(control: bool, shift: bool);
     // It was pressed with the right button: select it unless it is.
     callback press-right();
+    // The mouse was dragged to this row from where it was pressed: select everything between.
+    callback drag(row: int);
     // Move the selection up or down.
     callback move(by: int, extend: bool);
     // Move it by as many rows as fit into this height.
@@ -223,6 +239,9 @@ export global Downloads {
 // The panel about what is going on.
 export global Live {
     in property <bool> active;
+    // Of everything that runs: 0 to 1, or below 0 while nobody knows.
+    in property <float> progress;
+    in property <string> percent;
     in property <string> headline;
     in property <string> summary;
     in property <string> left;

@@ -7,8 +7,15 @@ import { Shell, Page, Downloads, Command, Menus, MenuKind } from "model.slint";
 
 component MenuButton inherits Pressable {
     in property <MenuKind> menu;
-    ring-radius: 0px;
-    background: self.has-hover ? #cce5ff : transparent;
+    ring-radius: 5px;
+    Rectangle {
+        y: 2px;
+        height: parent.height - 5px;
+        border-radius: 5px;
+        background: root.has-hover ? #d5e7f9 : transparent;
+        border-width: 1px;
+        border-color: root.has-hover ? #a9cbec : transparent;
+    }
     Text { text: root.label; color: root.enabled ? Theme.text : Theme.faint; font-size: 12px; horizontal-alignment: center; }
     clicked => {
         Menus.at = { x: self.absolute-position.x + (root.menu == MenuKind.sort ? 240px : 0px), y: self.absolute-position.y + self.height };
@@ -24,6 +31,7 @@ export component TitleBar inherits Rectangle {
 
     height: 64px;
 
+    if root.desktop: Rectangle { background: @linear-gradient(180deg, #fbfdff 0%, #e6edf6 100%); }
     // Dragging it moves the window, like a title bar.
     WindowMoveArea {
         TouchArea {

@@ -2,6 +2,7 @@
 
 mod add;
 mod control;
+mod moving;
 mod queues;
 mod run;
 mod save;

@@ -78,12 +78,40 @@ pub(super) fn delete(ids: Vec<DownloadId>) {
     spawn(async move {
         let downloads: Vec<DownloadSnapshot> = ids.iter().filter_map(|id| app().manager.get(*id)).collect();
         let Some(agreed) = message::ask(delete_question(&downloads)).await else { return };
-        for id in ids {
-            if let Err(e) = background(app().manager.remove(id, agreed.option)).await {
-                message::show("The download could not be deleted", e);
-            }
+        remove(ids, agreed.option).await;
+    });
+}
+
+/// Ask, and delete downloads together with their finished files.
+pub(super) fn delete_with_files(ids: Vec<DownloadId>) {
+    if ids.is_empty() {
+        return;
+    }
+    spawn(async move {
+        let downloads: Vec<DownloadSnapshot> = ids.iter().filter_map(|id| app().manager.get(*id)).collect();
+        if message::ask(delete_files_question(&downloads)).await.is_some() {
+            remove(ids, true).await;
         }
     });
+}
+
+async fn remove(ids: Vec<DownloadId>, files: bool) {
+    for id in ids {
+        if let Err(e) = background(app().manager.remove(id, files)).await {
+            message::show("The download could not be deleted", e);
+        }
+    }
+}
+
+fn delete_files_question(downloads: &[DownloadSnapshot]) -> Question {
+    let size = downloads.iter().map(|download| download.downloaded).sum();
+    let (title, text) = match downloads {
+        [one] => (format!("Delete \"{}\" and its file?", text::middle(&one.name, 60)), "The file is"),
+        many => (format!("Delete {} and their files?", text::count(many.len(), "download")), "The files are"),
+    };
+    let text = format!("{text} deleted from the disk for good, not put into the recycle bin ({}).", text::size(size));
+    let (yes, no) = ("Delete with files".into(), "Cancel".into());
+    Question { glyph: Glyph::Trash, title, text, yes, no, danger: true, ..Question::default() }
 }
 
 fn delete_question(downloads: &[DownloadSnapshot]) -> Question {
@@ -141,5 +169,16 @@ mod tests {
         let both = delete_question(&[download(), finished]);
         assert_eq!(both.title, "Delete 2 downloads?");
         assert!(!both.option.is_empty() && both.text.contains("Unfinished"));
+    }
+
+    #[test]
+    fn deleting_with_the_files_says_that_they_are_gone_for_good() {
+        let one = DownloadSnapshot { status: DownloadStatus::Completed, downloaded: 2048, ..download() };
+        let question = delete_files_question(std::slice::from_ref(&one));
+        assert_eq!(question.title, "Delete \"setup.exe\" and its file?");
+        assert_eq!(question.text, "The file is deleted from the disk for good, not put into the recycle bin (2 KB).");
+        let two = delete_files_question(&[one.clone(), one]);
+        assert_eq!(two.title, "Delete 2 downloads and their files?");
+        assert!(two.text.starts_with("The files are") && two.text.contains("4 KB") && two.danger && two.option.is_empty());
     }
 }

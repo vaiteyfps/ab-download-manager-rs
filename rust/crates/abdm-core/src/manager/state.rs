@@ -22,6 +22,8 @@ pub(super) struct State {
     /// Downloads the user paused: a running queue leaves them alone until the user starts
     /// them, or the queue, again.
     pub(super) held: HashSet<DownloadId>,
+    /// Downloads whose files are on their way to another folder: nothing else happens to them.
+    pub(super) moving: HashSet<DownloadId>,
     /// Downloads that were last started by a queue.
     pub(super) by_queue: HashSet<DownloadId>,
     /// What was running when the app began to close. From then on, everything is stopped.
@@ -89,6 +91,7 @@ impl State {
             running: HashMap::new(),
             saved_parts,
             held: HashSet::new(),
+            moving: HashSet::new(),
             by_queue: HashSet::new(),
             before_closing: None,
         })
@@ -143,7 +146,8 @@ impl State {
     /// Would a queue start this download when it is its turn?
     pub(super) fn can_wait(&self, id: DownloadId) -> bool {
         let unfinished = |item: &DownloadItem| matches!(item.status, DownloadStatus::Added | DownloadStatus::Paused);
-        !self.held.contains(&id) && !self.running.contains_key(&id) && self.items.get(&id).is_some_and(unfinished)
+        let is_free = !self.held.contains(&id) && !self.moving.contains(&id) && !self.running.contains_key(&id);
+        is_free && self.items.get(&id).is_some_and(unfinished)
     }
 
     /// The downloads that run, and those that wait in a running queue.
@@ -169,9 +173,9 @@ impl State {
         self.queues.get(&queue).is_some_and(|queue| queue.active)
     }
 
-    /// Nothing runs, and no queue is waiting to start more.
+    /// Nothing runs or is moved, and no queue is waiting to start more.
     pub(super) fn is_idle(&self) -> bool {
-        self.running.is_empty() && !self.queues.values().any(|queue| queue.active)
+        self.running.is_empty() && self.moving.is_empty() && !self.queues.values().any(|queue| queue.active)
     }
 
     /// The names of the files of all downloads in `folder` (in lower case), except those of `own`.
@@ -182,7 +186,7 @@ impl State {
 }
 
 /// Whether two paths lead to the same folder. Windows does not care about upper and lower case.
-fn is_same_folder(a: &Path, b: &Path) -> bool {
+pub(super) fn is_same_folder(a: &Path, b: &Path) -> bool {
     let spelled = |path: &Path| path.components().collect::<PathBuf>().to_string_lossy().to_lowercase();
     a == b || (a.as_os_str().len() == b.as_os_str().len() && spelled(a) == spelled(b))
 }
