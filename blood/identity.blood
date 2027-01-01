@@ -2,7 +2,7 @@
 namespace abdm.identity
 
 /// The same as that of the Rust version that it does everything of.
-pub const VERSION: str = "0.12.6"
+pub const VERSION: str = "0.12.7"
 pub const NAME: str = "Vaitex Blood"
 pub const PROGRAM: str = "vaitex-blood.exe"
 /// What the program was called until 0.12.1.

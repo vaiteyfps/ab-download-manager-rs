@@ -54,6 +54,10 @@ fn carry_out(job: Work) needs { Tools } {
         .Delete { ids, files } => for id in ids {
             if (try abdm.manager.remove(id, files)) is .Err(e) { tell(.Message { title: "The download could not be deleted", text: e.text() }) }
         }
+        .Move { window, ids, folder, start } => {
+            let folder = match folder { .Some(folder) => Option<str>.Some(folder.clone()), .None => abdm.desktop.choose_apart(window, start) }
+            if folder is .Some(folder) { move_all(ids, folder) }
+        }
         .Renew { id, address } => renew(id, address)
         .Compare { id, link, left_out } => compare(id, link, left_out)
         .SaveSettings => save_settings()
@@ -74,6 +78,30 @@ fn carry_out(job: Work) needs { Tools } {
         .FileFor { window, id, how, title, closes } => do_with_file(window, id, how, title, closes)
         .Known { links, left_out, on_top } => find_known(links, left_out, on_top)
     }
+}
+
+/// Move downloads with their files. What runs stays where it is.
+priv fn move_all(ids: Vec<u64>, folder: str) needs { Tools } {
+    let (still, running, moved, problems): (Vec<u64>, u64, u64, Vec<str>) = ([], 0, 0, [])
+    for id in ids { if abdm.manager.item(id) is .Some(d) { if d.status == .Downloading { running += 1 } else { still.push(id) } } }
+    if !still.is_empty() { tell(.Said { glyph: .Folder, text: "Moving ${abdm.words.count(still.len(), "download")}…" }) }
+    for id in still { match try abdm.manager.move_to_folder(id, folder) { .Ok(_) => moved += 1, .Err(e) => problems.push(e.text()) } }
+    if running > 0 { problems.push(still_running(running)) }
+    let name = abdm.names.file_name(folder)
+    if moved > 0 { tell(.Said { glyph: .Folder, text: "${abdm.words.count(moved, "download")} moved to \"${if name.is_empty() { folder } else { name }}\"" }) }
+    if !problems.is_empty() { tell(.Message { title: "Not everything was moved", text: some_of(problems) }) }
+}
+
+fn still_running(count: u64) -> str {
+    if count == 1 { "1 download still runs and stays where it is. Pause it first." } else { "$count downloads still run and stay where they are. Pause them first." }
+}
+
+/// The first of them, each once, and how many more there are.
+fn some_of(problems: Vec<str>) -> str {
+    let all: Vec<str> = []
+    for p in problems { if all.is_empty() || all[all.len() - 1] != p { all.push(p.clone()) } }
+    if all.len() <= 4 { return std.text.join(all, "\n") }
+    "${std.text.join(all.slice(0, 4), "\n")}\n…and ${all.len() - 4} more."
 }
 
 /// Another picture has another number, so that it is painted.
@@ -225,6 +253,11 @@ priv fn turn_off(action: abdm.power.Action) needs { Tools } {
 }
 
 // -------------------------------------------------------------- tests
+
+test "what was not moved is told in a few lines" {
+    assert some_of(["a", "a", "b"]) == "a\nb" && some_of(["a", "b", "c", "d", "e", "f"]) == "a\nb\nc\nd\n…and 2 more."
+    assert still_running(1).starts_with("1 download still runs") && still_running(3).starts_with("3 downloads still run ")
+}
 
 test "repositories look like owner/name" {
     for good in ["a/b", "some-one/My.App_2"] { assert abdm.update.is_repo(good) }

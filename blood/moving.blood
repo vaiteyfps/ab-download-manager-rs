@@ -1,0 +1,135 @@
+/// Moving downloads to another folder, together with their files.
+namespace abdm.manager
+
+/// What belongs to a download: the finished file, what there is of an unfinished one, or the sound of a stream, which has a name
+/// of its own.
+@derive(Copy, Eq)
+enum What { File, Part, Sound }
+
+/// A file that goes along with its download, and where it is.
+struct Luggage { from: str, what: What }
+
+const BEING_MOVED: str = "the download is being moved; try again in a moment"
+
+/// Move a download to another folder, with its file. Nothing there is ever replaced: if the name is taken, the file gets the next
+/// free one. A download that runs stays where it is, and so does an unfinished video, because its many pieces belong to its folder.
+pub fn move_to_folder(id: u64, folder: str) needs { Core } fails { abdm.failure.Error } {
+    if !abdm.names.is_good_folder(folder) { fail .InvalidArgument { why: "the folder must be a complete path" } }
+    let (found, problem, same) = (false, "", false)
+    Store.change { mut w => if w.place(id) is .Some(i) {
+        found = true
+        same = spelled(w.items[i].folder) == spelled(folder)
+        if w.is_running(id) { problem = "a download cannot be moved while it runs" }
+        else if w.moving.contains(id) { problem = BEING_MOVED }
+        else if !same { let _ = w.moving.insert(id) }
+    } }
+    if !found { fail .NotFound { id } }
+    if !problem.is_empty() { fail .InvalidArgument { why: problem } }
+    if same { return }
+    let result = try carry(id, folder, false)
+    let queue: Option<u64> = .None
+    Store.change { mut w => { let _ = w.moving.remove(id); if w.place(id) is .Some(i) { queue = .Some(w.items[i].queue_id) } } }
+    save_soon()
+    emit(.Changed { id })
+    // It may have been its turn meanwhile.
+    if queue is .Some(q) { let _ = advance_queue(q) }
+    Store.change { mut w => w.announce_idle(true) }
+    result?
+}
+
+/// `always_copy`: as if the folder were on another drive.
+priv fn carry(id: u64, folder: str, always_copy: bool) needs { Core } fails { abdm.failure.Error } {
+    let .Some(d) = item(id) else { fail .NotFound { id } }
+    let luggage = luggage_of(d)?
+    std.sys.Fs.make_dir_all(folder) catch { e => fail abdm.failure.of_file(e) }
+    if !always_copy && relocate(id, folder, luggage)? { save_lists_or_log(); return }
+    // To another drive, a file is copied under a name of the app first. So there is never half a file that looks like a whole one,
+    // and the old one only goes when the list knows the new one.
+    let (size, copies): (u64, Vec<Luggage>) = (0, [])
+    for i in 0..luggage.len() {
+        let stat = std.sys.Fs.stat(luggage[i].from) catch { e => fail abdm.failure.of_file(e) }
+        size += stat.len
+        copies.push(Luggage { from: abdm.names.join(folder, ".abdm-move-$id-$i"), what: luggage[i].what })
+    }
+    abdm.windows.ensure_space(folder, size, settings().min_free_space)?
+    let result = try relocate_copies(id, folder, luggage, copies)
+    if result is .Err(_) { for c in copies { let _ = try std.sys.Fs.remove(c.from) } }
+    result?
+    save_lists_or_log()
+    for file in luggage { delete(file.from)? }
+}
+
+priv fn relocate_copies(id: u64, folder: str, luggage: Vec<Luggage>, copies: Vec<Luggage>) needs { Core } fails { abdm.failure.Error } {
+    for i in 0..luggage.len() {
+        let code = abdm.windows.copy(luggage[i].from, copies[i].from)
+        if code != 0 { fail .Io { why: "the file could not be copied (error $code)", full: code == 112 || code == 39 } }
+        sync(copies[i].from) catch { e => fail abdm.failure.of_file(e) }
+    }
+    if !relocate(id, folder, copies)? { fail .Io { why: "the copied file could not get its name", full: false } }
+}
+
+/// The files of a download, or why it cannot be moved now.
+priv fn luggage_of(d: abdm.item.Item) -> Vec<Luggage> needs { std.sys.Fs } fails { abdm.failure.Error } {
+    if d.status == .Completed {
+        if !exists(d.final_path()) { fail .Io { why: "\"${d.name}\" is no longer in its folder", full: false } }
+        let all: Vec<Luggage> = [Luggage { from: d.final_path(), what: .File }]
+        if d.sound_path() is .Some(sound) { if exists(sound) { all.push(Luggage { from: sound, what: .Sound }) } }
+        return all
+    }
+    if d.received || (d.kind != .Http && (exists(d.stream_folder()) || exists(d.site_folder()))) { fail .InvalidArgument { why: "this download can be moved when it is finished" } }
+    if exists(d.temp_path()) { [Luggage { from: d.temp_path(), what: .Part }] } else { [] }
+}
+
+/// Give the files of a download their names in another folder, and tell the list. If one of them cannot get there, all of them stay
+/// where they are. Returns false if the folder is on another drive.
+priv fn relocate(id: u64, folder: str, luggage: Vec<Luggage>) -> bool needs { Core } fails { abdm.failure.Error } {
+    Store.lock(NAMING)
+    defer Store.unlock(NAMING)
+    let .Some(d) = item(id) else { fail .NotFound { id } }
+    let (name, sound): (Option<str>, Option<str>) = (.None, d.sound.clone())
+    let moved: Vec<(str, str)> = []
+    for file in luggage {
+        let wanted = if file.what == .Sound { (d.sound ?? "").clone() } else { d.name.clone() }
+        match try put(id, folder, wanted, file) {
+            .Ok(.Some(given)) => {
+                moved.push((file.from.clone(), at_place(folder, given, file.what)))
+                if file.what == .Sound { sound = .Some(given) } else { name = .Some(given) }
+            }
+            .Ok(.None) => { go_back(moved); return false }
+            .Err(e) => { go_back(moved); fail e }
+        }
+    }
+    let new = name ?? free_name(folder, d.name, .Some(id))
+    let done = false
+    Store.change { mut w => if w.place(id) is .Some(i) {
+        w.items[i].name = new.clone()
+        w.items[i].sound = sound.clone()
+        w.items[i].folder = folder.clone()
+        w.items[i].auto_folder = false
+        done = true
+    } }
+    if !done { go_back(moved); fail .NotFound { id } }
+    true
+}
+
+priv fn go_back(moved: Vec<(str, str)>) needs { abdm.windows.Windows } {
+    let i = moved.len()
+    while i > 0 { i -= 1; let _ = abdm.windows.rename_new(moved[i].1, moved[i].0) }
+}
+
+priv fn at_place(folder: str, name: str, what: What) -> str { abdm.names.join(folder, if what == .Part { "$name.abdm-part" } else { name.clone() }) }
+
+/// Returns the name that a file got, or none if the folder is on another drive.
+priv fn put(id: u64, folder: str, wanted: str, file: Luggage) -> Option<str> needs { Core } fails { abdm.failure.Error } {
+    for _ in 0..20u32 {
+        let name = free_name(folder, wanted, .Some(id))
+        let place = at_place(folder, name, file.what)
+        let code = abdm.windows.rename_new(file.from, place)
+        // A virus scanner or a backup may hold it for a moment.
+        for _ in 1..15u32 { if !abdm.windows.is_busy(code) { break }; abdm.windows.Windows.sleep(100); code = abdm.windows.rename_new(file.from, place) }
+        if code == 0 { return .Some(name) }
+        if code == abdm.windows.ANOTHER_DRIVE { return .None }
+        if !abdm.windows.is_taken(code) { fail .Io { why: "the file could not be moved (error $code)", full: false } }
+    }
+    fail .Io { why: "no free name was found for the file", full: false }
+}

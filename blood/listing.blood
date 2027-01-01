@@ -121,6 +121,25 @@ pub struct List {
     chosen: Map<u64, bool> = Map.new<u64, bool>()
     /// Where a selection with the shift key begins, and where the arrow keys are.
     anchor: Option<u64> = .None
+    /// What stays selected while the mouse is dragged over the rows.
+    kept: Map<u64, bool> = Map.new<u64, bool>()
+}
+
+/// What the menu "Select" chooses from the downloads that are shown.
+@derive(Copy, Eq, std.Show)
+pub enum Pick {
+    All, None
+    /// Everything that is not selected now.
+    Others
+    /// Everything of the same kind as what is selected, or from the same site.
+    SameKind, SameSite
+    Finished, Unfinished
+}
+
+pub fn picks() -> Vec<Pick> { let all: Vec<Pick> = [.All, .None, .Others, .SameKind, .SameSite, .Finished, .Unfinished]; all }
+
+pub fn Pick.name(p: Pick) -> str {
+    match p { .All => "All", .None => "None", .Others => "All others instead", .SameKind => "Same file type", .SameSite => "Same website", .Finished => "All finished", .Unfinished => "All unfinished" }
 }
 
 priv fn today() -> i64 needs { std.sys.Clock } { abdm.clock.local_minute().count / 1440 }
@@ -446,6 +465,36 @@ pub fn List.select_only(mut l: List, id: u64) {
 pub fn List.select_all(mut l: List) { l.chosen.clear(); for id in l.order.clone() { l.chosen.insert(id, true) } }
 pub fn List.select_none(mut l: List) { l.chosen.clear() }
 
+pub fn List.pick(mut l: List, pick: Pick) {
+    let (kinds, sites): (Vec<abdm.state.FileKind>, Vec<str>) = ([], [])
+    for id in l.chosen.keys() { if l.entries.get_view(id) is .Some(e) { kinds.push(e.row.kind); sites.push(e.site.clone()) } }
+    let chosen = Map.new<u64, bool>()
+    for id in l.order { if l.entries.get_view(id) is .Some(e) {
+        let fits = match pick {
+            .All => true
+            .None => false
+            .Others => !l.chosen.contains(id)
+            .SameKind => kinds.contains(e.row.kind)
+            .SameSite => sites.contains(e.site)
+            .Finished => e.download.status == .Completed
+            .Unfinished => e.download.status != .Completed
+        }
+        if fits { chosen.insert(id, true) }
+    } }
+    l.chosen = chosen
+}
+
+/// What all selected downloads have in common, if it is the same for all of them.
+pub fn List.in_common(l: List, what: abdm.manager.Snapshot -> u64) -> Option<u64> {
+    let common: Option<u64> = .None
+    for id in l.chosen.keys() { if l.entries.get_view(id) is .Some(e) {
+        let value = what(e.download)
+        if common is .Some(other) { if other != value { return .None } }
+        common = .Some(value)
+    } }
+    common
+}
+
 /// The row where a download is shown.
 pub fn List.row_of(l: List, id: u64) -> Option<u64> {
     for i in 0..l.order.len() { if l.order[i] == id { return .Some(i) } }
@@ -465,6 +514,29 @@ pub fn List.press(mut l: List, row: u64, keys: Keys) {
         if l.chosen.remove(id).is_none() { l.chosen.insert(id, true) }
         l.anchor = .Some(id)
     } else { l.select_only(id) }
+    l.kept = if keys.control { l.chosen.clone() } else { Map.new<u64, bool>() }
+}
+
+/// The mouse was pressed below the last row.
+pub fn List.press_nothing(mut l: List, keys: Keys) {
+    if !keys.control && !keys.shift { l.chosen.clear() }
+    l.anchor = .None
+    l.kept = l.chosen.clone()
+}
+
+/// The mouse is dragged from where it was pressed to this row: everything between is selected, and no more when it comes back.
+/// Returns whether that changed something.
+pub fn List.drag(mut l: List, row: i64) -> bool {
+    if l.order.is_empty() { return false }
+    let last = l.order.len() - 1
+    let to = std.num.max(row, 0).to_u64()
+    let from = l.anchor_row()
+    let before = std.mem.replace(mut l.chosen, l.kept.clone())
+    // From below the last row, it only begins once it gets to that one.
+    if from is .Some(_) || to <= last { l.choose(from ?? last, std.num.min(to, last)) }
+    if before.len() != l.chosen.len() { return true }
+    for id in before.keys() { if !l.chosen.contains(id) { return true } }
+    false
 }
 
 /// Add the rows between these two, whichever is further up.
@@ -539,7 +611,7 @@ pub fn row(d: abdm.manager.Snapshot) -> Row needs { std.sys.Clock } {
     let kind = abdm.state.of_download(d)
     Row {
         id: d.id, name: d.name.clone(), kind, state, progress: abdm.state.progress(d) ?? -1.0, percent: abdm.state.percent(d), status: abdm.state.words(d)
-        amount: abdm.state.amount(d), eta: match d.eta_seconds { .Some(seconds) => abdm.words.left(seconds), .None => "" }
+        amount: abdm.state.whole(d), eta: match d.eta_seconds { .Some(seconds) => abdm.words.left(seconds), .None => "" }
         detail: joined(details), rate: if state == .Running { abdm.words.rate(d.speed) } else { "" }, date: abdm.words.date(date_of(d))
         has_preview: state == .Done && (kind == .Picture || kind == .Video)
     }

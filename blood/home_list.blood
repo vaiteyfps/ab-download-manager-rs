@@ -1,7 +1,11 @@
 /// The page with the downloads: the panel about what is going on, the filters, and a card for each download.
 namespace abdm.home
 
-/// A press on a card.
+/// The mouse is dragged over the table: where it was pressed, which row that was, whether it has left that row, and when the table
+/// was moved last.
+struct Drag { on: str, from: i64, has_left: bool = false, moved: f64 = 0.0 }
+
+/// A press on a card. With 0 as its id, below all of them.
 @derive(Copy)
 struct Press { id: u64, right: bool, x: f64, y: f64, keys: abdm.listing.Keys }
 
@@ -13,10 +17,16 @@ fn Home.show_downloads(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect
     if h.view_title != title { h.view_title = title; h.arrived = p.now; h.coming.clear(); p.scroll_to("list", 0.0, 0.0) }
     if h.theme_choice == 4 {
         h.classic_tools(mut p, area)
-        let list = abdm.paint.rect(area.x,area.y+83.0,area.w,area.h-109.0)
+        let list = abdm.paint.rect(area.x,area.y+DESK_HEAD,area.w,area.h-DESK_HEAD-DESK_FOOT)
         p.canvas.fill_plain(list,0.0,0xFFFFFFFF)
         let focus = p.focusable("list")
+        p.region("nothing",abdm.paint.rect(list.x,list.y,list.w-14.0,list.h))
+        h.drag_rows(mut p,list)
         let press = h.show_cards(mut p,list)
+        if p.pressed("nothing") || p.right_pressed("nothing") {
+            press = .Some(Press { id: 0, right: p.right_pressed("nothing"), x: p.press_at.0, y: p.press_at.1, keys: abdm.listing.Keys { control: p.press_held.control, shift: p.press_held.shift } })
+            p.set_focus("list")
+        }
         if h.rows.is_empty() { h.show_nothing(mut p,list) }
         if focus && !h.is_covered() { h.list_keys(mut p,list) }
         return press
@@ -39,13 +49,13 @@ fn Home.show_downloads(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect
 priv fn Home.list_keys(mut h: Home, mut p: abdm.pane.Pane, list: abdm.paint.Rect) needs { std.sys.Clock } {
     for (key, by) in [(abdm.pane.Key.Up, -1i64), (abdm.pane.Key.Down, 1), (abdm.pane.Key.PageUp, 0), (abdm.pane.Key.PageDown, 0), (abdm.pane.Key.Home, -1000000), (abdm.pane.Key.End, 1000000)] {
         while p.take(key) is .Some(held) {
-            let by = if h.theme_choice == 4 && by == 0 { std.f64.max(1.0,list.h/27.0).to_i64() * if key == .PageUp { -1 } else { 1 } } else if key == .PageUp { h.list.page(list.h, false) } else if key == .PageDown { h.list.page(list.h, true) } else { by }
+            let by = if h.theme_choice == 4 && by == 0 { std.f64.max(1.0,list.h/DESK_ROW).to_i64() * if key == .PageUp { -1 } else { 1 } } else if key == .PageUp { h.list.page(list.h, false) } else if key == .PageDown { h.list.page(list.h, true) } else { by }
             let row = h.list.move_by(by, held.shift)
             h.list_changed()
             if row is .Some(row) { h.show_row(mut p, row, list.h) }
         }
     }
-    if p.take(.Delete).is_some() { h.ask_for(.Delete, 0) }
+    if p.take(.Delete) is .Some(held) { h.ask_for(if held.shift { .DeleteWithFiles } else { .Delete }, 0) }
     if p.take(.Return) is .Some(held) { h.ask_for(if held.alt { .Details } else { .Activate }, 0) }
     if p.take(.Space).is_some() { h.ask_for(.Toggle, 0) }
     if h.list.selected().len() > 1 && p.take(.Escape).is_some() { h.ask_for(.SelectNone, 0) }
@@ -56,11 +66,43 @@ priv fn Home.list_keys(mut h: Home, mut p: abdm.pane.Pane, list: abdm.paint.Rect
 
 /// The card was pressed, wherever its row is by now.
 fn Home.do_press(mut h: Home, mut p: abdm.pane.Pane, press: Press) needs { std.sys.Clock } {
+    if press.id == 0 {
+        if press.right { h.open_menu(mut p, .More, press.x, press.y); return }
+        h.list.press_nothing(press.keys)
+        h.list_changed()
+        h.dragging = .Some(Drag { on: "nothing", from: h.rows.len().to_i64() })
+        return
+    }
     if h.list.row_of(press.id) is .Some(row) {
+        if h.theme_choice == 4 && !press.right { h.dragging = .Some(Drag { on: "card/${press.id}", from: row.to_i64() }) }
         if press.right { h.list.press_right(row) } else { h.list.press(row, press.keys) }
         h.list_changed()
         if press.right { h.open_menu(mut p, .Download, press.x, press.y) }
     }
+}
+
+/// Select the rows between where the mouse was pressed and where it is now. Beyond the upper or lower end, the table comes along.
+priv fn Home.drag_rows(mut h: Home, mut p: abdm.pane.Pane, list: abdm.paint.Rect) {
+    let .Some(old) = h.dragging.clone() else { return }
+    if !p.held(old.on) { h.dragging = .None; return }
+    // A mouse-leave packet carries a sentinel, not a position.
+    if p.mouse == (-1.0, -1.0) { return }
+    let (drag, y) = (old, p.mouse.1)
+    let beyond = if y < list.y { y - list.y } else { std.f64.max(0.0, y - list.bottom()) }
+    if drag.has_left && beyond != 0.0 {
+        p.again(30.0)
+        if p.now - drag.moved >= 30.0 {
+            drag.moved = p.now
+            let to = p.scroll_place("list") + std.f64.clamp(beyond / 3.0, -DESK_ROW, DESK_ROW)
+            p.set_scroll("list", std.f64.clamp(to, 0.0, std.f64.max(0.0, h.offset(h.rows.len()) - list.h)))
+        }
+    }
+    let row = std.f64.floor((y - list.y + p.scroll_place("list")) / DESK_ROW).to_i64()
+    if drag.has_left || row != drag.from {
+        drag.has_left = true
+        if h.list.drag(row) { h.list_changed() }
+    }
+    h.dragging = .Some(drag)
 }
 
 // ------------------------------------------------------------------ above the list
@@ -157,7 +199,7 @@ fn row_offsets(rows: Vec<abdm.listing.Row>) -> Vec<f64> {
     offsets
 }
 
-priv fn Home.offset(h: Home, row: u64) -> f64 { if h.theme_choice == 4 { row.to_f64()*27.0 } else { h.offsets[row] } }
+priv fn Home.offset(h: Home, row: u64) -> f64 { if h.theme_choice == 4 { row.to_f64()*DESK_ROW } else { h.offsets[row] } }
 
 test "seek directly to the visible cards or Classic rows in a long list" {
     provide { std.sys.Host } {
@@ -180,7 +222,7 @@ test "seek directly to the visible cards or Classic rows in a long list" {
         h.list.sort_by(.Speed)
         assert !h.list.progress_only([d])
         h.theme_choice = 4
-        assert h.first_visible(9500.0 * 27.0 + 1.0) == 9500
+        assert h.first_visible(9500.0 * DESK_ROW + 1.0) == 9500
     }
 }
 
@@ -231,15 +273,16 @@ priv fn Home.show_cards(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rec
 priv fn Home.show_card(mut h: Home, mut p: abdm.pane.Pane, r: abdm.listing.Row, index: u64, area: abdm.paint.Rect, y: f64, start: f64, mut press: Option<Press>) -> f64 needs { abdm.letters.Gdi, std.sys.Clock } {
     let (th, id) = (p.theme, "card/${r.id}")
     if h.theme_choice == 4 {
-        let cell = abdm.paint.rect(area.x,y,area.w-14.0,27.0)
-        p.region(id,cell)
+        let cell = abdm.paint.rect(area.x,y,area.w,DESK_ROW)
+        p.region(id,abdm.paint.rect(area.x,y,area.w-14.0,DESK_ROW))
         if p.pressed(id) || p.right_pressed(id) {
             press = .Some(Press { id: r.id, right: p.right_pressed(id), x: p.press_at.0, y: p.press_at.1, keys: abdm.listing.Keys { control: p.press_held.control, shift: p.press_held.shift } })
             p.set_focus("list")
         }
         if p.double_clicked(id) { h.run_for([r.id], .Activate, 0) }
-        classic_line(h.widths,mut p,r,cell,index,p.hover(id))
-        return 27.0
+        let is_dragged = match h.dragging { .Some(drag) => drag.has_left, .None => false }
+        classic_line(h.widths,mut p,r,cell,index,p.hover(id) && !is_dragged)
+        return DESK_ROW
     }
     // A card becomes a row in the block of its day.
     let flat = p.go("$id/flat", if r.joined { 1.0 } else { 0.0 }, if p.calm { 0.0 } else { 340.0 }, .Settle)

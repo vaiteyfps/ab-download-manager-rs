@@ -5,12 +5,17 @@ namespace abdm.menus
 pub enum Command {
     None, Add, AddFromClipboard, StartQueue, StopQueue, PauseAll
     // For the selected downloads:
-    Activate, Open, OpenWith, ShowInFolder, ShowExtracted, CopyLink, Details, Resume, Pause, Toggle, Restart, Renew, DownloadAgain, MoveToQueue, Delete
-    DeleteFinished, SelectAll, SelectNone, SortBy, WhenDone, Theme, ShowSchedule, ShowSettings, CheckForUpdates, InstallUpdate, DismissUpdate, ShowAbout, Quit
+    Activate, Open, OpenWith, ShowInFolder, ShowExtracted, CopyLink, Details, Resume, Pause, Toggle, Restart, Renew, DownloadAgain, MoveToQueue, MoveToFolder, SetLimit, SetConnections, CopyNames, CopyPlaces, Delete, DeleteWithFiles
+    DeleteFinished, SelectAll, SelectNone, SelectSome, SortBy, WhenDone, Theme, ShowSchedule, ShowSettings, CheckForUpdates, InstallUpdate, DismissUpdate, ShowAbout, Quit
 }
 
 @derive(Copy, Eq, std.Show)
-pub enum Menu { None, Help, Download, More, Sort, MoveToQueue, WhenDone, Theme }
+pub enum Menu { None, Help, Download, More, Sort, MoveToQueue, MoveToFolder, Limit, Connections, Copy, Select, WhenDone, Theme }
+
+/// What the menu offers as the speed limit of a download, in bytes per second. 0 is no limit.
+pub fn limits() -> Vec<u64> { [0, 131072, 262144, 524288, 1048576, 2097152, 5242880, 10485760] }
+/// And as its number of connections.
+pub fn connections() -> Vec<u32> { [1, 2, 4, 8, 16, 32] }
 
 pub struct Entry {
     pub title: str
@@ -39,8 +44,9 @@ priv fn key(move e: Entry, shortcut: str) -> Entry { let e = e; e.shortcut = sho
 
 /// What can be done with the selected downloads. What makes no sense for them is left out.
 pub fn download_menu(selected: Vec<abdm.manager.Snapshot>, has_queues: bool) -> Vec<Entry> {
-    let (completed, extracted, start, received, pause, restart, renew, unfinished) = (false, false, false, false, false, false, false, false)
+    let (completed, extracted, start, received, pause, restart, renew, unfinished, still) = (false, false, false, false, false, false, false, false, false)
     for d in selected {
+        if d.status != .Downloading { still = true }
         if d.status == .Completed { completed = true } else { unfinished = true }
         if abdm.state.is_extracted(d) { extracted = true }
         if abdm.state.can_start(d) { start = true }
@@ -51,13 +57,13 @@ pub fn download_menu(selected: Vec<abdm.manager.Snapshot>, has_queues: bool) -> 
     }
     let one = selected.len() == 1
     let all: Vec<Entry> = []
-    if completed {
-        all.push(enabled(key(entry(.Open, "Open", .Open), "Enter"), one))
-        all.push(enabled(entry(.Program, "Open with…", .OpenWith), one))
+    if one && completed {
+        all.push(key(entry(.Open, "Open", .Open), "Enter"))
+        all.push(entry(.Program, "Open with…", .OpenWith))
     }
-    all.push(enabled(entry(.Folder, "Show in folder", .ShowInFolder), one))
+    all.push(entry(.Folder, if one { "Show in folder" } else { "Show in their folders" }, .ShowInFolder))
     if one && extracted { all.push(entry(.BoxOpen, "Show extracted files", .ShowExtracted)) }
-    all.push(key(entry(.Link, if one { "Copy address" } else { "Copy addresses" }, .CopyLink), "Ctrl+C"))
+    all.push(if one { key(entry(.Link, "Copy address", .CopyLink), "Ctrl+C") } else { more(.Copy, "Copy", .Copy) })
 
     let first = all.len()
     if start { all.push(key(entry(.Play, if received { "Resume" } else { "Start" }, .Resume), "Space")) }
@@ -65,13 +71,55 @@ pub fn download_menu(selected: Vec<abdm.manager.Snapshot>, has_queues: bool) -> 
     if restart { all.push(entry(.Refresh, "Start over", .Restart)) }
     if one && renew { all.push(entry(.Link, "Get a new address…", .Renew)) }
     all.push(entry(.Download, "Download again…", .DownloadAgain))
-    if has_queues && unfinished { all.push(more(.Layers, "Move to queue", .MoveToQueue)) }
     all[first].apart = true
 
-    all.push(apart(enabled(key(entry(.Info, "Details", .Details), "Alt+Enter"), one)))
-    let delete = apart(key(entry(.Trash, "Delete…", .Delete), "Del"))
-    delete.danger = true
-    all.push(delete)
+    let first = all.len()
+    if still { all.push(more(.Folder, "Move to folder", .MoveToFolder)) }
+    if has_queues && unfinished { all.push(more(.Layers, "Move to queue", .MoveToQueue)) }
+    if unfinished {
+        all.push(more(.Gauge, "Speed limit", .Limit))
+        all.push(more(.Link, "Connections", .Connections))
+    }
+    if first < all.len() { all[first].apart = true }
+
+    all.push(apart(more(.List, "Select", .Select)))
+    if one { all.push(key(entry(.Info, "Details", .Details), "Alt+Enter")) }
+    let first = all.len()
+    all.push(apart(key(entry(.Trash, "Delete…", .Delete), "Del")))
+    if completed { all.push(key(entry(.TrashDone, "Delete with files…", .DeleteWithFiles), "Shift+Del")) }
+    for i in first..all.len() { all[i].danger = true }
+    all
+}
+
+/// Where the files can go: a folder to choose, or that of a category.
+pub fn folder_menu(categories: Vec<abdm.settings.Category>) -> Vec<Entry> {
+    let all: Vec<Entry> = [choice(.Folder, "Choose a folder…", .MoveToFolder, 0, false)]
+    for c in categories { all.push(choice(abdm.listing.category_glyph(abdm.state.of_category(c.extensions)), c.name, .MoveToFolder, all.len(), false)) }
+    if all.len() > 1 { all[1].apart = true }
+    all
+}
+
+pub fn limit_menu(current: Option<u64>) -> Vec<Entry> {
+    let all: Vec<Entry> = []
+    for limit in limits() { all.push(choice(.Gauge, if limit == 0 { "No limit" } else { abdm.words.rate(limit) }, .SetLimit, all.len(), current == .Some(limit))) }
+    all
+}
+
+pub fn connections_menu(current: Option<u64>) -> Vec<Entry> {
+    let all: Vec<Entry> = []
+    for count in connections() { all.push(choice(.Link, "$count", .SetConnections, all.len(), current == .Some(count.to_u64()))) }
+    all
+}
+
+pub fn copy_menu() -> Vec<Entry> { [key(entry(.Link, "Addresses", .CopyLink), "Ctrl+C"), entry(.Document, "File names", .CopyNames), entry(.Folder, "File locations", .CopyPlaces)] }
+
+pub fn select_menu() -> Vec<Entry> {
+    let all: Vec<Entry> = []
+    for pick in abdm.listing.picks() {
+        let glyph: abdm.icons.Glyph = match pick { .All => .List, .None => .Close, .Others => .Refresh, .SameKind => .Tag, .SameSite => .Globe, .Finished => .CheckCircle, .Unfinished => .Clock }
+        all.push(choice(glyph, pick.name(), .SelectSome, all.len(), false))
+    }
+    all[0].shortcut = "Ctrl+A"
     all
 }
 
@@ -127,23 +175,36 @@ test "a menu only offers what makes sense" {
     running.status = .Downloading
     running.downloaded = 5
     let checks: Vec<(abdm.manager.Snapshot, str, str)> = [
-        (fresh, "Start,Get a new address…,Move to queue", "Open,Pause,Start over")
-        (finished.clone(), "Open,Open with…,Download again…", "Start,Pause,Start over,Get a new address…,Move to queue")
-        (running.clone(), "Pause,Start over", "Open,Resume,Start")
+        (fresh, "Start,Get a new address…,Move to queue,Move to folder,Speed limit", "Open,Pause,Start over,Delete with files…")
+        (finished.clone(), "Open,Open with…,Download again…,Move to folder,Delete with files…", "Start,Pause,Start over,Get a new address…,Move to queue,Speed limit")
+        (running.clone(), "Pause,Start over,Connections", "Open,Resume,Start,Move to folder")
     ]
     for (d, offered, missing) in checks {
         let t = titles([d.clone()])
-        for title in "$offered,Copy address,Details,Delete…".split(",") { assert t.contains("|$title|") }
+        for title in "$offered,Copy address,Details,Select,Delete…".split(",") { assert t.contains("|$title|") }
         for title in missing.split(",") { assert !t.contains("|$title|") }
     }
     let both = titles([finished, running])
-    assert both.contains("|Copy addresses|") && !both.contains("|Details|") && !both.contains("|Open|")
+    assert both == "|Show in their folders|Copy|Pause|Start over|Download again…|Move to folder|Move to queue|Speed limit|Connections|Select|Delete…|Delete with files…|"
+}
+
+test "the menus behind it offer the same as the commands do" {
+    let categories = abdm.settings.default_categories()
+    let folders = folder_menu(categories)
+    assert folders.len() == categories.len() + 1 && folders[0].title == "Choose a folder…" && folders[1].argument == 1 && folders[1].apart
+    let all = limit_menu(.Some(1048576))
+    assert all.len() == limits().len() && all[0].title == "No limit"
+    for i in 0..all.len() { assert all[i].checked == (limits()[i] == 1048576) && all[i].argument == i }
+    assert all[4].title == "1 MB/s"
+    for e in connections_menu(.None) { assert !e.checked }
+    assert connections_menu(.Some(8))[3].checked
+    assert select_menu()[0].shortcut == "Ctrl+A" && select_menu().len() == abdm.listing.picks().len()
 }
 
 test "groups begin where the kind of entry changes" {
     let first = ""
     for e in download_menu([abdm.state.sample()], false) { if e.apart { first = "$first${e.title}|" } }
-    assert first == "Start|Details|Delete…|"
+    assert first == "Start|Move to folder|Select|Delete…|"
 }
 
 test "arrow keys skip what cannot be chosen" {

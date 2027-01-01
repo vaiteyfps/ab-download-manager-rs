@@ -27,6 +27,11 @@ fn Home.open_menu(mut h: Home, mut p: abdm.pane.Pane, kind: abdm.menus.Menu, x: 
             if !ids.is_empty() { if h.list.view_of(ids[0]) is .Some(d) { current = .Some(d.queue_id) } }
             for q in h.list.queues { m.entries.push(abdm.menus.choice(.Layers, q.name, .MoveToQueue, m.entries.len(), current == .Some(q.id))) }
         }
+        .MoveToFolder => { m.title = "Move to folder"; m.entries = abdm.menus.folder_menu(h.prefs.settings.categories) }
+        .Limit => { m.title = "Speed limit for each"; m.entries = abdm.menus.limit_menu(h.list.in_common({ d => d.speed_limit })) }
+        .Connections => { m.title = "Connections, from the next start on"; m.entries = abdm.menus.connections_menu(h.list.in_common({ d => d.connections.to_u64() })) }
+        .Copy => { m.title = "Copy"; m.entries = abdm.menus.copy_menu() }
+        .Select => { m.title = "Select"; m.entries = abdm.menus.select_menu() }
         .WhenDone | .Theme => {
             let power = kind == .WhenDone
             m.title = if power { "When all downloads finish" } else { "Theme" }
@@ -47,10 +52,13 @@ fn Home.show_menu(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, 
         return
     }
     let (th, body, small) = (p.theme, abdm.letters.body(), abdm.letters.small())
+    // The Classic look is denser, like the menus of Windows.
+    let classic = h.theme_choice == 4
+    let (high, round, lower): (f64, f64, f64) = if classic { (28.0, 8.0, 4.0) } else { (36.0, 14.0, 0.0) }
     let header: f64 = if h.menu.title.len() > 0 { 30.0 } else { 0.0 }
     let (w, height) = (std.f64.max(236.0, 24.0 + p.letters.width(h.menu.title, small.weighing(600))), 12.0 + header)
     for e in h.menu.entries {
-        height += if e.apart { 45.0 } else { 36.0 }
+        height += if e.apart { high + 9.0 } else { high }
         let extra: f64 = if e.checked { 28.0 } else if e.opens != .None { 24.0 } else if e.shortcut.len() > 0 { 12.0 + p.letters.width(e.shortcut, small) } else { 0.0 }
         w = std.f64.max(w, 64.0 + extra + p.letters.width(e.title, body.weighing(if e.checked { 600 } else { 400 })))
     }
@@ -64,8 +72,8 @@ fn Home.show_menu(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, 
     let old = p.canvas.opacity
     p.canvas.opacity = old * here
     p.canvas.shadow(abdm.paint.rect(x,y+12.0,w,height),34.0,th.shadow)
-    p.canvas.fill_plain(panel,14.0,th.floating)
-    p.canvas.border(panel,14.0,1.0,th.line_2)
+    p.canvas.fill_plain(panel,round,th.floating)
+    p.canvas.border(panel,round,1.0,th.line_2)
     if header > 0.0 { p.write(h.menu.title,small.weighing(600),x+18.0,y+13.0,th.faint) }
     let step = if p.take(.Down).is_some() { 1i64 } else if p.take(.Up).is_some() { -1 } else { 0 }
     if p.take(.Tab) is .Some(k) { step = if k.shift { -1 } else { 1 } }
@@ -75,7 +83,7 @@ fn Home.show_menu(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, 
     for i in 0..h.menu.entries.len() {
         let e = h.menu.entries[i].clone()
         if e.apart { p.canvas.fill_plain(abdm.paint.rect(x+16.0,top+4.0,w-32.0,1.0),0.0,th.line); top += 9.0 }
-        let area = abdm.paint.rect(x+6.0,top,w-12.0,36.0)
+        let area = abdm.paint.rect(x+6.0,top,w-12.0,high)
         let key = "entry/${h.menu.kind}/$i"
         if !e.disabled {
             p.region(key,area)
@@ -89,15 +97,15 @@ fn Home.show_menu(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, 
                 } else if e.opens == .None { h.ask_for(e.command,e.argument) }
                 break
             }
-            if h.menu.current == i.to_i64() { p.canvas.fill_plain(area,9.0,if p.is_down(key) { th.press } else if e.danger { abdm.paint.with_alpha(th.bad,0.14) } else { th.hover }) }
+            if h.menu.current == i.to_i64() { p.canvas.fill_plain(area,if classic { 5.0 } else { 9.0 },if p.is_down(key) { th.press } else if e.danger { abdm.paint.with_alpha(th.bad,0.14) } else { th.hover }) }
         }
         let ink = if e.disabled { abdm.paint.with_alpha(th.faint,0.7) } else if e.danger { th.bad } else { th.text }
-        p.icon(e.glyph,16.0,x+18.0,top+10.0,if e.disabled || e.danger { ink } else if e.checked { th.accent_ink } else { th.muted })
-        p.write(e.title,body.weighing(if e.checked { 600 } else { 400 }),x+46.0,top+9.0,ink)
-        if e.checked { p.icon(.Check,16.0,x+w-34.0,top+10.0,th.accent_ink) }
-        if e.opens != .None { p.icon(.ChevronRight,12.0,x+w-30.0,top+12.0,th.faint) }
-        if e.shortcut.len() > 0 { p.line(e.shortcut,small,abdm.paint.rect(x,top,w-18.0,36.0),.Right,th.faint) }
-        top += 36.0
+        p.icon(e.glyph,16.0,x+18.0,top+10.0-lower,if e.disabled || e.danger { ink } else if e.checked { th.accent_ink } else { th.muted })
+        p.write(e.title,body.weighing(if e.checked { 600 } else { 400 }),x+46.0,top+9.0-lower,ink)
+        if e.checked { p.icon(.Check,16.0,x+w-34.0,top+10.0-lower,th.accent_ink) }
+        if e.opens != .None { p.icon(.ChevronRight,12.0,x+w-30.0,top+12.0-lower,th.faint) }
+        if e.shortcut.len() > 0 { p.line(e.shortcut,small,abdm.paint.rect(x,top,w-18.0,high),.Right,th.faint) }
+        top += high
     }
     p.canvas.opacity = old
 }

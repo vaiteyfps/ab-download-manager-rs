@@ -192,6 +192,54 @@ test "selecting with the mouse" {
     }
 }
 
+test "selecting by dragging" {
+    provide { std.sys.Host } {
+        let l = of(["a", "b", "c", "d", "e"])
+        let (plain, control) = (Keys {}, Keys { control: true })
+        l.press(1, plain)
+        assert l.drag(3) && chosen(l) == "1 2 3"
+        // The same row again.
+        assert !l.drag(3)
+        // It shrinks when the mouse comes back.
+        assert l.drag(2) && chosen(l) == "1 2"
+        // Also to the other side, and above the list.
+        assert l.drag(-4) && chosen(l) == "0 1"
+        assert l.drag(99) && chosen(l) == "1 2 3 4"
+        // With Ctrl, what was selected stays.
+        l.press(0, plain)
+        l.press(3, control)
+        assert l.drag(4) && chosen(l) == "0 3 4"
+        // From the empty place below.
+        l.press_nothing(plain)
+        assert !l.drag(7) && chosen(l) == ""
+        assert l.drag(3) && chosen(l) == "3 4"
+        // The menu of one of them is about all of them.
+        l.press_right(4)
+        assert chosen(l) == "3 4"
+        // What the drag began at is gone.
+        l.press(2, plain)
+        let gone = l.at(2) ?? 0
+        let _ = l.downloads_changed([], [gone])
+        assert l.drag(3) && chosen(l) == "3"
+    }
+}
+
+test "the menu selects by what downloads have in common" {
+    provide { std.sys.Host } {
+        let downloads = files(["a.zip", "b.mp4", "c.zip", "d.mp4"])
+        downloads[1].link = "https://other.example.org/b"
+        downloads[2].status = .Completed
+        let l = new(View { sort: .Name, ascending: true }, downloads, [], abdm.settings.default_categories())
+        let expected = ["0 1 2 3", "", "1 2 3", "0 2", "0 2 3", "2", "0 1 3"]
+        let all = picks()
+        for i in 0..all.len() { l.press(0, Keys {}); l.pick(all[i]); assert chosen(l) == expected[i] }
+        l.pick(.All)
+        assert l.in_common({ d => d.queue_id }) == .Some(0) && l.in_common({ d => d.id }) is .None
+        l.pick(.None)
+        assert l.in_common({ d => d.queue_id }) is .None
+    }
+}
+
 test "selecting with the keyboard" {
     provide { std.sys.Host } {
         let l = of(["a", "b", "c", "d"])

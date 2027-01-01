@@ -14,6 +14,7 @@ pub shareable extern service Windows {
     fn free_space(@ptr folder: [u16], mut available: u64, total: u64, free: u64) -> i32 = "GetDiskFreeSpaceExW"
     fn compressed_size(@ptr file: [u16], mut high: u32) -> u32 = "GetCompressedFileSizeW"
     fn move_file(@ptr old: [u16], @ptr new: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn copy_file(@ptr old: [u16], @ptr new: [u16], never_replace: i32) -> i32 = "CopyFileW"
     fn attributes(@ptr file: [u16]) -> u32 = "GetFileAttributesW"
     fn set_attributes(@ptr file: [u16], attributes: u32) -> i32 = "SetFileAttributesW"
     fn create_file(@ptr file: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
@@ -90,6 +91,12 @@ pub fn make_ordinary(folder: Vec<u16>) needs { Windows } {
 pub fn rename_new(old: str, new: str) -> u32 needs { Windows } {
     if Windows.move_file(long(old).view_of(), long(new).view_of(), 0) != 0 { 0 } else { Windows.last_error() }
 }
+
+/// What `rename_new` returns if the two places are on different drives.
+pub const ANOTHER_DRIVE: u32 = 17
+
+/// Copy a file with everything that belongs to it, like the mark of files from the internet. Replaces what is there.
+pub fn copy(from: str, to: str) -> u32 needs { Windows } { if Windows.copy_file(long(from).view_of(), long(to).view_of(), 0) != 0 { 0 } else { Windows.last_error() } }
 
 /// Whether an error says that something has the name already.
 pub fn is_taken(code: u32) -> bool { code == 80 || code == 183 }

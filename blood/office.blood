@@ -27,6 +27,8 @@ pub enum News {
     Offer { offer: abdm.clipboard.Offer }
     /// These downloads may be started, or run already.
     Ready { ids: Vec<u64>, running: bool }
+    /// Something for a moment, at the bottom of the window.
+    Said { glyph: abdm.icons.Glyph, text: str }
     /// A folder was chosen.
     Folder { category: Option<u64>, folder: str }
     /// A small picture of a file for a main window, if there is one.
@@ -45,6 +47,8 @@ pub enum Work {
     Website { link: str }
     Restart { ids: Vec<u64> }
     Delete { ids: Vec<u64>, files: bool }
+    /// Move downloads with their files. Without a folder, the user is asked for one, beginning at `start`.
+    Move { window: u64, ids: Vec<u64>, folder: Option<str>, start: str }
     Renew { id: u64, address: abdm.manager.NewAddress }
     /// A link came while this download waits for a new address.
     Compare { id: u64, link: abdm.extension.Source, left_out: abdm.extension.LeftOut }

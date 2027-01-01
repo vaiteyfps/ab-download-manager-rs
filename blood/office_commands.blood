@@ -3,6 +3,8 @@ namespace abdm.app
 
 /// Only so many windows open when many downloads are to be downloaded again.
 const MOST_AGAIN: u64 = 6
+/// Only so many folders open at once.
+const MOST_FOLDERS: u64 = 5
 
 fn Windows.toast(mut ui: Windows, glyph: abdm.icons.Glyph, text: str) { for i in 0..ui.mains.len() { ui.mains[i].home.say(glyph, text); ui.mains[i].win.dirty = true } }
 fn Windows.complain(mut ui: Windows, text: str) { for i in 0..ui.mains.len() { ui.mains[i].home.complain(text); ui.mains[i].win.dirty = true } }
@@ -61,9 +63,18 @@ fn Windows.run_command(mut ui: Windows, command: abdm.menus.Command, ids: Vec<u6
         .Activate => ui.activate(ids)
         .Open => ui.with_finished(ids, .OpenOrShow)
         .OpenWith => ui.with_finished(ids, .OpenWith)
-        .ShowInFolder => if !ids.is_empty() { Office.give(.File { id: ids[0], how: .ShowInFolder }) }
+        .ShowInFolder => {
+            // The first download in each folder.
+            let seen: Vec<str> = []
+            for id in ids { if ui.mains[0].home.list.get(id) is .Some(d) { if seen.len() < MOST_FOLDERS && !seen.contains(d.folder) {
+                seen.push(d.folder.clone())
+                Office.give(.File { id, how: .ShowInFolder })
+            } } }
+        }
         .ShowExtracted => if !ids.is_empty() { Office.give(.File { id: ids[0], how: .ShowExtracted }) }
-        .CopyLink => ui.copy_links(ids)
+        .CopyLink => ui.copy_lines(ids, "Address copied", "Addresses copied", { d => d.link.clone() })
+        .CopyNames => ui.copy_lines(ids, "Name copied", "Names copied", { d => d.name.clone() })
+        .CopyPlaces => ui.copy_lines(ids, "Location copied", "Locations copied", { d => abdm.names.join(d.folder, d.name) })
         .Resume => ui.resume(ids)
         .Pause => pause(ui.mains[0].home.list.those(ids, { d => abdm.state.can_pause(d) }))
         .Toggle => {
@@ -75,7 +86,14 @@ fn Windows.run_command(mut ui: Windows, command: abdm.menus.Command, ids: Vec<u6
         .Renew => if !ids.is_empty() { ui.renew(ids[0]) }
         .DownloadAgain => ui.download_again(ids)
         .MoveToQueue => ui.move_to_queue(ids, argument)
+        .MoveToFolder => ui.move_to_folder(ids, argument)
+        .SetLimit => { let all = abdm.menus.limits(); if argument < all.len() { ui.change_each(ids, { id => try abdm.manager.set_speed_limit(id, all[argument]) }) } }
+        .SetConnections => { let all = abdm.menus.connections(); if argument < all.len() { ui.change_each(ids, { id => try abdm.manager.set_connections(id, all[argument]) }) } }
         .Delete => ui.delete(ids)
+        .DeleteWithFiles => {
+            let downloads = snapshots(ids)
+            if !downloads.is_empty() { ui.ask(delete_files_question(downloads), .DeleteWithFiles { ids: ids.clone() }) }
+        }
         .DeleteFinished => ui.delete(ui.mains[0].home.list.those(ui.mains[0].home.list.all(), { d => d.status == .Completed }))
         .SortBy => {
             let sorts = abdm.listing.sorts()
@@ -141,9 +159,24 @@ fn Windows.restart(mut ui: Windows, ids: Vec<u64>) needs { Screen } {
 
 /// Ask, and take downloads off the list.
 priv fn Windows.delete(mut ui: Windows, ids: Vec<u64>) needs { Screen } {
+    let downloads = snapshots(ids)
+    if !downloads.is_empty() { ui.ask(delete_question(downloads), .Delete { ids: ids.clone() }) }
+}
+
+priv fn snapshots(ids: Vec<u64>) -> Vec<abdm.manager.Snapshot> needs { Screen } {
     let downloads: Vec<abdm.manager.Snapshot> = []
     for id in ids { if abdm.manager.get(id) is .Some(d) { downloads.push(d) } }
-    if !downloads.is_empty() { ui.ask(delete_question(downloads), .Delete { ids: ids.clone() }) }
+    downloads
+}
+
+fn delete_files_question(downloads: Vec<abdm.manager.Snapshot>) -> abdm.home.Question {
+    let (one, size) = (downloads.len() == 1, 0u64)
+    for d in downloads { size += d.downloaded }
+    abdm.home.Question {
+        glyph: .Trash, yes: "Delete with files", no: "Cancel", danger: true
+        title: if one { "Delete \"${abdm.words.middle(downloads[0].name, 60)}\" and its file?" } else { "Delete ${abdm.words.count(downloads.len(), "download")} and their files?" }
+        text: "${if one { "The file is" } else { "The files are" }} deleted from the disk for good, not put into the recycle bin (${abdm.words.size(size)})."
+    }
 }
 
 fn delete_question(downloads: Vec<abdm.manager.Snapshot>) -> abdm.home.Question {
@@ -160,12 +193,28 @@ fn delete_question(downloads: Vec<abdm.manager.Snapshot>) -> abdm.home.Question 
     }
 }
 
-priv fn Windows.copy_links(mut ui: Windows, ids: Vec<u64>) needs { Screen } {
-    let links: Vec<str> = []
-    for id in ids { if ui.mains[0].home.list.get(id) is .Some(d) { links.push(d.link.clone()) } }
-    if links.is_empty() { return }
-    copy(std.text.join(links, "\r\n"))
-    ui.toast(.Copy, if links.len() == 1 { "Address copied" } else { "Addresses copied" })
+/// Copy something about each download, one in a line. The words say so, for one and for several.
+priv fn Windows.copy_lines(mut ui: Windows, ids: Vec<u64>, one: str, many: str, what: abdm.manager.Snapshot -> str) needs { Screen } {
+    let lines: Vec<str> = []
+    for id in ids { if ui.mains[0].home.list.get(id) is .Some(d) { lines.push(what(d)) } }
+    if lines.is_empty() { return }
+    copy(std.text.join(lines, "\r\n"))
+    ui.toast(.Copy, if lines.len() == 1 { one } else { many })
+}
+
+/// Change something about every unfinished download.
+priv fn Windows.change_each(mut ui: Windows, ids: Vec<u64>, change: u64 -> std.Result<(), abdm.failure.Error>) needs { Screen } {
+    let (unfinished, why) = (ui.mains[0].home.list.those(ids, { d => d.status != .Completed }), "")
+    for id in unfinished { if change(id) is .Err(e) { why = e.text() } }
+    if !why.is_empty() { ui.complain(why) } else if !unfinished.is_empty() { ui.toast(.Check, "${abdm.words.count(unfinished.len(), "download")} changed") }
+}
+
+/// Move downloads with their files: `choice` is 0 to ask for the folder, or the number of a category.
+priv fn Windows.move_to_folder(mut ui: Windows, ids: Vec<u64>, choice: u64) needs { Screen } {
+    let s = abdm.manager.settings()
+    if ids.is_empty() || choice > s.categories.len() { return }
+    let start = match ui.mains[0].home.list.get(ids[0]) { .Some(d) => d.folder.clone(), .None => s.default_folder.clone() }
+    Office.give(.Move { window: ui.mains[0].win.hwnd, ids: ids.clone(), folder: if choice == 0 { .None } else { .Some(s.folder_of(s.categories[choice - 1])) }, start })
 }
 
 priv fn Windows.run_queue(mut ui: Windows, start: bool) needs { Screen } {
@@ -241,6 +290,7 @@ fn Windows.answered(mut ui: Windows, then: Then, yes: bool, option: bool) needs 
         .Nothing => ()
         .Restart { ids } => Office.give(.Restart { ids: ids.clone() })
         .Delete { ids } => Office.give(.Delete { ids: ids.clone(), files: option })
+        .DeleteWithFiles { ids } => Office.give(.Delete { ids: ids.clone(), files: true })
         .Look { id, page } => {
             wait_for_address(.Some(id))
             if page is .Some(page) { Office.give(.Website { link: page.clone() }) }
@@ -279,6 +329,15 @@ test "the question says what is lost" {
     let q = delete_question([some_download(.Completed), some_download(.Completed)])
     assert q.title == "Delete 2 downloads?" && q.option == "Also delete the 2 files from the disk" && q.text.starts_with("The files stay")
     assert delete_question([some_download(.Completed), some_download(.Error)]).text.starts_with("Unfinished downloads")
+}
+
+test "deleting with the files says that they are gone for good" {
+    let d = some_download(.Completed)
+    d.downloaded = 2048
+    let q = delete_files_question([d.clone()])
+    assert q.title == "Delete \"a.zip\" and its file?" && q.text == "The file is deleted from the disk for good, not put into the recycle bin (2 KB)."
+    let q = delete_files_question([d.clone(), d])
+    assert q.title == "Delete 2 downloads and their files?" && q.text.starts_with("The files are") && q.text.contains("4 KB") && q.danger && q.option.is_empty()
 }
 
 test "the user hears of the end once, in one way" {

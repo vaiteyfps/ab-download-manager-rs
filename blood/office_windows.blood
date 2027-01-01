@@ -8,6 +8,7 @@ enum Then {
     Nothing
     Restart { ids: Vec<u64> }
     Delete { ids: Vec<u64> }
+    DeleteWithFiles { ids: Vec<u64> }
     /// Use the copied address for the download, or look for another one.
     UseCopied { id: u64, link: str }
     Look { id: u64, page: Option<str> }
@@ -185,6 +186,7 @@ fn Windows.take_in(mut ui: Windows, news: News) needs { Screen } {
             for i in 0..ui.mains.len() { edit.apply(mut ui.mains[i].home.prefs.settings); ui.mains[i].win.dirty = true }
             change(.Edit { edit })
         }
+        .Said { glyph, text } => ui.toast(glyph, text)
         .Update { update } => for i in 0..ui.mains.len() { ui.mains[i].home.show_update(update.clone()); ui.mains[i].win.dirty = true }
         .Quit => ui.leaving = true
     }

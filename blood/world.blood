@@ -41,6 +41,8 @@ pub struct World {
     pub saved_parts: Map<u64, Vec<abdm.parts.Part>> = Map.new<u64, Vec<abdm.parts.Part>>()
     /// Downloads the user paused: a running queue leaves them alone until the user starts them, or the queue, again.
     pub held: Set<u64> = Set.new<u64>()
+    /// Downloads whose files are on their way to another folder: nothing else happens to them.
+    pub moving: Set<u64> = Set.new<u64>()
     /// Downloads that were last started by a queue.
     pub by_queue: Set<u64> = Set.new<u64>()
     /// What was running when the app began to close. From then on, everything is stopped.
@@ -174,7 +176,7 @@ pub fn World.move_to_queue(mut w: World, id: u64, queue: u64) fails { abdm.failu
 
 /// Would a queue start this download when it is its turn?
 pub fn World.can_wait(w: World, id: u64) -> bool {
-    if w.held.contains(id) || w.is_running(id) { return false }
+    if w.held.contains(id) || w.moving.contains(id) || w.is_running(id) { return false }
     match w.place(id) { .Some(i) => is_unfinished(w.items[i].status), .None => false }
 }
 
@@ -205,8 +207,8 @@ pub fn World.has_room(w: World, queue: u64) -> bool {
     match w.queue(queue) { .Some(q) => w.queues[q].active && w.running_in(q) < w.queues[q].max_concurrent.to_u64(), .None => false }
 }
 
-/// Nothing runs, and no queue is waiting to start more.
-pub fn World.is_idle(w: World) -> bool { w.running.is_empty() && w.queues.find_index({ q => q.active }) is .None }
+/// Nothing runs or is moved, and no queue is waiting to start more.
+pub fn World.is_idle(w: World) -> bool { w.running.is_empty() && w.moving.is_empty() && w.queues.find_index({ q => q.active }) is .None }
 
 /// Whether a download other than `own` in this folder has this name (in lower case).
 pub fn World.names_in(w: World, folder: str, own: Option<u64>) -> Vec<str> {

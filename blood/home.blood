@@ -75,6 +75,8 @@ pub struct Home {
     pub when_done: u64 = 0
     pub theme_choice: u64 = 0
     sizing: Option<(u64, f64)> = .None
+    /// The mouse was pressed on the table, and may be dragged over its rows.
+    dragging: Option<Drag> = .None
     widths: Vec<u32> = [98,104,86,91,96]
     pub is_maximized: bool = false
     /// Windows answers for the maximize button, so that it can offer its snap layouts there.
@@ -135,6 +137,7 @@ pub fn Home.run_for(mut h: Home, move ids: Vec<u64>, command: abdm.menus.Command
         .None => ()
         .SelectAll => { h.list.select_all(); h.list_changed() }
         .SelectNone => { h.list.select_none(); h.list_changed() }
+        .SelectSome => { let all = abdm.listing.picks(); if argument < all.len() { h.list.pick(all[argument]); h.list_changed() } }
         .Details => if !ids.is_empty() { h.open_details(.Some(ids[0])) }
         .ShowSchedule => h.page = .Schedule
         .CheckForUpdates | .InstallUpdate => {
@@ -311,6 +314,7 @@ priv fn Home.show_title(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters
     let th = p.theme
     p.region("move", abdm.paint.rect(84.0, 0.0, p.w - 84.0, 64.0))
     if p.double_clicked("move") { h.asks.push(.ToggleMaximized) } else if p.pressed("move") { h.asks.push(.MoveWindow); p.release() }
+    if h.theme_choice == 4 && h.page == .Downloads { p.canvas.fill(abdm.paint.rect(166.0, 0.0, p.w - 166.0, 64.0), 0.0, down(0xFFFBFDFF, 0xFFE6EDF6)) }
     let title = match h.page { .Settings => "Settings", .Schedule => "Queues and schedule", .Downloads => h.list.title() }
     let classic = h.theme_choice == 4 && h.page == .Downloads
     let font = abdm.letters.display(if classic { 16.0 } else { 22.0 }, 600)

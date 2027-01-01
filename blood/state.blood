@@ -61,6 +61,9 @@ pub fn amount(d: abdm.manager.Snapshot) -> str {
     }
 }
 
+/// How large it is, or how much of it there is while nobody knows: "4.5 GB".
+pub fn whole(d: abdm.manager.Snapshot) -> str { match d.content_length { .Some(size) => abdm.words.size(size), .None => amount(d) } }
+
 /// Where it comes from, or what is special about it.
 pub fn origin(d: abdm.manager.Snapshot) -> str {
     let host = abdm.words.host(d.link)
@@ -177,9 +180,9 @@ test "progress is known from the size or the segments" {
     let d = sample()
     d.status = .Downloading
     d.downloaded = 250
-    assert progress(d).is_none() && percent(d) == "" && amount(d) == "250 B"
+    assert progress(d).is_none() && percent(d) == "" && amount(d) == "250 B" && whole(d) == "250 B"
     d.content_length = .Some(1000)
-    assert progress(d) == .Some(0.25) && amount(d) == "250 B of 1000 B"
+    assert progress(d) == .Some(0.25) && amount(d) == "250 B of 1000 B" && whole(d) == "1000 B"
     d.downloaded = 1000
     d.content_length = .Some(1001)
     assert percent(d) == "99.9%"

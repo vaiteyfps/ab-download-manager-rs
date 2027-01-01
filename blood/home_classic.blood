@@ -1,38 +1,125 @@
 /// Desktop tree, command strip and sortable columns. Use the same list and commands as the card view.
 namespace abdm.home
 
-priv fn branch(mut p: abdm.pane.Pane, id: str, label: str, glyph: abdm.icons.Glyph, y: f64, current: bool, nested: bool) -> bool needs { abdm.letters.Gdi } {
-    let area = abdm.paint.rect(0.0, y, 165.0, 27.0)
-    let hit = p.press(id, area, true)
-    if current || p.hover(id) { p.canvas.fill_plain(area, 0.0, if current { 0xFFD5EAFF } else { 0xFFEDF5FC }) }
-    let x = if nested { 22.0f64 } else { 7.0f64 }
-    p.icon(if glyph == .None { .Folder } else { glyph },16.0,x,y+5.0,p.theme.accent)
-    p.line(label,abdm.letters.small().weighing(if current { 600 } else { 400 }),abdm.paint.rect(x+22.0,y,138.0-x,27.0),.Left,p.theme.text)
+/// How high a row of the table is, and what is above and below the table.
+const DESK_ROW: f64 = 30.0
+const DESK_HEAD: f64 = 83.0
+const DESK_FOOT: f64 = 28.0
+/// Where one part of the window ends.
+const EDGE: u32 = 0xFFB7C8D9
+
+/// From one colour above to another below.
+priv fn down(from: u32, to: u32) -> abdm.paint.Brush { .Linear { angle: 180.0, stops: [(0.0, from), (1.0, to)] } }
+/// A colour on white, `part` of it.
+priv fn soft(tint: u32, part: f64) -> u32 { abdm.paint.mix(0xFFFFFFFF, tint, part) }
+
+/// Where a download stands. A bar like polished glass shows how much of it is there, with the number in it. Without anything to
+/// measure, it is a quiet label in the colour of its state. `value` is below 0 while nobody knows.
+fn gauge(mut p: abdm.pane.Pane, id: str, area: abdm.paint.Rect, value: f64, state: abdm.state.State, text: str) needs { abdm.letters.Gdi } {
+    let (th, font) = (p.theme, abdm.letters.small().sized(11.0).weighing(600))
+    let moving = state == .Running || state == .Busy
+    let tint = match state { .Running => th.accent, .Paused => th.caution, _ => th.state(state) }
+    if !moving && (value <= 0.0 || state == .Done) {
+        p.canvas.fill(area, 9.0, down(soft(tint, 0.06), soft(tint, 0.2)))
+        p.canvas.border(area, 9.0, 1.0, soft(tint, 0.46))
+        let mark: abdm.icons.Glyph = match state { .Done => .Check, .Failed => .Alert, _ => .None }
+        let ink = abdm.paint.mix(0xFF000000, tint, 0.88)
+        if mark == .None { p.line(text, font, abdm.paint.rect(area.x + 5.0, area.y, area.w - 10.0, area.h), .Middle, ink); return }
+        p.icon(mark, 11.0, area.x + 7.0, area.y + (area.h - 11.0) / 2.0, tint)
+        p.line(text, font, abdm.paint.rect(area.x + 21.0, area.y, area.w - 26.0, area.h), .Left, ink)
+        return
+    }
+    let unknown = moving && value < 0.0
+    let shown = p.go("$id/gauge", if unknown { 1.0 } else { std.f64.clamp(value, 0.0, 1.0) }, if p.calm { 0.0 } else { 480.0 }, .Out)
+    let front = if shown <= 0.0 { 0.0 } else { std.f64.min(area.w, std.f64.max(7.0, area.w * shown)) }
+    let filled = abdm.paint.rect(area.x, area.y, front, area.h)
+    let words = abdm.paint.rect(area.x + 5.0, area.y, area.w - 10.0, area.h)
+    // What the colour turns into along the bar.
+    let tip = if state == .Running { abdm.paint.mix(th.accent_2, th.accent, 0.3) } else { soft(tint, 0.86) }
+    p.canvas.fill(area, 9.0, .Linear { angle: 180.0, stops: [(0.0, 0xFFD3DDE8), (0.6, 0xFFEFF4F9), (1.0, 0xFFF8FAFC)] })
+    if front > 0.0 {
+        let opacity = p.canvas.opacity
+        if unknown { p.canvas.opacity = opacity * 0.62 }
+        p.canvas.fill_part(area, 9.0, filled, .Linear { angle: 90.0, stops: [(0.0, tint), (1.0, tip)] })
+        p.canvas.opacity = opacity
+        // Polished: bright above, darker below.
+        p.canvas.fill_part(area, 9.0, filled, .Linear { angle: 180.0, stops: [(0.0, 0x6EFFFFFF), (0.46, 0x26FFFFFF), (0.5, 0x00FFFFFF), (0.5, 0x00000000), (1.0, 0x2B000000)] })
+        // The edge where the next bytes arrive.
+        if moving && !unknown && front < area.w { p.canvas.fill_part(area, 9.0, abdm.paint.rect(area.x + front - 2.0, area.y, 2.0, area.h), .Plain { colour: 0xA0FFFFFF }) }
+    }
+    let phase = if moving { p.wave(2000.0) } else { 0.0 }
+    if phase > 0.0 && front > 0.0 {
+        // Light runs along it.
+        let old = p.canvas.clip_to(filled)
+        p.canvas.fill_part(area, 9.0, abdm.paint.rect(area.x + phase * (front + 46.0) - 46.0, area.y, 46.0, area.h), .Linear { angle: 90.0, stops: [(0.0, 0x00FFFFFF), (0.5, 0x70FFFFFF), (1.0, 0x00FFFFFF)] })
+        p.canvas.unclip(old)
+    }
+    p.canvas.border(area, 9.0, 1.0, abdm.paint.mix(0xFF8FA3B8, tint, 0.45))
+    p.line(text, font, words, .Middle, 0xFF24405F)
+    // The same words in white, as far as the bar is behind them.
+    if front > 0.0 {
+        let old = p.canvas.clip_to(filled)
+        p.line(text, font, words, .Middle, 0xFFFFFFFF)
+        p.canvas.unclip(old)
+    }
+}
+
+/// The colour of a category in the tree.
+priv fn glyph_ink(th: abdm.theme.Theme, glyph: abdm.icons.Glyph) -> u32 {
+    match glyph { .Archive => th.kind(.Archive), .Program => th.kind(.Program), .Film => th.kind(.Video), .Music => th.kind(.Music), .Picture => th.kind(.Picture), .Document => th.kind(.Document), _ => 0xFF466789 }
+}
+
+priv fn branch(mut p: abdm.pane.Pane, id: str, label: str, glyph: abdm.icons.Glyph, y: f64, current: bool, nested: bool, count: u64) -> bool needs { abdm.letters.Gdi } {
+    let th = p.theme
+    let hit = p.press(id, abdm.paint.rect(0.0, y, 166.0, 28.0), true)
+    let inner = abdm.paint.rect(5.0, y + 1.0, 155.0, 26.0)
+    if current {
+        p.canvas.fill(inner, 6.0, down(soft(th.accent, 0.13), soft(th.accent, 0.25)))
+        p.canvas.border(inner, 6.0, 1.0, soft(th.accent, 0.42))
+        p.canvas.fill_plain(abdm.paint.rect(5.0, y + 7.0, 3.0, 14.0), 1.5, th.accent)
+    } else if p.hover(id) {
+        p.canvas.fill(inner, 6.0, if p.is_down(id) { down(0xFFD9E7F5, 0xFFE3EEF9) } else { down(0xFFF2F8FE, 0xFFE2EEFA) })
+        p.canvas.border(inner, 6.0, 1.0, 0xFFC4D9EE)
+    }
+    p.icon(if glyph == .None { .Folder } else { glyph }, 16.0, if nested { 24.0 } else { 13.0 }, y + 6.0, if current && !nested { th.accent } else if nested { glyph_ink(th, glyph) } else { 0xFF466789 })
+    let (x, end) = (if nested { 46.0f64 } else { 35.0 }, 156.0f64)
+    if count > 0 {
+        let small = abdm.letters.small().sized(11.0).weighing(if current { 600 } else { 400 })
+        p.line("$count", small, abdm.paint.rect(x, y, 153.0 - x, 28.0), .Right, if current { th.accent_ink } else { th.faint })
+        end = 148.0 - p.letters.width("$count", small)
+    }
+    p.line(label, abdm.letters.small().weighing(if current { 600 } else { 400 }), abdm.paint.rect(x, y, end - x, 28.0), .Left, th.text)
     hit
 }
 
 fn Home.classic_tree(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, std.sys.Clock } {
-    p.canvas.fill_plain(abdm.paint.rect(0.0,64.0,165.0,p.h-64.0),0.0,0xFFFFFFFF)
-    p.icon(.Logo,30.0,12.0,17.0,0)
-    p.write("Vaitex",abdm.letters.display(19.0,700),51.0,18.0,0xFF183759)
-    p.canvas.fill_plain(abdm.paint.rect(0.0,64.0,165.0,29.0),0.0,0xFFDAE5F1)
-    p.write("Categories",abdm.letters.body().weighing(600),9.0,70.0,0xFF233F60)
-    let shelves: Vec<(str,abdm.icons.Glyph,abdm.listing.Shelf)> = [("All Downloads", .Inbox, .All), ("Active", .Download, .Active), ("Finished", .CheckCircle, .Done), ("Queues", .Layers, .Queues)]
+    p.canvas.fill(abdm.paint.rect(0.0, 0.0, 166.0, p.h), 0.0, down(0xFFFFFFFF, 0xFFF1F6FB))
+    p.canvas.fill(abdm.paint.rect(0.0, 0.0, 166.0, 64.0), 0.0, down(0xFFFBFDFF, 0xFFE6EDF6))
+    p.icon(.Logo, 32.0, 12.0, 16.0, 0)
+    p.line("Vaitex", abdm.letters.display(20.0, 700), abdm.paint.rect(53.0, 0.0, 108.0, 64.0), .Left, 0xFF183759)
+    p.canvas.fill(abdm.paint.rect(0.0, 64.0, 166.0, 30.0), 0.0, down(0xFFEDF3FA, 0xFFD5E1EE))
+    for y in [64.0f64, 93.0] { p.canvas.fill_plain(abdm.paint.rect(0.0, y, 166.0, 1.0), 0.0, EDGE) }
+    p.line("Categories", abdm.letters.small().weighing(600), abdm.paint.rect(11.0, 64.0, 150.0, 30.0), .Left, 0xFF233F60)
+    let shelves: Vec<(str, abdm.icons.Glyph, abdm.listing.Shelf)> = [("All Downloads", .Inbox, .All), ("Active", .Download, .Active), ("Finished", .CheckCircle, .Done), ("Queues", .Layers, .Queues)]
     for i in 0..shelves.len() {
         let (label, glyph, shelf) = shelves[i].clone()
-        if branch(mut p,"shelf/$i",label,glyph,93.0+i.to_f64()*27.0,h.list.view.shelf == shelf,false) { h.list.show_shelf(shelf); h.list_changed() }
+        if branch(mut p, "shelf/$i", label, glyph, 98.0 + i.to_f64() * 28.0, h.list.view.shelf == shelf, false, 0) { h.list.show_shelf(shelf); h.list_changed() }
     }
-    let s = p.scroll("tree",abdm.paint.rect(0.0,202.0,165.0,p.h-256.0),h.chips.len().to_f64()*27.0)
+    p.canvas.fill_plain(abdm.paint.rect(11.0, 214.0, 143.0, 1.0), 0.0, p.theme.line_2)
+    let room = abdm.paint.rect(0.0, 219.0, 166.0, p.h - 282.0)
+    let s = p.scroll("tree", room, h.chips.len().to_f64() * 28.0)
     let choice: Option<u64> = .None
     for i in 0..h.chips.len() {
-        let y = s.y + i.to_f64()*27.0
-        if y > p.h-54.0 { break }
-        if y > 175.0 && branch(mut p,"branch/$i",h.chips[i].title,h.chips[i].glyph,y,h.chips[i].selected,true) { choice = .Some(i) }
+        let y = s.y + i.to_f64() * 28.0
+        if y > room.bottom() { break }
+        if y > room.y - 28.0 && branch(mut p, "branch/$i", h.chips[i].title, h.chips[i].glyph, y, h.chips[i].selected, true, h.chips[i].count) { choice = .Some(i) }
     }
-    p.scrolled("tree",s)
+    p.scrolled("tree", s)
     if choice is .Some(i) { h.list.show_chip(i); h.list_changed(); p.set_focus("list") }
-    if branch(mut p,"appearance","Appearance",.Monitor,p.h-54.0,false,false) { h.open_menu(mut p,.Theme,158.0,p.h-54.0) }
-    if branch(mut p,"more-classic","More",.More,p.h-27.0,false,false) { h.open_menu(mut p,.More,158.0,p.h-27.0) }
+    p.canvas.fill_plain(abdm.paint.rect(0.0, p.h - 63.0, 166.0, 1.0), 0.0, EDGE)
+    if branch(mut p, "appearance", "Appearance", .Monitor, p.h - 59.0, false, false, 0) { h.open_menu(mut p, .Theme, 158.0, p.h - 59.0) }
+    if branch(mut p, "more-classic", "More", .More, p.h - 31.0, false, false, 0) { h.open_menu(mut p, .More, 158.0, p.h - 31.0) }
+    p.canvas.fill_plain(abdm.paint.rect(165.0, 0.0, 1.0, p.h), 0.0, EDGE)
 }
 
 fn Home.classic_tools(mut h: Home, mut p: abdm.pane.Pane, a: abdm.paint.Rect) needs { abdm.letters.Gdi, std.sys.Clock } {
@@ -49,7 +136,8 @@ fn Home.classic_tools(mut h: Home, mut p: abdm.pane.Pane, a: abdm.paint.Rect) ne
         ("Stop Queue", .ListStop, .StopQueue, 0xFFb86612, true)
         ("Options", .Settings, .ShowSettings, 0xFF31668c, true)
     ]
-    p.canvas.fill(abdm.paint.rect(a.x,a.y,a.w,56.0),0.0,.Linear { angle: 180.0, stops: [(0.0,0xFFFFFFFF),(1.0,0xFFE2EBF6)] })
+    p.canvas.fill(abdm.paint.rect(a.x,a.y,a.w,56.0),0.0,.Linear { angle: 180.0, stops: [(0.0,0xFFFFFFFF),(0.55,0xFFEEF4FA),(1.0,0xFFDCE7F3)] })
+    for y in [0.0f64,55.0] { p.canvas.fill_plain(abdm.paint.rect(a.x,a.y+y,a.w,1.0),0.0,EDGE) }
     let order = button_order(h.prefs.settings.app.toolbar) ?? [0,1,2,3,4,5,6,7,8,9]
     let wide = a.w / order.len().to_f64()
     for i in 0..order.len() {
@@ -58,9 +146,18 @@ fn Home.classic_tools(mut h: Home, mut p: abdm.pane.Pane, a: abdm.paint.Rect) ne
         let x = a.x + wide*i.to_f64()
         let button_area = abdm.paint.rect(x,a.y,wide,56.0)
         if p.press(id,button_area,enabled) { h.ask_for(cmd,0) }
-        if enabled && p.hover(id) { p.canvas.fill_plain(button_area,0.0,if p.is_down(id) { 0xFFBEDBFA } else { 0xFFDAECFF }) }
-        p.icon(glyph,24.0,x+wide/2.0-12.0,a.y+6.0,if enabled { ink } else { 0xFF99A7B8 })
-        p.line(label,abdm.letters.small().sized(11.0),abdm.paint.rect(x,a.y+34.0,wide,17.0),.Middle,if enabled { p.theme.text } else { p.theme.faint })
+        let (shade, pressed) = (if enabled { ink } else { 0xFF94A3B5u32 }, enabled && p.is_down(id))
+        if enabled && p.hover(id) {
+            let inner = abdm.paint.rect(x+2.0,a.y+2.0,wide-4.0,51.0)
+            p.canvas.fill(inner,7.0,if pressed { down(0xFFC3DCF6,0xFFD9EAFB) } else { down(0xFFF6FBFF,0xFFD9E9F9) })
+            p.canvas.border(inner,7.0,1.0,0xFFA5C8EA)
+        }
+        // The icon lies on a tile in its own colour.
+        let tile = abdm.paint.rect(x+wide/2.0-15.0,a.y+if pressed { 6.0 } else { 5.0 },30.0,30.0)
+        p.canvas.fill(tile,9.0,down(soft(shade,0.05),soft(shade,0.23)))
+        p.canvas.border(tile,9.0,1.0,soft(shade,0.36))
+        p.icon_in(glyph,19.0,tile,shade)
+        p.line(label,abdm.letters.small().sized(11.0),abdm.paint.rect(x+2.0,a.y+36.0,wide-4.0,15.0),.Middle,if enabled { p.theme.text } else { p.theme.faint })
     }
     if h.sizing is .None && h.prefs.settings.app.columns.len() == 5 {
         let sum = 0u64
@@ -84,29 +181,55 @@ fn Home.classic_tools(mut h: Home, mut p: abdm.pane.Pane, a: abdm.paint.Rect) ne
         }
     }
     let headers: Vec<(str,abdm.listing.SortBy)> = [("File name",.Name),("Size",.Size),("Status",.Progress),("Time left",.TimeLeft),("Transfer rate",.Speed),("Date",.Date)]
+    let head = abdm.paint.rect(a.x,a.y+56.0,a.w,27.0)
+    p.canvas.fill(head,0.0,down(0xFFFBFDFE,0xFFDFE8F2))
     let x = a.x
     for i in 0..headers.len() {
         let (label,sort) = headers[i].clone()
         let w = if i == 0 { a.w-14.0-total_width(h.widths) } else { h.widths[i-1].to_f64() }
         let gap = if i == 0 { 0.0f64 } else { 7.0f64 }
-        let cell = abdm.paint.rect(x+gap,a.y+56.0,w-gap-1.0,27.0)
+        let (cell, current) = (abdm.paint.rect(x+gap,head.y,w-gap,27.0), h.list.view.sort == sort)
+        if p.press("column/$i",cell,true) { h.list.sort_by(sort); h.list_changed() }
+        if p.hover("column/$i") { p.canvas.fill(abdm.paint.rect(x,head.y,w,27.0),0.0,down(0xFFEDF6FF,0xFFCFE4F9)) }
+        let ink = if current { p.theme.accent_ink } else { p.theme.text }
+        p.line(label,abdm.letters.small().weighing(600),abdm.paint.rect(x+7.0,head.y,w-if current { 26.0 } else { 11.0 },27.0),.Left,ink)
+        if current { p.icon(if h.list.view.ascending { .ChevronUp } else { .ChevronDown },12.0,x+w-19.0,head.y+7.5,ink) }
+        p.canvas.fill_plain(abdm.paint.rect(x+w-1.0,head.y+5.0,1.0,16.0),0.0,EDGE)
         if i > 0 {
             let grip = "grip/${i-1}"
-            let bar = abdm.paint.rect(x,a.y+56.0,gap,27.0)
-            p.region(grip,bar)
-            p.canvas.fill_plain(bar,0.0,if p.hover(grip) || p.held(grip) { p.theme.accent } else { 0xFFE6EDF5 })
+            p.region(grip,abdm.paint.rect(x,head.y,gap,27.0))
+            if p.hover(grip) || p.held(grip) { p.canvas.fill_plain(abdm.paint.rect(x+2.5,head.y,2.0,27.0),0.0,p.theme.accent) }
         }
-        if p.press("column/$i",cell,true) { h.list.sort_by(sort); h.list_changed() }
-        p.canvas.fill_plain(cell,0.0,if p.hover("column/$i") { 0xFFCFE7FF } else { 0xFFE6EDF5 })
-        p.line(label,abdm.letters.small().weighing(600),abdm.paint.rect(x+7.0,a.y+56.0,w-10.0,27.0),.Left,p.theme.text)
         x += w
     }
-    let bottom = a.bottom()-26.0
-    p.canvas.fill_plain(abdm.paint.rect(a.x,bottom,a.w,26.0),0.0,0xFFE4EBF4)
-    let speed = abdm.words.rate(h.totals.speed)
-    p.write("${h.rows.len()} items    |    ${selected.len()} selected    |    $speed",abdm.letters.small(),a.x+9.0,bottom+5.0,p.theme.muted)
-    let arrow: abdm.icons.Glyph = if h.list.view.ascending { .ChevronUp } else { .ChevronDown }
-    if p.button("sort",abdm.paint.rect(a.right()-145.0,bottom,140.0,26.0),h.list.view.sort.name(),arrow,.Quiet,true) { h.open_menu(mut p,.Sort,a.right(),bottom) }
+    p.canvas.fill_plain(abdm.paint.rect(a.x,head.bottom()-1.0,a.w,1.0),0.0,EDGE)
+    h.classic_footer(mut p,abdm.paint.rect(a.x,a.bottom()-DESK_FOOT,a.w,DESK_FOOT),selected.len())
+}
+
+priv fn Home.classic_footer(mut h: Home, mut p: abdm.pane.Pane, a: abdm.paint.Rect, selected: u64) needs { abdm.letters.Gdi, std.sys.Clock } {
+    let (th, small) = (p.theme, abdm.letters.small())
+    p.canvas.fill(a,0.0,down(0xFFF6F9FC,0xFFDAE4EF))
+    p.canvas.fill_plain(abdm.paint.rect(a.x,a.y,a.w,1.0),0.0,EDGE)
+    let (x, end) = (a.x+11.0, a.right()-140.0)
+    for (text, strong) in [(abdm.words.count(h.rows.len(),"item"), false), ("$selected selected", selected > 0)] {
+        let font = small.weighing(if strong { 600 } else { 400 })
+        p.line(text,font,abdm.paint.rect(x,a.y,120.0,a.h),.Left,if strong { th.accent_ink } else { th.muted })
+        x += p.letters.width(text,font)+11.0
+        p.canvas.fill_plain(abdm.paint.rect(x,a.y+7.0,1.0,14.0),0.0,EDGE)
+        x += 12.0
+    }
+    // Everything that runs, together.
+    if h.totals.is_active() {
+        let whole = h.totals.progress()
+        let words = match whole { .Some(part) => "${std.f64.floor(std.f64.clamp(part*100.0,0.0,100.0)).to_u64()}%", .None => "Downloading" }
+        gauge(mut p,"footer",abdm.paint.rect(x,a.y+5.0,130.0,18.0),whole ?? -1.0,.Running,words)
+        x += 141.0
+    }
+    p.line(h.totals.summary(),small,abdm.paint.rect(x,a.y,end-11.0-x,a.h),.Left,th.muted)
+    let button = abdm.paint.rect(end,a.y,140.0,a.h)
+    if p.press("sort",button,true) { h.open_menu(mut p,.Sort,a.right(),a.y) }
+    if p.hover("sort") { p.canvas.fill_plain(button,0.0,0x90FFFFFF) }
+    p.line("${h.list.view.sort.name()} ${if h.list.view.ascending { "↑" } else { "↓" }}",small.weighing(600),button,.Middle,th.accent_ink)
 }
 
 priv fn total_width(widths: Vec<u32>) -> f64 {
@@ -116,15 +239,20 @@ priv fn total_width(widths: Vec<u32>) -> f64 {
 }
 
 fn classic_line(widths: Vec<u32>, mut p: abdm.pane.Pane, r: abdm.listing.Row, area: abdm.paint.Rect, index: u64, hovered: bool) needs { abdm.letters.Gdi } {
-    let th = p.theme
-    p.canvas.fill_plain(area,0.0,if r.selected { abdm.paint.mix(0xFFFFFFFF,th.accent,0.17) } else if hovered { 0xFFEAF4FE } else if index % 2 == 1 { 0xFFF6F9FC } else { 0xFFFFFFFF })
-    p.icon(if r.state == .Done { .CheckCircle } else { .File },15.0,area.x+6.0,area.y+6.0,th.state(r.state))
-    let x = area.x+27.0
-    let columns: Vec<(str,f64)> = [(r.name.clone(),area.w-27.0-total_width(widths)),(r.amount.clone(),widths[0].to_f64()),(if r.state == .Running { r.percent.clone() } else { r.status.clone() },widths[1].to_f64()),(r.eta.clone(),widths[2].to_f64()),(r.rate.clone(),widths[3].to_f64()),(r.date.clone(),widths[4].to_f64())]
-    for i in 0..columns.len() {
-        let width = columns[i].1
-        p.line(columns[i].0,abdm.letters.small(),abdm.paint.rect(x,area.y,width-4.0,27.0),.Left,th.text)
-        if i == 2 && r.progress > 0.0 { p.canvas.fill_plain(abdm.paint.rect(x,area.y+22.0,(width-10.0)*std.f64.min(1.0,r.progress),3.0),0.0,th.state(r.state)) }
+    let (th, running) = (p.theme, r.state == .Running)
+    p.canvas.fill(area,0.0,if r.selected { down(soft(th.accent,0.13),soft(th.accent,0.23)) } else if hovered { down(0xFFF5FAFF,0xFFE4F0FC) } else { .Plain { colour: if index % 2 == 1 { 0xFFF5F8FC } else { 0xFFFFFFFF } } })
+    p.canvas.fill_plain(abdm.paint.rect(area.x,area.bottom()-1.0,area.w,1.0),0.0,if r.selected { soft(th.accent,0.36) } else if hovered { 0xFFC9DFF4 } else { 0xFFE9EFF5 })
+    if r.selected { p.canvas.fill_plain(abdm.paint.rect(area.x,area.y,3.0,area.h),0.0,th.accent) }
+    p.tile(r.kind,area.x+8.0,area.y+4.0,22.0,0.0)
+    // The cells begin where the words of their headings do.
+    let (x, small) = (area.right()-7.0-total_width(widths), abdm.letters.small())
+    p.line(r.name,small.weighing(if running { 600 } else { 400 }),abdm.paint.rect(area.x+38.0,area.y,x-area.x-44.0,area.h),.Left,th.text)
+    let words = if running && !r.percent.is_empty() { r.percent.clone() } else if r.state == .Paused && r.progress > 0.0 { "${r.status}  ${r.percent}" } else { r.status.clone() }
+    let cells = [r.amount.clone(),words,r.eta.clone(),r.rate.clone(),r.date.clone()]
+    for i in 0..cells.len() {
+        let width = widths[i].to_f64()
+        if i == 1 { gauge(mut p,"card/${r.id}",abdm.paint.rect(x,area.y+6.0,width-12.0,18.0),r.progress,r.state,cells[i]) }
+        else { p.line(cells[i],small.weighing(if i == 3 { 600 } else { 400 }),abdm.paint.rect(x,area.y,width-4.0,area.h),.Left,if i == 3 { th.accent_2 } else if i == 4 { th.muted } else { th.text }) }
         x += width
     }
 }
@@ -137,7 +265,11 @@ fn Home.classic_menu(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gd
         let enabled = menu != .Download || !h.list.selected().is_empty()
         let cell = abdm.paint.rect(x,38.0,width,26.0)
         if p.press("bar/$i",cell,enabled) { h.open_menu(mut p,menu,x + if menu == .Sort { 240.0 } else { 0.0 },64.0) }
-        if enabled && p.hover("bar/$i") { p.canvas.fill_plain(cell,0.0,0xFFCCE5FF) }
+        if enabled && p.hover("bar/$i") {
+            let inner = abdm.paint.rect(x,40.0,width,21.0)
+            p.canvas.fill_plain(inner,5.0,0xFFD5E7F9)
+            p.canvas.border(inner,5.0,1.0,0xFFA9CBEC)
+        }
         p.line(title,abdm.letters.small(),cell,.Middle,if enabled { p.theme.text } else { p.theme.faint })
         x += width
     }

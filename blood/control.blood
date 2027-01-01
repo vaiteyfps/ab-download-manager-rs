@@ -27,11 +27,12 @@ pub fn start(id: u64) needs { Core } fails { abdm.failure.Error } {
 priv fn launch(id: u64, queue: Option<u64>) needs { Core } fails { abdm.failure.Error } {
     let .Some(d) = item(id) else { fail .NotFound { id } }
     if d.status == .Completed && exists(d.final_path()) { return }
-    let (now, clock, started, run) = (abdm.clock.now_millis(), std.sys.Clock.now(), false, 0u64)
+    let (now, clock, started, run, is_moving) = (abdm.clock.now_millis(), std.sys.Clock.now(), false, 0u64, false)
     Store.change { mut w =>
+        is_moving = w.moving.contains(id)
         // Checked again, now that the state cannot change: the user may have paused the download or stopped the queue
         // since it was picked, or others were started.
-        let fits = !w.is_running(id) && w.before_closing is .None && (match queue { .Some(q) => w.can_wait(id) && w.has_room(q), .None => true })
+        let fits = !is_moving && !w.is_running(id) && w.before_closing is .None && (match queue { .Some(q) => w.can_wait(id) && w.has_room(q), .None => true })
         if fits { if w.place(id) is .Some(i) {
             if queue is .Some(_) { let _ = w.by_queue.insert(id) }
             w.items[i].status = .Downloading
@@ -49,6 +50,7 @@ priv fn launch(id: u64, queue: Option<u64>) needs { Core } fails { abdm.failure.
             started = true
         } }
     }
+    if is_moving { fail .InvalidArgument { why: BEING_MOVED } }
     if !started { return }
     abdm.live.begin(id, run, d.speed_limit, clock)
     Store.change { mut w => w.to_run.push((id, run)) }
@@ -149,9 +151,14 @@ pub fn remove(id: u64, delete_file: bool) needs { Core } fails { abdm.failure.Er
 
 /// Stop a download, and keep the queues from starting it again.
 priv fn stop_for_good(id: u64) needs { Core } fails { abdm.failure.Error } {
-    let found = false
-    Store.change { mut w => if w.place(id) is .Some(_) { found = true; let _ = w.held.insert(id) } }
+    let (found, is_moving) = (false, false)
+    Store.change { mut w => if w.place(id) is .Some(_) {
+        found = true
+        is_moving = w.moving.contains(id)
+        if !is_moving { let _ = w.held.insert(id) }
+    } }
     if !found { fail .NotFound { id } }
+    if is_moving { fail .InvalidArgument { why: BEING_MOVED } }
     stop(id)
 }
 

@@ -1,0 +1,83 @@
+namespace abdm.manager
+
+priv fn refusal(result: std.Result<(), abdm.failure.Error>) -> str { match result { .Ok(_) => "", .Err(e) => e.text() } }
+
+test "downloads move with their files" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let other = app.path("Other")
+            let done = app.get_all(app.file(100_000, "a.bin")).id
+            let content = app.read("a.bin")
+            app.write("Other\\a.bin", "the user's own file")
+            ok(try move_to_folder(done, other))
+            let .Some(moved) = get(done) else { panic("gone"); return }
+            check("the next free name", moved.folder == other && moved.name == "a (1).bin")
+            check("the file came along", app.read("Other\\a (1).bin") == content && !app.is_there("a.bin"))
+            check("nothing is replaced", app.read("Other\\a.bin").len() == 19)
+            // There already.
+            ok(try move_to_folder(done, other))
+            check("it stays", (match get(done) { .Some(d) => d.name.clone(), .None => "" }) == "a (1).bin")
+
+            // What runs stays. Once it is paused, it moves with what there is of it, and goes on there.
+            let half = app.slowly(app.file(3_145_728, "b.bin"))
+            receiving(half)
+            check("it runs", refusal(try move_to_folder(half, other)).contains("while it runs"))
+            let before = paused(half).downloaded
+            ok(try move_to_folder(half, other))
+            check("the part came along", app.is_there("Other\\b.bin.abdm-part") && !app.is_there("b.bin.abdm-part"))
+            check("nothing is lost", before > 0 && downloaded(half) == before)
+            ok(try set_speed_limit(half, 0))
+            ok(try start(half))
+            let _ = finished(half)
+            check("whole", app.read("Other\\b.bin") == abdm.site.bytes(3_145_728))
+
+            // One that has not started only gets another folder, and that is saved.
+            let request = app.want(app.file(1000, "c.bin"))
+            request.start = false
+            let new = added(request)
+            ok(try move_to_folder(new, app.path("Not there yet")))
+            check("a bad folder", !refusal(try move_to_folder(new, "not a full path")).is_empty())
+            app.reopen(raw) { =>
+                check("saved", (match get(new) { .Some(d) => d.folder.clone(), .None => "" }) == app.path("Not there yet"))
+                check("saved too", (match get(done) { .Some(d) => d.folder.clone(), .None => "" }) == other)
+            }
+        }?
+    }
+}
+
+// To another drive, files are copied. There is only one drive here, so this is asked for.
+test "a file gets to another drive" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let (old, new) = (app.path(""), app.path("new"))
+            let id = app.get_all(app.file(5000, "a.bin")).id
+            let content = app.read("a.bin")
+            app.write("new\\a.bin", "theirs")
+            ok(try carry(id, new, true))
+            check("the next free name", (match item(id) { .Some(d) => d.name == "a (1).bin" && d.folder == new, .None => false }))
+            check("copied", app.read("new\\a (1).bin") == content && app.read("new\\a.bin").len() == 6)
+            check("its mark too", abdm.windows.read_stream(app.path("new\\a (1).bin"), "Zone.Identifier") is .Some(_))
+            check("there only once", !app.is_there("a.bin") && (std.sys.Fs.list(new) ?? []).len() == 2)
+            // Somebody else has deleted it: the download stays as it is.
+            std.sys.Fs.remove(app.path("new\\a (1).bin")) ?? ()
+            check("gone", refusal(try carry(id, old, true)).contains("no longer in its folder"))
+            check("stays", (match item(id) { .Some(d) => d.folder == new, .None => false }))
+        }?
+    }
+}
+
+test "nothing else happens to a download while it is moved" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.crypt.Cng, abdm.net.WinHttp, abdm.net.Post.Live, abdm.windows.Windows, abdm.live.Jobs.Live, Store.Live, abdm.media.Kept.Live, std.tasks.PoolTasks } {
+        with_app { app, raw =>
+            let request = app.want(app.file(1000, "a.bin"))
+            request.start = false
+            let id = added(request)
+            Store.change { mut w => { let _ = w.moving.insert(id) } }
+            for result in [try start(id), try restart(id), try remove(id, true), try move_to_folder(id, app.path("x"))] { check("refused", refusal(result).contains("being moved")) }
+            check("busy", !is_idle() && get(id) is .Some(_))
+            Store.change { mut w => { let _ = w.moving.remove(id) } }
+            ok(try start(id))
+            let _ = finished(id)
+        }?
+    }
+}

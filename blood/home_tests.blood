@@ -187,6 +187,30 @@ test "classic toolbar and sortable table share the download list at minimum size
         }
         assert h.list.selected().len() == 1 && h.list.view.sort == .Name
         assert h.asks.len() == 1 && h.asks[0] is .Run { command: .Add, .. }
+        // The mouse is dragged over the rows, and back. The menu of one of them is about all.
+        let ds: Vec<abdm.manager.Snapshot> = []
+        for id in 1..=30u64 { let d = abdm.state.sample(); d.id = id; ds.push(d) }
+        h.downloads_changed(ds,[],800.0,true)
+        frame(mut h,mut p,800.0)
+        p.happen(.MouseDown { button: .Left, x: 300.0, y: 192.0, double: false, held: abdm.pane.Held {} })
+        frame(mut h,mut p,801.0)
+        assert h.list.selected().len() == 1
+        for (y,count) in [(282.0f64,4u64),(222.0,2),(150.0,2)] { p.happen(.MouseMoved { x: 300.0, y }); frame(mut h,mut p,802.0); assert h.list.selected().len() == count }
+        // Below the table, it comes along.
+        p.happen(.MouseMoved { x: 300.0, y: 700.0 })
+        for i in 0..80u64 { frame(mut h,mut p,900.0+i.to_f64()*31.0) }
+        assert h.list.selected().len() == 29 && p.scroll_place("list") == 30.0*DESK_ROW-(580.0-64.0-DESK_HEAD-DESK_FOOT)
+        p.happen(.MouseUp { button: .Left, x: 300.0, y: 300.0 })
+        frame(mut h,mut p,3500.0)
+        frame(mut h,mut p,3501.0)
+        assert h.dragging.is_none() && h.list.selected().len() == 29
+        p.happen(.MouseDown { button: .Right, x: 300.0, y: 300.0, double: false, held: abdm.pane.Held {} })
+        frame(mut h,mut p,3502.0)
+        assert h.menu.kind == .Download && h.list.selected().len() == 29
+        h.open_menu(mut p,.None,0.0,0.0)
+        p.scroll_to("list",0.0,0.0)
+        frame(mut h,mut p,3503.0)
+        frame(mut h,mut p,3504.0)
         p.happen(.MouseDown { button: .Left, x: 453.0, y: 130.0, double: false, held: abdm.pane.Held {} })
         frame(mut h,mut p,900.0)
         p.happen(.MouseMoved { x: 423.0, y: 130.0 })
