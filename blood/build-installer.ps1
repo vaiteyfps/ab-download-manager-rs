@@ -1,6 +1,6 @@
 # Builds the Windows installer (for the user, without administrator rights) and the portable version:
 #   powershell -ExecutionPolicy Bypass -File build-installer.ps1 -Out <folder>
-# Needs: Blood 0.0.28 (`blood` in PATH), LLVM, the Visual Studio Build Tools, and NSIS 3.13 with Tauri's plugin, which
+# Needs: Blood 0.0.30 (`blood` in PATH), LLVM, the Visual Studio Build Tools, and NSIS 3.13 with Tauri's plugin, which
 # `cargo tauri build` has put into %LOCALAPPDATA%\tauri. Without NSIS, only the portable version is built.
 # -Signer <path of abdm-release.exe> also writes the signed latest.json that a release needs, with the publisher's key. -Notes says
 # what is new. The tool is in the Rust version: `cargo build --release --locked -p abdm-release`.
