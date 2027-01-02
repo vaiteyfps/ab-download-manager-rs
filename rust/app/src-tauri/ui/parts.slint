@@ -1,0 +1,106 @@
+// What the pages, what opens above them and the small windows are put together from.
+import { Theme, Motion } from "look.slint";
+import { Glyph, Icon } from "glyphs.slint";
+
+// Things wait behind it, and come in when it has risen. That is a moment after it was lowered: until
+// then everything there is has found out that it has to wait.
+export component Curtain inherits Rectangle {
+    out property <bool> down: true;
+    public function lower() {
+        root.down = true;
+        rise.running = true;
+    }
+    width: 0px;
+    height: 0px;
+    rise := Timer {
+        interval: 1ms;
+        running: true;
+        triggered => {
+            self.running = false;
+            root.down = false;
+        }
+    }
+}
+
+// Comes in when its turn is up. While it is waiting, nothing of it is to be seen.
+export component Turn inherits Rectangle {
+    in property <bool> waiting;
+    // Things that arrive one after the other wait for each other.
+    in property <duration> after;
+    in property <duration> lasts: 260ms;
+    // Where it comes from.
+    in property <length> from-x;
+    in property <length> from-y;
+    // It is at its place.
+    out property <bool> there: root.here >= 1;
+    property <float> here: Motion.calm ? 1 : root.way;
+    property <float> way: root.waiting ? 0 : 1;
+    animate way {
+        delay: root.waiting ? 0ms : root.after;
+        duration: root.waiting ? 0ms : root.lasts;
+        easing: cubic-bezier(0.16, 0.84, 0.3, 1);
+    }
+    // Slint moves a property on from where somebody has seen it last. So it is looked at whenever it
+    // changes, and not only when it is drawn.
+    changed way => { }
+    min-width: content.min-width;
+    min-height: content.min-height;
+    preferred-width: content.preferred-width;
+    preferred-height: content.preferred-height;
+    content := Rectangle {
+        x: (1 - root.here) * root.from-x;
+        y: (1 - root.here) * root.from-y;
+        // What is below it does not shine through for long.
+        opacity: min(1, 1.7 * root.here);
+        @children
+    }
+}
+
+// Light along the upper edge of something. It fades out at both ends.
+export component EdgeLight inherits Rectangle {
+    in property <color> from: Theme.edge;
+    in property <color> to: root.from;
+    height: 1px;
+    background: @linear-gradient(90deg, root.from.with-alpha(0) 0%, root.from 28%, root.to 72%, root.to.with-alpha(0) 100%);
+    accessible-role: none;
+}
+
+// An icon on a tile in its own colour. Light falls on the upper half of it.
+export component Tile inherits Rectangle {
+    in property <Glyph> glyph;
+    in property <length> glyph-size: 24px;
+    in property <color> tint;
+    in property <length> size: 48px;
+    in property <length> curve: root.size * 0.3;
+    width: root.size;
+    height: root.size;
+    accessible-role: none;
+    Rectangle {
+        border-radius: root.curve;
+        background: @linear-gradient(150deg, root.tint.with-alpha(Theme.dark ? 0.3 : 0.2) 0%, root.tint.with-alpha(Theme.dark ? 0.11 : 0.08) 100%);
+        border-width: 1px;
+        border-color: root.tint.with-alpha(Theme.dark ? 0.34 : 0.26);
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: root.curve - 1px;
+            background: @linear-gradient(180deg, #ffffff.with-alpha(Theme.dark ? 0.13 : 0.55) 0%, #ffffff00 52%);
+        }
+        Icon {
+            glyph: root.glyph;
+            size: root.glyph-size;
+            tint: root.tint;
+        }
+    }
+}
+
+// The small mark before a heading.
+export component Mark inherits Rectangle {
+    width: 3px;
+    height: 13px;
+    border-radius: 1.5px;
+    background: @linear-gradient(180deg, Theme.accent 0%, Theme.accent-2 100%);
+    accessible-role: none;
+}

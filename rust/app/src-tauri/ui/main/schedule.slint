@@ -1,55 +1,94 @@
 // Queues, and when each of them starts and stops by itself.
 import { Theme, Motion } from "../look.slint";
-import { Glyph, Icon } from "../glyphs.slint";
+import { Glyph } from "../glyphs.slint";
+import { Beat } from "../shine.slint";
 import { Pressable, Button, ButtonKind, Field, Switch, Stepper, Days, Notice, NoticeKind, Scroll, Panel, Divider } from "../controls.slint";
+import { Unrolling } from "../compact/frame.slint";
+import { Curtain, Turn, Tile } from "../parts.slint";
 import { Queues, QueueRow } from "model.slint";
 
 component QueueButton inherits Pressable {
     in property <QueueRow> queue;
+    // It is on its way to its place. What is under its surface would shine through meanwhile.
+    in property <bool> arriving;
+    property <bool> risen: root.has-hover && !root.pressed;
+    property <float> chosen: root.queue.selected && !root.arriving ? 1 : 0;
+    animate chosen {
+        duration: Motion.normal;
+        easing: ease-out;
+    }
     height: 66px;
     label: root.queue.name;
     ring-radius: Theme.radius-card;
     accessible-role: tab;
     accessible-item-selectable: true;
     accessible-item-selected: root.queue.selected;
+    // It rises a little under the mouse. The chosen one has the gradient along its edge.
     Rectangle {
+        y: root.risen && !Motion.calm ? -1px : 0px;
+        height: root.height;
         border-radius: Theme.radius-card;
-        background: root.queue.selected ? Theme.surface.mix(Theme.accent, Theme.dark ? 0.8 : 0.9) : root.has-hover ? Theme.surface-2 : Theme.surface;
-        border-width: 1px;
-        border-color: root.queue.selected ? Theme.accent-ink.with-alpha(0.8) : root.has-hover ? Theme.line-2 : Theme.line;
-        animate background, border-color { duration: Motion.quick; }
-    }
-    HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
-        spacing: 13px;
-        cross-axis-alignment: center;
+        background: root.has-hover ? Theme.accent.with-alpha(0.5) : Theme.line;
+        drop-shadow-color: Theme.shadow.with-alpha(root.risen ? 0.3 : 0);
+        drop-shadow-blur: 11px;
+        drop-shadow-offset-y: 4px;
+        animate y, background, drop-shadow-color {
+            duration: Motion.quick;
+            easing: ease-out;
+        }
+        if root.chosen > 0: Rectangle {
+            border-radius: Theme.radius-card;
+            background: Theme.gradient;
+            opacity: root.chosen;
+        }
         Rectangle {
-            width: 38px;
-            height: 38px;
-            border-radius: 12px;
-            background: (root.queue.running ? Theme.good : Theme.accent).with-alpha(0.15);
-            Icon {
-                glyph: root.queue.running ? Glyph.list-play : Glyph.layers;
-                size: 20px;
-                tint: root.queue.running ? Theme.good : Theme.accent-ink;
+            property <length> edge: 1px + 0.5px * root.chosen;
+            x: self.edge;
+            y: self.edge;
+            width: parent.width - 2 * self.edge;
+            height: parent.height - 2 * self.edge;
+            border-radius: Theme.radius-card - self.edge;
+            background: root.queue.selected ? Theme.surface.mix(Theme.accent, Theme.dark ? 0.8 : 0.91) : root.has-hover ? Theme.surface-2 : Theme.surface;
+            animate background { duration: Motion.quick; }
+            Rectangle {
+                border-radius: parent.border-radius;
+                background: @linear-gradient(180deg, Theme.gloss 0%, Theme.gloss.with-alpha(0) 60%);
             }
         }
-        VerticalLayout {
-            horizontal-stretch: 1;
-            spacing: 2px;
-            Text {
-                text: root.queue.name;
-                color: Theme.text;
-                font-size: Theme.strong;
-                font-weight: 600;
-                overflow: elide;
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 13px;
+            cross-axis-alignment: center;
+            Tile {
+                size: 38px;
+                glyph: root.queue.running ? Glyph.list-play : Glyph.layers;
+                glyph-size: 20px;
+                tint: root.queue.running ? Theme.good : Theme.accent-ink;
+                if root.queue.running: Beat {
+                    x: 33px;
+                    y: -3px;
+                    size: 8px;
+                    tint: Theme.good;
+                    moving: true;
+                }
             }
-            Text {
-                text: root.queue.files + "  ·  " + root.queue.plan;
-                color: Theme.muted;
-                font-size: Theme.small;
-                overflow: elide;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text {
+                    text: root.queue.name;
+                    color: Theme.text;
+                    font-size: Theme.strong;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.queue.files + "  ·  " + root.queue.plan;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    overflow: elide;
+                }
             }
         }
     }
@@ -59,41 +98,89 @@ component Line inherits Rectangle {
     in property <string> title;
     in property <string> hint;
     in property <bool> first;
-    if !root.first: Divider { y: 0; }
-    HorizontalLayout {
-        padding: 13px;
-        padding-left: 18px;
-        padding-right: 18px;
-        spacing: 14px;
-        VerticalLayout {
-            horizontal-stretch: 1;
-            alignment: center;
-            spacing: 2px;
-            Text {
-                text: root.title;
-                color: Theme.text;
-                font-size: Theme.body;
-                font-weight: 500;
-            }
-            if root.hint != "": Text {
-                text: root.hint;
-                color: Theme.faint;
-                font-size: Theme.small;
-                wrap: word-wrap;
-            }
+    over := TouchArea {
+        // The light of the mouse keeps a distance from the edges of the panel.
+        Rectangle {
+            x: 5px;
+            y: 3px;
+            width: parent.width - 10px;
+            height: parent.height - 6px;
+            border-radius: Theme.classic ? 4px : 12px;
+            background: over.has-hover ? Theme.hover : transparent;
+            animate background { duration: Motion.quick; }
         }
-        // They give the row its height, and not the words (see `SettingRow`).
         HorizontalLayout {
-            horizontal-stretch: 0;
-            min-height: 36px;
+            padding: 13px;
+            padding-left: 18px;
+            padding-right: 18px;
             spacing: 14px;
-            cross-axis-alignment: center;
-            @children
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: root.title;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    font-weight: 500;
+                }
+                if root.hint != "": Text {
+                    text: root.hint;
+                    color: Theme.faint;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                }
+            }
+            // They give the row its height, and not the words (see `SettingRow`).
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                min-height: 36px;
+                spacing: 14px;
+                cross-axis-alignment: center;
+                @children
+            }
         }
+    }
+    if !root.first: Divider { y: 0; }
+}
+
+// A switch, and the time that counts while it is on. The time glides out of the switch.
+component Timed inherits Rectangle {
+    in property <string> label;
+    in property <bool> on;
+    in property <string> time-label;
+    in property <string> time;
+    callback toggled(on: bool);
+    callback entered(time: string);
+    property <float> here: root.on ? 1 : 0;
+    animate here {
+        duration: Motion.calm ? 0ms : 260ms;
+        easing: cubic-bezier(0.16, 0.84, 0.3, 1);
+    }
+    width: 140px;
+    height: 36px;
+    if root.here > 0: Field {
+        x: (1 - root.here) * 24px;
+        width: 84px;
+        opacity: root.here;
+        enabled: root.on;
+        label: root.time-label;
+        value: root.time;
+        entered(text) => { root.entered(text); }
+    }
+    Switch {
+        x: parent.width - self.width;
+        label: root.label;
+        checked: root.on;
+        toggled(on) => { root.toggled(on); }
     }
 }
 
 export component SchedulePage inherits Rectangle {
+    // Before the queues, and before what belongs to the chosen one.
+    first := Curtain { }
+    second := Curtain { }
+
     HorizontalLayout {
         padding-left: 24px;
         spacing: 8px;
@@ -102,20 +189,39 @@ export component SchedulePage inherits Rectangle {
             spacing: 10px;
             Scroll {
                 VerticalLayout {
+                    // Room for a card that rises.
+                    padding-top: 2px;
                     padding-right: 12px;
                     spacing: 8px;
                     alignment: start;
-                    for queue[i] in Queues.rows: QueueButton {
-                        queue: queue;
-                        clicked => { Queues.choose(i); }
+                    for queue[i] in Queues.rows: turn := Turn {
+                        height: 66px;
+                        waiting: first.down;
+                        after: min(i, 8) * 12ms;
+                        from-x: -14px;
+                        QueueButton {
+                            queue: queue;
+                            arriving: !turn.there;
+                            clicked => {
+                                if (!queue.selected) {
+                                    second.lower();
+                                }
+                                Queues.choose(i);
+                            }
+                        }
                     }
-                    HorizontalLayout {
-                        padding-top: 6px;
-                        alignment: start;
-                        Button {
-                            text: "New queue";
-                            glyph: Glyph.plus;
-                            clicked => { Queues.add(); }
+                    Turn {
+                        waiting: first.down;
+                        after: min(Queues.rows.length, 8) * 12ms;
+                        from-x: -14px;
+                        HorizontalLayout {
+                            padding-top: 6px;
+                            alignment: start;
+                            Button {
+                                text: "New queue";
+                                glyph: Glyph.plus;
+                                clicked => { Queues.add(); }
+                            }
                         }
                     }
                 }
@@ -124,75 +230,82 @@ export component SchedulePage inherits Rectangle {
         Scroll {
             VerticalLayout {
                 // Room for the light around the buttons.
+                padding-top: 2px;
                 padding-left: 14px;
                 padding-right: 24px;
                 padding-bottom: 28px;
                 spacing: 14px;
                 alignment: start;
-                Panel {
-                    VerticalLayout {
-                        Line {
-                            first: true;
-                            title: "Name";
-                            Field {
-                                width: 290px;
-                                label: "Name of the queue";
-                                value: Queues.name;
-                                entered(text) => { Queues.rename(text); }
+                Turn {
+                    waiting: second.down;
+                    after: 20ms;
+                    from-y: 14px;
+                    Panel {
+                        VerticalLayout {
+                            Line {
+                                first: true;
+                                title: "Name";
+                                Field {
+                                    width: 290px;
+                                    label: "Name of the queue";
+                                    value: Queues.name;
+                                    entered(text) => { Queues.rename(text); }
+                                }
                             }
-                        }
-                        Line {
-                            title: "Downloads at the same time";
-                            Stepper {
-                                label: "Downloads at the same time";
-                                value: Queues.at-once;
-                                maximum: 32;
-                                changed-to(count) => { Queues.set-at-once(count); }
+                            Line {
+                                title: "Downloads at the same time";
+                                Stepper {
+                                    label: "Downloads at the same time";
+                                    value: Queues.at-once;
+                                    maximum: 32;
+                                    changed-to(count) => { Queues.set-at-once(count); }
+                                }
                             }
                         }
                     }
                 }
-                Panel {
-                    VerticalLayout {
-                        Line {
-                            first: true;
-                            title: "Start by itself";
-                            hint: "The queue starts at this time on the days below.";
-                            if Queues.starts: Field {
-                                width: 84px;
-                                label: "Start time";
-                                value: Queues.start-time;
-                                entered(text) => { Queues.set-start-time(text); }
+                Turn {
+                    waiting: second.down;
+                    after: 55ms;
+                    from-y: 14px;
+                    Panel {
+                        VerticalLayout {
+                            Line {
+                                first: true;
+                                title: "Start by itself";
+                                hint: "The queue starts at this time on the days below.";
+                                Timed {
+                                    label: "Start by itself";
+                                    on: Queues.starts;
+                                    time-label: "Start time";
+                                    time: Queues.start-time;
+                                    toggled(on) => { Queues.set-starts(on); }
+                                    entered(time) => { Queues.set-start-time(time); }
+                                }
                             }
-                            Switch {
-                                label: "Start by itself";
-                                checked: Queues.starts;
-                                toggled(on) => { Queues.set-starts(on); }
+                            Line {
+                                title: "Stop by itself";
+                                hint: "A time earlier than the start means the next morning.";
+                                Timed {
+                                    label: "Stop by itself";
+                                    on: Queues.stops;
+                                    time-label: "Stop time";
+                                    time: Queues.stop-time;
+                                    toggled(on) => { Queues.set-stops(on); }
+                                    entered(time) => { Queues.set-stop-time(time); }
+                                }
                             }
-                        }
-                        Line {
-                            title: "Stop by itself";
-                            hint: "A time earlier than the start means the next morning.";
-                            if Queues.stops: Field {
-                                width: 84px;
-                                label: "Stop time";
-                                value: Queues.stop-time;
-                                entered(text) => { Queues.set-stop-time(text); }
-                            }
-                            Switch {
-                                label: "Stop by itself";
-                                checked: Queues.stops;
-                                toggled(on) => { Queues.set-stops(on); }
-                            }
-                        }
-                        if Queues.starts || Queues.stops: Rectangle {
-                            Divider { y: 0; }
-                            VerticalLayout {
-                                padding: 16px;
-                                padding-left: 18px;
-                                Days {
-                                    days: Queues.days;
-                                    toggled(day) => { Queues.toggle-day(day); }
+                            Unrolling {
+                                open: Queues.starts || Queues.stops;
+                                Divider { }
+                                VerticalLayout {
+                                    padding: 16px;
+                                    padding-left: 18px;
+                                    Days {
+                                        days: Queues.days;
+                                        enabled: Queues.starts || Queues.stops;
+                                        toggled(day) => { Queues.toggle-day(day); }
+                                    }
                                 }
                             }
                         }
@@ -202,26 +315,31 @@ export component SchedulePage inherits Rectangle {
                     text: Queues.problem;
                     kind: NoticeKind.bad;
                 }
-                HorizontalLayout {
-                    spacing: 10px;
-                    Button {
-                        text: Queues.running ? "Stop now" : "Start now";
-                        glyph: Queues.running ? Glyph.list-stop : Glyph.list-play;
-                        kind: Queues.running ? ButtonKind.plain : ButtonKind.primary;
-                        clicked => {
-                            if (Queues.running) {
-                                Queues.stop();
-                            } else {
-                                Queues.start();
+                Turn {
+                    waiting: second.down;
+                    after: 90ms;
+                    from-y: 14px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Button {
+                            text: Queues.running ? "Stop now" : "Start now";
+                            glyph: Queues.running ? Glyph.list-stop : Glyph.list-play;
+                            kind: Queues.running ? ButtonKind.plain : ButtonKind.primary;
+                            clicked => {
+                                if (Queues.running) {
+                                    Queues.stop();
+                                } else {
+                                    Queues.start();
+                                }
                             }
                         }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                    if !Queues.is-main: Button {
-                        text: "Delete queue";
-                        glyph: Glyph.trash;
-                        kind: ButtonKind.quiet;
-                        clicked => { Queues.delete(); }
+                        Rectangle { horizontal-stretch: 1; }
+                        if !Queues.is-main: Button {
+                            text: "Delete queue";
+                            glyph: Glyph.trash;
+                            kind: ButtonKind.quiet;
+                            clicked => { Queues.delete(); }
+                        }
                     }
                 }
             }

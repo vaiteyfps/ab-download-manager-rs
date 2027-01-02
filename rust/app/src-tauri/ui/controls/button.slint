@@ -1,6 +1,7 @@
 import { Theme, Motion } from "../look.slint";
 import { Glyph, Icon } from "../glyphs.slint";
 import { Pressable } from "press.slint";
+import { Sheen } from "../shine.slint";
 
 export enum ButtonKind {
     plain,
@@ -12,39 +13,64 @@ export enum ButtonKind {
     danger,
 }
 
+// A pill with light on its upper half. It rises a little under the mouse; a filled one has a light
+// that runs across it then.
 export component Button inherits Pressable {
     in property <string> text;
     in property <Glyph> glyph;
     in property <ButtonKind> kind;
     in property <bool> large;
     property <bool> filled: root.kind == ButtonKind.primary || root.kind == ButtonKind.danger;
-    property <color> ink: !root.enabled ? Theme.faint : root.filled ? Theme.on-accent : root.kind == ButtonKind.quiet && !root.has-hover ? Theme.muted : Theme.text;
+    property <bool> quiet: root.kind == ButtonKind.quiet;
+    property <bool> risen: root.has-hover && !root.pressed;
+    property <length> curve: Theme.classic ? 6px : root.height / 2;
+    property <color> ink: !root.enabled ? Theme.faint : root.filled ? Theme.on-accent : root.quiet && !root.has-hover ? Theme.muted : Theme.text;
 
     label: root.text;
-    ring-radius: root.height / 2;
+    ring-radius: root.curve;
     height: root.large ? 40px : 34px;
     min-width: content.min-width;
     horizontal-stretch: 0;
 
-    face := Rectangle {
-        border-radius: root.height / 2;
-        background: !root.filled ? (root.pressed ? Theme.press : root.has-hover ? Theme.hover : root.kind == ButtonKind.plain ? Theme.hover.with-alpha(0.025) : transparent) : !root.enabled ? Theme.surface-3 : root.kind == ButtonKind.danger ? Theme.fill-bad : Theme.gradient-fill;
-        border-width: root.kind == ButtonKind.plain ? 1px : 0px;
-        border-color: root.has-hover ? Theme.accent.with-alpha(0.7) : Theme.line-2;
-        drop-shadow-color: !root.filled || !root.enabled ? transparent : (root.kind == ButtonKind.danger ? Theme.bad : Theme.accent).with-alpha(root.has-hover && !root.pressed ? 0.55 : 0.28);
-        drop-shadow-blur: root.has-hover && !root.pressed ? 20px : 12px;
-        drop-shadow-offset-y: root.pressed ? 1px : 4px;
-        animate background, border-color, drop-shadow-color, drop-shadow-blur, drop-shadow-offset-y {
+    Rectangle {
+        border-radius: root.curve;
+        background: root.quiet ? (root.pressed ? Theme.press : root.has-hover ? Theme.hover : transparent) : !root.filled ? (root.has-hover ? Theme.accent.with-alpha(0.75) : Theme.line-2) : !root.enabled ? Theme.surface-3 : root.kind == ButtonKind.danger ? @linear-gradient(120deg, #e11d48 0%, #be123c 100%) : Theme.gradient-fill;
+        drop-shadow-color: root.quiet || !root.enabled ? transparent : !root.filled ? Theme.shadow.with-alpha(root.risen ? 0.28 : 0.1) : (root.kind == ButtonKind.danger ? Theme.bad : Theme.accent).with-alpha(root.risen ? 0.5 : 0.26);
+        // Its size never changes: a shadow that grows over what is beside it would leave traces there.
+        drop-shadow-blur: root.filled ? 15px : 9px;
+        drop-shadow-offset-y: 3px;
+        animate background, drop-shadow-color {
             duration: Motion.quick;
             easing: ease-out;
         }
     }
-    if root.filled && root.enabled: Rectangle {
-        border-radius: root.height / 2;
-        background: root.pressed ? #00000030 : root.has-hover ? #ffffff24 : #ffffff00;
-        animate background { duration: Motion.quick; }
+    if !root.quiet: Rectangle {
+        x: 1px;
+        y: 1px;
+        width: root.width - 2px;
+        height: root.height - 2px;
+        border-radius: root.curve - 1px;
+        background: root.filled ? transparent : Theme.surface-2;
+        Rectangle {
+            border-radius: root.curve - 1px;
+            background: root.filled ? @linear-gradient(180deg, #ffffff38 0%, #ffffff0a 46%, #00000000 54%, #0000001a 100%) : @linear-gradient(180deg, Theme.gloss 0%, Theme.gloss.with-alpha(0) 72%);
+            opacity: root.pressed ? 0 : root.enabled ? 1 : 0.35;
+            animate opacity { duration: Motion.quick; }
+        }
+        Rectangle {
+            border-radius: root.curve - 1px;
+            background: root.pressed ? (root.filled ? #00000033 : Theme.press) : root.has-hover ? (root.filled ? #ffffff1a : Theme.hover) : transparent;
+            animate background { duration: Motion.quick; }
+        }
+    }
+    if root.filled && root.enabled: Sheen {
+        curve: root.curve;
+        lit: root.has-hover;
     }
     content := HorizontalLayout {
+        // It gives way a little under the finger.
+        y: root.pressed ? 1px : 0px;
+        height: root.height;
         padding-left: root.glyph != Glyph.none ? 14px : 18px;
         padding-right: 18px;
         spacing: 8px;
@@ -74,17 +100,40 @@ export component IconButton inherits Pressable {
     in property <bool> framed;
     // What the tooltip says; the button's name when empty.
     in property <string> hint;
+    property <length> curve: Theme.classic ? 6px : root.size / 2;
+    // A ring opens around a framed one.
+    property <float> halo: root.framed && root.has-hover && !root.pressed ? 1 : 0;
+    animate halo {
+        duration: Motion.normal;
+        easing: ease-out;
+    }
 
     width: root.size;
     height: root.size;
-    ring-radius: root.size / 2;
+    ring-radius: root.curve;
+    if root.halo > 0: Rectangle {
+        width: root.size + 7px * root.halo;
+        height: self.width;
+        border-radius: root.curve + 3.5px * root.halo;
+        background: root.hover-tint.with-alpha(0.13 * root.halo);
+    }
     Rectangle {
-        border-radius: root.size / 2;
-        background: root.pressed ? Theme.press : root.has-hover ? (root.framed ? root.hover-tint.with-alpha(0.16) : Theme.hover) : root.framed ? Theme.surface-2 : transparent;
+        border-radius: root.curve;
+        background: root.pressed ? Theme.press : root.has-hover ? (root.framed ? Theme.surface-2.mix(root.hover-tint, 0.82) : Theme.hover) : root.framed ? Theme.surface-2 : transparent;
         border-width: root.framed ? 1px : 0px;
-        border-color: root.has-hover ? root.hover-tint.with-alpha(0.55) : Theme.line;
+        border-color: root.has-hover ? root.hover-tint.with-alpha(0.6) : Theme.line;
         animate background, border-color { duration: Motion.quick; }
+        if root.framed: Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: root.curve - 1px;
+            background: @linear-gradient(180deg, Theme.gloss 0%, Theme.gloss.with-alpha(0) 72%);
+            opacity: root.pressed ? 0 : 1;
+        }
         Icon {
+            y: (parent.height - self.height) / 2 + (root.pressed ? 1px : 0px);
             glyph: root.glyph;
             size: root.glyph-size;
             tint: !root.enabled ? Theme.faint.with-alpha(0.5) : root.has-hover ? root.hover-tint : root.tint;
@@ -94,6 +143,8 @@ export component IconButton inherits Pressable {
         Rectangle {
             background: Theme.dark ? #2a3042 : #1c2136;
             border-radius: 8px;
+            border-width: 1px;
+            border-color: #ffffff24;
             HorizontalLayout {
                 padding: 7px;
                 padding-left: 11px;
@@ -123,10 +174,16 @@ export component LinkButton inherits Pressable {
             font-weight: 600;
         }
     }
+    // The line under it is drawn from the left.
     Rectangle {
+        x: 0;
         y: words.y + words.height - 1px;
+        width: root.has-hover ? root.width : 0px;
         height: 1px;
-        background: root.has-hover ? root.tint : transparent;
-        animate background { duration: Motion.quick; }
+        background: root.tint;
+        animate width {
+            duration: Motion.normal;
+            easing: ease-out;
+        }
     }
 }

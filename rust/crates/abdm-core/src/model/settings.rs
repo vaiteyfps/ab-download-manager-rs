@@ -386,6 +386,21 @@ pub enum Theme {
     Oled,
 }
 
+/// Whether things in the windows move on their own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Animations {
+    /// As "Animation effects" in the settings of Windows say. The user was not asked yet.
+    #[default]
+    Undecided,
+    /// As "Animation effects" in the settings of Windows say.
+    Windows,
+    /// All of them, whatever Windows says.
+    Full,
+    /// Only the short changes of what the user touches.
+    Reduced,
+}
+
 /// How the desktop app behaves. The engine only stores this.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -414,6 +429,8 @@ pub struct AppBehavior {
     pub theme: Theme,
     /// Optional six-digit hex accent.
     pub accent: String,
+    /// Whether things move on their own.
+    pub animations: Animations,
     /// Ordered names of visible Classic commands.
     pub toolbar: String,
     /// Widths of the five trailing Classic columns in logical pixels.
@@ -435,6 +452,7 @@ impl Default for AppBehavior {
             go_on_at_start: true,
             theme: Theme::System,
             accent: String::new(),
+            animations: Animations::Undecided,
             toolbar: String::new(),
             columns: Vec::new(),
         }
@@ -453,6 +471,18 @@ mod tests {
             let json = serde_json::to_value(&settings).unwrap();
             assert_eq!(json["app"]["theme"], name);
             assert_eq!(serde_json::from_value::<Settings>(json).unwrap().app.theme, theme);
+        }
+    }
+
+    #[test]
+    fn the_choice_about_animations_has_the_same_names_as_in_blood() {
+        assert_eq!(serde_json::from_str::<Settings>("{}").unwrap().app.animations, Animations::Undecided);
+        for (choice, name) in [(Animations::Windows, "windows"), (Animations::Full, "full"), (Animations::Reduced, "reduced")] {
+            let mut settings = Settings::default();
+            settings.app.animations = choice;
+            let json = serde_json::to_value(&settings).unwrap();
+            assert_eq!(json["app"]["animations"], name);
+            assert_eq!(serde_json::from_value::<Settings>(json).unwrap().app.animations, choice);
         }
     }
 

@@ -59,6 +59,8 @@ tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "compat-1-2", "software-renderer-path", "unstable-winit-030", "accessibility", "raw-window-handle-06"] }
 slint-build = "1.19.1"
+# Only for what `slint` itself does not offer: animations that run although they are off in Windows.
+i-slint-core = { version = "1.19.1", default-features = false }
 rfd = "0.18"
 
 # Windows (each crate names the parts it uses)

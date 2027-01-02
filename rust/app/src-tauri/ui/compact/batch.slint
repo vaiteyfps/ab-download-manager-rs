@@ -1,6 +1,7 @@
 // "Add downloads": the links to choose from when there are several.
 import { Motion } from "../look.slint";
-import { Glyph, Icon } from "../glyphs.slint";
+import { Glyph } from "../glyphs.slint";
+import { KindTile } from "../kinds.slint";
 import { Tone, LinkRow, Destination } from "model.slint";
 import { Compact } from "theme.slint";
 import { Press } from "press.slint";
@@ -31,10 +32,9 @@ component LinkLine inherits Press {
             lit: root.has-hover;
             focused: root.focused;
         }
-        Icon {
-            glyph: Compact.glyph(root.link.kind);
-            size: 20px;
-            tint: Compact.text;
+        KindTile {
+            kind: root.link.kind;
+            size: 30px;
         }
         VerticalLayout {
             horizontal-stretch: 1;
@@ -43,7 +43,8 @@ component LinkLine inherits Press {
             animate opacity { duration: Motion.quick; }
             Text {
                 text: root.link.name;
-                color: Compact.text;
+                color: Compact.strong;
+                font-weight: 500;
                 overflow: elide;
             }
             Text {
@@ -103,41 +104,51 @@ export component BatchWindow inherits CompactWindow {
             padding-top: 10px;
             padding-bottom: 12px;
             spacing: 10px;
-            HorizontalLayout {
-                spacing: 8px;
-                Text {
-                    horizontal-stretch: 1;
-                    text: root.links.length + " links · " + root.chosen-count + " selected";
-                    color: Compact.text;
-                    font-size: Compact.heading;
-                    font-weight: 700;
-                    vertical-alignment: center;
-                }
-                Button {
-                    text: "Select all";
-                    side: 16px;
-                    clicked => { root.choose-all(true); }
-                }
-                Button {
-                    text: "Select none";
-                    side: 16px;
-                    clicked => { root.choose-all(false); }
+            Arriving {
+                vertical-stretch: 0;
+                from-y: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.links.length + " links · " + root.chosen-count + " selected";
+                        color: Compact.strong;
+                        font-size: Compact.heading;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Button {
+                        text: "Select all";
+                        side: 16px;
+                        clicked => { root.choose-all(true); }
+                    }
+                    Button {
+                        text: "Select none";
+                        side: 16px;
+                        clicked => { root.choose-all(false); }
+                    }
                 }
             }
-            Rectangle {
+            Arriving {
                 vertical-stretch: 1;
-                border-radius: 6px;
-                border-width: 1px;
-                border-color: Compact.line;
-                background: Compact.field;
-                ListView {
-                    x: 1px;
-                    y: 1px;
-                    width: parent.width - 2px;
-                    height: parent.height - 2px;
-                    for link[index] in root.links: LinkLine {
-                        link: link;
-                        clicked => { root.toggle(index); }
+                after: 45ms;
+                from-y: 8px;
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: Compact.radius-card;
+                    border-width: 1px;
+                    border-color: Compact.line;
+                    background: Compact.card;
+                    ListView {
+                        x: 5px;
+                        y: 5px;
+                        width: parent.width - 10px;
+                        height: parent.height - 10px;
+                        for link[index] in root.links: LinkLine {
+                            border-radius: Compact.radius - 2px;
+                            link: link;
+                            clicked => { root.toggle(index); }
+                        }
                     }
                 }
             }
@@ -147,50 +158,60 @@ export component BatchWindow inherits CompactWindow {
                 font-size: Compact.small;
                 wrap: word-wrap;
             }
-            HorizontalLayout {
+            Arriving {
+                vertical-stretch: 0;
+                after: 90ms;
+                from-y: 8px;
                 height: 32px;
-                spacing: 8px;
-                cross-axis-alignment: center;
-                FormLabel { text: "Save to"; }
-                if root.can-sort: Select {
-                    width: 130px;
-                    label: "Save to";
-                    options: ["Sort by type", "One folder"];
-                    current: root.destination == Destination.by-type ? 0 : 1;
-                    chosen => { root.destination = self.current == 0 ? Destination.by-type : Destination.one-folder; }
-                }
-                if root.can-sort && root.destination == Destination.by-type: Text {
-                    horizontal-stretch: 1;
-                    text: "Videos go to the Video folder, music to the Music folder, and so on.";
-                    color: Compact.text.with-alpha(0.75);
-                    font-size: Compact.small;
-                    overflow: elide;
-                }
-                if !root.can-sort || root.destination == Destination.one-folder: Arriving {
-                    horizontal-stretch: 1;
-                    from-x: -8px;
-                    Field {
-                        label: "Location";
-                        text <=> root.folder;
-                        has-buttons: true;
-                        FieldButton {
-                            glyph: Glyph.compact-folder;
-                            label: "Choose a folder";
-                            clicked => { root.browse(); }
+                HorizontalLayout {
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    FormLabel { text: "Save to"; }
+                    if root.can-sort: Select {
+                        width: 130px;
+                        label: "Save to";
+                        options: ["Sort by type", "One folder"];
+                        current: root.destination == Destination.by-type ? 0 : 1;
+                        chosen => { root.destination = self.current == 0 ? Destination.by-type : Destination.one-folder; }
+                    }
+                    if root.can-sort && root.destination == Destination.by-type: Text {
+                        horizontal-stretch: 1;
+                        text: "Videos go to the Video folder, music to the Music folder, and so on.";
+                        color: Compact.text.with-alpha(0.75);
+                        font-size: Compact.small;
+                        overflow: elide;
+                    }
+                    if !root.can-sort || root.destination == Destination.one-folder: Arriving {
+                        horizontal-stretch: 1;
+                        from-x: -8px;
+                        Field {
+                            label: "Location";
+                            text <=> root.folder;
+                            has-buttons: true;
+                            FieldButton {
+                                glyph: Glyph.compact-folder;
+                                label: "Choose a folder";
+                                clicked => { root.browse(); }
+                            }
                         }
                     }
                 }
             }
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: start;
-                cross-axis-alignment: center;
-                FormLabel { text: "Queue"; }
-                Select {
-                    width: 130px;
-                    label: "Queue";
-                    options: root.queues;
-                    current <=> root.queue;
+            Arriving {
+                vertical-stretch: 0;
+                after: 120ms;
+                from-y: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    cross-axis-alignment: center;
+                    FormLabel { text: "Queue"; }
+                    Select {
+                        width: 130px;
+                        label: "Queue";
+                        options: root.queues;
+                        current <=> root.queue;
+                    }
                 }
             }
             if root.problem != "": Text {
@@ -210,6 +231,7 @@ export component BatchWindow inherits CompactWindow {
             }
             Button {
                 text: "Download " + root.chosen-count;
+                glyph: Glyph.download;
                 primary: true;
                 enabled: root.can-add && root.chosen-count > 0;
                 clicked => { root.download(); }

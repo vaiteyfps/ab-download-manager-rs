@@ -3,6 +3,7 @@
 import { Theme, Motion } from "../look.slint";
 import { Glyph, Icon } from "../glyphs.slint";
 import { Button, ButtonKind } from "../controls.slint";
+import { Beat, Current, Ripple } from "../shine.slint";
 import { Live, Shell, Page, Command } from "model.slint";
 
 component QueueButton inherits Button {
@@ -20,38 +21,206 @@ component AddButton inherits Button {
     clicked => { Shell.run(Command.add, 0); }
 }
 
+// A digit that rolls to its new value, the shorter way around.
+component Roller inherits Rectangle {
+    in property <int> digit;
+    in property <length> size;
+    in property <int> weight;
+    in property <color> ink;
+    // Where it stands. Every ten steps the same digit comes by again.
+    property <int> place;
+    property <float> turned: root.place;
+    property <int> low: floor(root.turned);
+    property <float> part: root.turned - root.low;
+    // It goes less far than it is high, and has faded before it reaches what is above or below.
+    property <length> way: root.size * 0.68;
+    property <float> seen: 0;
+    // A new one can be read from the start: without its first digit a number would be a wrong one.
+    property <float> here: Motion.calm ? 1 : 0.4 + 0.6 * root.seen;
+    animate turned {
+        duration: Motion.calm ? 0ms : Motion.slow;
+        easing: cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+    animate seen {
+        duration: Shell.fresh ? 0ms : Motion.normal;
+        easing: ease-out;
+    }
+    init => {
+        root.place = root.digit;
+        root.seen = 1;
+    }
+    changed digit => { root.place += Math.mod(root.digit - root.place + 5, 10) - 5; }
+    clip: true;
+    Text {
+        y: -root.part * root.way;
+        height: root.height;
+        text: Math.mod(root.low, 10);
+        color: root.ink;
+        opacity: root.here * clamp(1 - 1.4 * root.part, 0, 1);
+        font-family: Theme.number-font;
+        font-size: root.size;
+        font-weight: root.weight;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    if root.part > 0: Text {
+        y: (1 - root.part) * root.way;
+        height: root.height;
+        text: Math.mod(root.low + 1, 10);
+        color: root.ink;
+        opacity: root.here * clamp(1.4 * root.part - 0.4, 0, 1);
+        font-family: Theme.number-font;
+        font-size: root.size;
+        font-weight: root.weight;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// A number whose digits roll one by one. Whoever shows it says it to screen readers.
+export component Digits inherits Rectangle {
+    in property <int> number;
+    // Its last digit comes after a point.
+    in property <bool> fine;
+    in property <length> size;
+    in property <int> weight: 600;
+    in property <color> ink;
+    property <int> places: max(root.fine ? 2 : 1, root.number < 10 ? 1 : root.number < 100 ? 2 : root.number < 1000 ? 3 : root.number < 10000 ? 4 : root.number < 100000 ? 5 : 6);
+    property <length> digit-width: ruler.preferred-width;
+    property <length> gap: root.fine ? point.preferred-width : 0px;
+    animate gap {
+        duration: Motion.calm ? 0ms : Motion.normal;
+        easing: ease-out;
+    }
+    width: root.places * root.digit-width + (root.fine ? point.preferred-width : 0px);
+    height: ruler.preferred-height;
+    animate width {
+        duration: Motion.calm ? 0ms : Motion.normal;
+        easing: ease-out;
+    }
+    ruler := Text {
+        visible: false;
+        text: "0";
+        font-family: Theme.number-font;
+        font-size: root.size;
+        font-weight: root.weight;
+        accessible-role: none;
+    }
+    // The first of them is the last digit.
+    for place in root.places: Roller {
+        x: root.width - (place + 1) * root.digit-width - (place > 0 ? root.gap : 0px);
+        width: root.digit-width;
+        height: root.height;
+        digit: Math.mod(floor(root.number / Math.pow(10, place)), 10);
+        size: root.size;
+        weight: root.weight;
+        ink: root.ink;
+    }
+    point := Text {
+        x: root.width - root.digit-width - root.gap;
+        text: ".";
+        color: root.ink;
+        // It is there or not there, never in between: it decides what the number says.
+        opacity: root.fine ? 1 : 0;
+        font-family: Theme.number-font;
+        font-size: root.size;
+        font-weight: root.weight;
+        accessible-role: none;
+    }
+}
+
+component Unit inherits VerticalLayout {
+    in property <string> text;
+    property <float> seen: 0;
+    property <float> here: Motion.calm ? 1 : 0.4 + 0.6 * root.seen;
+    animate seen {
+        duration: Shell.fresh ? 0ms : Motion.slow;
+        easing: ease-out;
+    }
+    init => { root.seen = 1; }
+    alignment: end;
+    padding-bottom: 9px;
+    Text {
+        text: root.text;
+        color: Theme.muted;
+        opacity: root.here;
+        font-family: Theme.display-font;
+        font-size: 18px;
+        font-weight: 600;
+        accessible-role: none;
+    }
+}
+
+// The speed of the moment. It changes once a second, like the graph beside it.
+component Speed inherits HorizontalLayout {
+    property <float> bytes: Live.newest > 0 ? Live.newest * 1024 : Live.speed;
+    property <int> unit: root.bytes < 1024 ? 0 : root.bytes < 1048576 ? 1 : root.bytes < 1073741824 ? 2 : 3;
+    property <float> amount: root.bytes / Math.pow(1024, root.unit);
+    property <bool> fine: root.amount < 99.95;
+    // The unit that is shown. It is only set when it is another one, so it does not fade every second.
+    property <int> named;
+    init => { root.named = root.unit; }
+    changed unit => { root.named = root.unit; }
+    spacing: 8px;
+    alignment: start;
+    accessible-role: text;
+    accessible-label: (root.fine ? root.amount.to-fixed(1) : root.amount.to-fixed(0)) + " " + ["B/s", "KB/s", "MB/s", "GB/s"][root.unit];
+    Digits {
+        number: round(root.fine ? root.amount * 10 : root.amount);
+        fine: root.fine;
+        size: 44px;
+        weight: 700;
+        ink: Theme.text;
+    }
+    for unit in [root.named]: Unit { text: ["B/s", "KB/s", "MB/s", "GB/s"][unit]; }
+}
+
 // The speed of the last minute. The curve glides to the left as time goes by.
 component Graph inherits Rectangle {
     property <float> seconds: 60;
     property <float> glide: Live.head;
-    property <float> top: Live.top;
-    property <float> newest: Live.newest;
-    animate glide {
+    property <float> next-top: Live.top;
+    property <float> next-newest: Live.newest;
+    property <float> next-highest: Live.highest;
+    animate glide, next-newest {
         duration: 1000ms;
         easing: linear;
     }
-    animate top {
+    animate next-top, next-highest {
         duration: 700ms;
         easing: ease-out;
     }
-    animate newest {
-        duration: 1000ms;
-        easing: linear;
-    }
     // It moves a few pixels a second. More steps than this cannot be seen.
-    property <float> head: floor(root.glide * 30) / 30;
+    property <float> step: floor(root.glide * 15) / 15;
+    // To Slint, everything that depends on an animation is new in every picture, also when the result
+    // is the same. So what is shown is only taken over at a step.
+    property <float> head;
+    property <float> top;
+    property <float> newest;
+    property <float> highest;
+    function take() {
+        root.head = root.step;
+        root.top = root.next-top;
+        root.newest = root.next-newest;
+        root.highest = root.next-highest;
+    }
+    init => { root.take(); }
+    changed step => { root.take(); }
+    // The first line of the grid: there is one every ten seconds, and they move with the curve.
+    property <float> tens: ceil((root.head - root.seconds) / 10) * 10 - (root.head - root.seconds);
     // Room for the glow at the top, and for the dot at the right and at the bottom.
     property <length> above: 14px;
-    property <length> below: 8px;
+    property <length> below: 13px;
     property <length> beside: 16px;
     property <length> plot: root.height - root.above - root.below;
+    property <length> wide: root.width - root.beside;
 
     // Its colours are solid: where two parts of the window are painted again at the same time
     // and overlap, Slint fills a path twice.
     Path {
         x: 0;
         y: root.above;
-        width: root.width - root.beside;
+        width: root.wide;
         height: root.plot;
         viewbox-x: root.head - root.seconds;
         viewbox-y: -root.top;
@@ -60,17 +229,38 @@ component Graph inherits Rectangle {
         fit: ImageFit.fill;
         clip: true;
         commands: Live.area;
-        fill: @linear-gradient(180deg, Theme.surface.mix(Theme.accent, Theme.dark ? 0.58 : 0.7) 0%, Theme.surface 100%);
+        fill: @linear-gradient(180deg, Theme.surface.mix(Theme.accent-2, Theme.dark ? 0.66 : 0.72) 0%, Theme.surface.mix(Theme.accent, Theme.dark ? 0.84 : 0.9) 50%, Theme.surface 100%);
     }
-    for i in 3: Rectangle {
+    for i in 4: Rectangle {
         y: root.above + i * root.plot / 3;
+        width: root.wide;
+        x: 0;
         height: 1px;
         background: Theme.line;
+    }
+    for i in 6: Rectangle {
+        x: root.wide * (root.tens + i * 10) / root.seconds;
+        y: root.above;
+        width: 1px;
+        height: root.plot;
+        background: Theme.line.with-alpha(Theme.dark ? 0.045 : 0.06);
+    }
+    // The highest speed of the minute.
+    if Live.highest > 0: Rectangle {
+        x: 0;
+        y: root.above + root.plot * (1 - clamp(root.highest / max(root.top, 0.0001), 0, 1));
+        width: root.wide;
+        height: 1px;
+        for i in floor(root.wide / 12px): Rectangle {
+            x: i * 12px;
+            width: 6px;
+            background: Theme.accent-2.with-alpha(Theme.dark ? 0.36 : 0.44);
+        }
     }
     Path {
         x: 0;
         y: root.above - 3px;
-        width: root.width - root.beside;
+        width: root.wide;
         height: root.plot + 3px;
         viewbox-x: root.head - root.seconds;
         viewbox-y: -root.top * (1 + 3px / root.plot);
@@ -84,34 +274,84 @@ component Graph inherits Rectangle {
         stroke-line-cap: LineCap.round;
         stroke-line-join: LineJoin.round;
     }
+    // All of it comes out of the panel at the left. This covers the whole curve and is new at every
+    // step, and so Slint paints the curve and the dot again as one part of the window. It keeps
+    // track of three parts; with more of them it would paint the whole panel each time.
     Rectangle {
-        x: root.width - root.beside - self.width / 2;
+        property <float> end: 0.3 + 0.0001 * Math.mod(root.head * 15, 2);
+        background: @linear-gradient(90deg, Theme.surface 0%, Theme.surface.with-alpha(0) self.end * 100%, Theme.surface.with-alpha(0) 100%);
+    }
+    Rectangle {
+        x: root.wide - self.width / 2;
         y: round((root.above + root.plot * (1 - clamp(root.newest / max(root.top, 0.0001), 0, 1))) / 0.5px) * 0.5px - self.height / 2;
-        width: 10px;
-        height: 10px;
-        border-radius: 5px;
-        background: #ffffff;
-        border-width: 2.5px;
-        border-color: Theme.accent-2;
-        drop-shadow-color: Theme.accent-2;
-        drop-shadow-blur: 14px;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: Theme.accent-2.with-alpha(0.2);
+        Beat {
+            size: 10px;
+            tint: Theme.accent-2;
+            moving: Live.running;
+        }
+        Rectangle {
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            background: #ffffff;
+            border-width: 2.5px;
+            border-color: Theme.accent-2;
+            drop-shadow-color: Theme.accent-2.with-alpha(0.7);
+            drop-shadow-blur: 9px;
+        }
     }
 }
 
 component Quiet inherits HorizontalLayout {
+    // Something has just come to its end.
+    in property <bool> ended;
+    property <float> way: 0;
+    property <float> here: Motion.calm || !root.ended ? 1 : root.way;
+    animate way {
+        duration: Motion.slow;
+        easing: cubic-bezier(0.16, 0.84, 0.3, 1);
+    }
+    init => { root.way = 1; }
+    property <color> tint: Live.all-done ? Theme.good : Theme.accent;
     padding-left: 16px;
     padding-right: 16px;
     spacing: 14px;
     cross-axis-alignment: center;
+    opacity: min(1, 1.7 * root.here);
     Rectangle {
         width: 40px;
         height: 40px;
-        border-radius: 13px;
-        background: (Live.all-done ? Theme.good : Theme.accent).with-alpha(Theme.dark ? 0.16 : 0.1);
+        Rectangle {
+            width: 40px * (0.7 + 0.3 * root.here);
+            height: self.width;
+            border-radius: 13px;
+            background: @linear-gradient(150deg, root.tint.with-alpha(Theme.dark ? 0.26 : 0.16) 0%, root.tint.with-alpha(Theme.dark ? 0.1 : 0.07) 100%);
+            border-width: 1px;
+            border-color: root.tint.with-alpha(Theme.dark ? 0.26 : 0.2);
+            Rectangle {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                border-radius: 12px;
+                background: @linear-gradient(180deg, #ffffff.with-alpha(Theme.dark ? 0.13 : 0.55) 0%, #ffffff00 52%);
+            }
+        }
         Icon {
             glyph: Live.all-done ? Glyph.check-circle : Glyph.download;
             size: 20px;
             tint: Live.all-done ? Theme.good : Theme.accent-ink;
+        }
+        if root.ended && Live.all-done: Ripple {
+            x: parent.width / 2;
+            y: parent.height / 2;
+            tint: Theme.good;
+            from: 34px;
+            to: 66px;
         }
     }
     VerticalLayout {
@@ -137,17 +377,16 @@ component Quiet inherits HorizontalLayout {
 }
 
 component Running inherits HorizontalLayout {
+    property <float> way: 0;
+    property <float> here: Motion.calm ? 1 : root.way;
+    animate way {
+        duration: Shell.fresh ? 0ms : Motion.slow;
+        easing: cubic-bezier(0.16, 0.84, 0.3, 1);
+    }
+    init => { root.way = 1; }
     padding-left: 24px;
     spacing: 28px;
-    // The number runs up and down to the speed of the moment. It runs in bytes and finds its unit on the
-    // way, or it would run through hundreds of MB/s when 900 KB/s become 1 MB/s.
-    property <float> speed: Live.speed;
-    animate speed {
-        duration: 500ms;
-        easing: ease-out;
-    }
-    property <int> unit: root.speed < 1024 ? 0 : root.speed < 1048576 ? 1 : root.speed < 1073741824 ? 2 : 3;
-    property <float> amount: root.speed / Math.pow(1024, root.unit);
+    opacity: min(1, 1.7 * root.here);
     VerticalLayout {
         padding-top: 20px;
         padding-bottom: 20px;
@@ -158,11 +397,10 @@ component Running inherits HorizontalLayout {
             HorizontalLayout {
                 spacing: 9px;
                 cross-axis-alignment: center;
-                Rectangle {
-                    width: 8px;
-                    height: 8px;
-                    border-radius: 4px;
-                    background: Theme.good.with-alpha(1 - 0.65 * Motion.pulse(1600ms));
+                Beat {
+                    size: 8px;
+                    tint: Live.running ? Theme.good : Theme.caution;
+                    moving: Live.running;
                 }
                 Text {
                     text: Live.headline;
@@ -172,28 +410,7 @@ component Running inherits HorizontalLayout {
                     letter-spacing: 1.3px;
                 }
             }
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: start;
-                number := Text {
-                    text: root.amount < 100 ? root.amount.to-fixed(1) : root.amount.to-fixed(0);
-                    color: Theme.text;
-                    font-family: Theme.number-font;
-                    font-size: 44px;
-                    font-weight: 700;
-                }
-                VerticalLayout {
-                    alignment: end;
-                    padding-bottom: 9px;
-                    Text {
-                        text: ["B/s", "KB/s", "MB/s", "GB/s"][root.unit];
-                        color: Theme.muted;
-                        font-family: Theme.display-font;
-                        font-size: 18px;
-                        font-weight: 600;
-                    }
-                }
-            }
+            Speed { }
             Text {
                 text: Live.left;
                 color: Theme.muted;
@@ -242,11 +459,36 @@ component Running inherits HorizontalLayout {
     }
 }
 
+// How much of everything that runs is there: a thin line at the lower edge of the panel.
+//
+// It does not glide, and no light runs along it: on so thin a line nobody would see that, but large
+// parts of the window would be painted again each time.
+component Whole inherits Rectangle {
+    property <float> shown: clamp(Live.progress, 0, 1);
+    border-radius: 1.5px;
+    background: Theme.text.with-alpha(0.08);
+    accessible-role: progress-indicator;
+    accessible-value: Live.percent;
+    Rectangle {
+        x: 0;
+        width: max(root.height, round(root.width * root.shown / 0.5px) * 0.5px);
+        border-radius: 1.5px;
+        background: @linear-gradient(90deg, Theme.accent 0%, Theme.accent-2 100%);
+        Current {
+            curve: 1.5px;
+            moving: Live.running;
+        }
+    }
+}
+
 export component LivePanel inherits Rectangle {
     property <bool> active: Live.active;
+    // Something has come to its end while the window was open.
+    property <bool> ended;
+    changed active => { root.ended = !root.active; }
     height: root.active ? 196px : 72px;
     animate height {
-        duration: 420ms;
+        duration: Motion.calm ? 0ms : Motion.slow;
         easing: cubic-bezier(0.2, 0.9, 0.3, 1);
     }
 
@@ -255,7 +497,7 @@ export component LivePanel inherits Rectangle {
         background: Theme.surface;
         border-width: 1px;
         border-color: root.active ? Theme.line-2 : Theme.line;
-        drop-shadow-color: root.active ? Theme.accent.with-alpha(Theme.dark ? 0.22 : 0.16) : Theme.shadow.with-alpha(0);
+        drop-shadow-color: root.active ? Theme.accent.with-alpha(Theme.dark ? 0.2 : 0.15) : Theme.shadow.with-alpha(0);
         drop-shadow-blur: 28px;
         drop-shadow-offset-y: 6px;
         clip: true;
@@ -274,8 +516,26 @@ export component LivePanel inherits Rectangle {
                 easing: ease-out;
             }
         }
-        if !root.active: Quiet { height: 72px; y: 0; }
+        // The upper edge catches the light. The border covers the first line of pixels.
+        if Theme.dark: Rectangle {
+            x: 20px;
+            y: 0;
+            width: parent.width - 40px;
+            height: floor(1px / 1phx) * 1phx + 1phx;
+            background: @linear-gradient(90deg, #ffffff00 0%, #ffffff3d 24%, #ffffff3d 70%, #ffffff00 100%);
+        }
+        if !root.active: Quiet {
+            y: 0;
+            height: 72px;
+            ended: root.ended;
+        }
         // It never rests, so it is only there while it can be seen.
         if root.active && Shell.page == Page.downloads: Running { height: 196px; y: 0; }
+        if root.active && Shell.page == Page.downloads && Live.progress >= 0: Whole {
+            x: 24px;
+            y: parent.height - self.height - 1px;
+            width: parent.width - 48px;
+            height: 3px;
+        }
     }
 }

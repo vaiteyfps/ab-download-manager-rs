@@ -33,14 +33,15 @@ component CaptionButton inherits Rectangle {
     in property <string> label;
     in property <CaptionColors> colors;
     in property <color> hover-color: root.colors.hover;
+    in property <color> hover-ink: root.colors.text;
     out property <bool> has-mouse: touch.has-hover;
     out property <bool> is-held: touch.pressed;
     in property <bool> hover: root.has-mouse;
     in property <bool> down: root.is-held;
-    out property <color> ink: Frame.active || root.hover ? root.colors.text : root.colors.away;
+    out property <color> ink: root.hover ? root.hover-ink : Frame.active ? root.colors.text : root.colors.away;
     callback clicked <=> touch.clicked;
-    background: root.down ? root.hover-color.transparentize(0.3) : root.hover ? root.hover-color : transparent;
-    animate background { duration: Motion.quick; }
+    background: root.down ? root.hover-color.transparentize(0.3) : root.hover ? root.hover-color : root.hover-color.with-alpha(0);
+    animate background, ink { duration: Motion.quick; }
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { touch.clicked(); }
@@ -125,10 +126,11 @@ export component CaptionButtons inherits HorizontalLayout {
         label: "Close";
         colors: root.colors;
         hover-color: #e5484d;
+        hover-ink: #ffffff;
         clicked => { Frame.close(); }
         Icon {
             glyph: Glyph.close;
-            tint: close.hover ? #ffffff : close.ink;
+            tint: close.ink;
         }
     }
 }

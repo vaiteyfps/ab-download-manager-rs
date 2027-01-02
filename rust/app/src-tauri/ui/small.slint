@@ -1,126 +1,235 @@
-// The small windows in the app's own look: the offer to download a copied link, the countdown
-// to what the PC does when all downloads are finished, and messages.
-import { Theme, Motion } from "look.slint";
+// More small windows: the offer to download a copied link, the countdown to what the PC does when
+// all downloads are finished, and messages. They look like the ones around a download.
+import { Motion } from "look.slint";
 import { Glyph, Icon } from "glyphs.slint";
 import { FileKind, KindTile } from "kinds.slint";
-import { Button, ButtonKind, IconButton, LinkButton, Tick } from "controls.slint";
-import { Frame, TitleBar } from "caption.slint";
+import { Ripple, Sheen } from "shine.slint";
+import { Frame } from "caption.slint";
+import { Curtain, Turn, Tile } from "parts.slint";
+import { Compact } from "compact/theme.slint";
+import { CompactWindow, Arriving, Footer } from "compact/frame.slint";
+import { Button, FlatButton } from "compact/button.slint";
+import { TickBox } from "compact/choice.slint";
+import { Press } from "compact/press.slint";
 
-component SmallWindow inherits Window {
-    no-frame: true;
-    icon: @image-url("icons/logo.svg");
-    background: Theme.window;
-    default-font-family: Theme.text-font;
-    default-font-size: Theme.body;
-}
-
-component TitledWindow inherits SmallWindow {
-    VerticalLayout {
-        TitleBar {
-            text: root.title;
-            colors: {
-                text: Theme.muted,
-                away: Theme.faint,
-                hover: Theme.hover,
-                window: Theme.window,
-            };
-        }
-        Rectangle {
-            vertical-stretch: 1;
-            @children
-        }
+// The cross in the corner of a window without a title bar.
+component Cross inherits Press {
+    width: 28px;
+    height: 28px;
+    border-radius: Compact.radius;
+    background: root.pressed ? Compact.press : root.has-hover || root.focused ? Compact.hover : transparent;
+    animate background { duration: Motion.quick; }
+    Icon {
+        glyph: Glyph.close;
+        size: 12px;
+        tint: root.has-hover ? Compact.strong : Compact.text;
     }
 }
 
-export component ClipWindow inherits SmallWindow {
+export component ClipWindow inherits Window {
     in property <FileKind> kind;
     in property <string> heading;
     in property <string> host;
+    // It is closed after this time. The time begins anew with each link, and when the mouse has gone.
+    in property <duration> lasts;
+    // It counts up with each link.
+    in property <int> number;
     callback download();
     callback dismiss();
     callback never();
 
     title: "Download this link?";
     always-on-top: true;
+    no-frame: true;
+    icon: @image-url("icons/logo.svg");
     width: 404px;
     height: 128px;
-    background: Theme.floating;
+    background: Compact.background;
+    default-font-family: "Segoe UI";
+    default-font-size: Compact.body;
 
-    // It looks up from below.
-    property <float> here: 0;
+    changed number => { curtain.lower(); }
+    curtain := Curtain { }
+    // How far the line along its upper edge has come.
+    property <float> here: curtain.down ? 0 : 1;
     animate here {
-        duration: 380ms;
+        duration: curtain.down ? 0ms : Motion.slow;
         easing: cubic-bezier(0.2, 0.9, 0.3, 1);
     }
-    init => { root.here = 1; }
-    Rectangle {
-        border-width: 1px;
-        border-color: Theme.line-2;
-    }
-    Rectangle {
+    // See `Turn`.
+    changed here => { }
+    // How much of its time is left.
+    property <float> left: curtain.down || over.has-hover ? 1 : 0;
+    animate left { duration: curtain.down || Motion.calm ? 0ms : over.has-hover ? Motion.normal : root.lasts; }
+    changed left => { }
+
+    if Compact.light.width > 0: Image {
         x: 0;
         y: 0;
-        width: root.width * root.here;
-        height: 3px;
-        background: Theme.gradient;
+        width: self.source.width * 1phx;
+        height: self.source.height * 1phx;
+        source: Compact.light;
+        accessible-role: none;
     }
-    HorizontalLayout {
-        y: (1 - root.here) * 26px;
-        padding: 16px;
-        padding-right: 10px;
-        spacing: 14px;
-        KindTile {
-            kind: root.kind;
-            cross-axis-self-alignment: start;
+    over := TouchArea {
+        // A line along the upper edge runs in, and runs out with the time.
+        Rectangle {
+            y: 0;
+            height: 3px;
+            background: Compact.track;
+            Rectangle {
+                x: 0;
+                width: parent.width * (Motion.calm ? 1 : min(root.here, root.left));
+                background: Compact.gradient;
+            }
         }
-        VerticalLayout {
-            horizontal-stretch: 1;
-            alignment: space-between;
+        HorizontalLayout {
+            padding: 16px;
+            padding-right: 10px;
+            spacing: 14px;
+            Turn {
+                horizontal-stretch: 0;
+                waiting: curtain.down;
+                from-y: 22px;
+                VerticalLayout {
+                    alignment: start;
+                    KindTile { kind: root.kind; }
+                }
+            }
             VerticalLayout {
-                spacing: 1px;
-                Text {
-                    text: root.heading;
-                    color: Theme.text;
-                    font-size: Theme.strong;
-                    font-weight: 600;
-                    overflow: elide;
+                horizontal-stretch: 1;
+                alignment: space-between;
+                Turn {
+                    waiting: curtain.down;
+                    after: 40ms;
+                    from-y: 22px;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: root.heading;
+                            color: Compact.strong;
+                            font-size: Compact.heading;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.host;
+                            color: Compact.text;
+                            overflow: elide;
+                        }
+                    }
                 }
-                Text {
-                    text: root.host;
-                    color: Theme.muted;
-                    font-size: Theme.small;
-                    overflow: elide;
+                Turn {
+                    waiting: curtain.down;
+                    after: 80ms;
+                    from-y: 22px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Button {
+                            text: "Download";
+                            glyph: Glyph.download;
+                            primary: true;
+                            clicked => { root.download(); }
+                        }
+                        FlatButton {
+                            text: "Don't offer again";
+                            clicked => { root.never(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
                 }
             }
-            HorizontalLayout {
-                spacing: 14px;
-                cross-axis-alignment: center;
-                Button {
-                    text: "Download";
-                    glyph: Glyph.download;
-                    kind: ButtonKind.primary;
-                    clicked => { root.download(); }
+            VerticalLayout {
+                alignment: start;
+                Cross {
+                    label: "Not now";
+                    clicked => { root.dismiss(); }
                 }
-                LinkButton {
-                    text: "Don't offer again";
-                    tint: Theme.muted;
-                    clicked => { root.never(); }
-                }
-                Rectangle { horizontal-stretch: 1; }
             }
-        }
-        IconButton {
-            glyph: Glyph.close;
-            glyph-size: 12px;
-            size: 28px;
-            label: "Not now";
-            cross-axis-self-alignment: start;
-            clicked => { root.dismiss(); }
         }
     }
 }
 
-export component PowerWindow inherits TitledWindow {
+// The seconds, in a ring that empties with them. It turns red when hardly any are left.
+component Countdown inherits Rectangle {
+    in property <int> seconds;
+    in property <int> total;
+    property <bool> late: root.seconds <= 10;
+    property <color> from: root.late ? Compact.bad : Compact.blue;
+    property <color> to: root.late ? #ff9f5a : Compact.violet;
+    animate from, to { duration: 600ms; }
+    // The ring empties evenly, though the number goes down by one each second.
+    property <float> left: root.total > 0 ? root.seconds / root.total : 0;
+    // (It is full from the start.)
+    animate left { duration: Motion.calm || root.seconds >= root.total ? 0ms : 1s; }
+    property <angle> end: root.left * 360deg;
+    // At the end a ring spreads from it every second.
+    property <float> beat: root.late && root.seconds > 0 ? Motion.wave(1s) : 0;
+    width: 96px;
+    height: 96px;
+
+    if root.beat > 0: Rectangle {
+        width: 94px + 24px * root.beat;
+        height: self.width;
+        border-radius: self.width / 2;
+        border-width: 2px;
+        border-color: root.from.with-alpha(0.5 * (1 - root.beat) * (1 - root.beat));
+    }
+    Rectangle {
+        border-radius: 48px;
+        background: Compact.background;
+        drop-shadow-color: root.from.with-alpha(0.34);
+        drop-shadow-blur: 18px;
+    }
+    Rectangle {
+        border-radius: 48px;
+        background: Compact.track;
+    }
+    Rectangle {
+        border-radius: 48px;
+        background: @conic-gradient(root.from 0deg, root.to root.end, root.to.with-alpha(0) root.end, root.to.with-alpha(0) 360deg);
+    }
+    // Where it begins, and its bright head.
+    if root.left > 0: Rectangle {
+        x: 44px;
+        y: 0;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: root.from;
+    }
+    if root.left > 0: Rectangle {
+        x: 44px + 44px * Math.sin(root.end);
+        y: 44px - 44px * Math.cos(root.end);
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: #ffffff;
+        drop-shadow-color: root.to;
+        drop-shadow-blur: 8px;
+    }
+    Rectangle {
+        width: 80px;
+        height: 80px;
+        border-radius: 40px;
+        background: Compact.card;
+        border-width: 1px;
+        border-color: Compact.line;
+        Rectangle {
+            border-radius: 40px;
+            background: @linear-gradient(180deg, Compact.gloss 0%, Compact.gloss.with-alpha(0) 58%);
+        }
+        Text {
+            text: root.seconds;
+            color: root.late ? Compact.bad : Compact.strong;
+            font-size: 34px;
+            font-weight: 700;
+            animate color { duration: 600ms; }
+        }
+    }
+}
+
+export component PowerWindow inherits CompactWindow {
     in property <string> heading;
     in property <int> seconds;
     in property <int> total: 60;
@@ -130,68 +239,48 @@ export component PowerWindow inherits TitledWindow {
     always-on-top: true;
     width: 420px;
     height: Frame.height + 160px;
-    forward-focus: keys;
+    escaped => { root.cancel(); }
 
-    // The ring empties evenly, though the number goes down by one each second.
-    property <float> left: root.total > 0 ? root.seconds / root.total : 0;
-    animate left {
-        duration: 1s;
-        easing: linear;
-    }
-    keys := FocusScope {
-        key-pressed(event) => {
-            if (event.text == Key.Escape) {
-                root.cancel();
-                return accept;
-            }
-            reject
+    HorizontalLayout {
+        padding: 24px;
+        padding-top: 18px;
+        padding-bottom: 30px;
+        spacing: 22px;
+        cross-axis-alignment: center;
+        // It is there at once: its light would shine through the number while it fades in.
+        Countdown {
+            seconds: root.seconds;
+            total: root.total;
         }
-        HorizontalLayout {
-            padding: 24px;
-            spacing: 22px;
-            cross-axis-alignment: center;
-            Rectangle {
-                width: 96px;
-                height: 96px;
-                border-radius: 48px;
-                background: @conic-gradient(Theme.accent 0deg, Theme.accent-2 root.left * 360deg, Theme.surface-3 root.left * 360deg, Theme.surface-3 360deg);
-                Rectangle {
-                    width: 82px;
-                    height: 82px;
-                    border-radius: 41px;
-                    background: Theme.window;
-                    Text {
-                        text: root.seconds;
-                        color: Theme.text;
-                        font-family: Theme.display-font;
-                        font-size: 34px;
-                        font-weight: 700;
-                    }
-                }
-            }
-            VerticalLayout {
-                horizontal-stretch: 1;
-                spacing: 14px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 14px;
+            Arriving {
+                after: 40ms;
+                from-y: 14px;
                 VerticalLayout {
                     spacing: 3px;
                     Text {
                         text: "All downloads are finished";
-                        color: Theme.muted;
-                        font-size: Theme.small;
+                        color: Compact.text;
                     }
                     Text {
                         text: root.heading + ".";
-                        color: Theme.text;
-                        font-size: Theme.heading;
+                        color: Compact.strong;
+                        font-size: 16px;
                         font-weight: 600;
                         wrap: word-wrap;
                     }
                 }
+            }
+            Arriving {
+                after: 80ms;
+                from-y: 14px;
                 HorizontalLayout {
                     alignment: start;
                     Button {
                         text: "Keep the PC on";
-                        kind: ButtonKind.primary;
+                        primary: true;
                         clicked => { root.cancel(); }
                     }
                 }
@@ -200,7 +289,96 @@ export component PowerWindow inherits TitledWindow {
     }
 }
 
-export component MessageWindow inherits TitledWindow {
+// Like a filled `Button`, for something that is lost by it.
+component DangerButton inherits Press {
+    in property <string> text;
+    property <bool> lit: root.has-hover && !root.pressed;
+    label: root.text;
+    horizontal-stretch: 0;
+    min-width: content.preferred-width;
+    preferred-width: self.min-width;
+    height: 30px;
+    Rectangle {
+        border-radius: Compact.radius;
+        background: @linear-gradient(120deg, #e11d48 0%, #be123c 100%);
+        drop-shadow-color: #e11d48.with-alpha(root.lit ? 0.42 : 0.2);
+        drop-shadow-blur: 9px;
+        drop-shadow-offset-y: 2px;
+        animate drop-shadow-color { duration: Motion.quick; }
+        // The light from above.
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: Compact.radius - 1px;
+            background: @linear-gradient(180deg, #ffffff38 0%, #ffffff0a 46%, #00000000 54%, #00000018 100%);
+            opacity: root.pressed ? 0 : 1;
+            animate opacity { duration: Motion.quick; }
+        }
+        Rectangle {
+            border-radius: Compact.radius;
+            background: root.pressed ? #00000038 : root.has-hover ? #ffffff1c : transparent;
+            animate background { duration: Motion.quick; }
+        }
+    }
+    Sheen {
+        curve: Compact.radius;
+        lit: root.has-hover;
+    }
+    if root.focused: Rectangle {
+        x: 3px;
+        y: 3px;
+        width: root.width - 6px;
+        height: root.height - 6px;
+        border-radius: Compact.radius - 3px;
+        border-width: 1px;
+        border-color: #ffffff;
+    }
+    content := HorizontalLayout {
+        // It gives way a little under the finger.
+        y: root.pressed ? 1px : 0px;
+        height: root.height;
+        padding-left: 22px;
+        padding-right: 22px;
+        Text {
+            text: root.text;
+            color: #ffffff;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Something to tick as well, with its words beside it.
+component Option inherits Press {
+    in property <bool> checked;
+    in property <string> text;
+    callback toggled(on: bool);
+    label: root.text;
+    height: 22px;
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    clicked => { root.toggled(!root.checked); }
+    HorizontalLayout {
+        spacing: 9px;
+        cross-axis-alignment: center;
+        TickBox {
+            checked: root.checked;
+            lit: root.has-hover;
+            focused: root.focused;
+        }
+        Text {
+            text: root.text;
+            horizontal-stretch: 1;
+            color: root.has-hover ? Compact.strong : Compact.text;
+            overflow: elide;
+        }
+    }
+}
+
+export component MessageWindow inherits CompactWindow {
     in property <Glyph> glyph: Glyph.alert;
     in property <string> heading;
     in property <string> text;
@@ -210,20 +388,19 @@ export component MessageWindow inherits TitledWindow {
     in property <string> option;
     in-out property <bool> option-on;
     callback answered(yes: bool);
+    property <color> tint: root.danger ? Compact.bad : Compact.link;
 
     title: "Vaitex";
     // The windows about the end of a download are, too. They would hide it.
     always-on-top: true;
     width: 440px;
     height: Frame.height + content.min-height;
-    forward-focus: keys;
+    forward-focus: answer;
+    escaped => { root.answered(false); }
 
-    keys := FocusScope {
+    answer := FocusScope {
+        focus-on-tab-navigation: false;
         key-pressed(event) => {
-            if (event.text == Key.Escape) {
-                root.answered(false);
-                return accept;
-            }
             if (event.text == Key.Return) {
                 root.answered(true);
                 return accept;
@@ -231,58 +408,72 @@ export component MessageWindow inherits TitledWindow {
             reject
         }
         content := VerticalLayout {
-            padding: 24px;
-            spacing: 22px;
             HorizontalLayout {
-                spacing: 18px;
+                padding: 20px;
+                padding-top: 12px;
+                spacing: 16px;
                 Rectangle {
                     width: 48px;
                     height: 48px;
-                    border-radius: 15px;
-                    background: (root.danger ? Theme.bad : Theme.accent).with-alpha(0.15);
                     cross-axis-self-alignment: start;
-                    Icon {
-                        glyph: root.glyph;
-                        size: 24px;
-                        tint: root.danger ? Theme.bad : Theme.accent-ink;
+                    Ripple {
+                        x: 24px;
+                        y: 24px;
+                        tint: root.tint;
+                        from: 44px;
+                        to: 88px;
+                    }
+                    Arriving {
+                        from-y: 8px;
+                        Tile {
+                            glyph: root.glyph;
+                            tint: root.tint;
+                        }
                     }
                 }
-                VerticalLayout {
+                Arriving {
                     horizontal-stretch: 1;
-                    spacing: 6px;
-                    Text {
-                        text: root.heading;
-                        color: Theme.text;
-                        font-size: 17px;
-                        font-weight: 600;
-                        wrap: word-wrap;
-                    }
-                    Text {
-                        text: root.text;
-                        color: Theme.muted;
-                        font-size: Theme.body;
-                        wrap: word-wrap;
-                    }
-                    if root.option != "": VerticalLayout {
-                        padding-top: 10px;
-                        Tick {
-                            text: root.option;
-                            checked: root.option-on;
-                            toggled(on) => { root.option-on = on; }
+                    after: 40ms;
+                    from-y: 8px;
+                    VerticalLayout {
+                        spacing: 6px;
+                        alignment: center;
+                        Text {
+                            text: root.heading;
+                            color: Compact.strong;
+                            font-size: 16px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: root.text;
+                            color: Compact.text;
+                            wrap: word-wrap;
+                        }
+                        if root.option != "": VerticalLayout {
+                            padding-top: 8px;
+                            Option {
+                                text: root.option;
+                                checked: root.option-on;
+                                toggled(on) => { root.option-on = on; }
+                            }
                         }
                     }
                 }
             }
-            HorizontalLayout {
-                spacing: 10px;
-                alignment: end;
+            Footer {
+                Rectangle { horizontal-stretch: 1; }
                 if root.no != "": Button {
                     text: root.no;
                     clicked => { root.answered(false); }
                 }
-                Button {
+                if root.danger: DangerButton {
                     text: root.yes;
-                    kind: root.danger ? ButtonKind.danger : ButtonKind.primary;
+                    clicked => { root.answered(true); }
+                }
+                if !root.danger: Button {
+                    text: root.yes;
+                    primary: true;
                     clicked => { root.answered(true); }
                 }
             }

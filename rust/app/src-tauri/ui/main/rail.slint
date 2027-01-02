@@ -8,6 +8,20 @@ component RailItem inherits Pressable {
     in property <string> text;
     in property <Glyph> glyph;
     in property <bool> selected;
+    // Its menu is open.
+    in property <bool> open;
+    // The icon comes up to the mouse, and it hops once when it is chosen.
+    property <float> lift: root.pressed ? -1 : root.has-hover ? 1 : 0;
+    property <float> hop: root.selected ? 1 : 0;
+    animate lift {
+        duration: Motion.calm ? 0ms : Motion.quick;
+        easing: ease-out;
+    }
+    animate hop {
+        delay: root.selected ? 90ms : 0ms;
+        duration: root.selected && !Motion.calm ? 270ms : 0ms;
+        easing: ease-out;
+    }
     width: 72px;
     height: 62px;
     label: root.text;
@@ -19,12 +33,12 @@ component RailItem inherits Pressable {
         width: 50px;
         height: 32px;
         border-radius: 16px;
-        background: root.selected ? transparent : root.pressed ? Theme.press : root.has-hover ? Theme.hover : transparent;
+        background: root.selected ? transparent : root.pressed || root.open ? Theme.press : root.has-hover ? Theme.hover : transparent;
         animate background { duration: Motion.quick; }
         Icon {
             glyph: root.glyph;
             size: 20px;
-            y: (parent.height - self.height) / 2 + (root.pressed ? 1px : 0px);
+            y: (parent.height - self.height) / 2 - root.lift * 1px - 4px * Math.sin(root.hop * 180deg);
             tint: root.selected ? Theme.accent-ink : root.has-hover ? Theme.text : Theme.muted;
         }
     }
@@ -50,6 +64,19 @@ export component Rail inherits Rectangle {
         Downloads.show-shelf(shelf);
     }
 
+    // It moves like a drop: the edge in front is faster than the one behind.
+    property <length> front: root.lit;
+    property <length> back: root.lit;
+    animate front {
+        duration: Motion.calm ? 0ms : Motion.normal;
+        easing: cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+    animate back {
+        duration: Motion.calm ? 0ms : Motion.slow;
+        easing: cubic-bezier(0.3, 0.7, 0.2, 1);
+    }
+    property <length> stretch: abs(root.front - root.back);
+
     width: 84px;
     background: Theme.panel.with-alpha(0.72);
     accessible-role: tab-list;
@@ -58,7 +85,7 @@ export component Rail inherits Rectangle {
     Rectangle {
         x: parent.width - 1px;
         width: 1px;
-        background: Theme.line;
+        background: @linear-gradient(180deg, Theme.line 0%, Theme.line-2 50%, Theme.line 100%);
     }
     Rectangle {
         y: 20px;
@@ -72,29 +99,31 @@ export component Rail inherits Rectangle {
         Image { source: @image-url("../icons/logo.svg"); width: parent.width; height: parent.height; }
     }
 
-    // The light glides to what was chosen.
+    // The light glides to what was chosen. On the way it gets long and a little thinner.
     Rectangle {
-        y: root.lit;
-        height: root.step;
-        animate y {
-            duration: 420ms;
-            easing: spring(0.18);
-        }
+        y: min(root.front, root.back) + 5px;
+        width: 50px - min(8px, root.stretch / 16);
+        height: 32px + root.stretch;
+        border-radius: 16px;
+        background: @linear-gradient(130deg, Theme.accent.with-alpha(Theme.dark ? 0.34 : 0.2) 0%, Theme.accent-2.with-alpha(Theme.dark ? 0.16 : 0.12) 100%);
+        border-width: 1px;
+        border-color: Theme.accent-ink.with-alpha(Theme.dark ? 0.34 : 0.22);
         Rectangle {
-            y: 5px;
-            width: 50px;
-            height: 32px;
-            border-radius: 16px;
-            background: Theme.accent.with-alpha(Theme.dark ? 0.24 : 0.14);
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: 15px;
+            background: @linear-gradient(180deg, #ffffff.with-alpha(Theme.dark ? 0.1 : 0.5) 0%, #ffffff00 62%);
         }
-        Rectangle {
-            x: 0;
-            y: 9px;
-            width: 4px;
-            height: 24px;
-            border-radius: 2px;
-            background: Theme.gradient;
-        }
+    }
+    Rectangle {
+        x: 0;
+        y: min(root.front, root.back) + 9px;
+        width: 4px;
+        height: 24px + root.stretch;
+        border-radius: 2px;
+        background: @linear-gradient(180deg, Theme.accent 0%, Theme.accent-2 100%);
     }
 
     RailItem {
@@ -143,6 +172,7 @@ export component Rail inherits Rectangle {
         y: root.bottom + 2 * root.step;
         text: "More";
         glyph: Glyph.more;
+        open: Menus.kind == MenuKind.more;
         clicked => {
             Menus.at = { x: root.width - 6px, y: root.height - 12px };
             Menus.open(MenuKind.more);

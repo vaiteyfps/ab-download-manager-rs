@@ -11,8 +11,8 @@ pub use download::{DownloadId, DownloadItem, DownloadKind, DownloadStatus, Inter
 pub use queue::{MAIN_QUEUE_ID, Queue, QueueId, Schedule};
 pub use request::{DuplicateInfo, NewAddress, NewDownload, ProbeInfo};
 pub use settings::{
-    AppBehavior, Category, DEFAULT_UPDATE_REPO, ExtractSettings, IntegrationSettings, MAX_CONNECTIONS, MAX_SPEED_RULES, MediaSettings,
-    ProxyMode, ProxySettings, Settings, SpeedRule, Theme, UpdateSettings,
+    Animations, AppBehavior, Category, DEFAULT_UPDATE_REPO, ExtractSettings, IntegrationSettings, MAX_CONNECTIONS, MAX_SPEED_RULES,
+    MediaSettings, ProxyMode, ProxySettings, Settings, SpeedRule, Theme, UpdateSettings,
 };
 pub use snapshot::{Activity, DownloadSnapshot, Failure, PartProgress, SegmentProgress, SpeedLimitNow};
 pub use week::Weekdays;

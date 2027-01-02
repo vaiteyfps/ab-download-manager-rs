@@ -31,9 +31,16 @@ export component Field inherits Rectangle {
     public function set-text(text: string) { input.text = text; }
     public function select-all() { input.select-all(); }
 
+    // From 0 to 1 while somebody types here.
+    property <float> here: input.has-focus ? 1 : 0;
+    animate here {
+        duration: Motion.normal;
+        easing: ease-out;
+    }
+
     height: 36px;
     min-width: 72px;
-    border-radius: root.pill ? root.height / 2 : Theme.radius;
+    border-radius: root.pill && !Theme.classic ? root.height / 2 : Theme.radius;
     background: !root.enabled ? transparent : Theme.surface-2;
     border-width: 1px;
     border-color: root.wrong ? Theme.bad : input.has-focus ? Theme.accent-ink : over.has-hover && root.enabled ? Theme.accent.with-alpha(0.5) : Theme.line-2;
@@ -64,16 +71,27 @@ export component Field inherits Rectangle {
     }
     init => { root.follow(); }
 
-    // A soft light around the field while it is in use.
-    Rectangle {
-        x: -3px;
-        y: -3px;
-        width: root.width + 6px;
-        height: root.height + 6px;
-        border-radius: root.border-radius + 3px;
-        border-width: 3px;
-        border-color: (root.wrong ? Theme.bad : Theme.accent).with-alpha(input.has-focus ? 0.22 : 0);
-        animate border-color { duration: Motion.quick; }
+    // A soft light around the field while it is in use, and its edge has the gradient then.
+    if root.here > 0: Rectangle {
+        x: -3px * root.here;
+        y: self.x;
+        width: root.width - 2 * self.x;
+        height: root.height - 2 * self.y;
+        border-radius: root.border-radius - self.x;
+        background: (root.wrong ? Theme.bad : Theme.accent).with-alpha(0.22 * root.here);
+    }
+    if root.here > 0 && root.enabled: Rectangle {
+        border-radius: root.border-radius;
+        background: root.wrong ? Theme.bad : Theme.gradient;
+        opacity: root.here;
+    }
+    if root.here > 0 && root.enabled: Rectangle {
+        x: 1.5px;
+        y: 1.5px;
+        width: root.width - 3px;
+        height: root.height - 3px;
+        border-radius: root.border-radius - 1.5px;
+        background: Theme.surface-2;
     }
     over := TouchArea {
         mouse-cursor: MouseCursor.text;

@@ -1,4 +1,5 @@
-// Scrolling with a slim bar that only shows itself when there is more to see.
+// Scrolling with a slim bar that only shows itself when there is more to see. It is faint until the
+// mouse is near or something scrolls.
 import { Theme, Motion } from "../look.slint";
 
 component ScrollBar inherits Rectangle {
@@ -9,17 +10,46 @@ component ScrollBar inherits Rectangle {
     in property <bool> near;
     property <length> beyond: max(0px, root.content - root.page);
     property <length> thumb: max(36px, root.height * root.page / max(root.content, 1px));
+    property <bool> held: drag.has-hover || drag.pressed;
+    // Something has just scrolled.
+    property <bool> moving;
     width: 12px;
     visible: root.beyond > 0.5px;
+    changed position => {
+        root.moving = true;
+        rest.start();
+        rest.restart();
+    }
+    rest := Timer {
+        interval: 900ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.moving = false;
+        }
+    }
 
+    // The groove it runs in.
+    Rectangle {
+        x: root.width - self.width - 2px;
+        y: 2px;
+        width: 9px;
+        height: root.height - 4px;
+        border-radius: 4.5px;
+        background: Theme.text.with-alpha(root.held ? 0.06 : 0);
+        animate background { duration: Motion.normal; }
+    }
     Rectangle {
         x: root.width - self.width - 3px;
         y: root.beyond > 0px ? (root.height - root.thumb) * clamp(-root.position / root.beyond, 0, 1) : 0px;
-        width: drag.has-hover || drag.pressed ? 6px : 4px;
+        width: root.held ? 7px : 4px;
         height: root.thumb;
         border-radius: self.width / 2;
-        background: drag.pressed ? Theme.accent-ink : drag.has-hover ? Theme.muted : Theme.faint.with-alpha(root.near ? 0.55 : 0.28);
-        animate width, background { duration: Motion.quick; }
+        background: drag.pressed ? Theme.accent-ink : drag.has-hover ? Theme.muted : Theme.faint.with-alpha(root.moving ? 0.7 : root.near ? 0.45 : 0.18);
+        animate width, background {
+            duration: Motion.normal;
+            easing: ease-out;
+        }
     }
     drag := TouchArea {
         property <length> start;

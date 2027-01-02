@@ -1,5 +1,5 @@
 // The top of the main window: what is shown, and the search field.
-import { Theme } from "../look.slint";
+import { Theme, Motion } from "../look.slint";
 import { Glyph } from "../glyphs.slint";
 import { Pressable, Field } from "../controls.slint";
 import { Frame, CaptionButtons } from "../caption.slint";
@@ -7,23 +7,51 @@ import { Shell, Page, Downloads, Command, Menus, MenuKind } from "model.slint";
 
 component MenuButton inherits Pressable {
     in property <MenuKind> menu;
+    // Its menu hangs right below it.
+    property <bool> open: Menus.kind == root.menu && Menus.at.y == root.absolute-position.y + root.height;
     ring-radius: 5px;
     Rectangle {
         y: 2px;
         height: parent.height - 5px;
         border-radius: 5px;
-        background: root.has-hover ? #d5e7f9 : transparent;
+        background: root.pressed || root.open ? @linear-gradient(180deg, #c3daf2 0%, #dfecfa 100%) : root.has-hover ? @linear-gradient(180deg, #fcfeff 0%, #d6e7f8 100%) : @linear-gradient(180deg, #ffffff00 0%, #ffffff00 100%);
         border-width: 1px;
-        border-color: root.has-hover ? #a9cbec : transparent;
+        border-color: root.open || root.has-hover ? #a3c6e8 : transparent;
+        animate background, border-color { duration: Motion.quick; }
     }
-    Text { text: root.label; color: root.enabled ? Theme.text : Theme.faint; font-size: 12px; horizontal-alignment: center; }
+    Text {
+        y: (parent.height - self.height) / 2 + (root.pressed ? 1px : 0px);
+        text: root.label;
+        color: root.enabled ? Theme.text : Theme.faint;
+        font-size: 12px;
+        horizontal-alignment: center;
+    }
     clicked => {
         Menus.at = { x: self.absolute-position.x + (root.menu == MenuKind.sort ? 240px : 0px), y: self.absolute-position.y + self.height };
         Menus.open(root.menu);
     }
 }
+
+// The name of a page or of a shelf. A new one comes up from below.
+component Headline inherits Text {
+    out property <length> sunk: (1 - root.here) * 8px;
+    property <float> way: 0;
+    property <float> here: Motion.calm ? 1 : root.way;
+    animate way {
+        duration: Shell.fresh ? 0ms : 280ms;
+        easing: cubic-bezier(0.16, 0.84, 0.3, 1);
+    }
+    init => { root.way = 1; }
+    opacity: root.here;
+    color: Theme.text;
+    font-family: Theme.display-font;
+    font-weight: 600;
+    overflow: elide;
+}
+
 export component TitleBar inherits Rectangle {
     property <bool> desktop: Theme.classic && Shell.page == Page.downloads;
+    property <string> title: Shell.page == Page.settings ? "Settings" : Shell.page == Page.schedule ? "Queues and schedule" : Downloads.title;
     public function search() {
         find.focus();
         find.select-all();
@@ -38,21 +66,24 @@ export component TitleBar inherits Rectangle {
             double-clicked => { Frame.toggle-maximized(); }
         }
     }
-    Text {
+    // One that is made anew for each title.
+    for title in [root.title]: Headline {
         x: 26px;
-        y: root.desktop ? (38px - self.height) / 2 : (parent.height - self.height) / 2 + 4px;
-        text: Shell.page == Page.settings ? "Settings" : Shell.page == Page.schedule ? "Queues and schedule" : Downloads.title;
-        color: Theme.text;
-        font-family: Theme.display-font;
-        font-size: root.desktop ? 16px : Theme.title;
+        y: (root.desktop ? (38px - self.height) / 2 : (parent.height - self.height) / 2 + 4px) + self.sunk;
         width: find.x - self.x - 8px;
-        overflow: elide;
-        font-weight: 600;
+        text: title;
+        font-size: root.desktop ? 16px : Theme.title;
     }
     find := Field {
         x: buttons.x - self.width - 18px;
         y: root.desktop ? (38px - self.height) / 2 : (parent.height - self.height) / 2 + 4px;
-        width: 250px;
+        height: root.desktop ? 28px : 36px;
+        // It makes room for what is typed.
+        width: self.has-focus && !root.desktop ? 300px : 250px;
+        animate width {
+            duration: Motion.calm ? 0ms : 260ms;
+            easing: cubic-bezier(0.2, 0.9, 0.3, 1);
+        }
         visible: Shell.page == Page.downloads;
         pill: true;
         glyph: Glyph.search;

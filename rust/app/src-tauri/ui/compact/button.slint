@@ -3,72 +3,106 @@ import { Glyph, Icon } from "../glyphs.slint";
 import { Compact } from "theme.slint";
 import { Press } from "press.slint";
 import { HintBox } from "frame.slint";
+import { Sheen } from "../shine.slint";
 
-// What a button with a frame looks like. The frame is a colour of its own behind the face,
-// because a border cannot be a gradient.
+// What a button with a frame looks like: light falls on its upper edge, and the frame takes the
+// accent while the mouse is on it. A filled one has the gradient instead.
 export component Face inherits Rectangle {
-    in property <brush> frame: Compact.line;
-    in property <brush> face: Compact.surface;
-    // Lies over the face.
-    in property <brush> wash;
+    in property <bool> filled;
+    in property <bool> enabled: true;
     in property <bool> lit;
     in property <bool> pressed;
+    // The keyboard is on it, or there is something behind it that the user should see.
+    in property <bool> marked;
 
-    border-radius: 10px;
-    background: root.frame;
+    border-radius: Compact.radius;
+    background: root.filled ? (root.enabled ? Compact.gradient-fill : Compact.gradient-wash) : root.marked || root.lit ? Compact.blue.with-alpha(root.marked ? 1 : 0.65) : Compact.line;
+    animate background, drop-shadow-color { duration: Motion.quick; }
+    drop-shadow-color: !root.enabled ? transparent : root.filled ? Compact.blue.mix(Compact.violet, 0.5).with-alpha(root.lit && !root.pressed ? 0.42 : 0.2) : Compact.shadow.with-alpha(root.lit && !root.pressed ? 0.3 : 0.12);
+    // Its size never changes: a shadow that grows over what is beside it would leave traces there.
+    drop-shadow-blur: 9px;
+    drop-shadow-offset-y: 2px;
+    if !root.filled: Rectangle {
+        x: 1px;
+        y: 1px;
+        width: root.width - 2px;
+        height: root.height - 2px;
+        border-radius: root.border-radius - 1px;
+        background: root.enabled ? Compact.surface : Compact.card;
+    }
+    // The light from above.
     Rectangle {
         x: 1px;
         y: 1px;
         width: root.width - 2px;
         height: root.height - 2px;
-        border-radius: 9px;
-        background: root.face;
-        Rectangle {
-            border-radius: 9px;
-            background: root.wash;
-        }
-        Rectangle {
-            border-radius: 9px;
-            background: root.pressed ? Compact.press : root.lit ? Compact.hover : transparent;
-            animate background { duration: Motion.quick; }
-        }
+        border-radius: root.border-radius - 1px;
+        background: root.filled ? @linear-gradient(180deg, #ffffff38 0%, #ffffff0a 46%, #00000000 54%, #00000018 100%) : @linear-gradient(180deg, Compact.gloss 0%, Compact.gloss.with-alpha(0) 70%);
+        opacity: root.pressed ? 0 : root.enabled ? 1 : 0.4;
+        animate opacity { duration: Motion.quick; }
+    }
+    Rectangle {
+        border-radius: root.border-radius;
+        background: root.pressed ? (root.filled ? #00000038 : Compact.press) : root.lit ? (root.filled ? #ffffff1c : Compact.hover) : transparent;
+        animate background { duration: Motion.quick; }
+    }
+    if root.filled && root.enabled: Sheen {
+        curve: root.border-radius;
+        lit: root.lit;
     }
 }
 
 export component Button inherits Press {
     in property <string> text;
+    in property <Glyph> glyph;
     // The one thing to do here.
     in property <bool> primary;
-    in property <color> ink: Compact.text;
+    in property <color> ink: Compact.strong;
     // The room beside the words.
-    in property <length> side: 24px;
+    in property <length> side: root.glyph == Glyph.none ? 22px : 14px;
+    property <color> shown: root.primary ? #ffffff : root.ink;
 
     label: root.text;
     horizontal-stretch: 0;
-    min-width: words.preferred-width + 2 * root.side + 2px;
+    min-width: content.preferred-width;
     preferred-width: self.min-width;
-    height: 28px;
+    height: 30px;
     Face {
-        frame: root.primary ? (root.enabled ? Compact.gradient : Compact.gradient-dim) : root.focused ? Compact.blue : Compact.line;
-        face: Compact.background;
-        wash: root.primary ? Compact.gradient-wash : root.enabled ? Compact.surface : Compact.surface.with-alpha(0.5);
+        filled: root.primary;
+        enabled: root.enabled;
         lit: root.has-hover;
         pressed: root.pressed;
+        marked: root.focused;
     }
     if root.primary && root.focused: Rectangle {
         x: 3px;
         y: 3px;
         width: root.width - 6px;
         height: root.height - 6px;
-        border-radius: 7px;
+        border-radius: Compact.radius - 3px;
         border-width: 1px;
-        border-color: Compact.text;
+        border-color: #ffffff;
     }
-    words := Text {
-        text: root.text;
-        color: root.ink;
-        horizontal-alignment: center;
+    content := HorizontalLayout {
+        // It gives way a little under the finger.
+        y: root.pressed ? 1px : 0px;
+        height: root.height;
+        padding-left: root.side;
+        padding-right: root.side + (root.glyph == Glyph.none ? 0px : 2px);
+        spacing: 7px;
+        alignment: center;
+        cross-axis-alignment: center;
         opacity: root.enabled ? 1 : 0.5;
+        if root.glyph != Glyph.none: Icon {
+            glyph: root.glyph;
+            size: 14px;
+            tint: root.shown;
+        }
+        Text {
+            text: root.text;
+            color: root.shown;
+            font-weight: root.primary ? 600 : 500;
+        }
     }
 }
 
@@ -81,16 +115,16 @@ export component IconButton inherits Press {
     // Shows when the mouse rests on it.
     in property <string> hint;
 
-    width: 28px;
-    height: 28px;
+    width: 30px;
+    height: 30px;
     Face {
-        frame: root.focused ? Compact.blue : root.attention ? Compact.blue.with-alpha(0.6) : Compact.line;
+        marked: root.focused || root.attention;
         lit: root.has-hover;
         pressed: root.pressed;
     }
     Icon {
         glyph: root.glyph;
-        tint: root.tint;
+        tint: root.has-hover && root.tint == Compact.text ? Compact.strong : root.tint;
     }
     if root.hint != "": Tooltip {
         HintBox { text: root.hint; }
@@ -105,23 +139,25 @@ export component FlatButton inherits Press {
 
     label: root.text;
     horizontal-stretch: 0;
-    height: 32px;
+    height: 30px;
     width: content.preferred-width;
-    border-radius: 4px;
+    border-radius: Compact.radius;
     background: root.pressed ? Compact.press : root.has-hover || root.focused ? Compact.hover : transparent;
     animate background { duration: Motion.quick; }
     opacity: root.enabled ? 1 : 0.5;
     content := HorizontalLayout {
-        padding: 8px;
-        padding-left: root.glyph == Glyph.none ? 16px : 8px;
-        spacing: 8px;
+        padding-left: root.glyph == Glyph.none ? 14px : 8px;
+        padding-right: 12px;
+        spacing: 7px;
         if root.glyph != Glyph.none: Icon {
             glyph: root.glyph;
-            tint: root.ink;
+            tint: root.has-hover ? Compact.strong : root.ink;
+            cross-axis-self-alignment: center;
         }
         Text {
             text: root.text;
-            color: root.ink;
+            color: root.has-hover ? Compact.strong : root.ink;
+            font-weight: 500;
             vertical-alignment: center;
         }
     }
@@ -149,9 +185,12 @@ export component LinkButton inherits Press {
     Rectangle {
         x: 0;
         y: root.height - 1px;
-        width: min(root.width, words.preferred-width);
+        width: min(root.width, words.preferred-width) * (root.has-hover || root.focused ? 1 : 0);
         height: 1px;
-        background: root.has-hover || root.focused ? root.ink : transparent;
-        animate background { duration: Motion.quick; }
+        background: root.ink;
+        animate width {
+            duration: Motion.normal;
+            easing: ease-out;
+        }
     }
 }

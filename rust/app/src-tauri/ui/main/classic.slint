@@ -4,6 +4,7 @@ import { Theme, Motion } from "../look.slint";
 import { Glyph, Icon } from "../glyphs.slint";
 import { FileKind, Kinds, KindTile } from "../kinds.slint";
 import { Pressable, ListView } from "../controls.slint";
+import { Beat, Sheen } from "../shine.slint";
 import { Shell, Page, Command, Downloads, DownloadRow, Shelf, Menus, MenuKind, Live } from "model.slint";
 
 export global Desk {
@@ -17,6 +18,35 @@ export global Desk {
     public pure function ink(glyph: Glyph) -> color {
         glyph == Glyph.archive ? Kinds.tint(FileKind.archive) : glyph == Glyph.program ? Kinds.tint(FileKind.program) : glyph == Glyph.film ? Kinds.tint(FileKind.video) : glyph == Glyph.music ? Kinds.tint(FileKind.music) : glyph == Glyph.picture ? Kinds.tint(FileKind.picture) : glyph == Glyph.document ? Kinds.tint(FileKind.document) : #466789
     }
+    // Strips and column heads: like glass, with an edge in the middle where the light ends.
+    out property <brush> glass: @linear-gradient(180deg, #ffffff 0%, #f0f5fa 49%, #e4ecf5 51%, #d7e2ee 100%);
+    out property <brush> glass-lit: @linear-gradient(180deg, #ffffff 0%, #e6f2fe 49%, #d3e7fb 51%, #bfdbf6 100%);
+    out property <brush> glass-pressed: @linear-gradient(180deg, #bcd6f0 0%, #cfe3f7 49%, #d9e9f9 51%, #e6f1fc 100%);
+    // Under the mouse.
+    out property <brush> soft-light: @linear-gradient(180deg, #ffffff 0%, #eff7ff 49%, #e5f1fd 51%, #dbebfb 100%);
+    // Behind what is chosen.
+    out property <brush> chosen: @linear-gradient(180deg, soft(0.08) 0%, soft(0.16) 49%, soft(0.23) 51%, soft(0.28) 100%);
+    out property <brush> chosen-lit: @linear-gradient(180deg, soft(0.05) 0%, soft(0.13) 49%, soft(0.2) 51%, soft(0.25) 100%);
+    // Not there yet. A gradient only blends with another one.
+    out property <brush> nothing: @linear-gradient(180deg, #ffffff00 0%, #ffffff00 49%, #ffffff00 51%, #ffffff00 100%);
+}
+
+// A short light over something that is done, while `at` goes from 0 to 1.
+component Flash inherits Rectangle {
+    in property <float> at;
+    in property <color> tint;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: root.tint.with-alpha(Math.sin(root.at * 180deg));
+    clip: true;
+    Rectangle {
+        background: root.tint.with-alpha(0.34 * (1 - root.at));
+    }
+    Rectangle {
+        width: 46px;
+        x: root.at * (root.width + self.width) - self.width;
+        background: @linear-gradient(100deg, #ffffff00 0%, #ffffffe0 50%, #ffffff00 100%);
+    }
 }
 
 // Where a download stands. A bar like polished glass shows how much of it is there, with the number in it.
@@ -26,6 +56,8 @@ export component Gauge inherits Rectangle {
     in property <float> value;
     in property <DownloadState> state;
     in property <string> text;
+    // It has just arrived: light runs over the label once.
+    in property <bool> finishing;
     property <bool> moving: root.state == DownloadState.running || root.state == DownloadState.busy;
     property <bool> is-bar: root.moving || (root.value > 0 && root.state != DownloadState.done);
     property <color> tint: root.state == DownloadState.running ? Theme.accent : root.state == DownloadState.paused ? Theme.caution : States.tint(root.state);
@@ -37,7 +69,13 @@ export component Gauge inherits Rectangle {
         easing: ease-out;
     }
     property <length> front: root.shown <= 0 ? 0px : max(7px, root.width * root.shown);
-    property <float> phase: root.moving ? Motion.wave(2000ms) : 0;
+    // While another page is shown, nothing on it moves.
+    property <float> phase: root.moving && Shell.page == Page.downloads ? Motion.wave(2000ms) : 0;
+    property <float> flash: root.finishing ? 1 : 0;
+    animate flash {
+        duration: root.finishing ? 1100ms : 0ms;
+        easing: ease-in-out;
+    }
     property <Glyph> mark: root.is-bar ? Glyph.none : root.state == DownloadState.done ? Glyph.check : root.state == DownloadState.failed ? Glyph.alert : Glyph.none;
 
     height: 18px;
@@ -46,7 +84,8 @@ export component Gauge inherits Rectangle {
 
     if root.is-bar: Rectangle {
         border-radius: 9px;
-        background: @linear-gradient(180deg, #d3dde8 0%, #eff4f9 60%, #f8fafc 100%);
+        // The groove.
+        background: @linear-gradient(180deg, #c3d0de 0%, #e3ebf3 34%, #f3f7fb 72%, #fbfdfe 100%);
         // What is there.
         Rectangle {
             border-radius: 9px;
@@ -61,23 +100,27 @@ export component Gauge inherits Rectangle {
             Rectangle {
                 x: 0;
                 width: root.front;
-                background: @linear-gradient(180deg, #ffffff6e 0%, #ffffff26 46%, #ffffff00 50%, #0000002b 100%);
+                background: @linear-gradient(180deg, #ffffff75 0%, #ffffff24 46%, #ffffff00 50%, #00000030 100%);
             }
-            // The edge where the next bytes arrive.
-            if root.moving && root.value >= 0 && root.front < root.width: Rectangle {
-                x: root.front - 2px;
-                width: 2px;
-                background: #ffffffa0;
-            }
-            // Light runs along it.
-            if root.phase > 0: Rectangle {
+            // Light runs along it, and it is brightest where the next bytes arrive.
+            if root.moving: Rectangle {
                 x: 0;
                 width: root.front;
                 clip: true;
-                Rectangle {
-                    width: 46px;
+                if root.phase > 0: Rectangle {
+                    width: 52px;
                     x: root.phase * (parent.width + self.width) - self.width;
-                    background: @linear-gradient(90deg, #ffffff00 0%, #ffffff70 50%, #ffffff00 100%);
+                    background: @linear-gradient(90deg, #ffffff00 0%, #ffffff6b 50%, #ffffff00 100%);
+                }
+                if root.value >= 0 && root.front < root.width: Rectangle {
+                    x: parent.width - self.width;
+                    width: min(parent.width, 16px);
+                    background: @linear-gradient(90deg, #ffffff00 0%, #ffffff59 100%);
+                }
+                if root.value >= 0 && root.front < root.width: Rectangle {
+                    x: parent.width - 1.5px;
+                    width: 1.5px;
+                    background: #ffffffd0;
                 }
             }
         }
@@ -92,8 +135,17 @@ export component Gauge inherits Rectangle {
         background: @linear-gradient(180deg, root.tint.mix(#ffffff, 0.06) 0%, root.tint.mix(#ffffff, 0.2) 100%);
         border-width: 1px;
         border-color: root.tint.mix(#ffffff, 0.46);
-        if root.mark != Glyph.none: Icon { x: 7px; glyph: root.mark; size: 11px; tint: root.tint; }
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: 7px;
+            border-radius: 7px;
+            background: @linear-gradient(180deg, #ffffffb0 0%, #ffffff30 100%);
+        }
     }
+    if root.flash > 0 && root.flash < 1: Flash { at: root.flash; tint: root.tint; }
+    if root.mark != Glyph.none: Icon { x: 7px; glyph: root.mark; size: 11px; tint: root.tint; }
     Text {
         x: root.mark != Glyph.none ? 21px : 5px;
         width: root.width - self.x - 5px;
@@ -125,6 +177,41 @@ export component Gauge inherits Rectangle {
     }
 }
 
+// The mark at the left end of what is chosen.
+component Pin inherits Rectangle {
+    x: 0;
+    width: 3px;
+    border-radius: 1.5px;
+    background: @linear-gradient(180deg, Theme.accent.mix(#ffffff, 0.8) 0%, Theme.accent 100%);
+}
+
+// The light behind the chosen one of several rows. Its edge in front is faster than the one behind.
+component Marker inherits Rectangle {
+    // Where the row begins.
+    in property <length> at;
+    property <length> front: root.at;
+    property <length> back: root.at;
+    animate front {
+        duration: Motion.calm ? 0ms : 180ms;
+        easing: cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+    animate back {
+        duration: Motion.calm ? 0ms : 320ms;
+        easing: cubic-bezier(0.3, 0.7, 0.2, 1);
+    }
+    Rectangle {
+        x: 5px;
+        y: min(root.front, root.back) + 1px;
+        width: root.width - 11px;
+        height: 26px + abs(root.front - root.back);
+        border-radius: 6px;
+        background: Desk.chosen;
+        border-width: 1px;
+        border-color: Desk.soft(0.46);
+        Pin { height: parent.height - 12px; }
+    }
+}
+
 component Branch inherits Pressable {
     in property <Glyph> glyph;
     in property <color> ink: #466789;
@@ -139,10 +226,10 @@ component Branch inherits Pressable {
         width: parent.width - 11px;
         height: parent.height - 2px;
         border-radius: 6px;
-        background: root.current ? @linear-gradient(180deg, Desk.soft(0.13) 0%, Desk.soft(0.25) 100%) : root.pressed ? @linear-gradient(180deg, #d9e7f5 0%, #e3eef9 100%) : root.has-hover ? @linear-gradient(180deg, #f2f8fe 0%, #e2eefa 100%) : @linear-gradient(180deg, #ffffff00 0%, #ffffff00 100%);
+        background: root.current ? Desk.nothing : root.pressed ? Desk.glass-pressed : root.has-hover ? Desk.soft-light : Desk.nothing;
         border-width: 1px;
-        border-color: root.current ? Desk.soft(0.42) : root.has-hover ? #c4d9ee : transparent;
-        if root.current: Rectangle { x: 0; width: 3px; height: 14px; border-radius: 1.5px; background: Theme.accent; }
+        border-color: !root.current && root.has-hover ? #bdd8f2 : transparent;
+        animate background, border-color { duration: Motion.quick; }
         Icon { x: root.nested ? 19px : 8px; glyph: root.glyph; size: 16px; tint: root.current && !root.nested ? Theme.accent : root.ink; }
         Text {
             x: root.nested ? 41px : 30px;
@@ -173,22 +260,35 @@ export component Tree inherits Rectangle {
             Image { source: @image-url("../icons/logo.svg"); x: 12px; width: 32px; height: 32px; }
             Text { x: 53px; text: "Vaitex"; font-family: Theme.display-font; font-size: 20px; font-weight: 700; color: #183759; }
         }
-        Rectangle { height: 30px; background: @linear-gradient(180deg, #edf3fa 0%, #d5e1ee 100%);
+        Rectangle { height: 30px; background: Desk.glass;
             Rectangle { y: 0; height: 1px; background: Desk.edge; }
             Rectangle { y: parent.height - 1px; height: 1px; background: Desk.edge; }
             Text { x: 11px; text: "Categories"; color: #233f60; font-size: 12px; font-weight: 600; }
         }
         Rectangle { height: 4px; }
-        Branch { label: "All Downloads"; glyph: Glyph.inbox; current: Downloads.shelf == Shelf.all; clicked => { Downloads.show-shelf(Shelf.all); } }
-        Branch { label: "Active"; glyph: Glyph.download; current: Downloads.shelf == Shelf.active; clicked => { Downloads.show-shelf(Shelf.active); } }
-        Branch { label: "Finished"; glyph: Glyph.check-circle; current: Downloads.shelf == Shelf.done; clicked => { Downloads.show-shelf(Shelf.done); } }
-        Branch { label: "Queues"; glyph: Glyph.layers; current: Downloads.shelf == Shelf.queues; clicked => { Downloads.show-shelf(Shelf.queues); } }
+        Rectangle {
+            Marker { at: Downloads.shelf == Shelf.all ? 0px : Downloads.shelf == Shelf.active ? 28px : Downloads.shelf == Shelf.done ? 56px : 84px; }
+            VerticalLayout {
+                Branch { label: "All Downloads"; glyph: Glyph.inbox; current: Downloads.shelf == Shelf.all; clicked => { Downloads.show-shelf(Shelf.all); } }
+                Branch { label: "Active"; glyph: Glyph.download; current: Downloads.shelf == Shelf.active; clicked => { Downloads.show-shelf(Shelf.active); } }
+                Branch { label: "Finished"; glyph: Glyph.check-circle; current: Downloads.shelf == Shelf.done; clicked => { Downloads.show-shelf(Shelf.done); } }
+                Branch { label: "Queues"; glyph: Glyph.layers; current: Downloads.shelf == Shelf.queues; clicked => { Downloads.show-shelf(Shelf.queues); } }
+            }
+        }
         Rectangle { height: 9px; Rectangle { x: 11px; width: parent.width - 23px; height: 1px; background: Theme.line-2; } }
-        ListView {
+        Rectangle {
             vertical-stretch: 1;
-            for chip[i] in Downloads.chips: Branch {
-                nested: true; current: chip.selected; glyph: chip.glyph == Glyph.none ? Glyph.folder : chip.glyph; ink: Desk.ink(chip.glyph);
-                label: chip.title; count: chip.count; clicked => { Downloads.show-chip(i); }
+            clip: true;
+            Marker {
+                y: kinds.content-y;
+                height: kinds.content-height;
+                at: Downloads.chip * 28px;
+            }
+            kinds := ListView {
+                for chip[i] in Downloads.chips: Branch {
+                    nested: true; current: chip.selected; glyph: chip.glyph == Glyph.none ? Glyph.folder : chip.glyph; ink: Desk.ink(chip.glyph);
+                    label: chip.title; count: chip.count; clicked => { Downloads.show-chip(i); }
+                }
             }
         }
         Rectangle { height: 1px; background: Desk.edge; }
@@ -204,6 +304,12 @@ component Tool inherits Pressable {
     in property <Glyph> glyph;
     in property <color> ink;
     property <color> shade: root.enabled ? root.ink : #94a3b5;
+    property <float> lift: root.has-hover && !root.pressed ? 1 : 0;
+    animate shade { duration: Motion.normal; }
+    animate lift {
+        duration: Motion.calm ? 0ms : Motion.quick;
+        easing: ease-out;
+    }
     horizontal-stretch: 1;
     ring-radius: 7px;
     Rectangle {
@@ -212,26 +318,35 @@ component Tool inherits Pressable {
         width: parent.width - 4px;
         height: parent.height - 5px;
         border-radius: 7px;
-        background: root.pressed ? @linear-gradient(180deg, #c3dcf6 0%, #d9eafb 100%) : root.has-hover && root.enabled ? @linear-gradient(180deg, #f6fbff 0%, #d9e9f9 100%) : @linear-gradient(180deg, #ffffff00 0%, #ffffff00 100%);
+        background: root.pressed ? Desk.glass-pressed : root.has-hover ? Desk.glass-lit : Desk.nothing;
         border-width: 1px;
-        border-color: root.has-hover && root.enabled ? #a5c8ea : transparent;
+        border-color: root.has-hover ? #9fc4e8 : transparent;
+        animate background, border-color { duration: Motion.quick; }
     }
     // The icon lies on a tile in its own colour.
     Rectangle {
-        y: root.pressed ? 6px : 5px;
+        y: root.pressed ? 6px : 5px - root.lift * 1px;
         width: 30px;
         height: 30px;
         border-radius: 9px;
-        background: @linear-gradient(180deg, root.shade.mix(#ffffff, 0.05) 0%, root.shade.mix(#ffffff, 0.23) 100%);
+        background: @linear-gradient(180deg, root.shade.mix(#ffffff, 0.03) 0%, root.shade.mix(#ffffff, 0.14) 48%, root.shade.mix(#ffffff, 0.2) 52%, root.shade.mix(#ffffff, 0.28) 100%);
         border-width: 1px;
-        border-color: root.shade.mix(#ffffff, 0.36);
+        border-color: root.shade.mix(#ffffff, 0.36 + 0.24 * root.lift);
+        // Short enough to stay away from the line above.
+        drop-shadow-color: root.shade.with-alpha(0.34 * root.lift);
+        drop-shadow-blur: 4px;
+        drop-shadow-offset-y: 2px;
+        Sheen {
+            curve: 9px;
+            lit: root.has-hover;
+        }
         Icon { size: 19px; glyph: root.glyph; tint: root.shade; }
     }
     Text { x: 2px; y: 36px; height: 15px; width: parent.width - 4px; horizontal-alignment: center; vertical-alignment: center; text: root.label; font-size: 11px; overflow: elide; color: root.enabled ? Theme.text : Theme.faint; }
 }
 export component Toolbar inherits Rectangle {
     height: 56px;
-    background: @linear-gradient(180deg, #ffffff 0%, #eef4fa 55%, #dce7f3 100%);
+    background: Desk.glass;
     Rectangle { y: 0; height: 1px; background: Desk.edge; }
     Rectangle { y: parent.height - 1px; height: 1px; background: Desk.edge; }
     for tool[i] in Shell.tools: Tool {
@@ -246,6 +361,22 @@ export component Toolbar inherits Rectangle {
     }
 }
 
+component Underline inherits Rectangle {
+    property <float> way: 0;
+    property <float> here: Motion.calm ? 1 : root.way;
+    animate way {
+        duration: Shell.fresh ? 0ms : 260ms;
+        easing: cubic-bezier(0.16, 0.84, 0.3, 1);
+    }
+    init => { root.way = 1; }
+    Rectangle {
+        y: root.height - 3px;
+        width: (root.width - 1px) * root.here;
+        height: 2px;
+        background: @linear-gradient(90deg, Theme.accent 0%, Theme.accent-2 100%);
+    }
+}
+
 component Column inherits Pressable {
     in property <int> sort;
     in property <int> slot: -1;
@@ -253,8 +384,21 @@ component Column inherits Pressable {
     ring-radius: 0px;
     clicked => { Shell.run(Command.sort-by, root.sort); }
     Rectangle {
-        background: root.has-hover ? @linear-gradient(180deg, #edf6ff 0%, #cfe4f9 100%) : @linear-gradient(180deg, #fbfdfe 0%, #dfe8f2 100%);
-        Text { x: 7px; width: parent.width - (root.current ? 26px : 11px); overflow: elide; text: root.label; color: root.current ? Theme.accent-ink : Theme.text; font-size: 12px; font-weight: 600; }
+        // The light of the mouse keeps a distance from the lines beside it.
+        Rectangle {
+            x: 2px;
+            y: 2px;
+            width: parent.width - 6px;
+            height: parent.height - 6px;
+            border-radius: 4px;
+            background: root.pressed ? Desk.glass-pressed : root.has-hover ? Desk.glass-lit : Desk.nothing;
+            border-width: 1px;
+            border-color: root.has-hover ? #a9cbeb : transparent;
+            animate background, border-color { duration: Motion.quick; }
+        }
+        // The one the list is sorted by has a line below it, which is drawn from its middle.
+        if root.current: Underline { }
+        Text { x: 7px; y: (parent.height - self.height) / 2 + (root.pressed ? 1px : 0px); width: parent.width - (root.current ? 26px : 11px); overflow: elide; text: root.label; color: root.current ? Theme.accent-ink : Theme.text; font-size: 12px; font-weight: 600; }
         if root.current: Icon { x: parent.width - 19px; size: 12px; glyph: Downloads.ascending ? Glyph.chevron-up : Glyph.chevron-down; tint: Theme.accent-ink; }
         Rectangle { x: parent.width - 1px; y: 5px; height: parent.height - 11px; width: 1px; background: Desk.edge; }
         if root.slot >= 0: TouchArea {
@@ -278,8 +422,8 @@ component Column inherits Pressable {
     }
 }
 export component TableHead inherits Rectangle {
-    height: 27px;
-    background: @linear-gradient(180deg, #fbfdfe 0%, #dfe8f2 100%);
+    height: round(27px / 1phx) * 1phx;
+    background: Desk.glass;
     HorizontalLayout {
         padding-right: 14px;
         Column { label: "File name"; sort: 1; horizontal-stretch: 1; }
@@ -296,11 +440,27 @@ export component TableLine inherits Rectangle {
     in property <DownloadRow> item;
     in property <bool> hovered;
     in property <int> line-index;
+    // From 0 to 1 while it comes in.
+    in property <float> here: 1;
     property <bool> running: root.item.state == DownloadState.running;
-    background: root.item.selected ? @linear-gradient(180deg, Desk.soft(0.13) 0%, Desk.soft(0.23) 100%) : root.hovered ? @linear-gradient(180deg, #f5faff 0%, #e4f0fc 100%) : Math.mod(root.line-index,2) == 1 ? @linear-gradient(180deg, #f5f8fc 0%, #f5f8fc 100%) : @linear-gradient(180deg, #ffffff 0%, #ffffff 100%);
-    Rectangle { y: parent.height - 1px; height: 1px; background: root.item.selected ? Desk.soft(0.36) : root.hovered ? #c9dff4 : #e9eff5; }
-    if root.item.selected: Rectangle { x: 0; width: 3px; background: Theme.accent; }
+    background: Math.mod(root.line-index,2) == 1 ? #f5f8fc : #ffffff;
+    opacity: root.here;
+    Rectangle { y: parent.height - 1px; height: 1px; background: #e9eff5; }
+    // The light of the mouse and of the selection keeps a distance from the rows beside it, too.
+    Rectangle {
+        x: 2px;
+        y: 1px;
+        width: parent.width - 16px;
+        height: parent.height - 3px;
+        border-radius: 5px;
+        background: root.item.selected ? (root.hovered ? Desk.chosen-lit : Desk.chosen) : root.hovered ? Desk.soft-light : Desk.nothing;
+        border-width: 1px;
+        border-color: root.item.selected ? Desk.soft(0.46) : root.hovered ? #bdd8f2 : transparent;
+        animate background, border-color { duration: Motion.quick; }
+        if root.item.selected: Pin { height: parent.height - 12px; }
+    }
     HorizontalLayout {
+        x: (1 - root.here) * 12px;
         padding-left: 8px;
         // The cells begin where the words of their headings do.
         padding-right: 7px;
@@ -316,6 +476,7 @@ export component TableLine inherits Rectangle {
                 width: parent.width - 12px;
                 value: root.item.progress;
                 state: root.item.state;
+                finishing: root.item.finishing;
                 text: root.running && root.item.percent != "" ? root.item.percent : root.item.state == DownloadState.paused && root.item.progress > 0 ? root.item.status + "  " + root.item.percent : root.item.status;
             }
         }
@@ -326,7 +487,7 @@ export component TableLine inherits Rectangle {
 }
 component Divider inherits Rectangle { width: 1px; height: 14px; background: Desk.edge; }
 export component Footer inherits Rectangle {
-    height: 28px; background: @linear-gradient(180deg, #f6f9fc 0%, #dae4ef 100%);
+    height: 28px; background: Desk.glass;
     Rectangle { y: 0; height: 1px; background: Desk.edge; }
     HorizontalLayout {
         padding-left: 11px;
@@ -337,6 +498,10 @@ export component Footer inherits Rectangle {
         Text { text: Downloads.selected-count + " selected"; color: Downloads.selected-count > 0 ? Theme.accent-ink : Theme.muted; font-size: 12px; font-weight: Downloads.selected-count > 0 ? 600 : 400; }
         Divider { }
         // Everything that runs, together.
+        if Live.active: Beat {
+            tint: Live.running ? Theme.good : Theme.caution;
+            moving: Live.running && Shell.page == Page.downloads;
+        }
         if Live.active: Rectangle {
             width: 130px;
             height: 18px;
@@ -344,7 +509,8 @@ export component Footer inherits Rectangle {
         }
         Text { text: Live.summary; horizontal-stretch: 1; min-width: 0px; overflow: elide; color: Theme.muted; font-size: 12px; }
         Pressable { width: 140px; height: 28px; label: "Sort"; clicked => { Menus.at = { x: self.absolute-position.x + self.width, y: self.absolute-position.y }; Menus.open(MenuKind.sort); }
-            background: self.has-hover ? #ffffff90 : transparent;
+            background: self.pressed ? #c9def380 : self.has-hover ? #ffffffa0 : #ffffff00;
+            animate background { duration: Motion.quick; }
             Text { text: Downloads.sort-name + (Downloads.ascending ? " ↑" : " ↓"); color: Theme.accent-ink; font-size: 12px; font-weight: 600; horizontal-alignment: center; }
         }
     }

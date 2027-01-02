@@ -14,6 +14,8 @@ export component CompactWindow inherits Window {
     default-font-family: "Segoe UI";
     default-font-size: Compact.body;
     forward-focus: keys;
+    init => { Compact.window-height = self.height; }
+    changed height => { Compact.window-height = self.height; }
     keys := FocusScope {
         focus-on-tab-navigation: false;
         key-pressed(event) => {
@@ -22,6 +24,15 @@ export component CompactWindow inherits Window {
                 return accept;
             }
             reject
+        }
+        // Light in the accent colours falls in from above.
+        if Compact.light.width > 0: Image {
+            x: 0;
+            y: 0;
+            width: self.source.width * 1phx;
+            height: self.source.height * 1phx;
+            source: Compact.light;
+            accessible-role: none;
         }
         VerticalLayout {
             TitleBar {
@@ -48,12 +59,17 @@ export component Arriving inherits Rectangle {
     // Where it comes from.
     in property <length> from-x;
     in property <length> from-y;
-    property <float> here: 0;
-    animate here {
-        duration: Motion.normal;
-        easing: ease-out;
+    // Things that arrive one after the other wait for each other.
+    in property <duration> after;
+    property <float> way: 0;
+    animate way {
+        delay: root.after;
+        duration: Motion.slow;
+        easing: cubic-bezier(0.16, 0.84, 0.3, 1);
     }
-    init => { root.here = 1; }
+    init => { root.way = 1; }
+    // (Nobody knows yet whether it should be calm when a window is created.)
+    property <float> here: Motion.calm ? 1 : root.way;
     min-width: content.min-width;
     min-height: content.min-height;
     preferred-width: content.preferred-width;
@@ -61,13 +77,16 @@ export component Arriving inherits Rectangle {
     content := Rectangle {
         x: (1 - root.here) * root.from-x;
         y: (1 - root.here) * root.from-y;
-        opacity: root.here;
+        // What is below it does not shine through for long.
+        opacity: min(1, 1.7 * root.here);
         @children
     }
 }
 
-// Rolls down from its upper edge when it is created, as a list under a field does.
+// Rolls down from its upper edge when it is created, as a list under a field does, or up from its
+// lower one.
 export component Dropping inherits Rectangle {
+    in property <bool> rises;
     property <float> here: 0;
     animate here {
         duration: Motion.quick;
@@ -75,11 +94,11 @@ export component Dropping inherits Rectangle {
     }
     init => { root.here = 1; }
     Rectangle {
-        y: 0;
+        y: root.rises ? root.height - self.height : 0px;
         height: root.height * root.here;
         clip: true;
         Rectangle {
-            y: 0;
+            y: root.rises ? parent.height - self.height : 0px;
             height: root.height;
             @children
         }
@@ -109,17 +128,26 @@ export component Unrolling inherits Rectangle {
 export component Sheet inherits Arriving {
     in property <string> title;
     in property <length> title-size: Compact.body;
-    from-y: -6px;
+    from-y: -8px;
     Rectangle {
-        border-radius: 6px;
-        border-width: 2px;
+        border-radius: Compact.radius-card;
+        border-width: 1px;
         border-color: Compact.line;
         background: Compact.sheet;
+        // The accent, along its upper edge.
+        Rectangle {
+            x: Compact.radius-card;
+            y: 0;
+            width: parent.width - 2 * self.x;
+            height: 1px;
+            background: @linear-gradient(90deg, Compact.blue.with-alpha(0) 0%, Compact.blue 30%, Compact.violet 70%, Compact.violet.with-alpha(0) 100%);
+        }
         VerticalLayout {
             padding: 2px;
             Text {
                 text: root.title;
-                color: Compact.text;
+                color: Compact.strong;
+                font-weight: 600;
                 font-size: root.title-size;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -145,7 +173,8 @@ export component OptionRow inherits HorizontalLayout {
         spacing: 2px;
         Text {
             text: root.title;
-            color: Compact.text;
+            color: Compact.strong;
+            font-weight: 500;
             wrap: word-wrap;
         }
         if root.hint != "": Text {
@@ -163,10 +192,10 @@ export component Footer inherits VerticalLayout {
     vertical-stretch: 0;
     Rectangle {
         height: 1px;
-        background: Compact.text.with-alpha(0.15);
+        background: Compact.line;
     }
     Rectangle {
-        background: Compact.surface.with-alpha(0.5);
+        background: Compact.dark ? #0000002b : #ffffff80;
         HorizontalLayout {
             padding: 8px;
             padding-left: 16px;
@@ -177,19 +206,19 @@ export component Footer inherits VerticalLayout {
     }
 }
 
-// A quarter of a circle that goes round while something is being looked up.
+// A part of a circle that goes round while something is being looked up.
 export component Spinner inherits Path {
     in property <string> label;
     property <angle> start: Motion.wave(1100ms) * 360deg - 90deg;
-    property <angle> end: root.start + 90deg;
+    property <angle> end: root.start + 110deg;
     width: 16px;
     height: 16px;
     viewbox-width: 16;
     viewbox-height: 16;
     commands: "M \{8 + 6 * cos(root.start)} \{8 + 6 * sin(root.start)} A 6 6 0 0 1 \{8 + 6 * cos(root.end)} \{8 + 6 * sin(root.end)}";
     stroke: Compact.blue;
-    stroke-width: 4px;
-    stroke-line-cap: square;
+    stroke-width: 2.5px;
+    stroke-line-cap: round;
     accessible-role: progress-indicator;
     accessible-label: root.label;
 }
@@ -198,17 +227,17 @@ export component Spinner inherits Path {
 export component HintBox inherits Rectangle {
     in property <string> text;
     max-width: 340px;
-    border-radius: 6px;
+    border-radius: 7px;
     border-width: 1px;
     border-color: Compact.line;
     background: Compact.surface;
     HorizontalLayout {
-        padding: 4px;
+        padding: 5px;
         padding-left: 8px;
         padding-right: 8px;
         Text {
             text: root.text;
-            color: Compact.text;
+            color: Compact.strong;
             font-size: Compact.small;
             wrap: word-wrap;
         }

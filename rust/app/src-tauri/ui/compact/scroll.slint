@@ -1,39 +1,42 @@
-// Scrolling with the broad bar of the original app. It is only there when there is more to see.
+// Scrolling with a slim bar. It is only there when there is more to see, and comes forward under
+// the mouse.
+import { Motion } from "../look.slint";
 import { Compact } from "theme.slint";
 
 component ScrollBar inherits Rectangle {
     in-out property <length> position;
     in property <length> page;
     in property <length> content;
-    in property <length> thickness;
     property <length> beyond: max(0px, root.content - root.page);
-    property <length> thumb: clamp(root.height * root.page / max(root.content, 1px), 16px, max(root.height, 16px));
-    property <length> way: max(root.height - root.thumb, 1px);
+    // It keeps a little distance from the ends.
+    property <length> room: root.height - 8px;
+    property <length> thumb: clamp(root.room * root.page / max(root.content, 1px), 20px, max(root.room, 20px));
+    property <length> way: max(root.room - root.thumb, 1px);
+    property <length> top: 4px + root.way * clamp(-root.position / max(root.beyond, 1px), 0, 1);
 
     function go-to(position: length) {
         root.position = clamp(position, -root.beyond, 0px);
     }
 
-    width: root.thickness + 4px;
+    width: 12px;
     visible: root.beyond > 0.5px;
     Rectangle {
-        x: 0;
-        y: root.beyond > 0px ? root.way * clamp(-root.position / root.beyond, 0, 1) : 0px;
-        width: root.thickness;
+        x: root.width - self.width - 3px;
+        y: root.top;
+        width: touch.pressed || touch.has-hover ? 6px : 4px;
         height: root.thumb;
-        border-radius: root.thickness / 3;
-        background: Compact.text.with-alpha(touch.pressed || touch.has-hover ? 0.3 : 0.1);
-        animate background { duration: 300ms; }
+        border-radius: self.width / 2;
+        background: touch.pressed ? Compact.blue : Compact.text.with-alpha(touch.has-hover ? 0.5 : 0.24);
+        animate width, background { duration: Motion.quick; }
     }
     touch := TouchArea {
         // Where the content was when the bar was taken hold of.
         property <length> start;
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                let top = root.way * (-root.position / max(root.beyond, 1px));
                 // A click beside the bar brings it there.
-                if (self.mouse-y < top || self.mouse-y > top + root.thumb) {
-                    root.go-to((root.thumb / 2 - self.mouse-y) / root.way * root.beyond);
+                if (self.mouse-y < root.top || self.mouse-y > root.top + root.thumb) {
+                    root.go-to((root.thumb / 2 + 4px - self.mouse-y) / root.way * root.beyond);
                 }
                 self.start = root.position;
             }
@@ -49,7 +52,6 @@ export component Scroll inherits Rectangle {
     in-out property <length> content-height <=> area.content-height;
     in-out property <length> content-x <=> area.content-x;
     in-out property <length> content-y <=> area.content-y;
-    in property <length> bar-thickness: 12px;
     // How far the bar reaches up beside what is above.
     in property <length> bar-above;
 
@@ -65,7 +67,6 @@ export component Scroll inherits Rectangle {
         x: root.width - self.width;
         y: -root.bar-above;
         height: root.height + root.bar-above;
-        thickness: root.bar-thickness;
         position <=> area.content-y;
         page: area.height;
         content: area.content-height;

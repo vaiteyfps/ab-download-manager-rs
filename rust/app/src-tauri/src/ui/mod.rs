@@ -27,6 +27,7 @@ pub(crate) mod renew;
 mod rest;
 #[cfg(test)]
 pub(crate) mod sample;
+mod speeds;
 mod status;
 mod taskbar;
 pub(crate) mod text;

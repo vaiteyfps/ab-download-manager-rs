@@ -194,12 +194,22 @@ impl Main {
             items::of(page.section.get()).iter().filter(|item| item.needs.is_none_or(|needs| needs(&settings))).collect()
         };
         let begins_group = |index: usize| items.get(index).is_none_or(|item| item.group.is_some());
-        let rows = items.iter().enumerate().map(|(index, item)| page.row(item, index == 0 || begins_group(index), begins_group(index + 1)));
-        update(&page.rows, rows.collect());
+        let groups_above = |index: usize| items.iter().take(index + 1).skip(1).filter(|item| item.group.is_some()).count();
+        let rows = items.iter().enumerate().map(|(index, item)| {
+            let row = page.row(item, index == 0 || begins_group(index), begins_group(index + 1));
+            Setting { order: to_i32(groups_above(index)), ..row }
+        });
+        let window = self.window.global::<Preferences>();
+        if window.get_section() == page.section.get() {
+            update(&page.rows, rows.collect());
+        } else {
+            // The rows of another section are made anew. Otherwise their switches would glide from what
+            // the ones before them said.
+            page.rows.set_vec(rows.collect::<Vec<_>>());
+        }
         page.items.replace(items);
         self.show_lists();
 
-        let window = self.window.global::<Preferences>();
         window.set_section(page.section.get());
         window.set_key(page.settings.borrow().integration.api_key.as_str().into());
         if !page.changing_tools.get() {
@@ -241,7 +251,7 @@ impl Main {
     // ---------------------------------------------------------------- changing
 
     /// Change the settings: at once here, and then for real. What cannot be saved goes back.
-    fn change_settings(self: &Rc<Self>, edit: impl Fn(&mut Settings) + Send + 'static) {
+    pub(super) fn change_settings(self: &Rc<Self>, edit: impl Fn(&mut Settings) + Send + 'static) {
         let mut settings = self.settings.settings.borrow().clone();
         edit(&mut settings);
         self.settings.keep(settings);

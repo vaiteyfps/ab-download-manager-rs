@@ -7,10 +7,41 @@ import { DownloadState, States } from "../state.slint";
 import { Pressable, Button, ButtonKind, IconButton, Bar, ListView } from "../controls.slint";
 import { Shell, Page, Command, Downloads, DownloadRow, Chip, Menus, MenuKind } from "model.slint";
 import { Desk, Toolbar, TableHead, TableLine, Footer } from "classic.slint";
-import { LivePanel } from "live.slint";
+import { LivePanel, Digits } from "live.slint";
+import { Sheen, Sparks, Ripple } from "../shine.slint";
+
+// Light from above on something filled.
+component Polish inherits Rectangle {
+    in property <length> curve;
+    border-radius: root.curve;
+    background: @linear-gradient(180deg, #ffffff38 0%, #ffffff0a 46%, #00000000 54%, #0000001a 100%);
+}
+
+// The upper edge of something that floats catches the light.
+component UpperEdge inherits Rectangle {
+    in property <length> inset;
+    if Theme.dark: Rectangle {
+        x: root.inset;
+        y: 0;
+        width: root.width - 2 * root.inset;
+        height: 1px;
+        background: @linear-gradient(90deg, #ffffff00 0%, #ffffff40 22%, #ffffff40 78%, #ffffff00 100%);
+    }
+}
 
 component ChipButton inherits Pressable {
     in property <Chip> chip;
+    // Its light fills it from the middle.
+    property <float> here: root.chip.selected ? 1 : 0;
+    property <float> lit: min(1, 1.7 * root.here);
+    // What stands on it changes with the light, or nobody could read it for a moment.
+    property <color> ink: #ffffff.mix(Theme.text, root.lit);
+    property <color> mark: #ffffff.mix(root.chip.running ? Theme.good : Theme.muted, root.lit);
+    property <color> digits: #ffffff.mix(Theme.muted, root.lit);
+    animate here {
+        duration: Motion.calm ? 0ms : Motion.normal;
+        easing: cubic-bezier(0.16, 0.84, 0.3, 1);
+    }
     height: 34px;
     min-width: content.min-width;
     horizontal-stretch: 0;
@@ -23,38 +54,61 @@ component ChipButton inherits Pressable {
         border-radius: 17px;
         background: root.pressed ? Theme.surface-3 : root.has-hover ? Theme.surface-2 : Theme.surface;
         border-width: 1px;
-        border-color: root.has-hover ? Theme.line-2 : Theme.line;
+        border-color: root.has-hover ? Theme.accent-ink.with-alpha(0.45) : Theme.line;
         animate background, border-color { duration: Motion.quick; }
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: 16px;
+            background: @linear-gradient(180deg, Theme.gloss 0%, Theme.gloss.with-alpha(0) 72%);
+            opacity: root.pressed ? 0 : 1;
+        }
     }
-    Rectangle {
-        border-radius: 17px;
+    if root.here > 0: Rectangle {
+        width: root.width * (0.66 + 0.34 * root.here);
+        height: root.height * (0.66 + 0.34 * root.here);
+        border-radius: self.height / 2;
         background: Theme.gradient-fill;
-        opacity: root.chip.selected ? 1 : 0;
-        animate opacity {
-            duration: Motion.normal;
-            easing: ease-out;
+        opacity: root.lit;
+        Polish { curve: parent.border-radius; }
+        Rectangle {
+            border-radius: parent.border-radius;
+            background: root.pressed ? #00000033 : root.has-hover ? #ffffff14 : transparent;
+            animate background { duration: Motion.quick; }
         }
     }
     content := HorizontalLayout {
+        // It gives way a little under the finger.
+        y: root.pressed ? 1px : 0px;
+        height: root.height;
         padding-left: 13px;
-        padding-right: 14px;
+        padding-right: root.chip.count > 0 ? 8px : 14px;
         spacing: 7px;
         cross-axis-alignment: center;
         if root.chip.glyph != Glyph.none: Icon {
             glyph: root.chip.glyph;
-            tint: root.chip.selected ? #ffffff : root.chip.running ? Theme.good : Theme.muted;
+            tint: root.mark;
         }
         Text {
             text: root.chip.title;
             font-size: Theme.body;
             font-weight: root.chip.selected ? 600 : 500;
-            color: root.chip.selected ? #ffffff : Theme.text;
+            color: root.ink;
         }
-        if root.chip.count > 0: Text {
-            text: root.chip.count;
-            font-size: Theme.small;
-            font-weight: 500;
-            color: root.chip.selected ? #fffffff0 : Theme.faint;
+        if root.chip.count > 0: Rectangle {
+            width: max(20px, number.preferred-width + 11px);
+            height: 18px;
+            border-radius: 9px;
+            background: root.chip.selected ? #ffffff30 : Theme.surface-3;
+            animate background { duration: Motion.normal; }
+            number := Text {
+                text: root.chip.count;
+                font-size: 11px;
+                font-weight: 600;
+                color: root.digits;
+            }
         }
     }
 }
@@ -189,6 +243,8 @@ component Tick inherits Rectangle {
 component Card inherits Rectangle {
     in property <DownloadRow> download;
     in property <int> index;
+    // How high a row of the table is.
+    in property <length> line;
     // The cards come in one after the other when another view opens.
     in property <bool> arriving;
     callback pressed-at(event: PointerEvent, at: Point);
@@ -205,7 +261,7 @@ component Card inherits Rectangle {
     property <bool> done: root.download.state == DownloadState.done;
     // Not here yet: it comes in when its turn is up.
     property <bool> waiting: false;
-    property <float> here: root.waiting ? 0 : 1;
+    property <float> here: root.waiting && !Motion.calm ? 0 : 1;
 
     // A card becomes a row in the block of its day: from 0 to 1.
     property <float> flat: root.download.joined ? 1 : 0;
@@ -213,6 +269,21 @@ component Card inherits Rectangle {
         duration: Motion.calm ? 0ms : 340ms;
         easing: cubic-bezier(0.3, 0, 0.1, 1);
     }
+    // A card rises a little under the mouse, and its buttons come forward.
+    property <float> raise: root.hovered && !root.download.joined ? 1 : 0;
+    property <float> near: root.hovered || root.download.selected ? 1 : 0;
+    property <float> chosen: root.download.selected ? 1 : 0;
+    animate raise, near {
+        duration: Motion.calm ? 0ms : 180ms;
+        easing: ease-out;
+    }
+    animate chosen {
+        duration: Motion.normal;
+        easing: ease-out;
+    }
+    // The ring around what is selected, in whole pixels of the screen.
+    property <length> ring: max(1phx, round(1.5px / 1phx) * 1phx);
+    property <brush> wash: @linear-gradient(100deg, Theme.surface.mix(Theme.accent, Theme.dark ? 0.74 : 0.87) 0%, Theme.surface.mix(Theme.accent-2, Theme.dark ? 0.88 : 0.94) 100%);
     property <length> head: root.download.heading != "" ? 34px : 0px;
     property <length> above: 5px * (1 - root.flat) + (root.download.first ? 5px * root.flat : 0px);
     property <length> below: 5px * (1 - root.flat) + (root.download.last ? 7px * root.flat : 0px);
@@ -229,15 +300,20 @@ component Card inherits Rectangle {
     property <float> ticked: root.download.finishing ? 1 : 0;
     animate ticked { duration: root.download.finishing ? 0ms : 300ms; }
 
-    property <bool> lit: root.running && root.download.progress > 0;
-    // In step with the bar.
+    property <bool> lit: root.running && root.arrived > 0;
+    // Its light and its tile breathe. What they see is only set when it is another one: see `Graph` in
+    // live.slint.
+    property <float> breathing: root.running && !root.asleep ? Motion.pulse(2400ms) : 0;
+    property <float> breath;
+    changed breathing => { root.breath = root.breathing; }
+    // In step with the bar: it is read from the beginning, so it also moves from the beginning.
     property <float> arrived: clamp(root.download.progress, 0, 1);
     animate arrived {
         duration: 480ms;
         easing: ease-out;
     }
 
-    height: Theme.classic ? Desk.row : root.head + root.above + root.body + root.below;
+    height: Theme.classic ? root.line : root.head + root.above + root.body + root.below;
     accessible-role: list-item;
     accessible-label: root.download.name + ", " + root.download.status;
     accessible-item-selectable: true;
@@ -252,7 +328,7 @@ component Card inherits Rectangle {
         }
     }
     arrive := Timer {
-        interval: root.arriving ? 16ms + min(root.index, 9) * 28ms : 16ms;
+        interval: !root.arriving ? 16ms : 16ms + min(root.index, 10) * 12ms;
         running: false;
         triggered => {
             self.running = false;
@@ -260,20 +336,36 @@ component Card inherits Rectangle {
         }
     }
     animate here {
-        duration: root.waiting ? 0ms : 320ms;
-        easing: ease-out;
+        duration: root.waiting ? 0ms : Motion.normal;
+        easing: cubic-bezier(0.16, 0.84, 0.3, 1);
     }
 
-    if !Theme.classic && root.download.heading != "": Text {
+    if !Theme.classic && root.download.heading != "": Rectangle {
         x: 18px;
         y: root.index == 0 ? 6px : 11px;
-        text: root.download.heading;
-        color: Theme.muted;
-        font-size: Theme.small;
-        font-weight: 600;
+        width: root.width - 32px;
+        height: day.preferred-height;
         opacity: root.here;
+        day := Text {
+            x: 0;
+            text: root.download.heading;
+            color: Theme.muted;
+            font-size: Theme.small;
+            font-weight: 600;
+        }
+        Rectangle {
+            x: day.width + 12px;
+            width: parent.width - self.x;
+            height: 1px;
+            background: @linear-gradient(90deg, Theme.line-2 0%, Theme.line-2.with-alpha(0) 100%);
+        }
     }
-    if Theme.classic: TableLine { item: root.download; hovered: root.pointed; line-index: root.index; }
+    if Theme.classic: TableLine {
+        item: root.download;
+        hovered: root.pointed;
+        line-index: root.index;
+        here: root.here;
+    }
     touch := TouchArea {
         enabled: !Theme.classic;
         y: Theme.classic ? 0px : root.head;
@@ -289,7 +381,7 @@ component Card inherits Rectangle {
         visible: !Theme.classic;
         // Beside it there is room for its shadow.
         x: 12px;
-        y: root.head + root.above + (1 - root.here) * 14px;
+        y: root.head + root.above + (1 - root.here) * 14px - root.raise * 1px;
         width: root.width - 26px;
         height: root.body;
         opacity: root.here;
@@ -297,25 +389,43 @@ component Card inherits Rectangle {
         border-top-right-radius: self.border-top-left-radius;
         border-bottom-left-radius: !root.download.joined || root.download.last ? Theme.radius-card : 0px;
         border-bottom-right-radius: self.border-bottom-left-radius;
-        background: root.download.joined ? Theme.surface : root.download.selected ? Theme.surface.mix(Theme.accent, Theme.dark ? 0.84 : 0.92) : root.hovered ? Theme.surface-2 : @linear-gradient(180deg, Theme.surface.mix(#8c9cff, Theme.dark ? 0.94 : 1) 0%, Theme.surface 100%);
+        background: root.download.joined ? Theme.surface : root.hovered ? @linear-gradient(180deg, Theme.dark ? Theme.surface-2.mix(Theme.accent, 0.93) : Theme.surface 0%, Theme.surface-2 100%) : Theme.raised;
         border-width: root.download.joined ? 0px : 1px;
-        border-color: root.flash > 0 ? Theme.good.with-alpha(root.flash) : root.download.selected ? Theme.accent-ink.with-alpha(0.8) : root.hovered ? Theme.line-2 : Theme.line;
-        drop-shadow-color: root.flash > 0 ? Theme.good.with-alpha(0.45 * root.flash) : Theme.shadow.with-alpha(root.hovered && !root.download.joined ? 0.3 : 0);
-        drop-shadow-blur: 10px;
+        border-color: root.flash > 0 ? Theme.good.with-alpha(root.flash) : Theme.line.mix(Theme.accent-ink.with-alpha(0.5), 1 - root.raise);
+        // Only its colour changes. If it grew, its edge would run over the cards beside it.
+        drop-shadow-color: root.flash > 0 ? Theme.good.with-alpha(0.4 * root.flash) : Theme.shadow.with-alpha(0.34 * root.raise);
+        drop-shadow-blur: 11px;
         drop-shadow-offset-y: 4px;
-        animate background, drop-shadow-color { duration: Motion.quick; }
+        animate background { duration: Motion.quick; }
 
-        // In a block, the light of the mouse and of the selection keeps a distance from its edges.
-        if root.download.joined: Rectangle {
+        // What is selected has a ring in the colours of the accent, and a wash of them. In a block, this
+        // and the light of the mouse keep a distance from its edges.
+        if root.download.joined && root.hovered: Rectangle {
             x: 5px;
             y: 3px;
             width: parent.width - 10px;
             height: parent.height - 6px;
             border-radius: 12px;
-            background: root.download.selected ? Theme.accent.with-alpha(Theme.dark ? 0.2 : 0.1) : root.hovered ? Theme.hover : transparent;
-            border-width: 1px;
-            border-color: root.download.selected ? Theme.accent-ink.with-alpha(0.6) : transparent;
-            animate background, border-color { duration: Motion.quick; }
+            background: Theme.hover;
+            opacity: root.near;
+        }
+        if root.chosen > 0: Rectangle {
+            x: root.download.joined ? 5px : 0px;
+            y: root.download.joined ? 3px : 0px;
+            width: parent.width - 2 * self.x;
+            height: parent.height - 2 * self.y;
+            border-radius: root.download.joined ? 12px : Theme.radius-card;
+            background: Theme.gradient;
+            opacity: root.chosen;
+        }
+        if root.chosen > 0: Rectangle {
+            x: (root.download.joined ? 5px : 0px) + root.ring;
+            y: (root.download.joined ? 3px : 0px) + root.ring;
+            width: parent.width - 2 * self.x;
+            height: parent.height - 2 * self.y;
+            border-radius: (root.download.joined ? 12px : Theme.radius-card) - root.ring;
+            background: root.wash;
+            opacity: min(1, 2.5 * root.chosen);
         }
         if root.download.joined && !root.download.first: Rectangle {
             x: 74px;
@@ -326,10 +436,14 @@ component Card inherits Rectangle {
         }
         // What has arrived lights up the card, brightest where the download is.
         if root.lit: Rectangle {
-            property <length> front: column.x + column.width * root.arrived - 1px;
-            property <float> breath: root.asleep ? 1 : 0.85 + 0.15 * Motion.pulse(2400ms);
+            property <length> reached: round((column.x + column.width * root.arrived) / 1px) * 1px - 1px;
+            // Set only when it is another one: see `Graph` in live.slint.
+            property <length> front;
+            init => { self.front = self.reached; }
+            changed reached => { self.front = self.reached; }
+            property <float> breath: 0.85 + 0.15 * root.breath;
             // On white, only a bright colour looks like light.
-            property <color> light: (root.download.state == DownloadState.running ? #22d3ee : #c084fc).with-alpha(Theme.dark ? 0.6 : 0.42);
+            property <color> light: (root.download.state != DownloadState.running ? #c084fc : Theme.dark ? Theme.accent-2 : Theme.custom ? Theme.accent : #22d3ee).with-alpha(Theme.dark ? 0.6 : 0.42);
             x: 1px;
             y: 1px;
             width: parent.width - 2px;
@@ -387,18 +501,34 @@ component Card inherits Rectangle {
             spacing: 16px + 2px * root.flat;
             cross-axis-alignment: center;
             Rectangle {
-                width: tile.size;
-                height: tile.size;
-                tile := KindTile {
+                width: 48px - 10px * root.flat;
+                height: self.width;
+                KindTile {
                     kind: root.download.kind;
-                    size: 48px - 10px * root.flat;
-                    glow: root.running && !root.asleep ? Motion.pulse(2000ms) : 0;
+                    // One of two sizes: each size of its picture is kept.
+                    size: root.flat > 0.5 ? 38px : 48px;
+                    glow: root.breath;
                     opacity: 1 - root.ticked * clamp(root.moment * 6 - 0.6, 0, 1);
                 }
                 if root.download.joined && root.download.has-preview: Preview {
                     width: 38px;
                     height: 38px;
                     download: root.download;
+                }
+                // It has arrived: a ring and a few sparks, once.
+                if root.download.finishing && root.moment < 1: Ripple {
+                    x: parent.width / 2;
+                    y: parent.height / 2;
+                    tint: Theme.good;
+                    from: 42px;
+                    to: 86px;
+                    after: 260ms;
+                }
+                if root.download.finishing && root.moment < 1: Sparks {
+                    x: parent.width / 2;
+                    y: parent.height / 2;
+                    colors: [Theme.good, Theme.accent, Theme.accent-2, Theme.caution];
+                    reach: 48px;
                 }
                 if root.ticked > 0: Tick {
                     drawn: root.download.finishing ? clamp((root.moment - 0.08) / 0.5, 0, 1) : 1;
@@ -481,55 +611,87 @@ component Card inherits Rectangle {
                         Shell.run(root.stoppable ? Command.pause : root.done ? Command.open : Command.resume, 0);
                     }
                 }
-                folder-button := IconButton {
-                    keyboard: false;
-                    glyph: Glyph.folder;
-                    label: "Show in folder";
-                    clicked => {
-                        Downloads.touch(root.index);
-                        Downloads.press(false, false);
-                        Shell.run(Command.show-in-folder, 0);
+                Rectangle {
+                    width: folder-button.size;
+                    height: folder-button.size;
+                    opacity: 0.74 + 0.26 * root.near;
+                    folder-button := IconButton {
+                        x: (1 - root.near) * 3px;
+                        keyboard: false;
+                        glyph: Glyph.folder;
+                        label: "Show in folder";
+                        clicked => {
+                            Downloads.touch(root.index);
+                            Downloads.press(false, false);
+                            Shell.run(Command.show-in-folder, 0);
+                        }
                     }
                 }
-                more-button := IconButton {
-                    keyboard: false;
-                    glyph: Glyph.more;
-                    label: "More";
-                    clicked => { root.more({ x: self.absolute-position.x, y: self.absolute-position.y + self.height + 4px }); }
+                Rectangle {
+                    width: more-button.size;
+                    height: more-button.size;
+                    opacity: 0.74 + 0.26 * root.near;
+                    more-button := IconButton {
+                        x: (1 - root.near) * 6px;
+                        keyboard: false;
+                        glyph: Glyph.more;
+                        label: "More";
+                        clicked => { root.more({ x: self.absolute-position.x, y: self.absolute-position.y + self.height + 4px }); }
+                    }
                 }
             }
         }
     }
 }
 
+// A ring that opens once and then stands still.
+component Ring inherits Rectangle {
+    in property <int> index;
+    property <float> way: 0;
+    property <float> here: Motion.calm ? 1 : root.way;
+    animate way {
+        delay: Shell.fresh ? 0ms : 120ms + root.index * 110ms;
+        duration: Shell.fresh ? 0ms : 720ms;
+        easing: cubic-bezier(0.16, 0.84, 0.3, 1);
+    }
+    init => { root.way = 1; }
+    width: (76px + (root.index + 1) * 26px) * (0.56 + 0.44 * root.here);
+    height: self.width;
+    border-radius: self.width / 2;
+    background: Theme.accent.with-alpha((0.05 - root.index * 0.012) * root.here);
+    border-width: 1px;
+    border-color: Theme.accent.with-alpha((0.36 - root.index * 0.1) * root.here);
+}
+
 // What there is to see without any downloads.
 component Nothing inherits VerticalLayout {
-    property <float> here: 0;
-    animate here {
-        duration: 500ms;
-        easing: cubic-bezier(0.2, 0.9, 0.3, 1);
+    property <float> way: 0;
+    property <float> here: Motion.calm ? 1 : root.way;
+    animate way {
+        duration: Shell.fresh ? 0ms : Motion.slow;
+        easing: cubic-bezier(0.16, 0.84, 0.3, 1);
     }
-    init => { root.here = 1; }
+    init => { root.way = 1; }
     alignment: center;
     spacing: 6px;
+    opacity: root.here;
     Rectangle {
         height: 150px;
-        for ring in 3: Rectangle {
-            width: (76px + (ring + 1) * 26px) * (0.7 + 0.3 * root.here);
-            height: self.width;
-            border-radius: self.width / 2;
-            border-width: 1px;
-            border-color: Theme.accent.with-alpha((0.3 - ring * 0.09) * root.here);
-        }
+        for index in 3: Ring { index: 2 - index; }
         Rectangle {
             width: 68px;
             height: 68px;
-            y: (parent.height - self.height) / 2 + (1 - root.here) * 12px;
+            y: (parent.height - self.height) / 2 + (1 - root.here) * 14px;
             border-radius: 22px;
             background: Theme.gradient;
-            drop-shadow-color: Theme.accent.with-alpha(0.55 * root.here);
-            drop-shadow-blur: 30px;
-            drop-shadow-offset-y: 8px;
+            drop-shadow-color: Theme.accent.with-alpha(0.4 * root.here);
+            drop-shadow-blur: 26px;
+            drop-shadow-offset-y: 7px;
+            Polish { curve: 22px; }
+            Sheen {
+                curve: 22px;
+                lit: root.here > 0.9;
+            }
             Icon {
                 glyph: Downloads.searching ? Glyph.search : Downloads.has-any ? Glyph.inbox : Glyph.download;
                 size: 32px;
@@ -570,14 +732,17 @@ component SelectionBar inherits Rectangle {
     // Keeps the last number while the bar sinks.
     property <int> count: 2;
     property <int> selected: Downloads.selected-count;
-    changed selected => {
+    // The bar can also be made while several are selected, like after a change of the theme.
+    init => { root.keep(); }
+    changed selected => { root.keep(); }
+    function keep() {
         if (root.selected > 1) {
             root.count = root.selected;
         }
     }
     property <float> up: root.shown ? 1 : 0;
     animate up {
-        duration: 380ms;
+        duration: Motion.calm ? 0ms : Motion.slow;
         easing: spring(0.15);
     }
     visible: root.up > 0.01;
@@ -592,17 +757,38 @@ component SelectionBar inherits Rectangle {
         drop-shadow-color: Theme.shadow;
         drop-shadow-blur: 30px;
         drop-shadow-offset-y: 10px;
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: 25px;
+            background: @linear-gradient(180deg, Theme.gloss 0%, Theme.gloss.with-alpha(0) 60%);
+        }
+        UpperEdge { inset: 26px; }
         TouchArea { }
         content := HorizontalLayout {
             padding-left: 22px;
             padding-right: 9px;
             spacing: 4px;
             cross-axis-alignment: center;
-            Text {
-                text: root.count + " selected";
-                color: Theme.text;
-                font-size: Theme.body;
-                font-weight: 600;
+            HorizontalLayout {
+                spacing: 4px;
+                cross-axis-alignment: center;
+                accessible-role: text;
+                accessible-label: root.count + " selected";
+                Digits {
+                    number: root.count;
+                    size: Theme.body;
+                    ink: Theme.text;
+                }
+                Text {
+                    text: "selected";
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    font-weight: 600;
+                    accessible-role: none;
+                }
             }
             Rectangle { width: 10px; }
             Button {
@@ -635,51 +821,124 @@ component SelectionBar inherits Rectangle {
     }
 }
 
-// The new version that can be installed.
-component UpdateBanner inherits Rectangle {
-    height: 52px;
-    border-radius: Theme.radius-card;
-    background: Theme.accent.with-alpha(Theme.dark ? 0.24 : 0.12);
-    border-width: 1px;
-    border-color: Theme.accent.with-alpha(0.5);
-    HorizontalLayout {
-        padding-left: 18px;
-        padding-right: 9px;
-        spacing: 12px;
-        cross-axis-alignment: center;
-        Icon {
-            glyph: Glyph.sparkle;
-            size: 20px;
-            tint: Theme.accent-ink;
+// Something the app has to say above the downloads, until the user has answered.
+component Banner inherits Rectangle {
+    in property <bool> shown;
+    in property <string> text;
+    in property <string> more;
+    in property <string> no;
+    in property <string> yes;
+    callback asks-more();
+    callback says-no();
+    callback says-yes();
+
+    // Keeps its words while it leaves.
+    property <string> words: root.text;
+    property <string> wanted: root.shown ? root.text : "";
+    changed wanted => {
+        if (root.wanted != "") {
+            root.words = root.wanted;
         }
-        Text {
-            text: "Version " + Shell.new-version + " is ready.";
-            horizontal-stretch: 1;
-            color: Theme.text;
-            font-size: Theme.strong;
-            font-weight: 600;
+    }
+    // It pushes the page down while it comes in, and then light runs over it once. The distance to what
+    // is below it comes and goes with it. In the classic window it is a bar from side to side.
+    property <float> here: root.shown ? 1 : 0;
+    animate here {
+        duration: Motion.calm ? 0ms : Motion.slow;
+        easing: cubic-bezier(0.16, 0.84, 0.3, 1);
+    }
+    property <length> curve: Theme.classic ? 0px : Theme.radius-card;
+    height: (Theme.classic ? 44px : 66px) * root.here;
+    clip: Theme.classic;
+    if root.here > 0: Rectangle {
+        y: 0;
+        height: Theme.classic ? 44px : 52px;
+        opacity: root.here;
+        border-radius: root.curve;
+        background: @linear-gradient(100deg, Theme.accent.with-alpha(Theme.dark ? 0.32 : 0.17) 0%, Theme.accent-2.with-alpha(Theme.dark ? 0.18 : 0.11) 100%);
+        border-width: Theme.classic ? 0px : 1px;
+        border-color: Theme.accent.with-alpha(0.5);
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: max(0px, root.curve - 1px);
+            background: @linear-gradient(180deg, #ffffff.with-alpha(Theme.dark ? 0.08 : 0.45) 0%, #ffffff00 60%);
         }
-        Button {
-            text: "What's new";
-            kind: ButtonKind.quiet;
-            clicked => { Shell.run(Command.show-about, 0); }
+        if !Theme.classic: UpperEdge { inset: root.curve; }
+        if Theme.classic: Rectangle {
+            y: parent.height - 1px;
+            height: 1px;
+            background: Theme.accent.with-alpha(0.4);
         }
-        Button {
-            text: "Later";
-            kind: ButtonKind.quiet;
-            clicked => { Shell.run(Command.dismiss-update, 0); }
+        Sheen {
+            curve: root.curve;
+            lit: root.here > 0.96;
         }
-        Button {
-            text: "Install and restart";
-            kind: ButtonKind.primary;
-            clicked => { Shell.run(Command.install-update, 0); }
+        HorizontalLayout {
+            padding-left: 18px;
+            padding-right: 9px;
+            spacing: 12px;
+            cross-axis-alignment: center;
+            Icon {
+                glyph: Glyph.sparkle;
+                size: 20px;
+                tint: Theme.accent-ink;
+            }
+            Text {
+                text: root.words;
+                horizontal-stretch: 1;
+                color: Theme.text;
+                font-size: Theme.classic ? Theme.body : Theme.strong;
+                font-weight: 600;
+                overflow: elide;
+            }
+            if root.more != "": Button {
+                text: root.more;
+                kind: ButtonKind.quiet;
+                clicked => { root.asks-more(); }
+            }
+            Button {
+                text: root.no;
+                kind: ButtonKind.quiet;
+                clicked => { root.says-no(); }
+            }
+            Button {
+                text: root.yes;
+                kind: ButtonKind.primary;
+                clicked => { root.says-yes(); }
+            }
         }
     }
 }
 
+// The new version that can be installed.
+component UpdateBanner inherits Banner {
+    shown: Shell.new-version != "";
+    text: "Version " + Shell.new-version + " is ready.";
+    more: "What's new";
+    no: "Later";
+    yes: "Install and restart";
+    asks-more => { Shell.run(Command.show-about, 0); }
+    says-no => { Shell.run(Command.dismiss-update, 0); }
+    says-yes => { Shell.run(Command.install-update, 0); }
+}
+
+// Some people switch the animations of Windows off only for their games. One thing at a time: a new
+// version is more important.
+component MotionBanner inherits Banner {
+    shown: Shell.offers-motion && Shell.new-version == "";
+    text: "Animations are off in Windows, so nothing moves here either.";
+    no: "Keep it still";
+    yes: "Turn them on here";
+    says-no => { Shell.run(Command.animations, 0); }
+    says-yes => { Shell.run(Command.animations, 1); }
+}
+
 export component DownloadsPage inherits Rectangle {
     // True for a moment when another view opens.
-    property <bool> arriving: true;
+    property <bool> arriving;
     property <string> view: Downloads.title;
     // The last press on a card.
     property <PointerEvent> press;
@@ -688,10 +947,13 @@ export component DownloadsPage inherits Rectangle {
     // The same number, one round of changes later.
     property <int> settled;
 
+    // A row of the table. Rows end on whole pixels of the screen: where two of them share a pixel,
+    // painting one of them again would take a line of the other away.
+    property <length> line: round(Desk.row / 1phx) * 1phx;
+
     public function focus-list() { keys.focus(); }
     public function show-row(row: int) { rows.ensure-row-visible(row, ScrollBehavior.instant); }
 
-    init => { settle.running = true; }
     // What somebody has typed is for the download that was selected until this press. So the press only
     // counts after the field has heard that the keyboard has left it. That is in the first round of
     // changes, in any order with this one.
@@ -706,9 +968,11 @@ export component DownloadsPage inherits Rectangle {
         }
     }
     changed view => {
-        root.arriving = true;
         rows.content-y = 0px;
-        settle.running = true;
+        if (!Shell.fresh) {
+            root.arriving = true;
+            settle.running = true;
+        }
     }
     settle := Timer {
         interval: 500ms;
@@ -724,12 +988,14 @@ export component DownloadsPage inherits Rectangle {
         padding-right: Theme.classic ? 0px : 10px;
         spacing: Theme.classic ? 0px : 16px;
         if Theme.classic: Toolbar { }
+        if Theme.classic: MotionBanner { }
         if Theme.classic: TableHead { }
         if !Theme.classic: VerticalLayout {
             padding-right: 14px;
-            spacing: 14px;
-            if Shell.new-version != "": UpdateBanner { }
+            UpdateBanner { }
+            MotionBanner { }
             LivePanel { }
+            Rectangle { height: 14px; }
             HorizontalLayout {
                 spacing: 8px;
                 cross-axis-alignment: center;
@@ -761,9 +1027,9 @@ export component DownloadsPage inherits Rectangle {
                     } else if (event.text == Key.DownArrow) {
                         Downloads.move(1, event.modifiers.shift);
                     } else if (event.text == Key.PageUp) {
-                        if (Theme.classic) { Downloads.move(-max(1, floor(rows.visible-height / Desk.row)), event.modifiers.shift); } else { Downloads.page(rows.visible-height, false, event.modifiers.shift); }
+                        if (Theme.classic) { Downloads.move(-max(1, floor(rows.visible-height / root.line)), event.modifiers.shift); } else { Downloads.page(rows.visible-height, false, event.modifiers.shift); }
                     } else if (event.text == Key.PageDown) {
-                        if (Theme.classic) { Downloads.move(max(1, floor(rows.visible-height / Desk.row)), event.modifiers.shift); } else { Downloads.page(rows.visible-height, true, event.modifiers.shift); }
+                        if (Theme.classic) { Downloads.move(max(1, floor(rows.visible-height / root.line)), event.modifiers.shift); } else { Downloads.page(rows.visible-height, true, event.modifiers.shift); }
                     } else if (event.text == Key.Home) {
                         Downloads.move(-1000000, event.modifiers.shift);
                     } else if (event.text == Key.End) {
@@ -794,6 +1060,7 @@ export component DownloadsPage inherits Rectangle {
                     for row[i] in Downloads.rows: Card {
                         download: row;
                         index: i;
+                        line: root.line;
                         arriving: root.arriving;
                         pointed: hand.has-hover && !hand.dragging && hand.at == i;
                         pressed-at(event, at) => {
@@ -814,7 +1081,7 @@ export component DownloadsPage inherits Rectangle {
                 }
                 hand := TouchArea {
                     // The row under the mouse. It can be one that is not there.
-                    property <int> at: floor((self.mouse-y - rows.content-y) / Desk.row);
+                    property <int> at: floor((self.mouse-y - rows.content-y) / root.line);
                     property <int> from;
                     property <bool> dragging;
                     function follow() {
@@ -853,7 +1120,7 @@ export component DownloadsPage inherits Rectangle {
                     interval: 30ms;
                     running: Theme.classic && hand.dragging && self.beyond != 0px;
                     triggered => {
-                        rows.content-y = clamp(rows.content-y - clamp(self.beyond / 3, -Desk.row, Desk.row), min(0px, rows.visible-height - rows.content-height), 0px);
+                        rows.content-y = clamp(rows.content-y - clamp(self.beyond / 3, -root.line, root.line), min(0px, rows.visible-height - rows.content-height), 0px);
                         hand.follow();
                     }
                 }

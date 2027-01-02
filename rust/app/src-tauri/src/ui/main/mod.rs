@@ -16,11 +16,12 @@ pub(super) mod settings;
 use super::backdrop::{Colours, Lights};
 use super::frame::{self, MaximizeButton};
 use super::generated::{
-    Command, Dialogs, DownloadRow, Downloads, Frame, Glyph, Live, MainWindow, MenuEntry, MenuKind, Menus, Page, Question as Asked, Shell,
-    Theme, Toasts,
+    Chip, Command, Dialogs, DownloadRow, Downloads, Frame, Glyph, Live, MainWindow, MenuEntry, MenuKind, Menus, Page, Question as Asked,
+    Shell, Theme, Toasts,
 };
 use super::message::{Agreed, Answer, Question};
 use super::previews::{Of, Previews};
+use super::speeds::Speeds;
 use super::taskbar::{Progress, Taskbar};
 use super::window::{self, Entrance, Place};
 use super::{spawn, text};
@@ -31,9 +32,9 @@ use crate::sandbox;
 use crate::updater::UpdateState;
 use abdm_core::{DownloadId, DownloadSnapshot, Queue, Settings, SpeedLimitNow};
 use list::{Keys, List, SortBy, View};
-use live::{Speeds, Totals};
+use live::Totals;
 use menus::next_entry;
-use models::update_rows;
+use models::{update, update_rows};
 use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::event::WindowEvent;
 use slint::{CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, PhysicalPosition, PhysicalSize, Timer, TimerMode, VecModel};
@@ -71,6 +72,7 @@ struct Main {
     /// The downloads the rows below belong to.
     shown: RefCell<Vec<DownloadId>>,
     rows: Rc<VecModel<DownloadRow>>,
+    chips: Rc<VecModel<Chip>>,
     previews: Rc<Previews>,
     speeds: RefCell<Speeds>,
     /// Takes a sample of the speed every second, while something is going on.
@@ -159,6 +161,7 @@ pub(super) fn settings_changed(settings: Settings) {
         main.show_list();
         main.settings.keep(settings);
         main.show_settings();
+        main.offer_motion();
     });
 }
 
@@ -218,6 +221,7 @@ impl Main {
             list: RefCell::new(List::new(view, manager.list(), manager.queues(), &settings)),
             shown: RefCell::default(),
             rows: Rc::default(),
+            chips: Rc::default(),
             previews: Previews::new(previews_changed(&window)),
             speeds: RefCell::default(),
             sampling: Timer::default(),
@@ -340,7 +344,9 @@ impl Main {
         if sandbox::is_test_copy() {
             self.window.set_note(" (test copy)".into());
         }
-        self.window.global::<Downloads>().set_rows(ModelRc::from(Rc::clone(&self.rows) as Rc<dyn Model<Data = DownloadRow>>));
+        let downloads = self.window.global::<Downloads>();
+        downloads.set_rows(ModelRc::from(Rc::clone(&self.rows) as Rc<dyn Model<Data = DownloadRow>>));
+        downloads.set_chips(ModelRc::from(Rc::clone(&self.chips) as Rc<dyn Model<Data = Chip>>));
         self.paint_lights();
         self.show_list();
         self.show_live();
@@ -350,6 +356,7 @@ impl Main {
         let update = app().updater.state();
         self.show_update_banner(&update);
         self.show_update(&update);
+        self.offer_motion();
     }
 
     /// Show the window as soon as Windows has made it. So its title bar is gone before anybody
@@ -471,9 +478,9 @@ impl Main {
         downloads.set_searching(list.is_searching());
         downloads.set_has_any(list.all().next().is_some());
         let chips = list.chips();
-        if !downloads.get_chips().iter().eq(chips.iter().cloned()) {
-            downloads.set_chips(super::list(chips));
-        }
+        downloads.set_chip(chips.iter().position(|chip| chip.selected).map_or(0, to_i32));
+        // They stay the same ones, so that the light can move from one to another.
+        update(&self.chips, chips);
     }
 
     /// Let the downloads that have just finished show it, and then go to their place.
@@ -481,7 +488,7 @@ impl Main {
         if finished.is_empty() {
             return;
         }
-        if !super::platform::animations_are_on() {
+        if window::Movement::now() != window::Movement::Everything {
             let mut list = self.list.borrow_mut();
             list.settle(&finished);
             list.end_settling(&finished);
@@ -517,6 +524,7 @@ impl Main {
         let live = self.window.global::<Live>();
         let was_active = live.get_active();
         live.set_active(totals.is_active());
+        live.set_running(totals.running > 0);
         if was_active != totals.is_active() {
             self.paint_lights();
         }
@@ -558,6 +566,7 @@ impl Main {
         live.set_area(graph.area.into());
         live.set_head(speeds.now() as f32);
         live.set_newest(graph.newest);
+        live.set_highest(speeds.peak() as f32 / 1024.0);
         live.set_top(graph.top);
         live.set_peak(if speeds.peak() > 0 { format!("Peak {}", text::rate(speeds.peak())) } else { String::new() }.into());
     }
@@ -620,6 +629,11 @@ impl Main {
         let version = state.available.as_ref().map_or_default(|update| update.version.clone());
         let is_dismissed = KEPT.with_borrow(|kept| kept.dismissed.as_ref() == Some(&version));
         self.window.global::<Shell>().set_new_version(if is_dismissed { String::new() } else { version }.into());
+    }
+
+    /// Offer animations to somebody who has them switched off in Windows, until they decide.
+    fn offer_motion(&self) {
+        self.window.global::<Shell>().set_offers_motion(window::Movement::is_undecided());
     }
 
     fn go_to(&self, page: Page) {

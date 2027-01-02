@@ -36,6 +36,15 @@ export component KindTile inherits Rectangle {
         background: @linear-gradient(150deg, root.tint.with-alpha((Theme.dark ? 0.26 : 0.18) + 0.12 * root.glow) 0%, root.tint.with-alpha((Theme.dark ? 0.1 : 0.08) + 0.08 * root.glow) 100%);
         border-width: 1px;
         border-color: root.tint.with-alpha((Theme.dark ? 0.24 : 0.2) + 0.5 * root.glow);
+        // Light falls on its upper half.
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: parent.border-radius - 1px;
+            background: @linear-gradient(180deg, #ffffff.with-alpha(Theme.dark ? 0.13 : 0.55) 0%, #ffffff00 52%);
+        }
         Icon {
             glyph: Kinds.glyph(root.kind);
             size: root.size >= 56px ? 28px : root.size >= 44px ? 24px : root.size >= 36px ? 20px : 16px;

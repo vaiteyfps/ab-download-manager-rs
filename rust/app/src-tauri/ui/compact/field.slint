@@ -3,7 +3,8 @@ import { Glyph, Icon } from "../glyphs.slint";
 import { Compact } from "theme.slint";
 import { Press } from "press.slint";
 
-// One line of text to type in. Buttons can stand at its end (`FieldButton`).
+// One line of text to type in. Buttons can stand at its end (`FieldButton`). While somebody types
+// here its edge has the gradient, with a soft halo around it.
 export component Field inherits Rectangle {
     in-out property <string> text;
     in property <string> label;
@@ -11,17 +12,15 @@ export component Field inherits Rectangle {
     in property <InputType> kind: InputType.text;
     in property <bool> has-buttons;
     in property <bool> enabled: true;
+    // Something is being looked up for what is in it.
+    in property <bool> busy;
     callback edited();
     callback accepted();
     property <bool> is-secret: root.kind == InputType.password;
 
     height: 32px;
     min-width: 40px;
-    border-radius: 6px;
-    background: Compact.field;
-    border-width: 1px;
-    border-color: input.has-focus ? Compact.blue : Compact.line;
-    animate border-color { duration: Motion.quick; }
+    border-radius: Compact.radius;
     opacity: root.enabled ? 1 : 0.5;
     forward-focus: input;
     accessible-role: text-input;
@@ -30,6 +29,61 @@ export component Field inherits Rectangle {
     accessible-placeholder-text: root.placeholder;
     accessible-enabled: root.enabled;
 
+    halo := Rectangle {
+        property <float> here: input.has-focus ? 1 : 0;
+        animate here {
+            duration: Motion.normal;
+            easing: ease-out;
+        }
+        x: -3px * self.here;
+        y: -3px * self.here;
+        width: root.width - 2 * self.x;
+        height: root.height - 2 * self.y;
+        border-radius: root.border-radius + 3px * self.here;
+        background: Compact.blue.with-alpha(0.2 * self.here);
+    }
+    // A border cannot be a gradient. So it is a colour of its own behind the field.
+    Rectangle {
+        border-radius: root.border-radius;
+        background: Compact.background;
+        Rectangle {
+            border-radius: root.border-radius;
+            background: hover.has-hover ? Compact.text.with-alpha(0.34) : Compact.line;
+            animate background { duration: Motion.quick; }
+        }
+        Rectangle {
+            border-radius: root.border-radius;
+            background: Compact.gradient;
+            opacity: halo.here;
+        }
+    }
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: root.width - 2px;
+        height: root.height - 2px;
+        border-radius: root.border-radius - 1px;
+        background: Compact.background;
+        clip: true;
+        Rectangle {
+            border-radius: root.border-radius - 1px;
+            background: Compact.field;
+        }
+        // A light that goes along the lower edge.
+        if root.busy: Rectangle {
+            property <float> phase: Motion.wave(1300ms);
+            x: Motion.calm ? 0px : self.phase * (parent.width + self.width) - self.width;
+            y: parent.height - 2px;
+            width: Motion.calm ? parent.width : parent.width * 0.4;
+            height: 2px;
+            background: @linear-gradient(90deg, Compact.blue.with-alpha(0) 0%, Compact.blue 35%, Compact.violet 75%, Compact.violet.with-alpha(0) 100%);
+        }
+    }
+    hover := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.text;
+        clicked => { input.focus(); }
+    }
     HorizontalLayout {
         Rectangle {
             horizontal-stretch: 1;
@@ -39,8 +93,8 @@ export component Field inherits Rectangle {
                 clicked => { input.focus(); }
             }
             Text {
-                x: 8px;
-                width: parent.width - 16px;
+                x: 10px;
+                width: parent.width - 18px;
                 text: root.text == "" && input.preedit-text == "" ? root.placeholder : "";
                 vertical-alignment: center;
                 color: Compact.text.with-alpha(0.75);
@@ -48,8 +102,8 @@ export component Field inherits Rectangle {
                 accessible-role: none;
             }
             ContextMenuArea {
-                x: 8px;
-                width: parent.width - 16px;
+                x: 10px;
+                width: parent.width - 18px;
                 enabled: root.enabled;
                 Menu {
                     MenuItem {
@@ -85,7 +139,7 @@ export component Field inherits Rectangle {
                         text <=> root.text;
                         enabled: root.enabled;
                         input-type: root.kind;
-                        color: Compact.text;
+                        color: Compact.strong;
                         selection-background-color: Compact.blue.with-alpha(0.45);
                         selection-foreground-color: Compact.dark ? #ffffff : #000000;
                         accessible-role: none;
@@ -106,14 +160,13 @@ export component Field inherits Rectangle {
                 }
             }
         }
-        // Parts the text from the buttons while somebody types here.
+        // Parts the text from the buttons.
         if root.has-buttons: Rectangle {
             width: 1px;
             Rectangle {
-                y: 1px;
-                height: parent.height - 2px;
-                background: input.has-focus ? Compact.line : transparent;
-                animate background { duration: Motion.quick; }
+                y: 8px;
+                height: parent.height - 16px;
+                background: Compact.line;
             }
         }
         @children
@@ -129,12 +182,12 @@ export component FieldButton inherits Press {
         y: 3px;
         width: root.width - 6px;
         height: root.height - 6px;
-        border-radius: 4px;
+        border-radius: Compact.radius - 3px;
         background: root.pressed ? Compact.press : root.has-hover || root.focused ? Compact.hover : transparent;
         animate background { duration: Motion.quick; }
     }
     Icon {
         glyph: root.glyph;
-        tint: Compact.text;
+        tint: root.has-hover || root.focused ? Compact.strong : Compact.text;
     }
 }

@@ -9,7 +9,7 @@ use crate::app::app;
 use crate::files;
 use crate::incoming::Incoming;
 use crate::power::PowerAction;
-use abdm_core::{DownloadId, DownloadSnapshot, DownloadStatus, QueueId, Theme};
+use abdm_core::{Animations, DownloadId, DownloadSnapshot, DownloadStatus, QueueId, Theme};
 use slint::ComponentHandle;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -93,6 +93,10 @@ impl Main {
                 if let Some((theme, _, _)) = THEMES.get(to_index(argument)) {
                     choose_theme(*theme);
                 }
+            }
+            Command::Animations => {
+                let choice = if argument == 1 { Animations::Full } else { Animations::Windows };
+                self.change_settings(move |settings| settings.app.animations = choice);
             }
             Command::ShowSchedule => self.go_to(Page::Schedule),
             Command::ShowSettings => self.go_to(Page::Settings),

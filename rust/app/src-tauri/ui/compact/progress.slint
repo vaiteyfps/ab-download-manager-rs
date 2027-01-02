@@ -7,9 +7,10 @@ import { Compact } from "theme.slint";
 import { Press } from "press.slint";
 import { Button, IconButton, FlatButton } from "button.slint";
 import { Field } from "field.slint";
-import { Tick, Select } from "choice.slint";
+import { Switch, Select } from "choice.slint";
 import { Scroll, ListView } from "scroll.slint";
 import { Frame } from "../caption.slint";
+import { Beat, Current } from "../shine.slint";
 import { CompactWindow, Arriving, Unrolling, Sheet, OptionRow } from "frame.slint";
 
 enum Tab {
@@ -21,6 +22,7 @@ component TabHead inherits Press {
     in property <string> text;
     in property <Glyph> glyph;
     in property <bool> selected;
+    property <color> ink: root.selected || root.has-hover ? Compact.strong : Compact.text;
     label: root.text;
     horizontal-stretch: 0;
     height: 29px;
@@ -28,19 +30,21 @@ component TabHead inherits Press {
     accessible-role: tab;
     accessible-item-selected: root.selected;
     content := HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        spacing: 4px;
-        opacity: root.selected ? 1 : root.has-hover ? 0.9 : 0.75;
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 6px;
+        opacity: root.selected ? 1 : root.has-hover ? 0.95 : 0.8;
         animate opacity { duration: Motion.quick; }
         Icon {
             glyph: root.glyph;
-            tint: Compact.text;
+            size: 15px;
+            tint: root.selected ? Compact.link : root.ink;
             cross-axis-self-alignment: center;
         }
         Text {
             text: root.text;
-            color: Compact.text;
+            color: root.ink;
+            font-weight: root.selected ? 600 : 500;
             vertical-alignment: center;
         }
     }
@@ -55,6 +59,10 @@ component TabHead inherits Press {
 
 component InfoLine inherits Rectangle {
     in property <InfoRow> info;
+    // A light before the words: how the download is.
+    in property <bool> has-lamp;
+    in property <color> lamp;
+    in property <bool> is-moving;
     height: 19px;
     accessible-role: text;
     accessible-label: root.info.title + ": " + root.info.text;
@@ -64,17 +72,24 @@ component InfoLine inherits Rectangle {
         width: root.width * 0.3;
         height: 17px;
         text: root.info.title + ":";
-        color: Compact.text.with-alpha(0.75);
+        color: Compact.text.with-alpha(0.82);
         overflow: elide;
         accessible-role: none;
     }
+    if root.has-lamp: Beat {
+        x: root.width * 0.3 + 1px;
+        y: 7px;
+        tint: root.lamp;
+        moving: root.is-moving;
+    }
     Text {
-        x: root.width * 0.3;
+        x: root.width * 0.3 + (root.has-lamp ? 15px : 0px);
         y: 2px;
-        width: root.width * 0.7;
+        width: root.width - self.x;
         height: 17px;
         text: root.info.text;
-        color: Compact.ink(root.info.tone);
+        color: root.info.tone == Tone.plain ? Compact.strong : Compact.ink(root.info.tone);
+        font-weight: 500;
         overflow: elide;
         accessible-role: none;
     }
@@ -84,32 +99,40 @@ component ProgressBar inherits Rectangle {
     // 0 to 1, or below 0 while nobody knows how much there will be.
     in property <float> value;
     in property <DownloadState> state;
-    property <bool> is-searching: root.value < 0 && (root.state == DownloadState.running || root.state == DownloadState.busy);
+    property <bool> is-moving: root.state == DownloadState.running || root.state == DownloadState.busy;
+    property <bool> is-searching: root.value < 0 && root.is-moving;
     property <float> shown: clamp(root.value, 0, 1);
     animate shown {
         duration: Compact.glide;
         easing: ease-out;
     }
     property <color> tint: root.state == DownloadState.busy ? Compact.busy : root.state == DownloadState.done ? Compact.good : root.state == DownloadState.failed ? Compact.bad : Compact.caution;
-    property <brush> fill: root.state == DownloadState.running ? Compact.gradient : @linear-gradient(90deg, root.tint 0%, root.tint.darker(0.4) 100%);
+    property <brush> fill: root.state == DownloadState.running ? Compact.gradient : @linear-gradient(90deg, root.tint.darker(0.25) 0%, root.tint 100%);
+    property <length> curve: self.height / 2;
 
     height: 14px;
-    border-radius: 6px;
-    background: Compact.text.with-alpha(0.1);
-    clip: true;
+    border-radius: root.curve;
+    background: Compact.track;
     accessible-role: progress-indicator;
     accessible-value: root.value < 0 ? "" : round(root.value * 100) + "%";
 
-    if !root.is-searching: Rectangle {
-        // Its right end is only round where the bar's own end is.
-        property <length> end-radius: max(0px, 6px - (root.width - self.width));
+    // The groove it runs in.
+    Rectangle {
+        border-radius: root.curve;
+        background: @linear-gradient(180deg, #00000030 0%, #00000000 60%);
+        opacity: Compact.dark ? 1 : 0.5;
+    }
+    if !root.is-searching && root.shown > 0: Rectangle {
         x: 0;
-        width: root.width * root.shown;
-        border-top-left-radius: 6px;
-        border-bottom-left-radius: 6px;
-        border-top-right-radius: self.end-radius;
-        border-bottom-right-radius: self.end-radius;
+        // Half a pixel is the smallest step that can be seen.
+        width: max(root.height, round(root.width * root.shown / 0.5px) * 0.5px);
+        border-radius: root.curve;
         background: root.fill;
+        Current {
+            curve: root.curve;
+            moving: root.is-moving;
+            phase: root.is-moving ? Motion.wave(2100ms) : 0;
+        }
         if root.shown >= 1: Arriving {
             x: parent.width - self.width - 1px;
             y: 1px;
@@ -117,11 +140,11 @@ component ProgressBar inherits Rectangle {
             height: 12px;
             Rectangle {
                 border-radius: 6px;
-                background: Compact.text;
+                background: #ffffff;
                 Icon {
                     glyph: Glyph.compact-check;
                     size: 10px;
-                    tint: Compact.background;
+                    tint: Compact.good.darker(0.3);
                 }
             }
         }
@@ -132,8 +155,131 @@ component ProgressBar inherits Rectangle {
         property <float> length: self.phase < 0.25 ? self.phase * 3 : 1 - self.phase;
         x: Motion.calm ? 0px : root.width * self.phase * (1 - self.length);
         width: root.width * (Motion.calm ? 1 : self.phase * self.length);
+        border-radius: root.curve;
         background: root.fill;
         opacity: Motion.calm ? 0.4 : 1;
+        Current { curve: root.curve; }
+    }
+}
+
+// How much is there in large numbers, and below them the speed of the last half minute. The curve
+// glides to the left as time goes by.
+component LiveView inherits Rectangle {
+    in property <float> progress;
+    in property <DownloadState> state;
+    // The curve, and the same down to the bottom. One step to the right is a second.
+    in property <string> line;
+    in property <string> area;
+    in property <float> top: 1;
+    in property <float> newest;
+    in property <float> head;
+    property <bool> is-running: root.state == DownloadState.running;
+    // So many seconds are shown.
+    property <float> seconds: 30;
+    property <float> percent: clamp(root.progress, 0, 1) * 100;
+    property <float> glide: root.head;
+    property <float> high: max(root.top, 0.001);
+    property <float> level: root.newest;
+    animate percent {
+        duration: Compact.glide;
+        easing: ease-out;
+    }
+    animate glide, level {
+        duration: 1000ms;
+        easing: linear;
+    }
+    animate high {
+        duration: 700ms;
+        easing: ease-out;
+    }
+    // It moves a few pixels a second. More steps than this cannot be seen.
+    property <float> now: floor(root.glide * 15) / 15;
+    property <color> from: root.is-running ? Compact.blue : Compact.text;
+    property <color> to: root.is-running ? Compact.violet : Compact.text;
+    property <length> beside: 16px;
+    accessible-role: none;
+
+    plot := Rectangle {
+        x: 0;
+        y: 64px;
+        width: root.width;
+        height: root.height - self.y;
+        property <length> wide: self.width - root.beside;
+        // The colours are solid: where two parts of the window are painted again at the same time
+        // and overlap, a path is filled twice.
+        if root.area != "": Path {
+            x: 0;
+            y: 6px;
+            width: plot.wide;
+            height: plot.height - 6px;
+            viewbox-x: root.now - root.seconds;
+            viewbox-y: -root.high;
+            viewbox-width: root.seconds;
+            viewbox-height: root.high;
+            fit: ImageFit.fill;
+            clip: true;
+            commands: root.area;
+            fill: @linear-gradient(180deg, Compact.card.mix(root.to, root.is-running ? 0.6 : 0.82) 0%, Compact.card.mix(root.from, 0.97) 100%);
+        }
+        if root.line != "": Path {
+            x: 0;
+            y: 3px;
+            width: plot.wide;
+            height: plot.height - 3px;
+            viewbox-x: root.now - root.seconds;
+            viewbox-y: -root.high * (1 + 3px / (plot.height - 6px));
+            viewbox-width: root.seconds;
+            viewbox-height: root.high * (1 + 3px / (plot.height - 6px));
+            fit: ImageFit.fill;
+            clip: true;
+            commands: root.line;
+            stroke: @linear-gradient(90deg, Compact.card.mix(root.from, 0.2) 0%, Compact.card.mix(root.to, root.is-running ? 0 : 0.5) 100%);
+            stroke-width: 2px;
+            stroke-line-cap: LineCap.round;
+            stroke-line-join: LineJoin.round;
+        }
+        // It comes out of the dark at the left.
+        Rectangle {
+            x: 0;
+            width: parent.width * 0.5;
+            background: @linear-gradient(90deg, Compact.card 0%, Compact.card.with-alpha(0) 100%);
+        }
+        if root.line != "" && root.is-running: Rectangle {
+            x: plot.wide - self.width / 2;
+            y: 6px + round((plot.height - 6px) * (1 - clamp(root.level / root.high, 0, 1)) / 0.5px) * 0.5px - self.height / 2;
+            width: 8px;
+            height: 8px;
+            border-radius: 4px;
+            background: #ffffff;
+            border-width: 2px;
+            border-color: Compact.violet;
+            drop-shadow-color: Compact.violet.with-alpha(0.7);
+            drop-shadow-blur: 8px;
+        }
+    }
+    if root.progress >= 0: HorizontalLayout {
+        x: root.width - self.width - root.beside;
+        y: 24px;
+        width: self.preferred-width;
+        height: 36px;
+        spacing: 1px;
+        alignment: end;
+        Text {
+            text: floor(root.percent + 0.0001);
+            color: Compact.strong;
+            font-size: 30px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+        Text {
+            y: 2px;
+            height: 28px;
+            text: root.percent >= 99.95 ? "%" : "." + floor(Math.mod(root.percent * 10 + 0.001, 10)) + "%";
+            color: Compact.text;
+            font-size: 14px;
+            font-weight: 600;
+            vertical-alignment: bottom;
+        }
     }
 }
 
@@ -150,17 +296,27 @@ component TableRow inherits Rectangle {
     in property <string> size;
     in property <string> rate;
     in property <float> share;
-    in property <color> ink: Compact.text;
+    in property <color> ink: Compact.strong;
+    // Of the dot before the state.
+    in property <color> lamp: transparent;
     height: 18px;
     Cell {
-        x: 15px;
+        x: 13px;
         width: 22px;
         text: root.number;
-        color: root.ink;
+        color: Compact.text;
+    }
+    Rectangle {
+        x: 36px;
+        width: 6px;
+        height: 6px;
+        border-radius: 3px;
+        background: root.lamp;
+        animate background { duration: Motion.normal; }
     }
     Cell {
-        x: 39px;
-        width: 88px;
+        x: 47px;
+        width: 80px;
         text: root.status;
         color: root.ink;
     }
@@ -176,18 +332,24 @@ component TableRow inherits Rectangle {
         text: root.size;
         color: root.ink;
     }
+    // How fast it is, next to the fastest one.
+    if root.share > 0: Rectangle {
+        x: 315px;
+        y: 2px;
+        width: max(8px, 86px * root.share);
+        height: parent.height - 4px;
+        border-radius: 4px;
+        background: @linear-gradient(90deg, Compact.blue.with-alpha(0.16) 0%, Compact.violet.with-alpha(0.42) 100%);
+        animate width {
+            duration: Compact.glide;
+            easing: ease-out;
+        }
+    }
     Cell {
         x: 320px;
         width: 80px;
         text: root.rate;
         color: root.ink;
-    }
-    Rectangle {
-        x: 320px;
-        y: parent.height - 2px;
-        width: 80px * root.share;
-        height: 2px;
-        background: Compact.gradient;
     }
 }
 
@@ -196,29 +358,44 @@ component PieceTable inherits Rectangle {
     in property <[PieceRow]> rows;
     // Shows while there are no rows.
     in property <string> note;
-    border-radius: 6px;
-    background: Compact.surface;
+    pure function tint(state: PieceState) -> color {
+        state == PieceState.receiving ? Compact.violet : state == PieceState.connecting ? Compact.caution : state == PieceState.finished ? Compact.good : state == PieceState.disconnected ? Compact.bad : Compact.text.with-alpha(0.5)
+    }
+    border-radius: Compact.radius-card;
+    border-width: 1px;
+    border-color: Compact.line;
+    background: Compact.card;
     VerticalLayout {
+        padding: 1px;
         // The file from its first byte to its last one.
         strip := Rectangle {
-            height: 8px;
-            border-top-left-radius: 6px;
-            border-top-right-radius: 6px;
-            background: Compact.text.with-alpha(0.145);
+            height: 10px;
+            border-top-left-radius: Compact.radius-card - 1px;
+            border-top-right-radius: Compact.radius-card - 1px;
+            background: Compact.track;
             clip: true;
             for piece in root.pieces: Rectangle {
                 x: strip.width * piece.from;
                 width: max(0px, strip.width * (piece.current - piece.from));
-                background: (piece.state == PieceState.receiving ? #00ff00 : piece.state == PieceState.connecting ? #ffff00 : piece.state == PieceState.finished ? #00ffff : piece.state == PieceState.disconnected ? #ff0000 : #0000ff).with-alpha(0.5);
+                background: piece.state == PieceState.receiving ? Compact.gradient : root.tint(piece.state).with-alpha(0.8);
                 animate width {
                     duration: Compact.glide;
                     easing: ease-out;
                 }
+                // Where it is being written.
+                if piece.state == PieceState.receiving: Rectangle {
+                    x: parent.width - self.width;
+                    width: min(parent.width, 2px);
+                    background: #ffffff;
+                }
+            }
+            Rectangle {
+                background: @linear-gradient(180deg, #ffffff33 0%, #ffffff00 55%, #0000001f 100%);
             }
         }
         header := TableRow {
             height: 25px;
-            ink: Compact.text.with-alpha(0.75);
+            ink: Compact.text;
             number: "#";
             status: "Status";
             received: "Downloaded";
@@ -241,6 +418,7 @@ component PieceTable inherits Rectangle {
                 size: piece.size;
                 rate: piece.rate;
                 share: piece.share;
+                lamp: root.tint(piece.state);
             }
         }
     }
@@ -250,7 +428,7 @@ component PieceTable inherits Rectangle {
         width: root.width - 32px;
         height: root.height - self.y;
         text: root.note;
-        color: Compact.text.with-alpha(0.75);
+        color: Compact.text;
         horizontal-alignment: center;
         vertical-alignment: center;
         wrap: word-wrap;
@@ -274,6 +452,13 @@ export component ProgressWindow inherits CompactWindow {
     in property <bool> loses-progress;
     // Why it failed, in a few words.
     in property <string> problem;
+
+    // The speed of the last half minute, as the commands of two paths.
+    in property <string> graph-line;
+    in property <string> graph-area;
+    in property <float> graph-top: 1;
+    in property <float> graph-newest;
+    in property <float> graph-head;
 
     in-out property <bool> limited;
     in-out property <string> limit;
@@ -311,25 +496,35 @@ export component ProgressWindow inherits CompactWindow {
         alignment: start;
         Rectangle {
             height: 181px;
-            border-radius: 6px;
-            background: Compact.surface;
-            // The open tab is one with what is under it.
+            border-radius: Compact.radius-card;
+            border-width: 1px;
+            border-color: Compact.line;
+            background: Compact.dark ? #0000003d : #1018280f;
+            // The open tab is one with what is under it, and the accent runs along its top.
             Rectangle {
-                x: 9px + (root.tab == Tab.info ? info-head.x : settings-head.x);
-                y: 1px;
+                x: 10px + (root.tab == Tab.info ? info-head.x : settings-head.x);
+                y: 3px;
                 width: root.tab == Tab.info ? info-head.width : settings-head.width;
-                height: 30px;
-                border-top-left-radius: 6px;
-                border-top-right-radius: 6px;
-                background: Compact.background;
+                height: 28px;
+                border-top-left-radius: Compact.radius;
+                border-top-right-radius: Compact.radius;
+                background: Compact.card;
                 animate x, width {
-                    duration: Motion.normal;
-                    easing: ease-out;
+                    duration: Motion.slow;
+                    easing: cubic-bezier(0.2, 0.9, 0.3, 1);
+                }
+                Rectangle {
+                    x: 10px;
+                    y: 0;
+                    width: parent.width - 20px;
+                    height: 2px;
+                    border-radius: 1px;
+                    background: Compact.gradient;
                 }
             }
             Rectangle {
-                x: 9px;
-                y: 1px;
+                x: 10px;
+                y: 2px;
                 height: 29px;
                 info-head := TabHead {
                     x: 0;
@@ -351,19 +546,45 @@ export component ProgressWindow inherits CompactWindow {
                 y: 30px;
                 width: parent.width - 2px;
                 height: 150px;
-                border-bottom-left-radius: 5px;
-                border-bottom-right-radius: 5px;
-                background: Compact.background;
+                border-bottom-left-radius: Compact.radius-card - 1px;
+                border-bottom-right-radius: Compact.radius-card - 1px;
+                background: Compact.card;
                 clip: true;
-                if root.tab == Tab.info: Arriving {
-                    from-x: -12px;
+                // A failure needs the room for its words.
+                if root.tab == Tab.info && root.problem == "": Arriving {
+                    x: parent.width - self.width;
+                    width: 214px;
+                    after: 90ms;
+                    from-x: 10px;
+                    LiveView {
+                        progress: root.progress;
+                        state: root.state;
+                        line: root.graph-line;
+                        area: root.graph-area;
+                        top: root.graph-top;
+                        newest: root.graph-newest;
+                        head: root.graph-head;
+                    }
+                }
+                if root.tab == Tab.info: Rectangle {
                     Scroll {
                         VerticalLayout {
                             alignment: start;
                             padding: 16px;
                             padding-top: 8px;
                             padding-bottom: 6px;
-                            for info in root.info: InfoLine { info: info; }
+                            for info[index] in root.info: Arriving {
+                                after: index * 26ms;
+                                from-x: -10px;
+                                height: 19px;
+                                InfoLine {
+                                    info: info;
+                                    // The second one is its state.
+                                    has-lamp: index == 1;
+                                    lamp: root.state == DownloadState.running ? Compact.blue : root.state == DownloadState.busy ? Compact.busy : root.state == DownloadState.done ? Compact.good : root.state == DownloadState.failed ? Compact.bad : Compact.caution;
+                                    is-moving: index == 1 && (root.state == DownloadState.running || root.state == DownloadState.busy);
+                                }
+                            }
                         }
                     }
                 }
@@ -376,7 +597,7 @@ export component ProgressWindow inherits CompactWindow {
                             OptionRow {
                                 title: "Speed limit";
                                 hint: "Speed limit for this download";
-                                Tick {
+                                Switch {
                                     label: "Speed limit";
                                     checked <=> root.limited;
                                     toggled => { root.limit-changed(); }
@@ -422,7 +643,7 @@ export component ProgressWindow inherits CompactWindow {
                             OptionRow {
                                 title: "Show Completion Dialog";
                                 hint: "Show the \"Download Completed\" window when a download finishes";
-                                Tick {
+                                Switch {
                                     label: "Show the \"Download Completed\" window when a download finishes";
                                     checked <=> root.show-completed;
                                     toggled => { root.show-completed-changed(); }
@@ -448,17 +669,17 @@ export component ProgressWindow inherits CompactWindow {
             state: root.state;
         }
         HorizontalLayout {
+            spacing: 8px;
             FlatButton {
                 text: "Part Info";
                 glyph: root.show-pieces ? Glyph.compact-chevron-up : Glyph.compact-chevron-down;
                 clicked => { root.show-pieces = !root.show-pieces; }
             }
             if root.problem != "": HorizontalLayout {
-                padding-left: 8px;
                 cross-axis-alignment: center;
                 Arriving {
-                    width: 28px;
-                    height: 28px;
+                    width: 30px;
+                    height: 30px;
                     IconButton {
                         glyph: Glyph.compact-question;
                         tint: Compact.bad;
@@ -469,11 +690,13 @@ export component ProgressWindow inherits CompactWindow {
                 }
             }
             Rectangle { horizontal-stretch: 1; }
-            toggle-button := FlatButton {
+            toggle-button := Button {
                 text: root.running ? "Pause" : "Resume";
                 glyph: root.running ? Glyph.compact-pause : Glyph.compact-resume;
+                // Going on is the thing to do once it has stopped.
+                primary: !root.running && root.can-toggle;
                 enabled: root.can-toggle;
-                ink: root.loses-progress ? Compact.bad : Compact.text;
+                ink: root.loses-progress ? Compact.bad : Compact.strong;
                 clicked => {
                     if (root.loses-progress) {
                         warning.show();
@@ -482,7 +705,7 @@ export component ProgressWindow inherits CompactWindow {
                     }
                 }
             }
-            FlatButton {
+            Button {
                 text: "Close";
                 clicked => { root.dismiss(); }
             }

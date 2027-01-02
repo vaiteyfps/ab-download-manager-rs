@@ -2,6 +2,7 @@
 //! download is finished.
 
 use super::generated::{InfoRow, Piece, PieceRow, PieceState, ProgressWindow, Tone};
+use super::speeds::Speeds;
 use super::window::{self, Entrance, Place};
 use super::{actions, background, ended, failures, spawn, status, text, texts};
 use crate::app::app;
@@ -10,13 +11,16 @@ use crate::prefs;
 use abdm_core::extract::ExtractResult;
 use abdm_core::scan::ScanResult;
 use abdm_core::{Activity, DownloadId, DownloadKind, DownloadSnapshot, DownloadStatus, PartProgress, Settings};
-use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
+use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
 /// So many of these windows can be open.
 const MAX_OPEN: usize = 8;
+/// The graph shows this many seconds (`LiveView` in ui/compact/progress.slint).
+const GRAPH_SECONDS: u32 = 30;
 /// The speed limit that is suggested, in KB/s.
 const USUAL_LIMIT: u64 = 500;
 
@@ -39,6 +43,9 @@ struct Progress {
     info: Rc<VecModel<InfoRow>>,
     pieces: Rc<VecModel<Piece>>,
     piece_rows: Rc<VecModel<PieceRow>>,
+    speeds: RefCell<Speeds>,
+    /// Adds to `speeds` each second.
+    seconds: Timer,
 }
 
 /// Show the progress of a download that is not finished.
@@ -55,6 +62,7 @@ pub(super) fn open(id: DownloadId) {
     let Some(download) = app().manager.get(id).filter(|download| download.status != DownloadStatus::Completed) else { return };
     let Some(progress) = Progress::new(&download) else { return };
     window::show(&progress.window, Place::Centre { after: others }, 450.0, 285.0);
+    progress.seconds.start(TimerMode::Repeated, Duration::from_secs(1), move || with(id, |progress| progress.tick(id)));
     OPEN.with_borrow_mut(|open| open.insert(id, Rc::new(progress)));
 }
 
@@ -121,12 +129,42 @@ impl Progress {
         let limit = Rc::new(Cell::new(download.speed_limit));
         wire(&window, download.id, &limit);
 
-        let progress = Self { window, limit, info: Rc::default(), pieces: Rc::default(), piece_rows: Rc::default() };
+        let progress = Self {
+            window,
+            limit,
+            info: Rc::default(),
+            pieces: Rc::default(),
+            piece_rows: Rc::default(),
+            speeds: RefCell::new(Speeds::from_rest(GRAPH_SECONDS)),
+            seconds: Timer::default(),
+        };
         progress.window.set_info(ModelRc::from(Rc::clone(&progress.info)));
         progress.window.set_pieces(ModelRc::from(Rc::clone(&progress.pieces)));
         progress.window.set_piece_rows(ModelRc::from(Rc::clone(&progress.piece_rows)));
         progress.show(download);
+        // The curve has a beginning at once.
+        if download.status == DownloadStatus::Downloading {
+            progress.add(download.speed);
+        }
         Some(progress)
+    }
+
+    /// Another second is over. The curve stands still while nothing is being received.
+    fn tick(&self, id: DownloadId) {
+        if let Some(download) = app().manager.get(id).filter(is_receiving) {
+            self.add(download.speed);
+        }
+    }
+
+    fn add(&self, speed: u64) {
+        let mut speeds = self.speeds.borrow_mut();
+        speeds.add(speed);
+        let graph = speeds.graph();
+        self.window.set_graph_line(graph.line.into());
+        self.window.set_graph_area(graph.area.into());
+        self.window.set_graph_top(graph.top);
+        self.window.set_graph_newest(graph.newest);
+        self.window.set_graph_head(speeds.now() as f32);
     }
 
     fn show(&self, download: &DownloadSnapshot) {

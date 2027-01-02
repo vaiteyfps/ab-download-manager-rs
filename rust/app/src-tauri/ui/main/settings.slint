@@ -2,6 +2,7 @@
 import { Theme, Motion } from "../look.slint";
 import { Glyph, Icon } from "../glyphs.slint";
 import { KindTile } from "../kinds.slint";
+import { Curtain, Turn, EdgeLight, Tile, Mark } from "../parts.slint";
 import {
     Pressable, Button, ButtonKind, IconButton, LinkButton, Field, Switch, Segments, Stepper, Days, Bar, Notice, NoticeKind, Scroll, Panel, Divider
 } from "../controls.slint";
@@ -13,16 +14,18 @@ component SectionButton inherits Pressable {
     in property <Glyph> glyph;
     in property <string> text;
     property <bool> selected: Preferences.section == root.section;
+    property <length> curve: Theme.classic ? 6px : 12px;
     height: 42px;
     label: root.text;
-    ring-radius: 12px;
+    ring-radius: root.curve;
     accessible-role: tab;
     accessible-item-selectable: true;
     accessible-item-selected: root.selected;
     clicked => { Preferences.show(root.section); }
+    // The light behind the chosen one is a `Drop`.
     Rectangle {
-        border-radius: 12px;
-        background: root.selected ? Theme.accent.with-alpha(Theme.dark ? 0.22 : 0.13) : root.pressed ? Theme.press : root.has-hover ? Theme.hover : transparent;
+        border-radius: root.curve;
+        background: root.selected ? transparent : root.pressed ? Theme.press : root.has-hover ? Theme.hover : transparent;
         animate background { duration: Motion.quick; }
     }
     HorizontalLayout {
@@ -32,22 +35,118 @@ component SectionButton inherits Pressable {
         Icon {
             glyph: root.glyph;
             size: 20px;
-            tint: root.selected ? Theme.accent-ink : Theme.muted;
+            tint: root.selected ? Theme.accent-ink : root.has-hover ? Theme.text : Theme.muted;
+            animate tint { duration: Motion.normal; }
         }
         Text {
             text: root.text;
             horizontal-stretch: 1;
-            color: root.selected ? Theme.text : Theme.muted;
+            color: root.selected || root.has-hover ? Theme.text : Theme.muted;
             font-size: Theme.body;
             font-weight: root.selected ? 600 : 500;
+            animate color { duration: Motion.normal; }
         }
     }
 }
 
-component Heading inherits Text {
-    color: Theme.text;
-    font-size: Theme.strong;
-    font-weight: 600;
+// The light behind what is chosen. It moves like a drop: its front is there first, and the rest follows.
+component Drop inherits Rectangle {
+    // Where it should be.
+    in property <length> at;
+    in property <length> size;
+    property <bool> down;
+    property <length> upper: root.at;
+    property <length> lower: root.at + root.size;
+    animate upper {
+        duration: Motion.calm ? 0ms : root.down ? Motion.slow : 200ms;
+        easing: cubic-bezier(0.3, 0, 0.1, 1);
+    }
+    animate lower {
+        duration: Motion.calm ? 0ms : root.down ? 200ms : Motion.slow;
+        easing: cubic-bezier(0.3, 0, 0.1, 1);
+    }
+    changed at => {
+        root.down = root.at > root.upper;
+        root.upper = root.at;
+        root.lower = root.at + root.size;
+    }
+    accessible-role: none;
+    Rectangle {
+        y: root.upper;
+        height: root.lower - root.upper;
+        border-radius: Theme.classic ? 6px : 12px;
+        background: Theme.classic ? @linear-gradient(180deg, Theme.accent.mix(#ffffff, 0.13) 0%, Theme.accent.mix(#ffffff, 0.25) 100%) : @linear-gradient(90deg, Theme.accent.with-alpha(Theme.dark ? 0.3 : 0.17) 0%, Theme.accent.with-alpha(Theme.dark ? 0.15 : 0.08) 100%);
+        border-width: 1px;
+        border-color: Theme.classic ? Theme.accent.mix(#ffffff, 0.42) : Theme.accent-ink.with-alpha(Theme.dark ? 0.22 : 0.16);
+        Rectangle {
+            x: 0;
+            width: 3px;
+            height: parent.height - 22px;
+            border-radius: 1.5px;
+            background: @linear-gradient(180deg, Theme.accent 0%, Theme.accent-2 100%);
+        }
+    }
+}
+
+component Heading inherits HorizontalLayout {
+    in property <string> text;
+    spacing: 9px;
+    alignment: start;
+    cross-axis-alignment: end;
+    VerticalLayout {
+        padding-bottom: 3px;
+        Mark { }
+    }
+    Text {
+        text: root.text;
+        color: Theme.text;
+        font-size: Theme.strong;
+        font-weight: 600;
+    }
+}
+
+// One row of the panel of its group. What is behind the surface shows as the edge of the panel.
+component RowPanel inherits Rectangle {
+    in property <bool> first;
+    in property <bool> last;
+    property <length> upper: root.first ? Theme.radius-card : 0px;
+    property <length> lower: root.last ? Theme.radius-card : 0px;
+    border-top-left-radius: root.upper;
+    border-top-right-radius: root.upper;
+    border-bottom-left-radius: root.lower;
+    border-bottom-right-radius: root.lower;
+    background: Theme.dark ? Theme.surface.mix(#ffffff, 0.93) : Theme.surface.mix(#101828, 0.9);
+    Rectangle {
+        x: 1px;
+        y: root.first ? 1px : 0px;
+        width: root.width - 2px;
+        height: root.height - self.y - (root.last ? 1px : 0px);
+        border-top-left-radius: max(0px, root.upper - 1px);
+        border-top-right-radius: max(0px, root.upper - 1px);
+        border-bottom-left-radius: max(0px, root.lower - 1px);
+        border-bottom-right-radius: max(0px, root.lower - 1px);
+        background: root.first ? Theme.raised : Theme.surface;
+    }
+    // The upper edge catches the light.
+    if root.first && Theme.dark: EdgeLight {
+        x: Theme.radius-card;
+        y: 0;
+        width: root.width - 2 * self.x;
+    }
+    over := TouchArea {
+        // The light of the mouse keeps a distance from the edges of the panel.
+        Rectangle {
+            x: 5px;
+            y: 3px;
+            width: root.width - 10px;
+            height: root.height - 6px;
+            border-radius: Theme.classic ? 4px : 12px;
+            background: over.has-hover ? Theme.hover : transparent;
+            animate background { duration: Motion.quick; }
+        }
+        @children
+    }
+    if !root.first: Divider { y: 0; }
 }
 
 component SettingRow inherits VerticalLayout {
@@ -58,16 +157,11 @@ component SettingRow inherits VerticalLayout {
     if root.setting.group != "": Heading {
         text: root.setting.group;
         height: root.topmost ? 24px : 46px;
-        vertical-alignment: bottom;
     }
     if root.setting.group != "": Rectangle { height: 10px; }
-    Rectangle {
-        border-top-left-radius: root.setting.first ? Theme.radius-card : 0px;
-        border-top-right-radius: root.setting.first ? Theme.radius-card : 0px;
-        border-bottom-left-radius: root.setting.last ? Theme.radius-card : 0px;
-        border-bottom-right-radius: root.setting.last ? Theme.radius-card : 0px;
-        background: Theme.surface;
-        if !root.setting.first: Divider { y: 0; }
+    RowPanel {
+        first: root.setting.first;
+        last: root.setting.last;
         HorizontalLayout {
             padding: 13px;
             padding-left: 18px;
@@ -278,16 +372,9 @@ component VideoTools inherits Panel {
         padding: 18px;
         spacing: 16px;
         cross-axis-alignment: center;
-        Rectangle {
-            width: 48px;
-            height: 48px;
-            border-radius: 15px;
-            background: (Preferences.tools-ready ? Theme.good : Theme.accent).with-alpha(0.15);
-            Icon {
-                glyph: Glyph.video;
-                size: 24px;
-                tint: Preferences.tools-ready ? Theme.good : Theme.accent-ink;
-            }
+        Tile {
+            glyph: Glyph.video;
+            tint: Preferences.tools-ready ? Theme.good : Theme.accent-ink;
         }
         VerticalLayout {
             horizontal-stretch: 1;
@@ -329,10 +416,38 @@ component GetExtension inherits Panel {
             font-size: Theme.strong;
             font-weight: 600;
         }
-        Text {
-            text: "1.  Get the free AB Download Manager extension for your browser.\n2.  Keep this app running. It may be closed to the notification area.\n3.  Click any download. It opens here instead of in the browser.";
-            color: Theme.muted;
-            wrap: word-wrap;
+        VerticalLayout {
+            spacing: 7px;
+            for step[i] in [
+                "Get the free AB Download Manager extension for your browser.",
+                "Keep this app running. It may be closed to the notification area.",
+                "Click any download. It opens here instead of in the browser.",
+            ]: HorizontalLayout {
+                spacing: 10px;
+                Rectangle {
+                    width: 20px;
+                    height: 20px;
+                    cross-axis-self-alignment: start;
+                    border-radius: Theme.classic ? 4px : 10px;
+                    background: Theme.accent-soft;
+                    Text {
+                        text: i + 1;
+                        accessible-role: none;
+                        color: Theme.accent-ink;
+                        font-size: 11px;
+                        font-weight: 700;
+                    }
+                }
+                Text {
+                    text: step;
+                    accessible-label: (i + 1) + ". " + step;
+                    horizontal-stretch: 1;
+                    min-height: 20px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
         }
         HorizontalLayout {
             spacing: 10px;
@@ -388,22 +503,62 @@ component BrowserKey inherits Panel {
     }
 }
 
+// The app itself, in its own light.
 component Updates inherits Panel {
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: Theme.radius-card - 1px;
+        clip: true;
+        Rectangle {
+            x: 54px - self.width / 2;
+            width: 460px;
+            height: 460px;
+            background: @radial-gradient(circle, Theme.accent.with-alpha(Theme.dark ? 0.36 : 0.18) 0%, Theme.accent.with-alpha(0) 70%);
+        }
+        Rectangle {
+            x: parent.width * 0.62 - self.width / 2;
+            y: parent.height - self.height / 2;
+            width: 420px;
+            height: 420px;
+            background: @radial-gradient(circle, Theme.accent-2.with-alpha(Theme.dark ? 0.16 : 0.1) 0%, Theme.accent-2.with-alpha(0) 70%);
+        }
+    }
     HorizontalLayout {
-        padding: 18px;
-        spacing: 16px;
+        padding: 22px;
+        spacing: 20px;
         cross-axis-alignment: center;
         Rectangle {
-            width: 52px;
-            height: 52px;
-            border-radius: 16px;
-            background: Theme.gradient;
-            drop-shadow-color: Theme.accent.with-alpha(0.4);
-            drop-shadow-blur: 16px;
-            Icon {
-                glyph: Preferences.update-ready ? Glyph.sparkle : Glyph.download;
-                size: 24px;
-                tint: #ffffff;
+            width: 64px;
+            height: 64px;
+            border-radius: 19px;
+            background: #1d1946;
+            drop-shadow-color: Theme.accent.with-alpha(Theme.dark ? 0.55 : 0.35);
+            drop-shadow-blur: 22px;
+            drop-shadow-offset-y: 5px;
+            Image {
+                width: parent.width;
+                height: parent.height;
+                source: @image-url("../icons/logo.svg");
+                accessible-role: none;
+            }
+            // There is something new.
+            if Preferences.update-ready: Rectangle {
+                x: parent.width - 17px;
+                y: -6px;
+                width: 24px;
+                height: 24px;
+                border-radius: 12px;
+                background: Theme.gradient-fill;
+                border-width: 2px;
+                border-color: Theme.surface;
+                Icon {
+                    glyph: Glyph.sparkle;
+                    size: 12px;
+                    tint: #ffffff;
+                }
             }
         }
         VerticalLayout {
@@ -412,14 +567,18 @@ component Updates inherits Panel {
             Text {
                 text: Preferences.update-title;
                 color: Theme.text;
-                font-size: Theme.heading;
-                font-weight: 600;
+                font-family: Theme.display-font;
+                font-size: 20px;
+                font-weight: 700;
             }
             Notice {
                 text: Preferences.update-text;
                 kind: Preferences.update-busy ? NoticeKind.busy : Preferences.update-failed ? NoticeKind.bad : NoticeKind.plain;
             }
-            if Preferences.update-progress >= 0: Bar { value: Preferences.update-progress; }
+            if Preferences.update-progress >= 0: Bar {
+                value: Preferences.update-progress;
+                thickness: 8px;
+            }
         }
         Button {
             text: "Check now";
@@ -460,57 +619,83 @@ component About inherits Panel {
     }
 }
 
+// Groups come up one after the other, from the top of the page to its end.
+component Arrival inherits Turn {
+    in property <int> place;
+    after: min(root.place, 7) * 16ms;
+    lasts: 240ms;
+    from-y: 14px;
+}
+
 export component SettingsPage inherits Rectangle {
     property <Section> section: Preferences.section;
-    changed section => { page.content-y = 0px; }
+    // Something of its own is above the rows.
+    property <bool> has-top: root.section == Section.video || root.section == Section.updates;
+    // The place of the section in the list.
+    property <int> chosen: root.section == Section.general ? 0 : root.section == Section.folders ? 1 : root.section == Section.downloads ? 2 : root.section == Section.speed ? 3 : root.section == Section.connection ? 4 : root.section == Section.video ? 5 : root.section == Section.browser ? 6 : 7;
+    changed section => {
+        page.content-y = 0px;
+        curtain.lower();
+    }
+    curtain := Curtain { }
+    // To find out how high the page is, its rows are made. So they are there before the curtain rises.
+    property <length> high: page.content-height;
+    changed high => { }
+
     HorizontalLayout {
         padding-left: 24px;
         spacing: 8px;
-        VerticalLayout {
+        Rectangle {
             width: 178px;
-            padding-top: 4px;
-            spacing: 4px;
-            alignment: start;
-            accessible-role: tab-list;
-            accessible-label: "Kinds of settings";
-            SectionButton {
-                glyph: Glyph.sliders;
-                text: "General";
+            Drop {
+                at: 4px + root.chosen * 46px;
+                size: 42px;
             }
-            SectionButton {
-                section: Section.folders;
-                glyph: Glyph.folder;
-                text: "Folders";
-            }
-            SectionButton {
-                section: Section.downloads;
-                glyph: Glyph.download;
-                text: "Downloads";
-            }
-            SectionButton {
-                section: Section.speed;
-                glyph: Glyph.gauge;
-                text: "Speed limit";
-            }
-            SectionButton {
-                section: Section.connection;
-                glyph: Glyph.globe;
-                text: "Connection";
-            }
-            SectionButton {
-                section: Section.video;
-                glyph: Glyph.video;
-                text: "Video sites";
-            }
-            SectionButton {
-                section: Section.browser;
-                glyph: Glyph.link;
-                text: "Browser";
-            }
-            SectionButton {
-                section: Section.updates;
-                glyph: Glyph.sparkle;
-                text: "Updates and about";
+            VerticalLayout {
+                padding-top: 4px;
+                spacing: 4px;
+                alignment: start;
+                accessible-role: tab-list;
+                accessible-label: "Kinds of settings";
+                SectionButton {
+                    glyph: Glyph.sliders;
+                    text: "General";
+                }
+                SectionButton {
+                    section: Section.folders;
+                    glyph: Glyph.folder;
+                    text: "Folders";
+                }
+                SectionButton {
+                    section: Section.downloads;
+                    glyph: Glyph.download;
+                    text: "Downloads";
+                }
+                SectionButton {
+                    section: Section.speed;
+                    glyph: Glyph.gauge;
+                    text: "Speed limit";
+                }
+                SectionButton {
+                    section: Section.connection;
+                    glyph: Glyph.globe;
+                    text: "Connection";
+                }
+                SectionButton {
+                    section: Section.video;
+                    glyph: Glyph.video;
+                    text: "Video sites";
+                }
+                SectionButton {
+                    section: Section.browser;
+                    glyph: Glyph.link;
+                    text: "Browser";
+                }
+                SectionButton {
+                    section: Section.updates;
+                    glyph: Glyph.sparkle;
+                    text: "Updates and about";
+                }
             }
         }
         page := Scroll {
@@ -520,68 +705,120 @@ export component SettingsPage inherits Rectangle {
                 padding-right: 24px;
                 padding-bottom: 28px;
                 alignment: start;
-                if root.section == Section.video: VideoTools { }
-                if root.section == Section.updates: Updates { }
-                for setting[i] in Preferences.rows: SettingRow {
-                    setting: setting;
-                    index: i;
-                    topmost: i == 0 && root.section != Section.video && root.section != Section.updates;
+                if root.section == Section.video: Arrival {
+                    waiting: curtain.down;
+                    VideoTools { }
+                }
+                if root.section == Section.updates: Arrival {
+                    waiting: curtain.down;
+                    Updates { }
+                }
+                for setting[i] in Preferences.rows: Arrival {
+                    waiting: curtain.down;
+                    place: setting.order + (root.has-top ? 1 : 0);
+                    SettingRow {
+                        setting: setting;
+                        index: i;
+                        topmost: i == 0 && !root.has-top;
+                    }
                 }
                 if root.section == Section.folders: VerticalLayout {
                     padding-top: 22px;
                     spacing: 10px;
-                    Heading { text: "Categories"; }
-                    Text {
-                        text: "Files go into a category by their type. Separate the types with spaces.";
-                        color: Theme.faint;
-                        font-size: Theme.small;
-                        wrap: word-wrap;
+                    Arrival {
+                        waiting: curtain.down;
+                        place: 1;
+                        VerticalLayout {
+                            spacing: 10px;
+                            Heading { text: "Categories"; }
+                            Text {
+                                text: "Files go into a category by their type. Separate the types with spaces.";
+                                color: Theme.faint;
+                                font-size: Theme.small;
+                                wrap: word-wrap;
+                            }
+                        }
                     }
-                    for category[i] in Preferences.categories: Category {
-                        category: category;
-                        index: i;
+                    for category[i] in Preferences.categories: Arrival {
+                        waiting: curtain.down;
+                        place: i + 2;
+                        Category {
+                            category: category;
+                            index: i;
+                        }
                     }
-                    HorizontalLayout {
-                        alignment: start;
-                        Button {
-                            text: "Add category";
-                            glyph: Glyph.plus;
-                            clicked => { Preferences.add-category(); }
+                    Arrival {
+                        waiting: curtain.down;
+                        place: Preferences.categories.length + 2;
+                        HorizontalLayout {
+                            alignment: start;
+                            Button {
+                                text: "Add category";
+                                glyph: Glyph.plus;
+                                clicked => { Preferences.add-category(); }
+                            }
                         }
                     }
                 }
                 if root.section == Section.speed: VerticalLayout {
                     padding-top: 22px;
                     spacing: 10px;
-                    Heading { text: "Schedule"; }
-                    Text {
-                        text: "Another limit at set times, for example slower while you work. The first rule that applies counts.";
-                        color: Theme.faint;
-                        font-size: Theme.small;
-                        wrap: word-wrap;
+                    Arrival {
+                        waiting: curtain.down;
+                        place: 1;
+                        VerticalLayout {
+                            spacing: 10px;
+                            Heading { text: "Schedule"; }
+                            Text {
+                                text: "Another limit at set times, for example slower while you work. The first rule that applies counts.";
+                                color: Theme.faint;
+                                font-size: Theme.small;
+                                wrap: word-wrap;
+                            }
+                        }
                     }
-                    for rule[i] in Preferences.rules: Rule {
-                        rule: rule;
-                        index: i;
+                    for rule[i] in Preferences.rules: Arrival {
+                        waiting: curtain.down;
+                        place: i + 2;
+                        Rule {
+                            rule: rule;
+                            index: i;
+                        }
                     }
-                    HorizontalLayout {
-                        alignment: start;
-                        Button {
-                            text: "Add rule";
-                            glyph: Glyph.plus;
-                            clicked => { Preferences.add-rule(); }
+                    Arrival {
+                        waiting: curtain.down;
+                        place: Preferences.rules.length + 2;
+                        HorizontalLayout {
+                            alignment: start;
+                            Button {
+                                text: "Add rule";
+                                glyph: Glyph.plus;
+                                clicked => { Preferences.add-rule(); }
+                            }
                         }
                     }
                 }
                 if root.section == Section.browser: VerticalLayout {
                     padding-top: 14px;
                     spacing: 14px;
-                    GetExtension { }
-                    BrowserKey { }
+                    Arrival {
+                        waiting: curtain.down;
+                        place: 1;
+                        GetExtension { }
+                    }
+                    Arrival {
+                        waiting: curtain.down;
+                        place: 2;
+                        BrowserKey { }
+                    }
                 }
                 if root.section == Section.updates: VerticalLayout {
                     padding-top: 14px;
-                    About { }
+                    Arrival {
+                        waiting: curtain.down;
+                        place: 2;
+                        About { }
+                    }
                 }
             }
         }

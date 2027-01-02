@@ -20,6 +20,7 @@ tauri-build.workspace = true
 abdm-core = { workspace = true, features = ["media"] }
 abdm-integration.workspace = true
 base64.workspace = true
+i-slint-core.workspace = true
 reqwest.workspace = true
 rfd.workspace = true
 serde_json.workspace = true

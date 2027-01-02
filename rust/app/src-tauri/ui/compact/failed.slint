@@ -4,32 +4,42 @@ import { Compact } from "theme.slint";
 import { Button } from "button.slint";
 import { Scroll } from "scroll.slint";
 import { Frame } from "../caption.slint";
-import { CompactWindow, Line, Arriving, Footer } from "frame.slint";
+import { Landing, Ripple } from "../shine.slint";
+import { CompactWindow, Arriving, Footer } from "frame.slint";
 
-// The icon, with a ring that spreads from it once.
+// The icon on a tile, with rings that spread from it once.
 component Alarm inherits Rectangle {
-    property <float> spread: 0;
-    animate spread {
-        delay: 150ms;
-        duration: 650ms;
-        easing: ease-out;
+    width: 46px;
+    height: 46px;
+    Ripple {
+        x: parent.width / 2;
+        y: parent.height / 2;
+        tint: Compact.bad;
+        from: 40px;
+        to: 84px;
     }
-    init => { root.spread = 1; }
-    width: 32px;
-    height: 32px;
-    Rectangle {
-        width: 28px + 22px * root.spread;
-        height: self.width;
-        border-radius: self.width / 2;
-        border-width: 2px;
-        border-color: Compact.bad.with-alpha(0.5 * (1 - root.spread));
-        visible: root.spread < 1;
+    Ripple {
+        x: parent.width / 2;
+        y: parent.height / 2;
+        tint: Compact.bad;
+        from: 40px;
+        to: 66px;
+        after: 380ms;
     }
-    Arriving {
-        Icon {
-            glyph: Glyph.compact-info;
-            size: 32px;
-            tint: Compact.bad;
+    Landing {
+        Rectangle {
+            width: 46px * (0.6 + 0.4 * parent.here);
+            height: self.width;
+            opacity: clamp(parent.here * 1.6, 0, 1);
+            border-radius: self.width * 0.28;
+            background: @linear-gradient(150deg, Compact.bad.with-alpha(0.3) 0%, Compact.bad.with-alpha(0.1) 100%);
+            border-width: 1px;
+            border-color: Compact.bad.with-alpha(0.4);
+            Icon {
+                glyph: Glyph.alert;
+                size: 24px;
+                tint: Compact.bad;
+            }
         }
     }
 }
@@ -60,58 +70,86 @@ export component FailedWindow inherits CompactWindow {
             padding-bottom: 0px;
             HorizontalLayout {
                 vertical-stretch: 0;
-                padding-top: 8px;
-                padding-bottom: 8px;
-                spacing: 16px;
+                padding-top: 2px;
+                padding-bottom: 12px;
+                spacing: 14px;
                 Alarm { cross-axis-self-alignment: center; }
                 VerticalLayout {
                     horizontal-stretch: 1;
                     alignment: center;
                     spacing: 4px;
-                    Text {
-                        text: root.heading;
-                        color: Compact.text;
-                        font-size: Compact.heading;
-                        font-weight: 700;
-                        overflow: elide;
+                    Arriving {
+                        after: 60ms;
+                        from-x: -10px;
+                        height: 21px;
+                        Text {
+                            x: 0;
+                            width: parent.width;
+                            text: root.heading;
+                            color: Compact.strong;
+                            font-size: Compact.heading;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
                     }
-                    Text {
-                        text: root.link;
-                        color: Compact.text.with-alpha(0.8);
-                        overflow: elide;
-                    }
-                }
-            }
-            Line { }
-            Scroll {
-                VerticalLayout {
-                    alignment: start;
-                    padding: 8px;
-                    padding-right: 18px;
-                    Text {
-                        text: root.what-happened;
-                        color: Compact.text;
-                        wrap: word-wrap;
-                    }
-                    Rectangle { height: 8px; }
-                    Text {
-                        text: "Suggestion:";
-                        color: Compact.good;
-                        font-size: Compact.heading;
-                        font-weight: 700;
-                    }
-                    Rectangle { height: 2px; }
-                    Text {
-                        text: root.what-to-do;
-                        color: Compact.text;
-                        wrap: word-wrap;
+                    Arriving {
+                        after: 110ms;
+                        from-x: -10px;
+                        height: 17px;
+                        Text {
+                            x: 0;
+                            width: parent.width;
+                            text: root.link;
+                            color: Compact.text.with-alpha(0.8);
+                            overflow: elide;
+                        }
                     }
                 }
             }
+            Arriving {
+                vertical-stretch: 1;
+                after: 90ms;
+                from-y: 8px;
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: Compact.radius-card;
+                    border-width: 1px;
+                    border-color: Compact.line;
+                    background: Compact.card;
+                    clip: true;
+                    Scroll {
+                        VerticalLayout {
+                            alignment: start;
+                            padding: 12px;
+                            padding-left: 14px;
+                            padding-right: 18px;
+                            Text {
+                                text: root.what-happened;
+                                color: Compact.strong;
+                                wrap: word-wrap;
+                            }
+                            Rectangle { height: 8px; }
+                            Text {
+                                text: "Suggestion:";
+                                color: Compact.good;
+                                font-weight: 700;
+                            }
+                            Rectangle { height: 2px; }
+                            Text {
+                                text: root.what-to-do;
+                                color: Compact.text;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle { height: 12px; }
         }
         Footer {
             if root.way-out != "": Button {
                 text: root.way-out;
+                primary: true;
                 clicked => { root.act(); }
             }
             Rectangle { horizontal-stretch: 1; }

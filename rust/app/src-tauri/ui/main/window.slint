@@ -1,5 +1,5 @@
 // The main window. What it shows comes from the globals in model.slint.
-import { Theme } from "../look.slint";
+import { Theme, Motion } from "../look.slint";
 import { Glyph } from "../glyphs.slint";
 import { Shell, Page, Menus, MenuKind, Downloads, Command, Details } from "model.slint";
 import { TitleBar } from "frame.slint";
@@ -13,12 +13,13 @@ import { MenuLayer, DialogLayer, ToastLayer } from "overlays.slint";
 
 // A page comes in with a small movement.
 component Arriving inherits Rectangle {
-    property <float> here: 0;
-    animate here {
-        duration: 260ms;
-        easing: ease-out;
+    property <float> way: 0;
+    property <float> here: Motion.calm ? 1 : root.way;
+    animate way {
+        duration: Shell.fresh ? 0ms : 280ms;
+        easing: cubic-bezier(0.16, 0.84, 0.3, 1);
     }
-    init => { root.here = 1; }
+    init => { root.way = 1; }
     Rectangle {
         y: (1 - root.here) * 12px;
         opacity: root.here;
@@ -38,6 +39,12 @@ export component MainWindow inherits Window {
     background: Theme.window;
     default-font-family: Theme.text-font;
     default-font-size: Theme.body;
+
+    Timer {
+        interval: 500ms;
+        running: Shell.fresh;
+        triggered => { Shell.fresh = false; }
+    }
 
     public function show-row(row: int) { downloads.show-row(row); }
     public function focus-list() { downloads.focus-list(); }
@@ -99,8 +106,18 @@ export component MainWindow inherits Window {
                 title-bar := TitleBar { }
                 Rectangle {
                     vertical-stretch: 1;
-                    // This page stays: its list keeps its place while another page is shown.
-                    downloads := DownloadsPage { visible: Shell.page == Page.downloads; }
+                    // This page stays: its list keeps its place while another page is shown. It comes back with
+                    // the same movement as the others.
+                    downloads := DownloadsPage {
+                        property <float> here: Shell.page == Page.downloads ? 1 : 0;
+                        animate here {
+                            duration: Shell.page == Page.downloads && !Motion.calm ? 280ms : 0ms;
+                            easing: cubic-bezier(0.16, 0.84, 0.3, 1);
+                        }
+                        visible: Shell.page == Page.downloads;
+                        y: (1 - self.here) * 12px;
+                        opacity: self.here;
+                    }
                     if Shell.page == Page.schedule: Arriving {
                         SchedulePage { }
                     }

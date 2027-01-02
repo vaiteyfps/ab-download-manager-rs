@@ -3,9 +3,17 @@ import { Theme } from "../look.slint";
 // Holds what belongs together.
 export component Panel inherits Rectangle {
     border-radius: Theme.radius-card;
-    background: Theme.surface;
+    background: Theme.raised;
     border-width: 1px;
     border-color: Theme.line;
+    // The upper edge catches the light.
+    if Theme.dark: Rectangle {
+        x: Theme.radius-card;
+        y: 0;
+        width: root.width - 2 * Theme.radius-card;
+        height: 1px;
+        background: @linear-gradient(90deg, Theme.edge.with-alpha(0) 0%, Theme.edge 22%, Theme.edge 78%, Theme.edge.with-alpha(0) 100%);
+    }
 }
 
 // A thin line between two rows of a panel.

@@ -1,0 +1,152 @@
+// The light and the movement that all windows share.
+import { Motion } from "look.slint";
+
+// Light that runs once across something filled when the mouse comes to it.
+export component Sheen inherits Rectangle {
+    in property <bool> lit;
+    // How round its corners are. (A `border-radius` from outside would not reach its clip.)
+    in property <length> curve;
+    property <bool> runs: root.lit && !Motion.calm;
+    border-radius: root.curve;
+    clip: true;
+    accessible-role: none;
+    Rectangle {
+        x: root.runs ? root.width + 12px : -self.width - 12px;
+        width: 64px;
+        // It is slanted, so it has to end before the corners do.
+        background: @linear-gradient(105deg, #ffffff00 20%, #ffffff47 50%, #ffffff00 80%);
+        animate x {
+            // It does not run back.
+            duration: root.runs ? 620ms : 0ms;
+            easing: cubic-bezier(0.3, 0.3, 0.4, 1);
+        }
+    }
+}
+
+// Light that runs along a progress again and again, and its bright head. It covers what is done.
+export component Current inherits Rectangle {
+    // 0 to 1: where the light is.
+    in property <float> phase;
+    in property <bool> moving;
+    in property <length> curve;
+    border-radius: root.curve;
+    clip: true;
+    accessible-role: none;
+    // The fill is a little round: lighter above, darker below.
+    Rectangle {
+        background: @linear-gradient(180deg, #ffffff4d 0%, #ffffff12 45%, #00000000 55%, #00000024 100%);
+    }
+    if root.moving && root.phase > 0: Rectangle {
+        width: 96px;
+        x: root.phase * (root.width + self.width) - self.width;
+        background: @linear-gradient(90deg, #ffffff00 0%, #ffffff66 50%, #ffffff00 100%);
+    }
+    if root.moving: Rectangle {
+        width: min(root.width, 34px);
+        x: root.width - self.width;
+        // On a short piece it would be all there is.
+        background: @linear-gradient(90deg, #ffffff00 0%, #ffffff.with-alpha(0.45 * min(1, root.width / 90px)) 100%);
+    }
+}
+
+// A dot that says something is going on: rings spread from it.
+export component Beat inherits Rectangle {
+    in property <color> tint;
+    in property <bool> moving;
+    in property <length> size: 7px;
+    // The rings grow slowly, and ten steps a second are enough. It is only set when it is another one,
+    // or Slint would paint it again in every picture.
+    property <float> step: root.moving ? floor(Motion.wave(1700ms) * 17) / 17 : 0;
+    property <float> phase;
+    changed step => { root.phase = root.step; }
+    width: root.size;
+    height: root.size;
+    accessible-role: none;
+    if root.phase > 0: Rectangle {
+        width: root.size * (1 + 1.5 * root.phase);
+        height: self.width;
+        border-radius: self.width / 2;
+        background: root.tint.with-alpha(0.42 * (1 - root.phase) * (1 - root.phase));
+    }
+    Rectangle {
+        border-radius: root.size / 2;
+        background: root.tint;
+        animate background { duration: Motion.slow; }
+    }
+}
+
+// What is in it can land with a little bounce when it is created: it follows `here`.
+export component Landing inherits Rectangle {
+    in property <duration> after;
+    // 0 to 1, and for a moment a little more.
+    out property <float> here: Motion.calm ? 1 : root.way;
+    property <float> way: 0;
+    animate way {
+        delay: root.after;
+        duration: 460ms;
+        easing: cubic-bezier(0.3, 1.5, 0.5, 1);
+    }
+    init => { root.way = 1; }
+}
+
+// Sparks that fly out of the middle once, when something is done: fast at first, then they fall
+// and go out.
+export component Sparks inherits Rectangle {
+    in property <[color]> colors;
+    // How far they fly.
+    in property <length> reach: 46px;
+    property <int> count: 18;
+    property <float> gone: 0;
+    animate gone {
+        delay: 200ms;
+        duration: 900ms;
+        easing: linear;
+    }
+    property <float> flown: 1 - (1 - root.gone) * (1 - root.gone) * (1 - root.gone);
+    init => { root.gone = 1; }
+    width: 0px;
+    height: 0px;
+    accessible-role: none;
+    if !Motion.calm && root.gone > 0 && root.gone < 1: Rectangle {
+        for i in root.count: Rectangle {
+            // No two of them fly equally far, and every other one is small.
+            property <angle> way: (i + 0.5 * Math.mod(i * 7, 3) / 3) * 360deg / root.count;
+            property <length> far: root.reach * (0.55 + 0.45 * Math.mod(i * 5, 7) / 6) * root.flown;
+            property <length> size: (Math.mod(i, 2) == 0 ? 6px : 4px) * (1 - 0.5 * root.gone);
+            x: Math.cos(self.way) * self.far - self.size / 2;
+            y: Math.sin(self.way) * self.far + 18px * root.gone * root.gone - self.size / 2;
+            width: self.size;
+            height: self.size;
+            border-radius: self.size / 2;
+            background: root.colors[Math.mod(i, root.colors.length)];
+            opacity: min(1, 2.5 * (1 - root.gone));
+        }
+    }
+}
+
+// Rings that spread from something once.
+export component Ripple inherits Rectangle {
+    in property <color> tint;
+    in property <length> from;
+    in property <length> to;
+    in property <duration> after: 150ms;
+    property <float> spread: 0;
+    animate spread {
+        delay: root.after;
+        duration: 800ms;
+        easing: cubic-bezier(0.16, 0.7, 0.3, 1);
+    }
+    init => { root.spread = 1; }
+    width: 0px;
+    height: 0px;
+    accessible-role: none;
+    if !Motion.calm && root.spread > 0 && root.spread < 1: Rectangle {
+        x: -self.width / 2;
+        y: -self.height / 2;
+        width: root.from + (root.to - root.from) * root.spread;
+        height: self.width;
+        border-radius: self.width / 2;
+        border-width: 2px;
+        border-color: root.tint.with-alpha(0.6 * (1 - root.spread));
+    }
+}

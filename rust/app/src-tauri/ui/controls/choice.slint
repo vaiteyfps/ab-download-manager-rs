@@ -15,6 +15,17 @@ export component Switch inherits Pressable {
     accessible-checked: root.checked;
     clicked => { root.toggled(!root.checked); }
 
+    property <float> halo: root.has-hover ? 1 : 0;
+    animate halo {
+        duration: Motion.normal;
+        easing: ease-out;
+    }
+    if root.halo > 0: Rectangle {
+        width: root.width + 6px * root.halo;
+        height: root.height + 6px * root.halo;
+        border-radius: self.height / 2;
+        background: (root.checked ? Theme.accent : Theme.faint).with-alpha(0.16 * root.halo);
+    }
     Rectangle {
         border-radius: 12px;
         background: root.has-hover ? Theme.surface-3.brighter(0.15) : Theme.surface-3;
@@ -27,6 +38,10 @@ export component Switch inherits Pressable {
         background: Theme.gradient;
         opacity: root.checked ? (root.enabled ? 1 : 0.4) : 0;
         animate opacity { duration: Motion.normal; }
+        Rectangle {
+            border-radius: 12px;
+            background: @linear-gradient(180deg, #ffffff38 0%, #ffffff00 55%, #00000018 100%);
+        }
     }
     knob := Rectangle {
         width: root.pressed ? 20px : 16px;
@@ -61,18 +76,36 @@ export component Tick inherits Pressable {
     HorizontalLayout {
         spacing: 10px;
         cross-axis-alignment: center;
-        Rectangle {
+        // It fills from the middle, and the tick is drawn from its left end to its right one.
+        cell := Rectangle {
+            property <float> here: root.checked ? 1 : 0;
+            animate here {
+                duration: Motion.normal;
+                easing: ease-out;
+            }
             width: 20px;
             height: 20px;
             border-radius: 6px;
-            background: root.checked ? Theme.gradient : root.has-hover ? Theme.hover : transparent;
-            border-width: root.checked ? 0px : 1.5px;
-            border-color: root.has-hover ? Theme.accent-ink : Theme.faint;
-            Icon {
-                glyph: Glyph.check;
-                tint: #ffffff;
-                opacity: root.checked ? 1 : 0;
-                animate opacity { duration: Motion.quick; }
+            background: root.has-hover ? Theme.hover : transparent;
+            border-width: 1.5px;
+            border-color: root.has-hover || root.checked ? Theme.accent-ink : Theme.faint;
+            animate border-color { duration: Motion.quick; }
+            if cell.here > 0: Rectangle {
+                width: 20px * (0.5 + 0.5 * cell.here);
+                height: self.width;
+                border-radius: 6px;
+                background: Theme.gradient-fill;
+                opacity: cell.here;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * clamp(cell.here * 1.4 - 0.4, 0, 1);
+                    clip: true;
+                    Icon {
+                        x: (20px - self.width) / 2;
+                        glyph: Glyph.check;
+                        tint: #ffffff;
+                    }
+                }
             }
         }
         if root.text != "": Text {
@@ -95,8 +128,10 @@ export component Segments inherits Rectangle {
     callback chosen(index: int);
 
     width: root.option-width * root.options.length + 6px;
+    property <length> curve: Theme.classic ? 7px : 18px;
+
     height: 36px;
-    border-radius: 18px;
+    border-radius: root.curve;
     background: Theme.surface-2;
     border-width: 1px;
     border-color: Theme.line;
@@ -107,9 +142,16 @@ export component Segments inherits Rectangle {
         x: 3px + root.current * root.option-width;
         width: root.option-width;
         height: 30px;
-        border-radius: 15px;
-        background: Theme.gradient;
+        border-radius: root.curve - 3px;
+        background: Theme.gradient-fill;
         opacity: root.enabled ? 1 : 0.4;
+        drop-shadow-color: Theme.accent.with-alpha(root.enabled ? 0.3 : 0);
+        drop-shadow-blur: 10px;
+        drop-shadow-offset-y: 2px;
+        Rectangle {
+            border-radius: parent.border-radius;
+            background: @linear-gradient(180deg, #ffffff38 0%, #ffffff0a 46%, #00000000 54%, #0000001a 100%);
+        }
         animate x {
             duration: 300ms;
             easing: spring(0.1);
@@ -120,7 +162,7 @@ export component Segments inherits Rectangle {
         y: 3px;
         width: root.option-width;
         height: 30px;
-        ring-radius: 15px;
+        ring-radius: root.curve - 3px;
         label: option;
         enabled: root.enabled;
         accessible-role: radio-button;
@@ -158,7 +200,7 @@ export component Stepper inherits Rectangle {
 
     width: 116px;
     height: 36px;
-    border-radius: 18px;
+    border-radius: Theme.classic ? 6px : 18px;
     background: Theme.surface-2;
     border-width: 1px;
     border-color: keys.has-focus ? Theme.accent-ink : Theme.line-2;
@@ -235,7 +277,7 @@ export component Days inherits HorizontalLayout {
     for on[i] in root.days: Pressable {
         width: 44px;
         height: 32px;
-        ring-radius: 16px;
+        ring-radius: Theme.classic ? 6px : 16px;
         label: ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][i];
         enabled: root.enabled;
         accessible-role: checkbox;
@@ -243,11 +285,28 @@ export component Days inherits HorizontalLayout {
         accessible-checked: on;
         clicked => { root.toggled(i); }
         Rectangle {
-            border-radius: 16px;
-            background: on ? Theme.accent.with-alpha(root.enabled ? 1 : 0.4) : parent.has-hover ? Theme.hover : Theme.surface-2;
+            border-radius: Theme.classic ? 6px : 16px;
+            background: parent.has-hover ? Theme.surface-3 : Theme.surface-2;
             border-width: 1px;
-            border-color: on ? transparent : Theme.line-2;
-            animate background { duration: Motion.quick; }
+            border-color: parent.has-hover ? Theme.accent.with-alpha(0.6) : Theme.line-2;
+            animate background, border-color { duration: Motion.quick; }
+            // It fills from the middle.
+            Rectangle {
+                property <float> here: on ? 1 : 0;
+                animate here {
+                    duration: Motion.normal;
+                    easing: ease-out;
+                }
+                width: parent.width * (0.6 + 0.4 * self.here);
+                height: parent.height * (0.6 + 0.4 * self.here);
+                border-radius: parent.border-radius;
+                background: Theme.gradient-fill;
+                opacity: self.here * (root.enabled ? 1 : 0.4);
+                Rectangle {
+                    border-radius: parent.border-radius;
+                    background: @linear-gradient(180deg, #ffffff38 0%, #ffffff00 55%);
+                }
+            }
         }
         Text {
             text: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][i];

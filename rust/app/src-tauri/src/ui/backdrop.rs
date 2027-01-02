@@ -1,9 +1,18 @@
-//! Soft light in the accent colours, behind the content of the main window.
+//! Soft light in the accent colours, behind the content of the windows.
 //!
 //! A gradient would show steps there, because only a few shades lie between its two ends. So the
 //! light is painted once, pixel by pixel, with a little noise that hides them.
 
 use slint::{Color, Image, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer};
+use std::cell::RefCell;
+
+/// What the light of the small windows was painted for: the surface, both accents, dark or light, and the scale.
+type Surroundings = (Color, Color, Color, bool, f32);
+
+thread_local! {
+    /// The small windows share their light.
+    static SMALL: RefCell<Option<(Surroundings, Image)>> = const { RefCell::new(None) };
+}
 
 /// The colours of the main window.
 pub(super) struct Colours {
@@ -46,6 +55,27 @@ impl Lights {
             Light { colour: accent_2, x: 250.0, y: 260.0, reach: 210.0, strength: 0.2 * k },
         ];
         paint((470.0, 198.0), scale, &panel, Some(surface))
+    }
+
+    /// Of a small window around a download: it falls in from above. It is only painted once for all of them.
+    pub(super) fn small(window: Color, accent: Color, accent_2: Color, dark: bool, scale: f32) -> Image {
+        let surroundings = (window, accent, accent_2, dark, scale);
+        let painted = SMALL.with_borrow(|last| last.as_ref().filter(|last| last.0 == surroundings).map(|last| last.1.clone()));
+        painted.unwrap_or_else(|| {
+            let strength = if dark { 1.0 } else { 0.55 };
+            let lights = [
+                Light { colour: accent, x: 40.0, y: -70.0, reach: 300.0, strength: 0.34 * strength },
+                Light { colour: accent_2, x: 330.0, y: -150.0, reach: 290.0, strength: 0.34 * strength },
+            ];
+            let light = paint((620.0, 230.0), scale, &lights, Some(window));
+            SMALL.set(Some((surroundings, light.clone())));
+            light
+        })
+    }
+
+    /// No small window is open any more, so nobody needs their light.
+    pub(super) fn forget_small() {
+        SMALL.set(None);
     }
 }
 
@@ -113,6 +143,21 @@ fn noise(x: f32, y: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_windows_share_their_light() {
+        let (dark, violet, cyan) = (Color::from_rgb_u8(20, 20, 28), Color::from_rgb_u8(139, 92, 246), Color::from_rgb_u8(34, 211, 238));
+        let pixels = |light: &Image| light.to_rgb8().unwrap().as_slice().as_ptr();
+        // All of them stay, so that no two can be at the same place.
+        let first = Lights::small(dark, violet, cyan, true, 1.0);
+        let same = Lights::small(dark, violet, cyan, true, 1.0);
+        let larger = Lights::small(dark, violet, cyan, true, 1.5);
+        Lights::forget_small();
+        let new = Lights::small(dark, violet, cyan, true, 1.5);
+        assert_eq!(pixels(&first), pixels(&same));
+        assert_ne!(pixels(&first), pixels(&larger));
+        assert_ne!(pixels(&larger), pixels(&new));
+    }
 
     #[test]
     fn light_fades_into_the_surface() {

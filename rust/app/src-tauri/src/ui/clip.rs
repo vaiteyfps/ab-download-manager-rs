@@ -38,6 +38,7 @@ pub(super) fn show(offer: Offer) {
         open.window.set_heading(heading.into());
         open.window.set_kind(kind);
         open.window.set_host(offer.host.into());
+        open.window.set_number(open.window.get_number().wrapping_add(1));
         open.closing.start(TimerMode::SingleShot, LASTS, hide);
     });
 }
@@ -58,6 +59,7 @@ fn create() -> Option<Open> {
             }
         });
     });
+    window.set_lasts(i64::try_from(LASTS.as_millis()).unwrap_or(i64::MAX));
     // It waits while the mouse is on it.
     window::listen(&window, |event| {
         OPEN.with_borrow(|open| match (event, open) {

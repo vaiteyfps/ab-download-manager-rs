@@ -1,18 +1,35 @@
 // What floats above the pages of the main window: menus, questions and short news.
 import { Theme, Motion } from "../look.slint";
 import { Glyph, Icon } from "../glyphs.slint";
-import { Pressable, Button, ButtonKind, Tick } from "../controls.slint";
+import { Button, ButtonKind, Tick } from "../controls.slint";
+import { Ripple } from "../shine.slint";
+import { Curtain, Turn, EdgeLight, Tile, Mark } from "../parts.slint";
 import { Shell, Command, Menus, MenuEntry, MenuKind, Dialogs, Toasts } from "model.slint";
 
 component MenuRow inherits Rectangle {
     in property <MenuEntry> entry;
     in property <bool> current;
+    // It comes in when its turn is up.
+    in property <bool> waiting;
+    in property <duration> after;
+    // The Classic look is denser, like the menus of Windows.
+    property <length> high: Theme.classic ? 28px : 36px;
+    // The light of the menu is on it, and begins here.
+    out property <bool> lit: root.current && !root.entry.disabled;
+    out property <length> lit-from: root.height - root.high;
     out property <bool> has-hover: touch.has-hover;
     callback chosen();
     property <color> ink: root.entry.disabled ? Theme.faint.with-alpha(0.7) : root.entry.danger ? Theme.bad : Theme.text;
+    property <float> here: Motion.calm ? 1 : root.way;
+    property <float> way: root.waiting ? 0 : 1;
+    animate way {
+        delay: root.waiting ? 0ms : root.after;
+        duration: root.waiting ? 0ms : 180ms;
+        easing: cubic-bezier(0.16, 0.84, 0.3, 1);
+    }
+    // See `Turn`.
+    changed way => { }
 
-    // The Classic look is denser, like the menus of Windows.
-    property <length> high: Theme.classic ? 28px : 36px;
     height: root.entry.apart ? root.high + 9px : root.high;
     accessible-role: button;
     accessible-label: root.entry.title;
@@ -25,13 +42,15 @@ component MenuRow inherits Rectangle {
         x: 10px;
         width: root.width - 20px;
         height: 1px;
+        opacity: root.here;
         background: Theme.line;
     }
     Rectangle {
-        y: root.height - self.height;
+        y: root.height - self.height - (1 - root.here) * 6px;
         height: root.high;
-        border-radius: Theme.classic ? 5px : 9px;
-        background: touch.pressed ? Theme.press : root.current && !root.entry.disabled ? (root.entry.danger ? Theme.bad.with-alpha(0.14) : Theme.hover) : transparent;
+        opacity: root.here;
+        border-radius: Theme.classic ? 4px : 9px;
+        background: touch.pressed ? Theme.press : transparent;
         touch := TouchArea {
             enabled: !root.entry.disabled;
             clicked => { root.chosen(); }
@@ -43,7 +62,7 @@ component MenuRow inherits Rectangle {
             cross-axis-alignment: center;
             Icon {
                 glyph: root.entry.glyph;
-                tint: root.entry.disabled || root.entry.danger ? root.ink : root.entry.checked ? Theme.accent-ink : Theme.muted;
+                tint: root.entry.disabled || root.entry.danger ? root.ink : root.entry.checked || root.lit ? Theme.accent-ink : Theme.muted;
             }
             Text {
                 text: root.entry.title;
@@ -54,17 +73,26 @@ component MenuRow inherits Rectangle {
             }
             if root.entry.shortcut != "": Text {
                 text: root.entry.shortcut;
-                color: Theme.faint;
+                color: root.lit ? Theme.muted : Theme.faint;
                 font-size: Theme.small;
             }
             if root.entry.checked: Icon {
                 glyph: Glyph.check;
                 tint: Theme.accent-ink;
             }
-            if root.entry.opens != MenuKind.none: Icon {
-                glyph: Glyph.chevron-right;
-                size: 12px;
-                tint: Theme.faint;
+            if root.entry.opens != MenuKind.none: Rectangle {
+                width: 12px;
+                // It points to where the next menu comes from.
+                Icon {
+                    x: root.lit && !Motion.calm ? 3px : 0px;
+                    glyph: Glyph.chevron-right;
+                    size: 12px;
+                    tint: root.lit ? Theme.accent-ink : Theme.faint;
+                    animate x {
+                        duration: Motion.quick;
+                        easing: ease-out;
+                    }
+                }
             }
         }
     }
@@ -75,9 +103,39 @@ export component MenuLayer inherits Rectangle {
     property <bool> open: Menus.kind != MenuKind.none;
     property <MenuKind> kind: Menus.kind;
     property <int> current: -1;
-    // Just opened: nothing of it is to be seen yet.
-    property <bool> fresh: true;
-    property <float> here: root.fresh ? 0 : 1;
+    // Nothing of it is to be seen yet.
+    property <bool> waiting: !root.open || curtain.down;
+    property <float> here: Motion.calm ? 1 : root.way;
+    property <float> way: root.waiting ? 0 : 1;
+    animate way {
+        duration: root.waiting ? 0ms : Motion.normal;
+        easing: cubic-bezier(0.16, 0.84, 0.3, 1);
+    }
+    changed way => { }
+    // It was behind an entry of the menu before, and comes from that side.
+    property <bool> deeper;
+
+    // The light under the mouse or the arrow keys. It glides from row to row. When it was gone, it comes
+    // up at once where it is needed.
+    property <bool> shines;
+    // No row of this menu has been lit yet.
+    property <bool> unlit: true;
+    property <bool> glides;
+    property <bool> warns;
+    property <length> lit-y;
+    property <float> glow: root.shines ? 1 : 0;
+    animate glow { duration: Motion.quick; }
+    animate lit-y {
+        duration: root.glides && !Motion.calm ? 140ms : 0ms;
+        easing: ease-out;
+    }
+    function shine(at: length, warns: bool) {
+        root.glides = !root.unlit && root.glow > 0.05;
+        root.unlit = false;
+        root.lit-y = at;
+        root.warns = warns;
+        root.shines = true;
+    }
 
     function choose(row: int) {
         let entry = Menus.entries[row];
@@ -85,6 +143,7 @@ export component MenuLayer inherits Rectangle {
             return;
         }
         if (entry.opens != MenuKind.none) {
+            root.deeper = true;
             Menus.open(entry.opens);
         } else {
             root.close();
@@ -92,35 +151,38 @@ export component MenuLayer inherits Rectangle {
         }
     }
     function close() {
+        root.deeper = false;
         Menus.open(MenuKind.none);
         root.closed();
     }
     changed kind => {
-        root.fresh = true;
         root.current = -1;
+        root.shines = false;
+        root.unlit = true;
         if (root.open) {
             keys.focus();
-            grow.running = true;
+            curtain.lower();
         }
     }
-    grow := Timer {
-        interval: 1ms;
-        running: false;
-        triggered => {
-            self.running = false;
-            root.fresh = false;
+    changed current => {
+        if (root.current < 0 || Menus.entries[root.current].disabled) {
+            root.shines = false;
         }
     }
-    animate here {
-        duration: root.fresh ? 0ms : 170ms;
-        easing: cubic-bezier(0.2, 0.9, 0.3, 1);
-    }
+    curtain := Curtain { }
+    // How high it will be. To find that out its rows are made, so that they are there before the curtain
+    // rises.
+    property <length> high: column.min-height;
+    changed high => { }
 
     visible: root.open;
-    TouchArea {
+    // A press beside it closes it. It is over only when the button is let go, or what is below would
+    // be pressed as well. That is welcome for another menu: of the menu bar, or with the right button.
+    beside := TouchArea {
+        property <bool> is-on-bar: Theme.classic && self.mouse-y >= 38px && self.mouse-y < 64px;
         enabled: root.open;
         pointer-event(event) => {
-            if (event.kind == PointerEventKind.down) {
+            if (event.kind == (event.button != PointerEventButton.left || self.is-on-bar ? PointerEventKind.down : PointerEventKind.up)) {
                 root.close();
             }
         }
@@ -147,14 +209,19 @@ export component MenuLayer inherits Rectangle {
         }
     }
     panel := Rectangle {
+        property <length> curve: Theme.classic ? 6px : 14px;
         // Below and to the right of the place it was opened at, as far as there is room.
-        x: clamp(Menus.kind == MenuKind.sort ? Menus.at.x - self.width : Menus.at.x, 8px, root.width - self.width - 8px);
-        y: clamp(Menus.at.y, 8px, root.height - self.height - 8px) - (1 - root.here) * 8px;
+        x: clamp(Menus.kind == MenuKind.sort ? Menus.at.x - self.width : Menus.at.x, 8px, root.width - self.width - 8px) + (root.deeper ? (1 - root.here) * 12px : 0px);
+        y: clamp(Menus.at.y, 8px, root.height - root.high - 8px) - (root.deeper ? 0px : (1 - root.here) * 8px);
         width: max(236px, column.min-width);
-        height: column.min-height;
-        opacity: root.here;
-        border-radius: Theme.classic ? 8px : 14px;
-        background: Theme.floating;
+        // It rolls down.
+        height: root.high * (root.deeper ? 1 : 0.72 + 0.28 * root.here);
+        clip: root.here < 1;
+        // What is below it does not shine through for long. It is gone as soon as somebody presses
+        // beside it.
+        opacity: beside.pressed && !beside.is-on-bar ? 0 : min(1, 1.7 * root.here);
+        border-radius: self.curve;
+        background: @linear-gradient(180deg, Theme.floating.mix(Theme.accent, Theme.dark ? 0.95 : 1) 0%, Theme.floating 100%);
         border-width: 1px;
         border-color: Theme.line-2;
         drop-shadow-color: Theme.shadow.transparentize(1 - root.here);
@@ -162,14 +229,45 @@ export component MenuLayer inherits Rectangle {
         drop-shadow-offset-y: 12px;
         accessible-role: list;
         TouchArea { }
+        if !Theme.classic: EdgeLight {
+            x: panel.curve;
+            y: 0;
+            width: parent.width - 2 * self.x;
+            from: Theme.dark ? Theme.edge : Theme.accent.with-alpha(0.35);
+        }
+        if root.glow > 0 && !root.unlit: Rectangle {
+            x: 6px;
+            y: root.lit-y;
+            width: parent.width - 12px;
+            height: Theme.classic ? 28px : 36px;
+            opacity: root.glow;
+            border-radius: Theme.classic ? 4px : 9px;
+            background: root.warns ? Theme.bad.with-alpha(0.14) : Theme.classic ? #d5e7f9 : Theme.accent.with-alpha(Theme.dark ? 0.22 : 0.1);
+            border-width: 1px;
+            border-color: root.warns ? Theme.bad.with-alpha(0.3) : Theme.classic ? #a9cbec : Theme.accent-ink.with-alpha(Theme.dark ? 0.26 : 0.18);
+            animate background, border-color { duration: Motion.quick; }
+            if !Theme.classic: Rectangle {
+                x: 0;
+                width: 3px;
+                height: 16px;
+                border-radius: 1.5px;
+                background: root.warns ? Theme.bad : @linear-gradient(180deg, Theme.accent 0%, Theme.accent-2 100%);
+            }
+        }
         column := VerticalLayout {
+            y: 0;
+            height: root.high;
             padding: 6px;
             if Menus.title != "": HorizontalLayout {
                 height: 30px;
                 padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                Mark { height: 11px; }
                 Text {
                     text: Menus.title;
-                    vertical-alignment: center;
+                    horizontal-stretch: 1;
                     color: Theme.faint;
                     font-size: Theme.small;
                     font-weight: 600;
@@ -178,12 +276,19 @@ export component MenuLayer inherits Rectangle {
             for entry[i] in Menus.entries: MenuRow {
                 entry: entry;
                 current: root.current == i;
+                waiting: root.waiting;
+                after: min(i, 12) * 14ms;
                 chosen => { root.choose(i); }
                 changed has-hover => {
                     if (self.has-hover) {
                         root.current = i;
                     } else if (root.current == i) {
                         root.current = -1;
+                    }
+                }
+                changed lit => {
+                    if (self.lit) {
+                        root.shine(self.y + self.lit-from, entry.danger);
                     }
                 }
             }
@@ -210,11 +315,15 @@ component Edge inherits Rectangle {
 export component DialogLayer inherits Rectangle {
     callback closed();
     property <bool> open: Dialogs.open;
-    property <float> here: root.open ? 1 : 0;
-    animate here {
+    property <float> here: !Motion.calm ? root.way : root.open ? 1 : 0;
+    property <float> way: root.open ? 1 : 0;
+    animate way {
         duration: root.open ? 260ms : 130ms;
         easing: cubic-bezier(0.2, 0.9, 0.3, 1);
     }
+    // Its parts come in one after the other. They go back as soon as nothing of it is to be seen.
+    property <bool> waiting: !root.open && root.here <= 0;
+    property <color> tint: Dialogs.question.danger ? Theme.bad : Theme.accent-ink;
     function answer(yes: bool) {
         Dialogs.answered(yes);
         root.closed();
@@ -246,13 +355,14 @@ export component DialogLayer inherits Rectangle {
             }
             reject
         }
-        Rectangle {
+        sheet := Rectangle {
+            property <length> curve: Theme.classic ? 8px : 20px;
             width: 440px;
             height: content.min-height;
             y: (parent.height - self.height) * 0.42 + (1 - root.here) * 18px;
-            opacity: root.here;
-            border-radius: 20px;
-            background: Theme.floating;
+            opacity: min(1, 1.7 * root.here);
+            border-radius: self.curve;
+            background: @linear-gradient(180deg, Theme.floating.mix(root.tint, Theme.dark ? 0.93 : 0.97) 0%, Theme.floating 46%);
             border-width: 1px;
             border-color: Theme.line-2;
             drop-shadow-color: Theme.shadow.transparentize(1 - root.here);
@@ -261,6 +371,14 @@ export component DialogLayer inherits Rectangle {
             accessible-role: groupbox;
             accessible-label: Dialogs.question.title;
             TouchArea { }
+            EdgeLight {
+                x: sheet.curve;
+                y: 0;
+                width: parent.width - 2 * self.x;
+                height: 2px;
+                from: Dialogs.question.danger ? Theme.bad : Theme.accent;
+                to: Dialogs.question.danger ? Theme.bad : Theme.accent-2;
+            }
             content := VerticalLayout {
                 padding: 24px;
                 spacing: 20px;
@@ -270,54 +388,72 @@ export component DialogLayer inherits Rectangle {
                     Rectangle {
                         width: 48px;
                         height: 48px;
-                        border-radius: 15px;
-                        background: (Dialogs.question.danger ? Theme.bad : Theme.accent).with-alpha(0.15);
-                        Icon {
-                            glyph: Dialogs.question.glyph;
-                            size: 24px;
-                            tint: Dialogs.question.danger ? Theme.bad : Theme.accent-ink;
+                        if root.open: Ripple {
+                            x: 24px;
+                            y: 24px;
+                            tint: root.tint;
+                            from: 44px;
+                            to: 92px;
+                        }
+                        Turn {
+                            waiting: root.waiting;
+                            from-y: 10px;
+                            Tile {
+                                glyph: Dialogs.question.glyph;
+                                tint: root.tint;
+                            }
                         }
                     }
-                    VerticalLayout {
+                    Turn {
                         horizontal-stretch: 1;
-                        spacing: 6px;
-                        Text {
-                            text: Dialogs.question.title;
-                            // The name of a file can be one long word.
-                            min-width: 0px;
-                            color: Theme.text;
-                            font-size: 17px;
-                            font-weight: 600;
-                            wrap: word-wrap;
-                        }
-                        Text {
-                            text: Dialogs.question.text;
-                            min-width: 0px;
-                            color: Theme.muted;
-                            font-size: Theme.body;
-                            wrap: word-wrap;
-                        }
-                        if Dialogs.question.option != "": VerticalLayout {
-                            padding-top: 10px;
-                            Tick {
-                                text: Dialogs.question.option;
-                                checked: Dialogs.option;
-                                toggled(on) => { Dialogs.option = on; }
+                        waiting: root.waiting;
+                        after: 40ms;
+                        from-y: 10px;
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: Dialogs.question.title;
+                                // The name of a file can be one long word.
+                                min-width: 0px;
+                                color: Theme.text;
+                                font-size: 17px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: Dialogs.question.text;
+                                min-width: 0px;
+                                color: Theme.muted;
+                                font-size: Theme.body;
+                                wrap: word-wrap;
+                            }
+                            if Dialogs.question.option != "": VerticalLayout {
+                                padding-top: 10px;
+                                Tick {
+                                    text: Dialogs.question.option;
+                                    checked: Dialogs.option;
+                                    toggled(on) => { Dialogs.option = on; }
+                                }
                             }
                         }
                     }
                 }
-                HorizontalLayout {
-                    spacing: 10px;
-                    alignment: end;
-                    if Dialogs.question.no != "": Button {
-                        text: Dialogs.question.no;
-                        clicked => { root.answer(false); }
-                    }
-                    Button {
-                        text: Dialogs.question.yes;
-                        kind: Dialogs.question.danger ? ButtonKind.danger : ButtonKind.primary;
-                        clicked => { root.answer(true); }
+                Turn {
+                    waiting: root.waiting;
+                    after: 80ms;
+                    from-y: 10px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: end;
+                        if Dialogs.question.no != "": Button {
+                            text: Dialogs.question.no;
+                            clicked => { root.answer(false); }
+                        }
+                        Button {
+                            text: Dialogs.question.yes;
+                            kind: Dialogs.question.danger ? ButtonKind.danger : ButtonKind.primary;
+                            clicked => { root.answer(true); }
+                        }
                     }
                 }
             }
@@ -326,22 +462,46 @@ export component DialogLayer inherits Rectangle {
     Edge { reached => { keys.focus(); } }
 }
 
-// Short news at the bottom of the window. They leave by themselves.
+// Short news at the bottom of the window. They leave by themselves, but not from under the mouse.
 export component ToastLayer inherits Rectangle {
     property <int> number: Toasts.number;
     property <bool> shown;
+    property <bool> held: touch.has-hover;
+    property <duration> lasts: Toasts.bad ? 6s : 2.8s;
+    property <color> tint: Toasts.bad ? #fb7185 : #34d399;
+    property <length> curve: Theme.classic ? 8px : 23px;
     property <float> up: root.shown ? 1 : 0;
     animate up {
-        duration: 400ms;
+        duration: Motion.slow;
         easing: spring(0.15);
+    }
+    // How much of its time is left.
+    property <float> left: curtain.down || root.held ? 1 : 0;
+    animate left { duration: curtain.down || Motion.calm ? 0ms : root.held ? 200ms : root.lasts; }
+    // See `Turn`.
+    changed left => { }
+    curtain := Curtain { }
+    function count-down() {
+        leave.start();
+        // It may be running for the news before.
+        leave.restart();
     }
     changed number => {
         root.shown = true;
-        leave.running = false;
-        leave.running = true;
+        curtain.lower();
+        if (!root.held) {
+            root.count-down();
+        }
+    }
+    changed held => {
+        if (root.held) {
+            leave.stop();
+        } else if (root.shown) {
+            root.count-down();
+        }
     }
     leave := Timer {
-        interval: Toasts.bad ? 6s : 2.8s;
+        interval: root.lasts;
         running: false;
         triggered => {
             self.running = false;
@@ -350,11 +510,12 @@ export component ToastLayer inherits Rectangle {
     }
     visible: root.up > 0.01;
     Rectangle {
+        property <color> ground: Theme.oled ? #1d1d21 : Theme.blood ? #3a1f2b : Theme.dark ? #262c3d : #1c2136;
         y: root.height - (self.height + 20px) * root.up;
         width: min(content.preferred-width, root.width - 80px);
         height: 46px;
-        border-radius: 23px;
-        background: Theme.dark ? #262c3d : #1c2136;
+        border-radius: root.curve;
+        background: @linear-gradient(180deg, self.ground.mix(#ffffff, 0.93) 0%, self.ground 100%);
         border-width: 1px;
         border-color: #ffffff22;
         drop-shadow-color: Theme.shadow;
@@ -362,22 +523,60 @@ export component ToastLayer inherits Rectangle {
         drop-shadow-offset-y: 10px;
         accessible-role: text;
         accessible-label: Toasts.text;
-        TouchArea { clicked => { root.shown = false; } }
+        touch := TouchArea { clicked => { root.shown = false; } }
+        EdgeLight {
+            x: root.curve;
+            y: 0;
+            width: parent.width - 2 * self.x;
+            from: #ffffff3d;
+        }
+        // It runs out with its time.
+        if !Motion.calm && root.left > 0: Rectangle {
+            x: root.curve;
+            y: parent.height - 3px;
+            width: (parent.width - 2 * root.curve) * root.left;
+            height: 2px;
+            border-radius: 1px;
+            background: @linear-gradient(90deg, root.tint.with-alpha(0.25) 0%, root.tint 100%);
+        }
+        if root.shown && !curtain.down: Ripple {
+            x: 23px;
+            y: 23px;
+            tint: root.tint;
+            from: 26px;
+            to: 44px;
+            after: 180ms;
+        }
         content := HorizontalLayout {
-            padding-left: 16px;
+            padding-left: 9px;
             padding-right: 20px;
-            spacing: 10px;
+            spacing: 11px;
             cross-axis-alignment: center;
-            Icon {
-                glyph: Toasts.glyph;
-                tint: Toasts.bad ? #fb7185 : #34d399;
+            Rectangle {
+                width: 28px;
+                height: 28px;
+                border-radius: Theme.classic ? 6px : 14px;
+                background: root.tint.with-alpha(0.2);
+                border-width: 1px;
+                border-color: root.tint.with-alpha(0.34);
+                Icon {
+                    glyph: Toasts.glyph;
+                    tint: root.tint;
+                }
             }
-            Text {
-                text: Toasts.text;
-                color: #f4f5fa;
-                font-size: Theme.body;
-                font-weight: 500;
-                overflow: elide;
+            Turn {
+                horizontal-stretch: 1;
+                waiting: curtain.down;
+                after: 60ms;
+                from-x: 8px;
+                Text {
+                    text: Toasts.text;
+                    color: #f4f5fa;
+                    font-size: Theme.body;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
             }
         }
     }

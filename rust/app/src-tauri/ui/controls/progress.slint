@@ -2,6 +2,7 @@
 import { Theme, Motion } from "../look.slint";
 import { Glyph, Icon } from "../glyphs.slint";
 import { DownloadState } from "../state.slint";
+import { Current } from "../shine.slint";
 
 export component Bar inherits Rectangle {
     // 0 to 1, or below 0 while nobody knows how much is left.
@@ -27,9 +28,14 @@ export component Bar inherits Rectangle {
     accessible-role: progress-indicator;
     accessible-value: root.unknown ? "" : round(root.value * 100) + "%";
 
+    // The groove it runs in.
     Rectangle {
         border-radius: root.height / 2;
         background: Theme.surface-3;
+        Rectangle {
+            border-radius: root.height / 2;
+            background: @linear-gradient(180deg, #000000.with-alpha(Theme.dark ? 0.3 : 0.1) 0%, #00000000 70%);
+        }
     }
     fill := Rectangle {
         // While nobody knows how much is left, a stripe comes out of the left end and goes into the
@@ -48,14 +54,10 @@ export component Bar inherits Rectangle {
         drop-shadow-blur: 12px;
         animate background { duration: Motion.slow; }
         // Light runs along what has arrived.
-        if root.moving && !root.unknown && root.phase > 0: Rectangle {
-            border-radius: root.height / 2;
-            clip: true;
-            Rectangle {
-                width: 80px;
-                x: root.phase * (parent.width + self.width) - self.width;
-                background: @linear-gradient(90deg, #ffffff00 0%, #ffffff73 50%, #ffffff00 100%);
-            }
+        if fill.width > 0px: Current {
+            curve: root.height / 2;
+            moving: root.moving && !root.unknown;
+            phase: root.phase;
         }
     }
     if root.lamp: Rectangle {
@@ -70,16 +72,22 @@ export component Bar inherits Rectangle {
     }
 }
 
-// Three dots that take turns: something is going on.
+// Three dots that take turns: something is going on. Each of them rises a little in its turn.
 export component Busy inherits HorizontalLayout {
     in property <color> tint: Theme.accent-ink;
+    property <float> phase: Motion.wave(1200ms);
     spacing: 4px;
     accessible-role: none;
     for i in 3: Rectangle {
+        property <float> lit: Motion.calm ? 0.73 : max(0, Math.sin((root.phase - i * 0.16) * 360deg));
         width: 6px;
         height: 6px;
-        border-radius: 3px;
-        background: root.tint.with-alpha(Motion.calm ? 0.8 : 0.25 + 0.75 * max(0, Math.sin((Motion.wave(1200ms) - i * 0.16) * 360deg)));
+        Rectangle {
+            y: Motion.calm ? 0px : -2.5px * parent.lit;
+            height: 6px;
+            border-radius: 3px;
+            background: root.tint.with-alpha(0.25 + 0.75 * parent.lit);
+        }
     }
 }
 
@@ -99,9 +107,19 @@ export component Notice inherits HorizontalLayout {
     spacing: 8px;
     cross-axis-alignment: center;
     if root.kind == NoticeKind.busy: Busy { cross-axis-self-alignment: center; }
-    if root.kind != NoticeKind.busy && root.kind != NoticeKind.plain && root.text != "": Icon {
-        glyph: root.kind == NoticeKind.good ? Glyph.check-circle : Glyph.alert;
-        tint: root.tint;
+    if root.kind != NoticeKind.busy && root.kind != NoticeKind.plain && root.text != "": Rectangle {
+        width: 24px;
+        height: 24px;
+        cross-axis-self-alignment: center;
+        border-radius: Theme.classic ? 4px : 8px;
+        background: @linear-gradient(150deg, root.tint.with-alpha(0.26) 0%, root.tint.with-alpha(0.1) 100%);
+        border-width: 1px;
+        border-color: root.tint.with-alpha(0.28);
+        Icon {
+            glyph: root.kind == NoticeKind.good ? Glyph.check-circle : Glyph.alert;
+            size: 14px;
+            tint: root.tint;
+        }
     }
     Text {
         text: root.text;

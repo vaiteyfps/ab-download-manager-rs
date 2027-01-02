@@ -55,6 +55,8 @@ export enum Command {
     sort-by,
     when-done,
     theme,
+    // 0: like in Windows, 1: all of them.
+    animations,
     show-schedule,
     show-settings,
     check-for-updates,
@@ -72,12 +74,17 @@ export global Shell {
     callback save-columns();
     out property <int> used: columns[0] + columns[1] + columns[2] + columns[3] + columns[4];
     in-out property <Page> page;
+    // The window has only just opened: what it shows is simply there, without any movement.
+    in-out property <bool> fresh: true;
     // Soft light, painted by Rust: in the top left corner of the window, in the bottom right
     // one, and at the left of the panel about what is going on.
     in property <image> light-above;
     in property <image> light-below;
     in property <image> light-panel;
     in property <string> new-version;
+    // Animations are switched off in Windows, and the user has not said whether that is meant for
+    // this app as well.
+    in property <bool> offers-motion;
 
     // Of the buttons in the title bar.
     out property <length> button-width: 46px;
@@ -202,6 +209,8 @@ export struct Chip {
 export global Downloads {
     in property <[DownloadRow]> rows;
     in property <[Chip]> chips;
+    // Which of them is chosen.
+    in property <int> chip;
     in property <Shelf> shelf;
     in property <string> title: "All downloads";
     in property <string> sort-name;
@@ -239,6 +248,8 @@ export global Downloads {
 // The panel about what is going on.
 export global Live {
     in property <bool> active;
+    // Something is received right now; nothing only waits.
+    in property <bool> running;
     // Of everything that runs: 0 to 1, or below 0 while nobody knows.
     in property <float> progress;
     in property <string> percent;
@@ -257,6 +268,7 @@ export global Live {
     in property <string> area;
     in property <float> head;
     in property <float> newest;
+    in property <float> highest;
     in property <float> top: 1;
 }
 
@@ -374,6 +386,8 @@ export struct Setting {
     kind: SettingKind,
     // Stands above it, if it begins a new group.
     group: string,
+    // How many groups are above its own.
+    order: int,
     first: bool,
     last: bool,
     title: string,

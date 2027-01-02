@@ -2,79 +2,150 @@
 // selection.
 import { Theme, Motion } from "../look.slint";
 import { Glyph, Icon } from "../glyphs.slint";
-import { KindTile } from "../kinds.slint";
+import { Kinds, KindTile } from "../kinds.slint";
 import { DownloadState, States } from "../state.slint";
+import { Beat, Current } from "../shine.slint";
 import { Pressable, Button, ButtonKind, IconButton, Field, Stepper, Bar, Scroll } from "../controls.slint";
+import { Dropping } from "../compact/frame.slint";
+import { Curtain, Turn, EdgeLight } from "../parts.slint";
 import { Details, Fact, PartRow, Command } from "model.slint";
 
-component FactRow inherits HorizontalLayout {
+component FactRow inherits Rectangle {
     in property <Fact> fact;
-    spacing: 8px;
-    padding-top: 7px;
-    padding-bottom: 7px;
-    VerticalLayout {
-        horizontal-stretch: 1;
-        spacing: 1px;
-        Text {
-            text: root.fact.title;
-            color: Theme.faint;
-            font-size: 11px;
+    over := TouchArea {
+        // The light of the mouse reaches a little beyond the words.
+        Rectangle {
+            x: -10px;
+            width: root.width + 20px;
+            border-radius: Theme.classic ? 4px : 9px;
+            background: over.has-hover ? Theme.hover : transparent;
+            animate background { duration: Motion.quick; }
         }
-        Text {
-            text: root.fact.text;
-            color: root.fact.bad ? Theme.bad : root.fact.good ? Theme.good : Theme.text;
-            font-size: Theme.small;
-            // An address can be one long word. It is broken where the panel ends, and does not make
-            // room for itself by pushing everything out of it.
-            min-width: 0px;
-            wrap: word-wrap;
+        HorizontalLayout {
+            spacing: 8px;
+            padding-top: 7px;
+            padding-bottom: 7px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 1px;
+                Text {
+                    text: root.fact.title;
+                    color: Theme.faint;
+                    font-size: 11px;
+                }
+                Text {
+                    text: root.fact.text;
+                    color: root.fact.bad ? Theme.bad : root.fact.good ? Theme.good : Theme.text;
+                    font-size: Theme.small;
+                    // An address can be one long word. It is broken where the panel ends, and does not make
+                    // room for itself by pushing everything out of it.
+                    min-width: 0px;
+                    wrap: word-wrap;
+                }
+            }
+            if root.fact.command != Command.none: IconButton {
+                size: 30px;
+                glyph: root.fact.glyph;
+                label: root.fact.hint;
+                cross-axis-self-alignment: center;
+                clicked => { Details.run(root.fact.command); }
+            }
         }
     }
-    if root.fact.command != Command.none: IconButton {
-        size: 30px;
-        glyph: root.fact.glyph;
-        label: root.fact.hint;
-        cross-axis-self-alignment: center;
-        clicked => { Details.run(root.fact.command); }
+}
+
+// How much of it is there, in large digits.
+component Figure inherits HorizontalLayout {
+    // From 0 to 1.
+    in property <float> progress;
+    property <float> percent: clamp(root.progress, 0, 1) * 100;
+    animate percent {
+        duration: 480ms;
+        easing: ease-out;
+    }
+    spacing: 1px;
+    alignment: start;
+    Text {
+        text: floor(root.percent + 0.0001);
+        color: Theme.text;
+        font-family: Theme.display-font;
+        font-size: 36px;
+        font-weight: 700;
+    }
+    VerticalLayout {
+        alignment: end;
+        padding-bottom: 6px;
+        Text {
+            text: root.percent >= 99.95 ? "%" : "." + floor(Math.mod(root.percent * 10 + 0.001, 10)) + "%";
+            color: Theme.muted;
+            font-family: Theme.display-font;
+            font-size: 17px;
+            font-weight: 600;
+        }
     }
 }
 
 // The parts of the file, and how far each of them is.
 component Parts inherits Rectangle {
+    in property <bool> asleep;
+    property <bool> moving: !root.asleep && Details.row.state == DownloadState.running;
+    property <float> phase: root.moving ? Motion.wave(1800ms) : 0;
     height: 14px;
-    border-radius: 4px;
+    border-radius: 5px;
     background: Theme.surface-3;
     clip: true;
     accessible-role: none;
+    // The groove they lie in.
+    Rectangle {
+        background: @linear-gradient(180deg, #000000.with-alpha(Theme.dark ? 0.3 : 0.1) 0%, #00000000 70%);
+    }
     for part in Details.parts: Rectangle {
         x: part.from * root.width;
         width: max(1px, (part.to - part.from) * root.width - 1px);
-        background: part.busy ? Theme.accent.with-alpha(0.22) : transparent;
-        Rectangle {
+        background: part.busy ? Theme.accent.with-alpha(0.18) : transparent;
+        fill := Rectangle {
             x: 0;
             width: part.to > part.from ? parent.width * clamp((part.current - part.from) / (part.to - part.from), 0, 1) : 0px;
-            background: part.busy ? Theme.accent : Theme.accent-2.with-alpha(0.75);
+            background: part.busy ? Theme.gradient : part.current >= part.to ? Theme.good.with-alpha(0.85) : Theme.muted.with-alpha(0.55);
             animate width {
                 duration: 480ms;
                 easing: ease-out;
+            }
+            if fill.width > 0px: Current {
+                moving: root.moving && part.busy;
+                phase: root.phase;
             }
         }
     }
 }
 
 component QueuePicker inherits Pressable {
+    property <bool> lit: root.has-hover || popup.is-open;
     height: 36px;
     label: "Queue";
     accessible-role: combobox;
     accessible-value: Details.queues[Details.queue];
+    accessible-expandable: true;
+    accessible-expanded: popup.is-open;
     ring-radius: Theme.radius;
     clicked => { popup.show(); }
     Rectangle {
         border-radius: Theme.radius;
+        background: popup.is-open ? Theme.accent : root.has-hover ? Theme.accent.with-alpha(0.65) : Theme.line-2;
+        animate background { duration: Motion.quick; }
+    }
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: root.width - 2px;
+        height: root.height - 2px;
+        border-radius: Theme.radius - 1px;
         background: Theme.surface-2;
-        border-width: 1px;
-        border-color: root.has-hover ? Theme.accent.with-alpha(0.5) : Theme.line-2;
-        animate border-color { duration: Motion.quick; }
+        Rectangle {
+            border-radius: Theme.radius - 1px;
+            background: @linear-gradient(180deg, Theme.gloss 0%, Theme.gloss.with-alpha(0) 72%);
+            opacity: root.pressed ? 0 : 1;
+        }
     }
     HorizontalLayout {
         padding-left: 12px;
@@ -89,45 +160,51 @@ component QueuePicker inherits Pressable {
             overflow: elide;
         }
         Icon {
-            glyph: Glyph.chevron-down;
-            tint: Theme.muted;
+            glyph: popup.is-open ? Glyph.chevron-up : Glyph.chevron-down;
+            tint: root.lit ? Theme.accent-ink : Theme.muted;
         }
     }
     popup := PopupWindow {
         y: root.height + 4px;
         width: root.width;
-        Rectangle {
-            border-radius: 12px;
-            background: Theme.floating;
-            border-width: 1px;
-            border-color: Theme.line-2;
-            VerticalLayout {
-                padding: 5px;
-                for name[i] in Details.queues: Pressable {
-                    height: 34px;
-                    label: name;
-                    Rectangle {
-                        border-radius: 8px;
-                        background: parent.has-hover ? Theme.hover : transparent;
-                    }
-                    clicked => {
-                        Details.set-queue(i);
-                        popup.close();
-                    }
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
-                        cross-axis-alignment: center;
-                        Text {
-                            text: name;
-                            horizontal-stretch: 1;
-                            color: Theme.text;
-                            font-size: Theme.body;
-                            overflow: elide;
+        // (What rolls down does not say how high it is.)
+        height: Details.queues.length * 34px + 10px;
+        Dropping {
+            Rectangle {
+                border-radius: Theme.classic ? 6px : 12px;
+                background: @linear-gradient(180deg, Theme.floating.mix(Theme.accent, Theme.dark ? 0.95 : 1) 0%, Theme.floating 100%);
+                border-width: 1px;
+                border-color: Theme.accent.with-alpha(0.5);
+                VerticalLayout {
+                    padding: 5px;
+                    for name[i] in Details.queues: Pressable {
+                        height: 34px;
+                        label: name;
+                        Rectangle {
+                            border-radius: Theme.classic ? 4px : 8px;
+                            background: parent.has-hover ? Theme.accent.with-alpha(Theme.dark ? 0.22 : 0.1) : transparent;
+                            animate background { duration: Motion.quick; }
                         }
-                        if i == Details.queue: Icon {
-                            glyph: Glyph.check;
-                            tint: Theme.accent-ink;
+                        clicked => {
+                            Details.set-queue(i);
+                            popup.close();
+                        }
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            cross-axis-alignment: center;
+                            Text {
+                                text: name;
+                                horizontal-stretch: 1;
+                                color: Theme.text;
+                                font-size: Theme.body;
+                                font-weight: i == Details.queue ? 600 : 400;
+                                overflow: elide;
+                            }
+                            if i == Details.queue: Icon {
+                                glyph: Glyph.check;
+                                tint: Theme.accent-ink;
+                            }
                         }
                     }
                 }
@@ -149,17 +226,34 @@ export component DetailsPanel inherits Rectangle {
     property <bool> open: Details.open;
     property <float> here: root.open ? 1 : 0;
     animate here {
-        duration: 340ms;
+        duration: Motion.calm ? 0ms : root.open ? 340ms : Motion.normal;
         easing: cubic-bezier(0.2, 0.9, 0.3, 1);
     }
+    // What is in it comes a little later than the panel, one thing after the other. It goes back as soon
+    // as the panel is gone.
+    property <bool> waiting: curtain.down || (!root.open && root.here <= 0);
+    changed open => {
+        if (root.open) {
+            curtain.lower();
+        }
+    }
+    curtain := Curtain { }
+    // To find out how high it is, its rows are made. So they are there before the curtain rises.
+    property <length> high: page.content-height;
+    changed high => { }
+    property <bool> running: Details.row.state == DownloadState.running || Details.row.state == DownloadState.busy;
+    // The colour of the file's type. It fades to that of another one only while the panel is there.
+    property <color> tint: Kinds.tint(Details.row.kind);
+    animate tint { duration: root.here < 1 ? 0ms : Motion.slow; }
     visible: root.here > 0;
     width: root.panel-width + 14px;
-    Rectangle {
+    panel := Rectangle {
+        property <length> curve: Theme.classic ? 8px : 20px;
         x: 0px + (1 - root.here) * (root.width + 30px);
         y: 10px;
         width: root.panel-width;
         height: root.height - 24px;
-        border-radius: 20px;
+        border-radius: self.curve;
         background: Theme.floating;
         border-width: 1px;
         border-color: Theme.line-2;
@@ -170,156 +264,216 @@ export component DetailsPanel inherits Rectangle {
         accessible-role: groupbox;
         accessible-label: "Details of " + Details.row.name;
         TouchArea { scroll-event(event) => { accept } }
+        // Its light falls on the upper part, strongest where the icon is.
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: 168px;
+            border-top-left-radius: panel.curve - 1px;
+            border-top-right-radius: panel.curve - 1px;
+            clip: true;
+            Rectangle {
+                background: @linear-gradient(180deg, root.tint.with-alpha(0.09) 0%, root.tint.with-alpha(0) 100%);
+            }
+            Rectangle {
+                x: 43px - self.width / 2;
+                y: 43px - self.height / 2;
+                width: 300px;
+                height: 300px;
+                background: @radial-gradient(circle, root.tint.with-alpha(Theme.dark ? 0.2 : 0.15) 0%, root.tint.with-alpha(0) 70%);
+            }
+        }
+        EdgeLight {
+            x: panel.curve;
+            y: 0;
+            width: parent.width - 2 * self.x;
+            from: Theme.dark ? Theme.edge.mix(root.tint, 0.5) : root.tint.with-alpha(0.5);
+        }
         VerticalLayout {
-            HorizontalLayout {
-                padding: 18px;
-                padding-right: 12px;
-                padding-bottom: 12px;
-                spacing: 14px;
-                KindTile {
-                    kind: Details.row.kind;
-                    size: 52px;
-                }
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    alignment: center;
-                    spacing: 3px;
-                    Text {
-                        text: Details.row.name;
-                        color: Theme.text;
-                        font-size: Theme.strong;
-                        font-weight: 600;
-                        wrap: char-wrap;
-                        overflow: elide;
-                        max-lines: 2;
+            Turn {
+                vertical-stretch: 0;
+                waiting: root.waiting;
+                after: 30ms;
+                from-x: 22px;
+                HorizontalLayout {
+                    padding: 18px;
+                    padding-right: 12px;
+                    padding-bottom: 12px;
+                    spacing: 14px;
+                    KindTile {
+                        kind: Details.row.kind;
+                        size: 52px;
+                        glow: root.running && root.open ? Motion.pulse(2000ms) : 0;
                     }
-                    Text {
-                        text: Details.row.status;
-                        color: States.tint(Details.row.state);
-                        font-size: Theme.small;
-                        font-weight: 600;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 3px;
+                        Text {
+                            text: Details.row.name;
+                            color: Theme.text;
+                            font-size: Theme.strong;
+                            font-weight: 600;
+                            wrap: char-wrap;
+                            overflow: elide;
+                            max-lines: 2;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            cross-axis-alignment: center;
+                            Beat {
+                                tint: States.tint(Details.row.state);
+                                moving: root.running && root.open;
+                            }
+                            Text {
+                                text: Details.row.status;
+                                horizontal-stretch: 1;
+                                color: States.tint(Details.row.state);
+                                font-size: Theme.small;
+                                font-weight: 600;
+                            }
+                        }
                     }
-                }
-                IconButton {
-                    glyph: Glyph.close;
-                    glyph-size: 12px;
-                    size: 32px;
-                    label: "Close";
-                    clicked => {
-                        Details.close();
-                        root.closed();
+                    // (With the panel it goes as well, and with it its tooltip.)
+                    if root.here > 0: IconButton {
+                        glyph: Glyph.close;
+                        glyph-size: 12px;
+                        size: 32px;
+                        label: "Close";
+                        clicked => {
+                            Details.close();
+                            root.closed();
+                        }
                     }
                 }
             }
-            Scroll {
+            page := Scroll {
                 VerticalLayout {
                     padding-left: 18px;
                     padding-right: 18px;
                     padding-bottom: 14px;
                     alignment: start;
                     spacing: 12px;
-                    if Details.row.state != DownloadState.done: VerticalLayout {
-                        spacing: 9px;
-                        HorizontalLayout {
-                            alignment: space-between;
-                            Text {
-                                text: Details.row.percent != "" ? Details.row.percent : "Size unknown";
-                                color: Theme.text;
-                                font-family: Theme.display-font;
-                                font-size: Details.row.percent != "" ? 28px : 18px;
-                                font-weight: 700;
+                    if Details.row.state != DownloadState.done: Turn {
+                        waiting: root.waiting;
+                        after: 50ms;
+                        from-x: 22px;
+                        VerticalLayout {
+                            spacing: 9px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                if Details.row.percent != "": Figure { progress: Details.row.progress; }
+                                if Details.row.percent == "": Text {
+                                    text: "Size unknown";
+                                    color: Theme.text;
+                                    font-family: Theme.display-font;
+                                    font-size: 18px;
+                                    font-weight: 700;
+                                }
+                                VerticalLayout {
+                                    alignment: end;
+                                    padding-bottom: 5px;
+                                    Text {
+                                        text: Details.row.rate;
+                                        horizontal-alignment: right;
+                                        color: Theme.accent-2;
+                                        font-size: Theme.body;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: Details.left;
+                                        horizontal-alignment: right;
+                                        color: Theme.muted;
+                                        font-size: Theme.small;
+                                    }
+                                }
                             }
+                            Bar {
+                                value: Details.row.progress;
+                                state: Details.row.state;
+                                asleep: !root.open;
+                            }
+                            if Details.parts.length > 1: Parts { asleep: !root.open; }
+                            if Details.connections-text != "": Text {
+                                text: Details.connections-text;
+                                color: Theme.faint;
+                                font-size: Theme.small;
+                            }
+                        }
+                    }
+                    if Details.problem != "": Turn {
+                        waiting: root.waiting;
+                        after: 65ms;
+                        from-x: 22px;
+                        Rectangle {
+                            border-radius: Theme.classic ? 4px : 12px;
+                            background: @linear-gradient(150deg, Theme.bad.with-alpha(0.17) 0%, Theme.bad.with-alpha(0.06) 100%);
+                            border-width: 1px;
+                            border-color: Theme.bad.with-alpha(0.34);
                             VerticalLayout {
-                                alignment: end;
+                                padding: 12px;
+                                spacing: 6px;
                                 Text {
-                                    text: Details.row.rate;
-                                    horizontal-alignment: right;
-                                    color: Theme.accent-2;
-                                    font-size: Theme.body;
-                                    font-weight: 600;
+                                    text: Details.problem;
+                                    color: Theme.text;
+                                    font-size: Theme.small;
+                                    min-width: 0px;
+                                    wrap: word-wrap;
                                 }
                                 Text {
-                                    text: Details.left;
-                                    horizontal-alignment: right;
+                                    text: Details.advice;
                                     color: Theme.muted;
                                     font-size: Theme.small;
+                                    wrap: word-wrap;
                                 }
                             }
                         }
-                        Bar {
-                            value: Details.row.progress;
-                            state: Details.row.state;
-                            asleep: !root.open;
-                        }
-                        if Details.parts.length > 1: Parts { }
-                        if Details.connections-text != "": Text {
-                            text: Details.connections-text;
-                            color: Theme.faint;
-                            font-size: Theme.small;
-                        }
                     }
-                    if Details.problem != "": Rectangle {
-                        border-radius: 12px;
-                        background: Theme.bad.with-alpha(0.1);
-                        border-width: 1px;
-                        border-color: Theme.bad.with-alpha(0.3);
+                    if Details.editable: Turn {
+                        waiting: root.waiting;
+                        after: 80ms;
+                        from-x: 22px;
                         VerticalLayout {
-                            padding: 12px;
-                            spacing: 6px;
-                            Text {
-                                text: Details.problem;
-                                color: Theme.text;
-                                font-size: Theme.small;
-                                min-width: 0px;
-                                wrap: word-wrap;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                cross-axis-alignment: center;
+                                Label {
+                                    text: "Connections";
+                                    horizontal-stretch: 1;
+                                }
+                                Stepper {
+                                    label: "Connections";
+                                    value: Details.connections;
+                                    maximum: 32;
+                                    changed-to(count) => { Details.set-connections(count); }
+                                }
                             }
-                            Text {
-                                text: Details.advice;
-                                color: Theme.muted;
-                                font-size: Theme.small;
-                                wrap: word-wrap;
+                            HorizontalLayout {
+                                cross-axis-alignment: center;
+                                Label {
+                                    text: "Speed limit";
+                                    horizontal-stretch: 1;
+                                }
+                                Field {
+                                    width: 150px;
+                                    number: true;
+                                    label: "Speed limit";
+                                    placeholder: "none";
+                                    unit: "KB/s";
+                                    value: Details.limit;
+                                    wrong: Details.limit-problem != "";
+                                    entered(text) => { Details.set-limit(text); }
+                                }
                             }
-                        }
-                    }
-                    if Details.editable: VerticalLayout {
-                        spacing: 8px;
-                        HorizontalLayout {
-                            cross-axis-alignment: center;
-                            Label {
-                                text: "Connections";
-                                horizontal-stretch: 1;
+                            if Details.queues.length > 1: HorizontalLayout {
+                                cross-axis-alignment: center;
+                                Label {
+                                    text: "Queue";
+                                    horizontal-stretch: 1;
+                                }
+                                QueuePicker { width: 150px; }
                             }
-                            Stepper {
-                                label: "Connections";
-                                value: Details.connections;
-                                maximum: 32;
-                                changed-to(count) => { Details.set-connections(count); }
-                            }
-                        }
-                        HorizontalLayout {
-                            cross-axis-alignment: center;
-                            Label {
-                                text: "Speed limit";
-                                horizontal-stretch: 1;
-                            }
-                            Field {
-                                width: 150px;
-                                number: true;
-                                label: "Speed limit";
-                                placeholder: "none";
-                                unit: "KB/s";
-                                value: Details.limit;
-                                wrong: Details.limit-problem != "";
-                                entered(text) => { Details.set-limit(text); }
-                            }
-                        }
-                        if Details.queues.length > 1: HorizontalLayout {
-                            cross-axis-alignment: center;
-                            Label {
-                                text: "Queue";
-                                horizontal-stretch: 1;
-                            }
-                            QueuePicker { width: 150px; }
                         }
                     }
                     Rectangle {
@@ -327,16 +481,39 @@ export component DetailsPanel inherits Rectangle {
                         background: Theme.line;
                     }
                     VerticalLayout {
-                        for fact in Details.facts: FactRow { fact: fact; }
+                        for fact[i] in Details.facts: Turn {
+                            waiting: root.waiting;
+                            after: 95ms + min(i, 8) * 12ms;
+                            lasts: 170ms;
+                            from-x: 18px;
+                            FactRow { fact: fact; }
+                        }
                     }
                 }
             }
             Rectangle {
                 height: 64px;
+                vertical-stretch: 0;
+                Rectangle {
+                    x: 1px;
+                    width: parent.width - 2px;
+                    height: parent.height - 1px;
+                    y: 0;
+                    border-bottom-left-radius: panel.curve - 1px;
+                    border-bottom-right-radius: panel.curve - 1px;
+                    background: Theme.dark ? #00000024 : Theme.surface-2.with-alpha(0.7);
+                }
                 Rectangle {
                     y: 0;
                     height: 1px;
                     background: Theme.line;
+                }
+                EdgeLight {
+                    x: 16px;
+                    y: 0;
+                    width: parent.width - 2 * self.x;
+                    from: Theme.accent.with-alpha(0.7);
+                    to: Theme.accent-2.with-alpha(0.7);
                 }
                 HorizontalLayout {
                     padding-left: 16px;

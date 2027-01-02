@@ -1,11 +1,12 @@
 // "Download Completed": the finished file, and what to do with it.
 import { Motion } from "../look.slint";
 import { Glyph, Icon } from "../glyphs.slint";
-import { FileKind } from "../kinds.slint";
+import { FileKind, KindTile, Kinds } from "../kinds.slint";
 import { Tone } from "model.slint";
 import { Compact } from "theme.slint";
 import { Button, Face, LinkButton } from "button.slint";
 import { Frame } from "../caption.slint";
+import { Landing, Sparks, Ripple } from "../shine.slint";
 import { CompactWindow, Arriving, Footer, HintBox } from "frame.slint";
 
 // A line of text that slides through when it is too long for its place: three times, then it
@@ -20,12 +21,12 @@ component Marquee inherits Rectangle {
     property <duration> rest: 1200ms;
     property <duration> round: root.rest + root.step / 30px * 1s;
     property <float> start;
-    property <float> phase: root.moving ? Math.mod(1 + Motion.wave(root.round) - root.start, 1) : 0;
+    property <float> phase: root.moving && !Motion.calm ? Math.mod(1 + Motion.wave(root.round) - root.start, 1) : 0;
     property <length> gone: max(0ms, root.phase * root.round - root.rest) / 1s * 30px;
 
     function run() {
         root.start = Motion.wave(root.round);
-        root.moving = root.is-too-long && !Motion.calm;
+        root.moving = root.is-too-long;
     }
 
     height: 16px;
@@ -54,12 +55,14 @@ component Marquee inherits Rectangle {
     whole := Text {
         visible: false;
         text: root.text;
+        font-weight: 500;
         accessible-role: none;
     }
     if !root.moving: Text {
         width: root.width;
         text: root.text;
-        color: Compact.text;
+        color: Compact.strong;
+        font-weight: 500;
         overflow: elide;
         accessible-role: none;
     }
@@ -67,7 +70,8 @@ component Marquee inherits Rectangle {
         for x in [0px, root.step]: Text {
             x: x - root.gone;
             text: root.text;
-            color: Compact.text;
+            color: Compact.strong;
+            font-weight: 500;
             accessible-role: none;
         }
     }
@@ -76,8 +80,8 @@ component Marquee inherits Rectangle {
 // Pulling at it takes the file to another program.
 component Grip inherits Rectangle {
     callback pulled();
-    width: 28px;
-    height: 28px;
+    width: 30px;
+    height: 30px;
     horizontal-stretch: 0;
     accessible-role: image;
     accessible-label: "Drag the file to another app";
@@ -132,71 +136,124 @@ export component CompletedWindow inherits CompactWindow {
     title: root.caption;
     always-on-top: true;
     width: 450px;
-    height: Frame.height + 126px;
+    height: Frame.height + 128px;
     escaped => { root.dismiss(); }
 
     VerticalLayout {
         HorizontalLayout {
-            padding: 16px;
-            padding-top: 8px;
+            padding: 18px;
+            padding-top: 6px;
             padding-bottom: 8px;
             spacing: 16px;
-            VerticalLayout {
+            // The file lands with a little bounce, and sparks fly out of it.
+            tile := Landing {
+                width: 54px;
+                height: 62px;
                 horizontal-stretch: 0;
-                alignment: center;
-                spacing: 4px;
-                Icon {
-                    glyph: Compact.glyph(root.kind);
-                    size: 24px;
-                    tint: Compact.text;
-                    cross-axis-self-alignment: center;
+                Ripple {
+                    x: parent.width / 2;
+                    y: 31px;
+                    tint: Compact.good;
+                    from: 44px;
+                    to: 96px;
                 }
-                Text {
-                    text: root.size;
-                    color: Compact.text;
-                    horizontal-alignment: center;
+                Sparks {
+                    x: parent.width / 2;
+                    y: 31px;
+                    reach: 58px;
+                    colors: [Compact.good, Compact.blue, Compact.violet, Compact.caution];
+                }
+                KindTile {
+                    x: (parent.width - self.width) / 2;
+                    y: 31px - self.height / 2;
+                    size: 52px * (0.55 + 0.45 * tile.here);
+                    kind: root.kind;
+                    opacity: clamp(tile.here, 0, 1);
                 }
             }
             VerticalLayout {
                 horizontal-stretch: 1;
-                alignment: start;
+                alignment: center;
                 HorizontalLayout {
-                    alignment: start;
-                    spacing: 4px;
+                    spacing: 8px;
                     // The tick is drawn like with a pen, from its left end to its right one.
-                    Rectangle {
+                    mark := Landing {
                         property <float> drawn: 0;
                         animate drawn {
-                            delay: 120ms;
+                            delay: 300ms;
                             duration: Motion.slow;
                             easing: ease-in-out;
                         }
                         init => { self.drawn = 1; }
-                        width: 24px;
-                        height: 24px;
+                        after: 90ms;
+                        width: 20px;
+                        height: 20px;
+                        cross-axis-self-alignment: center;
+                        Rectangle {
+                            width: 20px * mark.here;
+                            height: self.width;
+                            border-radius: self.width / 2;
+                            background: @linear-gradient(160deg, Compact.good.brighter(0.15) 0%, Compact.good.darker(0.25) 100%);
+                        }
                         Rectangle {
                             x: 0;
-                            width: parent.width * parent.drawn;
+                            width: parent.width * (Motion.calm ? 1 : mark.drawn);
                             clip: true;
                             Icon {
-                                x: 0;
+                                x: 2px;
                                 glyph: Glyph.compact-check;
-                                size: 24px;
-                                tint: Compact.good;
+                                size: 16px;
+                                tint: #ffffff;
                             }
                         }
                     }
-                    Text {
-                        text: "Download Completed";
-                        color: Compact.good;
-                        font-size: Compact.heading;
-                        font-weight: 700;
-                        vertical-alignment: center;
+                    Arriving {
+                        horizontal-stretch: 1;
+                        after: 60ms;
+                        from-x: -10px;
+                        Text {
+                            x: 0;
+                            width: parent.width;
+                            text: "Download Completed";
+                            color: Compact.good;
+                            font-size: 15px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Arriving {
+                        after: 200ms;
+                        from-x: 10px;
+                        width: amount.preferred-width + 18px;
+                        height: 19px;
+                        cross-axis-self-alignment: center;
+                        Rectangle {
+                            border-radius: self.height / 2;
+                            background: Compact.track;
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 9px;
+                                amount := Text {
+                                    vertical-alignment: center;
+                                    text: root.size;
+                                    color: Compact.strong;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                }
+                            }
+                        }
                     }
                 }
-                Rectangle { height: 8px; }
-                Marquee { text: root.name; }
-                if root.note != "": Rectangle {
+                Rectangle { height: 5px; }
+                Arriving {
+                    after: 110ms;
+                    from-x: -10px;
+                    height: 16px;
+                    Marquee { text: root.name; }
+                }
+                if root.note != "": Arriving {
+                    after: 160ms;
+                    from-x: -10px;
                     height: 15px;
                     if !root.note-opens: Text {
                         width: parent.width;
@@ -219,9 +276,25 @@ export component CompletedWindow inherits CompactWindow {
             }
         }
         Rectangle { vertical-stretch: 1; }
+        // The bar of the progress window runs full one last time.
+        Rectangle {
+            height: 2px;
+            property <float> full: 0;
+            animate full {
+                duration: 700ms;
+                easing: cubic-bezier(0.3, 0.8, 0.3, 1);
+            }
+            init => { self.full = 1; }
+            Rectangle {
+                x: 0;
+                width: parent.width * (Motion.calm ? 1 : parent.full);
+                background: @linear-gradient(90deg, Compact.blue 0%, Compact.violet 55%, Compact.good 100%);
+            }
+        }
         Footer {
             Button {
                 text: "Open";
+                primary: true;
                 can-hold: true;
                 clicked => { root.open(); }
                 held => { root.open-with(); }

@@ -2,7 +2,7 @@
 
 use crate::ui::generated::Section;
 use crate::ui::text;
-use abdm_core::{MAX_CONNECTIONS, ProxyMode, Settings, Theme};
+use abdm_core::{Animations, MAX_CONNECTIONS, ProxyMode, Settings, Theme};
 use url::Url;
 
 /// One setting.
@@ -149,6 +149,21 @@ const GENERAL: &[Item] = &[
             get: |s| s.app.accent.clone(),
             check: |v| if v.trim().is_empty() || accent(v).is_some() { Ok(()) } else { Err("Enter a color like #00B8A9.") },
             set: |s, v| v.trim().clone_into(&mut s.app.accent),
+        },
+    ),
+    Item::new(
+        "Animations",
+        "Choose Full to see them here even if they are off in Windows.",
+        Control::Choice {
+            options: &["Like Windows", "Full", "Reduced"],
+            get: |s| match s.app.animations {
+                Animations::Undecided | Animations::Windows => 0,
+                Animations::Full => 1,
+                Animations::Reduced => 2,
+            },
+            set: |s, choice| {
+                s.app.animations = [Animations::Windows, Animations::Full, Animations::Reduced].get(choice).copied().unwrap_or_default();
+            },
         },
     ),
     Item::new(

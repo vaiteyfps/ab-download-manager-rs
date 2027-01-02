@@ -1,20 +1,22 @@
 //! What all windows have in common: how they look, where they appear and how they come up.
 
+use super::backdrop::Lights;
 use super::generated::{
-    AddWindow, BatchWindow, ClipWindow, CompletedWindow, FailedWindow, Frame, Glyphs, MainWindow, MessageWindow, Motion, Palette,
+    AddWindow, BatchWindow, ClipWindow, Compact, CompletedWindow, FailedWindow, Frame, Glyphs, MainWindow, MessageWindow, Motion, Palette,
     PowerWindow, ProgressWindow,
 };
 use super::pace::Pace;
 use super::{glyphs, later, platform, rest};
 use crate::app::app;
-use abdm_core::Theme;
+use abdm_core::{Animations, Theme};
+use i_slint_core::MotionPreference;
 use slint::language::ColorScheme;
 use slint::platform::WindowEvent as SlintEvent;
 use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::platform::windows::{Color, CornerPreference, WindowAttributesExtWindows, WindowExtWindows};
 use slint::winit_030::winit::window::{Theme as NativeTheme, Window as NativeWindow, WindowAttributes};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
-use slint::{ComponentHandle, PhysicalPosition, PlatformError, Window};
+use slint::{ComponentHandle, Image, PhysicalPosition, PlatformError, Window};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
@@ -40,7 +42,7 @@ pub(super) enum Look {
     /// The app's own.
     #[default]
     Pulse,
-    /// That of the original AB Download Manager, for the small windows around a download.
+    /// That of the original AB Download Manager, for the small windows.
     Compact,
 }
 
@@ -65,6 +67,8 @@ thread_local! {
 trait Open {
     fn is_open(&self) -> bool;
 
+    fn look(&self) -> Look;
+
     /// Where it is on the screen, if it can be seen.
     fn place(&self) -> Option<(i32, i32)>;
 
@@ -75,6 +79,10 @@ trait Open {
 impl<W: AppWindow> Open for slint::Weak<W> {
     fn is_open(&self) -> bool {
         self.upgrade().is_some()
+    }
+
+    fn look(&self) -> Look {
+        W::LOOK
     }
 
     fn place(&self) -> Option<(i32, i32)> {
@@ -132,7 +140,17 @@ macro_rules! app_windows {
                 style.set_tint(slint::Color::from_argb_encoded(0xff00_0000 | custom.unwrap_or_default()));
                 style.set_blood(choice == Theme::Blood);
                 style.set_classic(choice == Theme::Classic);
-                self.global::<Motion>().set_calm(!platform::animations_are_on());
+                self.global::<Motion>().set_calm(Movement::now() != Movement::Everything);
+                if Self::LOOK == Look::Compact {
+                    let compact = self.global::<Compact>();
+                    // Oled stays black.
+                    compact.set_light(if choice == Theme::Oled {
+                        Image::default()
+                    } else {
+                        let colours = (compact.get_background(), compact.get_blue(), compact.get_violet());
+                        Lights::small(colours.0, colours.1, colours.2, is_dark(), self.window().scale_factor())
+                    });
+                }
                 self.global::<Glyphs>().on_image(glyphs::image);
             }
 
@@ -167,9 +185,9 @@ fn acting_on(window: &(impl ComponentHandle + 'static), action: fn(&Window)) -> 
 
 app_windows! {
     MainWindow: Pulse,
-    MessageWindow: Pulse,
-    ClipWindow: Pulse,
-    PowerWindow: Pulse,
+    MessageWindow: Compact,
+    ClipWindow: Compact,
+    PowerWindow: Compact,
     AddWindow: Compact,
     BatchWindow: Compact,
     ProgressWindow: Compact,
@@ -180,6 +198,8 @@ app_windows! {
 /// Create a window. It is still hidden. `None` if Windows cannot make one.
 pub(super) fn create<W: AppWindow>(entrance: Entrance) -> Option<W> {
     NEW.set((W::LOOK, entrance));
+    // What comes in with a movement starts it as soon as it exists.
+    Movement::now().tell_slint();
     let window = W::new_window().inspect_err(|e| tracing::error!("a window could not be created: {e}")).ok()?;
     // This makes the native window, or at least decides what it will be like.
     window.window();
@@ -205,7 +225,13 @@ pub(super) fn listen<W: AppWindow>(window: &W, heard: impl Fn(&WindowEvent) + 's
     window.window().on_winit_window_event(move |_, event| {
         if let Some(window) = component.upgrade() {
             match event {
-                WindowEvent::Focused(is_active) => window.set_active(*is_active),
+                WindowEvent::Focused(is_active) => {
+                    window.set_active(*is_active);
+                    if *is_active {
+                        // Slint does what Windows says as soon as it has seen this.
+                        later(|| Movement::now().tell_slint());
+                    }
+                }
                 // The user has switched Windows between light and dark.
                 WindowEvent::ThemeChanged(_) => later(dress_all),
                 WindowEvent::Resized(_) => {
@@ -224,8 +250,13 @@ pub(super) fn is_any_open() -> bool {
     OPEN.with_borrow(|all| all.iter().any(|window| window.is_open()))
 }
 
+fn is_any_small_open() -> bool {
+    OPEN.with_borrow(|all| all.iter().any(|window| window.look() == Look::Compact && window.is_open()))
+}
+
 /// Give every open window the look of the moment.
 pub(super) fn dress_all() {
+    Movement::now().tell_slint();
     OPEN.with_borrow(|all| all.iter().for_each(|window| window.dress()));
 }
 
@@ -258,6 +289,9 @@ pub(super) fn close(window: impl ComponentHandle + 'static) {
     }
     later(move || {
         drop(window);
+        if !is_any_small_open() {
+            Lights::forget_small();
+        }
         rest::soon();
     });
 }
@@ -293,6 +327,49 @@ pub(super) fn is_dark() -> bool {
         Theme::Dark | Theme::Blood | Theme::Oled => true,
         Theme::Light | Theme::Classic => false,
         Theme::System => platform::prefers_dark(),
+    }
+}
+
+// ---------------------------------------------------------------- movement
+
+/// How much moves in the windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Movement {
+    /// Nothing: whatever changes is there at once.
+    Nothing,
+    /// Only what the user touches, and only for a moment.
+    Short,
+    Everything,
+}
+
+impl Movement {
+    /// As the user wants it at the moment.
+    pub(super) fn now() -> Self {
+        Self::of(app().manager.settings().app.animations, platform::animations_are_on())
+    }
+
+    /// Animations are switched off in Windows, maybe only for the sake of games, and the user has
+    /// not said whether that is meant for this app as well.
+    pub(super) fn is_undecided() -> bool {
+        app().manager.settings().app.animations == Animations::Undecided && !platform::animations_are_on()
+    }
+
+    fn of(choice: Animations, are_on_in_windows: bool) -> Self {
+        match choice {
+            Animations::Full => Self::Everything,
+            Animations::Reduced => Self::Short,
+            Animations::Undecided | Animations::Windows if are_on_in_windows => Self::Everything,
+            Animations::Undecided | Animations::Windows => Self::Nothing,
+        }
+    }
+
+    /// Slint asks Windows itself, when it starts and whenever a window gets the keyboard, and runs no
+    /// animation at all if they are off there.
+    fn tell_slint(self) {
+        let preference = if self == Self::Nothing { MotionPreference::Reduced } else { MotionPreference::NoPreference };
+        if let Err(e) = i_slint_core::with_existing_context(|slint| slint.set_motion_preference(preference)) {
+            tracing::debug!("nobody can be told how much moves: {e}");
+        }
     }
 }
 
@@ -346,5 +423,17 @@ mod tests {
         // The first of three was closed. Its place is free, not the one after the last.
         assert_eq!(first_free(steps(), &[(32, 32), (64, 64)]), Some((0, 0)));
         assert_eq!(first_free(steps(), &[(0, 0), (64, 64)]), Some((32, 32)));
+    }
+
+    #[test]
+    fn the_user_decides_how_much_moves_and_otherwise_windows_does() {
+        for choice in [Animations::Undecided, Animations::Windows] {
+            assert_eq!(Movement::of(choice, true), Movement::Everything);
+            assert_eq!(Movement::of(choice, false), Movement::Nothing);
+        }
+        for in_windows in [true, false] {
+            assert_eq!(Movement::of(Animations::Full, in_windows), Movement::Everything);
+            assert_eq!(Movement::of(Animations::Reduced, in_windows), Movement::Short);
+        }
     }
 }

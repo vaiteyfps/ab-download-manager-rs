@@ -4,6 +4,7 @@ import { Compact } from "theme.slint";
 import { Press } from "press.slint";
 import { ListView } from "scroll.slint";
 import { Dropping } from "frame.slint";
+import { Face } from "button.slint";
 
 // The box of a tick. It fills with the gradient, and the tick is drawn from its left end to its
 // right one.
@@ -15,13 +16,13 @@ export component TickBox inherits Rectangle {
     in property <length> size: 18px;
     width: root.size;
     height: root.size;
-    border-radius: root.size * 0.25;
+    border-radius: root.size * 0.3;
     border-width: 1px;
-    border-color: root.lit ? Compact.blue : Compact.text.with-alpha(0.25);
+    border-color: root.lit ? Compact.blue : Compact.text.with-alpha(0.36);
     animate border-color { duration: Motion.quick; }
     Rectangle {
         border-radius: root.border-radius;
-        background: Compact.gradient;
+        background: Compact.gradient-fill;
         opacity: root.checked ? 1 : 0;
         animate opacity { duration: Motion.normal; }
         Rectangle {
@@ -49,7 +50,63 @@ export component TickBox inherits Rectangle {
     }
 }
 
-// Something that is on or off. Its words are beside it, unless the row it is in says them.
+// Something that is on or off, in a row that says what. Its knob slides from one end to the other.
+export component Switch inherits Press {
+    in-out property <bool> checked;
+    callback toggled();
+    property <float> here: root.checked ? 1 : 0;
+    animate here {
+        duration: Motion.normal;
+        easing: cubic-bezier(0.3, 1.35, 0.5, 1);
+    }
+
+    width: 34px;
+    height: 20px;
+    horizontal-stretch: 0;
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    opacity: root.enabled ? 1 : 0.5;
+    clicked => {
+        root.checked = !root.checked;
+        root.toggled();
+    }
+    if root.focused: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.height + 6px;
+        border-radius: self.height / 2;
+        border-width: 1px;
+        border-color: Compact.blue;
+    }
+    Rectangle {
+        border-radius: root.height / 2;
+        background: Compact.text.with-alpha(root.has-hover ? 0.34 : 0.24);
+        animate background { duration: Motion.quick; }
+        Rectangle {
+            border-radius: root.height / 2;
+            background: Compact.gradient-fill;
+            opacity: clamp(root.here, 0, 1);
+        }
+    }
+    Rectangle {
+        // It is wider while it is held.
+        property <length> wide: root.pressed ? 18px : 14px;
+        animate wide { duration: Motion.quick; }
+        x: 3px + (root.width - 6px - self.wide) * root.here;
+        y: 3px;
+        width: self.wide;
+        height: 14px;
+        border-radius: 7px;
+        background: #ffffff;
+        drop-shadow-color: #00000050;
+        drop-shadow-blur: 3px;
+        drop-shadow-offset-y: 1px;
+    }
+}
+
+// The same as a tick with its words beside it.
 export component Tick inherits Press {
     in-out property <bool> checked;
     in property <string> text;
@@ -88,30 +145,32 @@ export component Tick inherits Press {
 
 component SelectRow inherits Press {
     in property <bool> current;
-    height: 22px;
-    background: root.has-hover ? Compact.hover : transparent;
+    height: 24px;
+    border-radius: Compact.radius - 4px;
+    background: root.current ? Compact.blue.with-alpha(0.18) : root.has-hover ? Compact.hover : transparent;
+    animate background { duration: Motion.quick; }
     accessible-role: list-item;
     accessible-item-selected: root.current;
     HorizontalLayout {
-        padding-left: 4px;
-        padding-right: 4px;
+        padding-left: 8px;
+        padding-right: 8px;
         spacing: 4px;
         cross-axis-alignment: center;
         Text {
             horizontal-stretch: 1;
             text: root.label;
-            color: Compact.text.with-alpha(root.current ? 1 : 0.75);
+            color: root.current || root.has-hover ? Compact.strong : Compact.text;
             overflow: elide;
         }
         if root.current: Icon {
             glyph: Glyph.compact-check;
             size: 12px;
-            tint: Compact.text;
+            tint: Compact.link;
         }
     }
 }
 
-// One of a few. The others show under it when it is pressed.
+// One of a few. The others show beside it when it is pressed.
 export component Select inherits Press {
     in property <[string]> options;
     in-out property <int> current;
@@ -125,39 +184,37 @@ export component Select inherits Press {
         }
     }
 
-    min-width: max(110px, value.preferred-width + 30px);
-    height: 24px;
-    background: Compact.surface;
-    border-width: 1px;
-    border-color: root.focused || list.is-open ? Compact.blue : Compact.line;
-    animate border-color { duration: Motion.quick; }
+    min-width: max(110px, value.preferred-width + 40px);
+    height: 28px;
     accessible-role: combobox;
     accessible-value: root.options[root.current];
     accessible-expandable: true;
     accessible-expanded: list.is-open;
     clicked => { list.show(); }
 
+    property <length> list-height: min(root.options.length, 6) * 24px + 8px;
+    // It opens upwards where there is no room under it.
+    property <bool> rises: self.absolute-position.y + root.height + root.list-height + 6px > Compact.window-height && self.absolute-position.y > root.list-height;
+
+    Face {
+        marked: root.focused || list.is-open;
+        lit: root.has-hover;
+        pressed: root.pressed;
+    }
     HorizontalLayout {
-        padding: 1px;
-        HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 4px;
+        value := Text {
             horizontal-stretch: 1;
-            padding-left: 4px;
-            padding-right: 4px;
-            value := Text {
-                text: root.options[root.current];
-                color: Compact.text;
-                vertical-alignment: center;
-                overflow: elide;
-            }
+            text: root.options[root.current];
+            color: Compact.strong;
+            vertical-alignment: center;
+            overflow: elide;
         }
         Rectangle {
-            width: 1px;
-            background: Compact.line;
-        }
-        Rectangle {
-            width: 20px;
+            width: 22px;
             Icon {
-                glyph: Glyph.compact-chevron-down;
+                glyph: list.is-open ? Glyph.compact-chevron-up : Glyph.compact-chevron-down;
                 size: 12px;
                 tint: Compact.text;
             }
@@ -166,9 +223,9 @@ export component Select inherits Press {
     list := PopupWindow {
         close-policy: close-on-click-outside;
         x: 0;
-        y: root.height;
+        y: root.rises ? -root.list-height - 2px : root.height + 2px;
         width: root.width;
-        height: min(root.options.length, 6) * 22px + 2px;
+        height: root.list-height;
         forward-focus: keys;
         keys := FocusScope {
             key-pressed(event) => {
@@ -184,18 +241,19 @@ export component Select inherits Press {
                 accept
             }
             Dropping {
+                rises: root.rises;
                 Rectangle {
+                    border-radius: Compact.radius;
                     background: Compact.surface;
                     border-width: 1px;
-                    border-color: Compact.line;
+                    border-color: Compact.blue.with-alpha(0.55);
                     ListView {
-                        x: 1px;
-                        y: 1px;
-                        width: parent.width - 2px;
-                        height: parent.height - 2px;
-                        bar-thickness: 6px;
+                        x: 4px;
+                        y: 4px;
+                        width: parent.width - 8px;
+                        height: parent.height - 8px;
                         // The current one is always in view.
-                        content-y: -max(0, root.current - 5) * 22px;
+                        content-y: -max(0, root.current - 5) * 24px;
                         for option[index] in root.options: SelectRow {
                             label: option;
                             current: index == root.current;

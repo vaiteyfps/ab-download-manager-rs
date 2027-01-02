@@ -47,8 +47,14 @@ export global Theme {
     out property <color> scrim: dark ? #05060ab8 : #1a1f3566;
     out property <color> shadow: dark ? #000000a6 : #1e285038;
 
-    out property <length> radius: classic ? 2px : 10px;
-    out property <length> radius-card: classic ? 2px : 16px;
+    // The light from above on what can be pressed, and along the upper edge of what is raised.
+    out property <color> gloss: dark ? #ffffff17 : #ffffffe6;
+    out property <color> edge: dark ? #ffffff2e : #ffffff;
+    // A panel or a card: a breath of the accent at the top.
+    out property <brush> raised: @linear-gradient(180deg, surface.mix(accent, dark ? (oled ? 0.97 : 0.945) : 1) 0%, surface 100%);
+
+    out property <length> radius: classic ? 4px : 10px;
+    out property <length> radius-card: classic ? 4px : 16px;
 
     out property <length> small: 12px;
     out property <length> body: 13px;
@@ -74,8 +80,8 @@ export global Motion {
     public pure function wave(period: duration) -> float {
         root.calm ? 0 : Math.mod(floor(animation-tick() / 32ms) * 32, period / 1ms) / (period / 1ms)
     }
-    // The same as a soft pulse that starts and ends at 0.
+    // The same as a soft pulse that starts and ends at 0. It is so slow that fewer steps are enough.
     public pure function pulse(period: duration) -> float {
-        0.5 - 0.5 * Math.cos(root.wave(period) * 360deg)
+        root.calm ? 0 : 0.5 - 0.5 * Math.cos(Math.mod(floor(animation-tick() / 128ms) * 128, period / 1ms) / (period / 1ms) * 360deg)
     }
 }

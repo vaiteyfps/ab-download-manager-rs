@@ -1,15 +1,44 @@
 // "Add download": what a link leads to, and where the file goes.
 import { Glyph, Icon } from "../glyphs.slint";
-import { FileKind } from "../kinds.slint";
+import { FileKind, Kinds } from "../kinds.slint";
+import { Motion } from "../look.slint";
 import { Tone, Lookup, ResumeSupport, FolderRow } from "model.slint";
 import { Compact } from "theme.slint";
 import { Press } from "press.slint";
 import { Button, IconButton, LinkButton } from "button.slint";
 import { Field, FieldButton } from "field.slint";
-import { Tick, Select } from "choice.slint";
+import { Tick, Switch, Select } from "choice.slint";
 import { Scroll, ListView } from "scroll.slint";
 import { Frame } from "../caption.slint";
+import { Landing } from "../shine.slint";
 import { CompactWindow, Line, Arriving, Dropping, Unrolling, Sheet, OptionRow, HintBox, Spinner } from "frame.slint";
+
+// A small mark that pops up at a corner.
+component Badge inherits Landing {
+    in property <bool> good;
+    width: 16px;
+    height: 16px;
+    accessible-role: text;
+    accessible-label: root.good ? "Can resume" : "Cannot resume";
+    // It is cut out of what is below it.
+    Rectangle {
+        width: 16px * root.here;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Compact.background;
+    }
+    Rectangle {
+        width: 13px * root.here;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: root.good ? Compact.good : Compact.bad;
+    }
+    if root.here > 0.6: Icon {
+        glyph: root.good ? Glyph.compact-check : Glyph.compact-cross;
+        size: 9px;
+        tint: Compact.dark ? #10131c : #ffffff;
+    }
+}
 
 // The type and the size of the file, and under them whether the server can go on with it.
 component LinkFacts inherits Rectangle {
@@ -17,43 +46,54 @@ component LinkFacts inherits Rectangle {
     in property <FileKind> kind;
     in property <string> size;
     in property <ResumeSupport> resume;
-    property <bool> can-resume: root.resume == ResumeSupport.yes;
+    property <bool> is-found: root.lookup == Lookup.found;
+    property <color> tint: Kinds.tint(root.kind);
 
-    preferred-width: row.preferred-width;
-    height: 42px;
+    preferred-width: row.preferred-width + 20px;
+    height: 36px;
+    // It takes the colour of the type of file that was found.
+    Rectangle {
+        border-radius: Compact.radius;
+        border-width: 1px;
+        border-color: root.is-found ? root.tint.with-alpha(0.45) : Compact.line;
+        background: @linear-gradient(150deg, root.tint.with-alpha(root.is-found ? 0.24 : 0.05) 0%, root.tint.with-alpha(root.is-found ? 0.09 : 0.03) 100%);
+        animate border-color { duration: Motion.slow; }
+    }
     row := HorizontalLayout {
         x: (root.width - self.width) / 2;
-        y: 17px;
+        y: 1px;
         width: self.preferred-width;
-        height: 16px;
-        spacing: 8px;
+        height: root.height - 2px;
+        spacing: 7px;
+        cross-axis-alignment: center;
         if root.lookup == Lookup.running: Spinner { label: "Checking the link"; }
-        if root.lookup != Lookup.running: Icon {
-            glyph: root.lookup == Lookup.found ? Compact.glyph(root.kind) : Glyph.compact-question;
-            tint: Compact.text;
-        }
-        if root.lookup == Lookup.found: Text {
-            text: root.size;
-            color: Compact.text;
-            font-size: Compact.small;
-            vertical-alignment: center;
-        }
-    }
-    Line { y: 41px; }
-    if root.resume != ResumeSupport.unknown: Rectangle {
-        y: 36px;
-        width: 18px;
-        height: 11px;
-        background: Compact.background;
-        accessible-role: text;
-        accessible-label: root.can-resume ? "Can resume" : "Cannot resume";
-        Arriving {
+        if root.lookup != Lookup.running: Arriving {
+            from-y: 6px;
+            width: 18px;
+            height: 18px;
             Icon {
-                glyph: root.can-resume ? Glyph.compact-check : Glyph.compact-cross;
-                size: 10px;
-                tint: root.can-resume ? Compact.good : Compact.bad;
+                glyph: root.is-found ? Kinds.glyph(root.kind) : Glyph.compact-question;
+                size: 18px;
+                tint: root.is-found ? root.tint : Compact.text;
             }
         }
+        if root.is-found: Arriving {
+            after: 60ms;
+            from-y: 6px;
+            Text {
+                text: root.size;
+                color: Compact.strong;
+                font-size: 11px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+    }
+    if root.resume != ResumeSupport.unknown: Badge {
+        x: root.width - 11px;
+        y: -5px;
+        after: 140ms;
+        good: root.resume == ResumeSupport.yes;
     }
 }
 
@@ -72,7 +112,7 @@ component NoteLine inherits Arriving {
         words := Text {
             horizontal-stretch: 1;
             text: root.text;
-            color: root.tone == Tone.plain ? Compact.text.with-alpha(0.7) : Compact.ink(root.tone);
+            color: root.tone == Tone.plain ? Compact.text.with-alpha(0.85) : Compact.ink(root.tone);
             font-size: Compact.small;
             overflow: elide;
             if words.preferred-width > words.width: Tooltip {
@@ -90,23 +130,30 @@ component FolderList inherits Dropping {
     in property <[FolderRow]> folders;
     callback chosen(path: string);
     Rectangle {
-        border-radius: 6px;
+        border-radius: Compact.radius;
+        border-width: 1px;
+        border-color: Compact.blue.with-alpha(0.55);
         background: Compact.surface;
         ListView {
-            bar-thickness: 6px;
+            x: 4px;
+            y: 4px;
+            width: parent.width - 8px;
+            height: parent.height - 8px;
             for folder in root.folders: Press {
-                height: 21px;
+                height: 24px;
                 label: folder.path;
+                border-radius: Compact.radius - 4px;
                 background: self.has-hover || self.focused ? Compact.hover : transparent;
+                animate background { duration: Motion.quick; }
                 accessible-role: list-item;
                 clicked => { root.chosen(folder.path); }
                 Text {
-                    x: 4px;
-                    width: parent.width - 18px;
+                    x: 8px;
+                    width: parent.width - 22px;
                     vertical-alignment: center;
                     text: folder.text;
-                    color: Compact.text;
-                    font-size: Compact.small;
+                    color: parent.has-hover ? Compact.strong : Compact.text;
+                    font-size: 11px;
                     overflow: elide;
                 }
             }
@@ -126,14 +173,19 @@ component QueueSheet inherits Sheet {
         spacing: 8px;
         Rectangle {
             vertical-stretch: 1;
-            border-radius: 6px;
+            border-radius: Compact.radius;
             border-width: 1px;
-            border-color: Compact.text.with-alpha(0.05);
+            border-color: Compact.line;
+            background: Compact.field;
             ListView {
-                bar-thickness: 6px;
+                x: 4px;
+                y: 4px;
+                width: parent.width - 8px;
+                height: parent.height - 8px;
                 for queue[index] in root.queues: Press {
                     height: 28px;
                     label: queue;
+                    border-radius: Compact.radius - 4px;
                     background: self.has-hover || self.focused ? Compact.hover : transparent;
                     accessible-role: list-item;
                     clicked => { root.chosen(index); }
@@ -144,12 +196,12 @@ component QueueSheet inherits Sheet {
                         cross-axis-alignment: center;
                         Icon {
                             glyph: Glyph.compact-queue;
-                            tint: Compact.text;
+                            tint: Compact.link;
                         }
                         Text {
                             horizontal-stretch: 1;
                             text: queue;
-                            color: Compact.text;
+                            color: Compact.strong;
                             overflow: elide;
                         }
                     }
@@ -243,118 +295,137 @@ export component AddWindow inherits CompactWindow {
         padding: 32px;
         padding-top: 8px;
         padding-bottom: 16px;
-        link-field := Field {
-            label: "Download link";
-            text <=> root.link;
-            has-buttons: true;
-            edited => { root.link-edited(); }
-            accepted => { root.download(); }
-            FieldButton {
-                glyph: Glyph.compact-clipboard;
-                label: "Paste the link";
-                clicked => { root.paste(); }
+        Arriving {
+            vertical-stretch: 0;
+            from-y: 8px;
+            VerticalLayout {
+                link-field := Field {
+                    label: "Download link";
+                    text <=> root.link;
+                    has-buttons: true;
+                    busy: root.lookup == Lookup.running;
+                    edited => { root.link-edited(); }
+                    accepted => { root.download(); }
+                    FieldButton {
+                        glyph: Glyph.compact-clipboard;
+                        label: "Paste the link";
+                        clicked => { root.paste(); }
+                    }
+                }
             }
         }
-        HorizontalLayout {
-            spacing: 24px;
-            VerticalLayout {
-                horizontal-stretch: 1;
-                padding-top: 9px;
-                folder-field := Field {
-                    label: "Location";
-                    text <=> root.folder;
-                    has-buttons: true;
-                    edited => { root.folder-edited(); }
-                    accepted => { root.download(); }
-                    FieldButton {
-                        glyph: Glyph.compact-folder;
-                        label: "Choose a folder";
-                        clicked => { root.browse(); }
+        Arriving {
+            vertical-stretch: 0;
+            after: 45ms;
+            from-y: 8px;
+            HorizontalLayout {
+                spacing: 24px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    padding-top: 9px;
+                    folder-field := Field {
+                        label: "Location";
+                        text <=> root.folder;
+                        has-buttons: true;
+                        edited => { root.folder-edited(); }
+                        accepted => { root.download(); }
+                        FieldButton {
+                            glyph: Glyph.compact-folder;
+                            label: "Choose a folder";
+                            clicked => { root.browse(); }
+                        }
+                        FieldButton {
+                            glyph: Glyph.compact-chevron-down;
+                            label: "Recent folders";
+                            clicked => { folder-list.show(); }
+                        }
                     }
-                    FieldButton {
-                        glyph: Glyph.compact-chevron-down;
-                        label: "Recent folders";
-                        clicked => { folder-list.show(); }
+                    Rectangle { height: 9px; }
+                    Field {
+                        label: "Name";
+                        text <=> root.name;
+                        edited => { root.name-edited(); }
+                        accepted => { root.download(); }
                     }
-                }
-                Rectangle { height: 9px; }
-                Field {
-                    label: "Name";
-                    text <=> root.name;
-                    edited => { root.name-edited(); }
-                    accepted => { root.download(); }
-                }
-                Rectangle {
-                    height: root.note != "" ? 15px : 0px;
-                    if root.note != "": NoteLine {
-                        text: root.note;
-                        tone: root.note-tone;
-                        offers-setup: root.offers-setup;
-                        set-up => { root.set-up(); }
+                    Rectangle {
+                        height: root.note != "" ? 15px : 0px;
+                        if root.note != "": NoteLine {
+                            text: root.note;
+                            tone: root.note-tone;
+                            offers-setup: root.offers-setup;
+                            set-up => { root.set-up(); }
+                        }
                     }
-                }
-                Rectangle {
-                    height: root.category != "" ? 15px : 0px;
-                    if root.category != "": Arriving {
-                        from-y: -4px;
-                        HorizontalLayout {
-                            alignment: start;
-                            padding-left: 4px;
-                            padding-top: 3px;
-                            Tick {
-                                text: "Remember this folder for " + root.category;
-                                checked <=> root.remember-folder;
+                    Rectangle {
+                        height: root.category != "" ? 15px : 0px;
+                        if root.category != "": Arriving {
+                            from-y: -4px;
+                            HorizontalLayout {
+                                alignment: start;
+                                padding-left: 4px;
+                                padding-top: 3px;
+                                Tick {
+                                    text: "Remember this folder for " + root.category;
+                                    checked <=> root.remember-folder;
+                                }
                             }
                         }
                     }
                 }
-            }
-            // The facts are level with the folder, the buttons with the name.
-            VerticalLayout {
-                alignment: start;
-                spacing: 8px;
-                LinkFacts {
-                    min-width: 62px;
-                    lookup: root.lookup;
-                    kind: root.kind;
-                    size: root.size;
-                    resume: root.resume;
-                }
-                HorizontalLayout {
-                    alignment: center;
-                    spacing: 6px;
-                    IconButton {
-                        glyph: Glyph.compact-refresh;
-                        label: "Refresh";
-                        clicked => { root.look-again(); }
+                // The facts are level with the folder, the buttons with the name.
+                VerticalLayout {
+                    alignment: start;
+                    padding-top: 7px;
+                    spacing: 9px;
+                    LinkFacts {
+                        min-width: 68px;
+                        lookup: root.lookup;
+                        kind: root.kind;
+                        size: root.size;
+                        resume: root.resume;
                     }
-                    IconButton {
-                        glyph: Glyph.compact-settings;
-                        label: "Settings";
-                        attention: root.qualities.length > 0 || root.offers-setup;
-                        clicked => { options.show(); }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 8px;
+                        IconButton {
+                            glyph: Glyph.compact-refresh;
+                            label: "Refresh";
+                            clicked => { root.look-again(); }
+                        }
+                        IconButton {
+                            glyph: Glyph.compact-settings;
+                            label: "Settings";
+                            attention: root.qualities.length > 0 || root.offers-setup;
+                            clicked => { options.show(); }
+                        }
                     }
                 }
             }
         }
         Rectangle { vertical-stretch: 1; }
-        HorizontalLayout {
-            spacing: 8px;
-            Button {
-                text: "Add";
-                enabled: root.can-add;
-                clicked => { queue-list.show(); }
-            }
-            Button {
-                text: "Download";
-                primary: true;
-                enabled: root.can-add;
-                clicked => { root.download(); }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            Button {
-                text: "Cancel";
-                clicked => { root.cancel(); }
+        Arriving {
+            vertical-stretch: 0;
+            after: 90ms;
+            from-y: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                Button {
+                    text: "Add";
+                    enabled: root.can-add;
+                    clicked => { queue-list.show(); }
+                }
+                Button {
+                    text: "Download";
+                    glyph: Glyph.download;
+                    primary: true;
+                    enabled: root.can-add;
+                    clicked => { root.download(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: "Cancel";
+                    clicked => { root.cancel(); }
+                }
             }
         }
     }
@@ -366,7 +437,7 @@ export component AddWindow inherits CompactWindow {
         x: folder-field.absolute-position.x;
         y: folder-field.absolute-position.y + folder-field.height + 2px;
         width: folder-field.width;
-        height: min(root.height - self.y - 4px, root.folders.length * 21px + 2px);
+        height: min(root.height - self.y - 4px, root.folders.length * 24px + 8px);
         FolderList {
             folders: root.folders;
             chosen(path) => {
@@ -403,7 +474,6 @@ export component AddWindow inherits CompactWindow {
         Sheet {
             title: "Extra Config";
             Scroll {
-                bar-thickness: 6px;
                 VerticalLayout {
                     alignment: start;
                     if root.qualities.length > 0: OptionRow {
@@ -420,7 +490,7 @@ export component AddWindow inherits CompactWindow {
                     if root.can-extract: OptionRow {
                         title: "Extract";
                         hint: "Extract the archive when it finishes";
-                        Tick {
+                        Switch {
                             label: "Extract the archive when it finishes";
                             checked <=> root.extract;
                         }
@@ -442,7 +512,7 @@ export component AddWindow inherits CompactWindow {
                     OptionRow {
                         title: "Speed limit";
                         hint: "Speed limit for this download";
-                        Tick {
+                        Switch {
                             label: "Speed limit";
                             checked <=> root.limited;
                         }

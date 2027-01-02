@@ -8,6 +8,8 @@ Choose **Settings → General → Theme**. Windows, Light and Dark use the Pulse
 Classic shows a menu bar, toolbar, categories and a compact table. Click a column heading to sort and click again to reverse it.
 Right-click a row for file actions. The Theme menu switches back without restarting.
 
+If animations are off in Windows, nothing moves in the app either. **Settings → General → Animations → Full** turns them on here.
+
 ## Features
 
 - **Fast downloads** over several connections, with speed limits

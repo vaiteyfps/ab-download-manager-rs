@@ -31,7 +31,7 @@ pub(super) fn show(action: PowerAction, time: Duration) {
             window.set_seconds((window.get_seconds() - 1).max(0));
         }
     });
-    window::show(&window, Place::Centre { after: 0 }, 420.0, 176.0);
+    window::show(&window, Place::Centre { after: 0 }, 420.0, 192.0);
     OPEN.set(Some((window, ticking)));
 }
 
