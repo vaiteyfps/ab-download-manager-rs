@@ -50,10 +50,10 @@ pub struct Question {
 }
 
 /// Short news at the bottom of the window.
-struct Toast { text: str = "", glyph: abdm.icons.Glyph = .None, bad: bool = false, until: f64 = -1.0 }
+struct Toast { text: str = "", glyph: abdm.icons.Glyph = .None, bad: bool = false, until: f64 = -1.0, since: f64 = 0.0, held: bool = false }
 
 /// The menu that is open.
-struct OpenMenu { kind: abdm.menus.Menu = .None, title: str = "", entries: Vec<abdm.menus.Entry> = [], at: (f64, f64), hover: i64 = -1, current: i64 = -1, opened: f64 = 0.0 }
+struct OpenMenu { kind: abdm.menus.Menu = .None, title: str = "", entries: Vec<abdm.menus.Entry> = [], at: (f64, f64), hover: i64 = -1, current: i64 = -1, opened: f64 = 0.0, deeper: bool = false, lit: i64 = -1 }
 
 pub struct Home {
     pub page: Page = .Downloads
@@ -97,8 +97,25 @@ pub struct Home {
     lights: Option<abdm.lights.Lights> = .None
     live_panel: Option<abdm.paint.Picture> = .None
     lit_for: (bool, u32, f64)
+    /// When the window was opened. What is there from the start does not come in piece by piece.
+    born: f64 = -1.0
+    /// What the speed says, and how many are selected.
+    speed_digits: Digits = Digits {}
+    count_digits: Digits = Digits {}
+    /// Everything that was going on has come to its end while the window was open.
+    has_ended: bool = false
+    curve: Curve = Curve {}
+    covers: Vec<Cover> = []
+    /// For which surface, accent and scale the light of the panel is painted.
+    panel_for: (u32, u32, f64)
+    /// Animations are switched off in Windows, and the user has not said yet whether that is meant for this app, too.
+    pub offers_motion: bool = false
+    /// The last version the banner was about: it keeps its words while it leaves.
+    told_version: str = ""
+    /// How high the rows of the table are: whole pixels of the screen.
+    line: f64 = DESK_ROW
     /// When another view was opened.
-    arrived: f64 = 0.0
+    arrived: f64 = -1.0e9
     view_title: str = ""
     /// The cards in view, and when each of them comes in.
     coming: Map<u64, f64> = Map.new<u64, f64>()
@@ -109,7 +126,7 @@ pub struct Home {
 }
 
 pub fn home(move list: abdm.listing.List) -> Home needs { std.sys.Clock } {
-    let h = Home { list, lit_for: (false, 0, 0.0), menu: OpenMenu { at: (0.0, 0.0) } }
+    let h = Home { list, lit_for: (false, 0, 0.0), panel_for: (0, 0, 0.0), menu: OpenMenu { at: (0.0, 0.0) } }
     h.list_changed()
     h
 }
@@ -122,6 +139,7 @@ pub fn Home.list_changed(mut h: Home) {
     let t = h.list.totals()
     if t.is_active() && !h.totals.is_active() { h.speeds = abdm.totals.Speeds {}; h.speeds.add(t.speed) }
     if !t.is_active() { h.sample_at = -1.0 }
+    if t.is_active() != h.totals.is_active() { h.has_ended = !t.is_active() }
     h.totals = t
     h.update_details()
 }
@@ -148,6 +166,7 @@ pub fn Home.run_for(mut h: Home, move ids: Vec<u64>, command: abdm.menus.Command
         .DismissUpdate => { h.dismissed = h.new_version.clone(); h.new_version = "" }
         .ShowAbout => { h.prefs.choose(.Updates); h.page = .Settings }
         .ShowSettings => h.page = .Settings
+        .Animations => { h.offers_motion = false; h.set_setting(.Animations, if argument == 1 { 1 } else { 0 }, "") }
         _ => h.asks.push(.Run { command, ids, argument })
     }
 }
@@ -167,11 +186,16 @@ pub fn Home.has_question(h: Home) -> bool { h.is_asking }
 /// Whether something of it lies over the pages, and has the keyboard.
 fn Home.is_covered(h: Home) -> bool { h.is_asking || h.details.picking || h.menu.kind != .None }
 
+/// For a moment after the window was opened.
+fn Home.is_fresh(h: Home, p: abdm.pane.Pane) -> bool { p.now - h.born < 500.0 }
+
 // ------------------------------------------------------------------ the window
 
 /// Describe the window.
 pub fn Home.show(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, std.sys.Clock } {
     p.theme = abdm.theme.styled(p.theme.dark, h.prefs.settings.app)
+    if h.born < 0.0 { h.born = p.now }
+    h.begin_covers(mut p)
     h.tick(mut p)
     if h.is_asking && !p.focus.starts_with("question") { p.set_focus("question") }
     if !h.is_covered() {
@@ -182,11 +206,9 @@ pub fn Home.show(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, s
     let th = p.theme
     if h.theme_choice >= 3 {
         h.lights = .None
-        h.live_panel = .None
     } else if h.lit_for != (th.dark, th.accent, p.canvas.scale) || h.lights.is_none() {
         h.lights = .Some(abdm.lights.new(th, p.canvas.scale))
         h.lit_for = (th.dark, th.accent, p.canvas.scale)
-        h.live_panel = .None
     }
     if h.page != .Downloads { h.live_panel = .None }
     p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, p.w, p.h), 0.0, th.window)
@@ -201,7 +223,7 @@ pub fn Home.show(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, s
     let left = if classic { 166.0f64 } else { 84.0f64 }
     let area = abdm.paint.rect(left, 64.0, p.w - left, p.h - 64.0)
     match h.page {
-        .Downloads => press = h.show_downloads(mut p, area)
+        .Downloads => { let (y, old) = h.begin_page(mut p, "downloads"); press = h.show_downloads(mut p, abdm.paint.rect(area.x, area.y + y, area.w, area.h)); p.canvas.opacity = old }
         .Schedule => { let (y, old) = h.begin_page(mut p, "schedule"); h.show_schedule(mut p, abdm.paint.rect(area.x, area.y + y, area.w, area.h)); p.canvas.opacity = old }
         .Settings => { let (y, old) = h.begin_page(mut p, "settings"); h.show_settings(mut p, abdm.paint.rect(area.x, area.y + y, area.w, area.h)); p.canvas.opacity = old }
     }
@@ -216,58 +238,15 @@ pub fn Home.show(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, s
     h.show_menu(mut p)
     h.show_question(mut p)
     h.show_toast(mut p)
+    h.end_covers(mut p)
 }
 
 /// A page comes in with a small movement. Returns how far down it still is, and the opacity from before.
 priv fn Home.begin_page(mut h: Home, mut p: abdm.pane.Pane, name: str) -> (f64, f64) {
-    let here = p.go_from("page/$name", 0.0, 1.0, 260.0, .Out)
+    let here = coming_in(mut p, "page/$name", 280.0, h.is_fresh(p))
     let old = p.canvas.opacity
     p.canvas.opacity = old * here
     ((1.0 - here) * 12.0, old)
-}
-
-// ------------------------------------------------------------------ the rail at the left
-
-priv fn Home.show_rail(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, std.sys.Clock } {
-    let th = p.theme
-    p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, 84.0, p.h), 0.0, abdm.paint.with_alpha(th.panel, 0.72))
-    p.region("move", abdm.paint.rect(0.0, 0.0, 84.0, 84.0))
-    p.canvas.fill_plain(abdm.paint.rect(83.0, 0.0, 1.0, p.h), 0.0, th.line)
-    let badge = abdm.paint.rect(20.0, 20.0, 44.0, 44.0)
-    p.canvas.shadow(abdm.paint.rect(20.0, 24.0, 44.0, 44.0), 18.0, abdm.paint.with_alpha(th.accent, 0.5))
-    p.icon_in(.Logo, 44.0, badge, 0)
-
-    let (top, step) = (92.0f64, 66.0f64)
-    let bottom = p.h - 3.0 * step - 10.0
-    let shelf: f64 = match h.list.view.shelf { .All => 0.0, .Active => 1.0, .Done => 2.0, .Queues => 3.0 }
-    let lit = match h.page { .Settings => bottom + step, .Schedule => bottom, .Downloads => top + step * shelf }
-    // The light glides to what was chosen.
-    let y = p.go("rail/light", lit, 420.0, .Spring { bounce: 18 })
-    p.canvas.fill_plain(abdm.paint.rect(17.0, y + 5.0, 50.0, 32.0), 16.0, abdm.paint.with_alpha(th.accent, if th.dark { 0.24 } else { 0.14 }))
-    p.canvas.fill(abdm.paint.rect(0.0, y + 9.0, 4.0, 24.0), 2.0, th.gradient())
-
-    let here = h.page == .Downloads
-    let shelves: Vec<(str, abdm.icons.Glyph, abdm.listing.Shelf)> = [("All", .Inbox, .All), ("Active", .Download, .Active), ("Done", .CheckCircle, .Done), ("Queues", .Layers, .Queues)]
-    for i in 0..shelves.len() {
-        let shelf = shelves[i].2
-        if rail_item(mut p, top + step * i.to_f64(), shelves[i].0, shelves[i].1, here && h.list.view.shelf == shelf) { h.page = .Downloads; h.list.show_shelf(shelf); h.list_changed() }
-    }
-    if rail_item(mut p, bottom, "Schedule", .Calendar, h.page == .Schedule) { h.page = .Schedule }
-    if rail_item(mut p, bottom + step, "Settings", .Settings, h.page == .Settings) { h.page = .Settings }
-    if rail_item(mut p, bottom + 2.0 * step, "More", .More, false) { h.open_menu(mut p, .More, 78.0, p.h - 12.0) }
-}
-
-priv fn rail_item(mut p: abdm.pane.Pane, y: f64, text: str, glyph: abdm.icons.Glyph, selected: bool) -> bool needs { abdm.letters.Gdi } {
-    let (th, id, area) = (p.theme, "rail/$text", abdm.paint.rect(6.0, y, 72.0, 62.0))
-    let done = p.press(id, area, true)
-    let (hover, down) = (p.hover(id), p.is_down(id))
-    let lit = p.fade("$id/lit", hover, abdm.theme.QUICK)
-    let pill = abdm.paint.rect(17.0, y + 5.0, 50.0, 32.0)
-    if !selected { p.canvas.fill_plain(pill, 16.0, if down { th.press } else { abdm.paint.with_alpha(th.hover, abdm.paint.alpha_of(th.hover) * lit) }) }
-    p.icon(glyph, 20.0, 32.0, y + 11.0 + if down { 1.0 } else { 0.0 }, if selected { th.accent_ink } else if hover { th.text } else { th.muted })
-    p.line(text, abdm.letters.small().sized(11.0).weighing(if selected { 600 } else { 500 }), abdm.paint.rect(area.x, y + 40.0, area.w, 14.6), .Middle, if selected || hover { th.text } else { th.muted })
-    p.ring(id, area, 14.0)
-    done
 }
 
 // ------------------------------------------------------------------ the title bar
@@ -318,9 +297,15 @@ priv fn Home.show_title(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters
     let title = match h.page { .Settings => "Settings", .Schedule => "Queues and schedule", .Downloads => h.list.title() }
     let classic = h.theme_choice == 4 && h.page == .Downloads
     let font = abdm.letters.display(if classic { 16.0 } else { 22.0 }, 600)
-    let find = abdm.paint.rect(p.w - 138.0 - 250.0 - 18.0, if classic { 1.0 } else { 18.0 }, 250.0, 36.0)
-    let x = if h.theme_choice == 4 && h.page == .Downloads { 192.0f64 } else { 110.0f64 }
-    p.line(title, font, abdm.paint.rect(x, if classic { 0.0 } else { 4.0 }, (if h.page == .Downloads { find.x } else { p.w - 138.0 }) - x - 14.0, if classic { 38.0 } else { 64.0 }), .Left, th.text)
+    // The search field makes room for what is typed.
+    let wide = p.go("find/w", if p.has_focus("find") && !classic { 300.0 } else { 250.0 }, if p.calm { 0.0 } else { 260.0 }, .Glide)
+    let find = abdm.paint.rect(p.w - 156.0 - wide, if classic { 5.0 } else { 18.0 }, wide, if classic { 28.0 } else { 36.0 })
+    let x = if classic { 192.0f64 } else { 110.0f64 }
+    // A new title comes up from below.
+    let (here, old) = (coming_in(mut p, "title/$title", 280.0, h.is_fresh(p)), p.canvas.opacity)
+    p.canvas.opacity = old * here
+    p.line(title, font, abdm.paint.rect(x, (if classic { 0.0 } else { 4.0 }) + (1.0 - here) * 8.0, find.x - x - 8.0, if classic { 38.0 } else { 64.0 }), .Left, th.text)
+    p.canvas.opacity = old
     if classic { h.classic_menu(mut p) }
     if h.page == .Downloads {
         let news = p.field("find", find, "", abdm.pane.FieldLook { placeholder: "Search downloads", glyph: .Search, pill: true, clearable: true })

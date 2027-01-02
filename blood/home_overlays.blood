@@ -44,6 +44,19 @@ fn Home.open_menu(mut h: Home, mut p: abdm.pane.Pane, kind: abdm.menus.Menu, x: 
     p.again(0.0)
 }
 
+/// The size of the menu that is open, and how high its title is.
+priv fn Home.menu_size(h: Home, mut p: abdm.pane.Pane, high: f64) -> (f64, f64, f64) needs { abdm.letters.Gdi } {
+    let (body, small) = (abdm.letters.body(), abdm.letters.small())
+    let header: f64 = if h.menu.title.len() > 0 { 30.0 } else { 0.0 }
+    let (w, height) = (if header > 0.0 { std.f64.max(236.0, 47.0 + p.letters.width(h.menu.title, small.weighing(600))) } else { 236.0 }, 12.0 + header)
+    for e in h.menu.entries {
+        height += if e.apart { high + 9.0 } else { high }
+        let extra: f64 = if e.checked { 28.0 } else if e.opens != .None { 24.0 } else if e.shortcut.len() > 0 { 12.0 + p.letters.width(e.shortcut, small) } else { 0.0 }
+        w = std.f64.max(w, 64.0 + extra + p.letters.width(e.title, body.weighing(if e.checked { 600 } else { 400 })))
+    }
+    (w, height, header)
+}
+
 fn Home.show_menu(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, std.sys.Clock } {
     if h.menu.kind == .None || h.is_asking { return }
     p.modal()
@@ -51,96 +64,155 @@ fn Home.show_menu(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, 
         h.open_menu(mut p, .None, 0.0, 0.0)
         return
     }
-    let (th, body, small) = (p.theme, abdm.letters.body(), abdm.letters.small())
+    let (th, name) = (p.theme, "menu/${h.menu.kind}")
     // The Classic look is denser, like the menus of Windows.
-    let classic = h.theme_choice == 4
-    let (high, round, lower): (f64, f64, f64) = if classic { (28.0, 8.0, 4.0) } else { (36.0, 14.0, 0.0) }
-    let header: f64 = if h.menu.title.len() > 0 { 30.0 } else { 0.0 }
-    let (w, height) = (std.f64.max(236.0, 24.0 + p.letters.width(h.menu.title, small.weighing(600))), 12.0 + header)
-    for e in h.menu.entries {
-        height += if e.apart { high + 9.0 } else { high }
-        let extra: f64 = if e.checked { 28.0 } else if e.opens != .None { 24.0 } else if e.shortcut.len() > 0 { 12.0 + p.letters.width(e.shortcut, small) } else { 0.0 }
-        w = std.f64.max(w, 64.0 + extra + p.letters.width(e.title, body.weighing(if e.checked { 600 } else { 400 })))
-    }
-    let here = p.go_from("menu/${h.menu.kind}", 0.0, 1.0, 170.0, .Glide)
-    let x = std.f64.max(8.0, std.f64.min(h.menu.at.0 - if h.menu.kind == .Sort { w } else { 0.0 }, p.w - w - 8.0))
-    let y = std.f64.max(8.0, std.f64.min(h.menu.at.1, p.h - height - 8.0)) - (1.0 - here) * 8.0
-    p.region("outside",abdm.paint.rect(0.0,0.0,p.w,p.h))
-    p.region_with("outside", abdm.paint.rect(0.0,0.0,p.w,p.h), .Arrow, true)
-    let panel = abdm.paint.rect(x,y,w,height)
+    let (high, curve, row_curve): (f64, f64, f64) = if th.classic { (28.0, 6.0, 4.0) } else { (36.0, 14.0, 9.0) }
+    let (w, height, header) = h.menu_size(mut p, high)
+    let here = abdm.shine.once(mut p, name, 0.0, abdm.theme.NORMAL, abdm.pieces.arrival())
+    // Below and to the right of the place it was opened at, as far as there is room. One that was behind an entry of the menu before
+    // comes from that side.
+    let (x, y) = (std.f64.max(8.0, std.f64.min(h.menu.at.0 - if h.menu.kind == .Sort { w } else { 0.0 }, p.w - w - 8.0)), std.f64.max(8.0, std.f64.min(h.menu.at.1, p.h - height - 8.0)))
+    if h.menu.deeper { x += (1.0 - here) * 12.0 } else { y -= (1.0 - here) * 8.0 }
+    let all = abdm.paint.rect(0.0, 0.0, p.w, p.h)
+    p.region("outside", all)
+    p.region_with("outside", all, .Arrow, true)
+    // It rolls down.
+    let panel = abdm.paint.rect(x, y, w, height * if h.menu.deeper { 1.0 } else { 0.72 + 0.28 * here })
     p.region("menu", panel)
-    let old = p.canvas.opacity
-    p.canvas.opacity = old * here
-    p.canvas.shadow(abdm.paint.rect(x,y+12.0,w,height),34.0,th.shadow)
-    p.canvas.fill_plain(panel,round,th.floating)
-    p.canvas.border(panel,round,1.0,th.line_2)
-    if header > 0.0 { p.write(h.menu.title,small.weighing(600),x+18.0,y+13.0,th.faint) }
+
     let step = if p.take(.Down).is_some() { 1i64 } else if p.take(.Up).is_some() { -1 } else { 0 }
     if p.take(.Tab) is .Some(k) { step = if k.shift { -1 } else { 1 } }
-    if step != 0 { h.menu.current = abdm.menus.next_entry(h.menu.entries,h.menu.current,step) }
+    if step != 0 { h.menu.current = abdm.menus.next_entry(h.menu.entries, h.menu.current, step) }
     let choose = p.take(.Return).is_some() || p.take(.Space).is_some() || p.take(.Right).is_some()
-    let top = y + 6.0 + header
+    let (tops, top): (Vec<f64>, f64) = ([], y + 6.0 + header)
     for i in 0..h.menu.entries.len() {
         let e = h.menu.entries[i].clone()
-        if e.apart { p.canvas.fill_plain(abdm.paint.rect(x+16.0,top+4.0,w-32.0,1.0),0.0,th.line); top += 9.0 }
-        let area = abdm.paint.rect(x+6.0,top,w-12.0,high)
+        if e.apart { top += 9.0 }
+        tops.push(top)
         let key = "entry/${h.menu.kind}/$i"
         if !e.disabled {
-            p.region(key,area)
+            p.region(key, abdm.paint.rect(x + 6.0, top, w - 12.0, high))
             if p.hover(key) && h.menu.hover != i.to_i64() { h.menu.current = i.to_i64(); h.menu.hover = i.to_i64() }
             if !p.hover(key) && h.menu.hover == i.to_i64() { h.menu.hover = -1; if h.menu.current == i.to_i64() && step == 0 { h.menu.current = -1 } }
             if p.clicked(key) || (choose && h.menu.current == i.to_i64()) {
-                h.open_menu(mut p,e.opens,h.menu.at.0,h.menu.at.1)
+                h.open_menu(mut p, e.opens, h.menu.at.0, h.menu.at.1)
+                h.menu.deeper = e.opens != .None
                 if e.command == .SortBy {
                     let sorts = abdm.listing.sorts()
                     if e.argument < sorts.len() { h.list.sort_by(sorts[e.argument]); h.list_changed() }
-                } else if e.opens == .None { h.ask_for(e.command,e.argument) }
-                break
+                } else if e.opens == .None { h.ask_for(e.command, e.argument) }
+                return
             }
-            if h.menu.current == i.to_i64() { p.canvas.fill_plain(area,if classic { 5.0 } else { 9.0 },if p.is_down(key) { th.press } else if e.danger { abdm.paint.with_alpha(th.bad,0.14) } else { th.hover }) }
         }
-        let ink = if e.disabled { abdm.paint.with_alpha(th.faint,0.7) } else if e.danger { th.bad } else { th.text }
-        p.icon(e.glyph,16.0,x+18.0,top+10.0-lower,if e.disabled || e.danger { ink } else if e.checked { th.accent_ink } else { th.muted })
-        p.write(e.title,body.weighing(if e.checked { 600 } else { 400 }),x+46.0,top+9.0-lower,ink)
-        if e.checked { p.icon(.Check,16.0,x+w-34.0,top+10.0-lower,th.accent_ink) }
-        if e.opens != .None { p.icon(.ChevronRight,12.0,x+w-30.0,top+12.0-lower,th.faint) }
-        if e.shortcut.len() > 0 { p.line(e.shortcut,small,abdm.paint.rect(x,top,w-18.0,high),.Right,th.faint) }
         top += high
+    }
+
+    let old = p.canvas.opacity
+    p.canvas.opacity = old * abdm.pieces.cover(here)
+    p.canvas.shadow(abdm.paint.rect(x, y + 12.0, w, panel.h), 34.0, abdm.paint.with_alpha(th.shadow, abdm.paint.alpha_of(th.shadow) * here))
+    p.canvas.fill(panel, curve, .Linear { angle: 180.0, stops: [(0.0, abdm.paint.mix(th.floating, th.accent, if th.dark { 0.05 } else { 0.0 })), (1.0, th.floating)] })
+    abdm.compact.edge(mut p, panel, curve, th.line_2)
+    if !th.classic { let light = if th.dark { th.edge() } else { abdm.paint.with_alpha(th.accent, 0.35) }; abdm.pieces.edge_light(mut p, x + curve, y, w - 2.0 * curve, 1.0, light, light) }
+    let clip = p.canvas.clip_to(panel)
+    h.menu_light(mut p, name, x, tops, w, high, row_curve)
+    if header > 0.0 {
+        abdm.pieces.mark(mut p, x + 18.0, y + 15.5, 11.0)
+        p.line(h.menu.title, abdm.letters.small().weighing(600), abdm.paint.rect(x + 29.0, y + 6.0, w - 47.0, 30.0), .Left, th.faint)
+    }
+    for i in 0..h.menu.entries.len() { h.menu_row(mut p, i, x, tops[i], w, high, row_curve) }
+    p.canvas.unclip(clip)
+    p.canvas.opacity = old
+}
+
+/// The light under the mouse or the arrow keys. It glides from row to row. When it was gone, it comes up at once where it is needed.
+priv fn Home.menu_light(mut h: Home, mut p: abdm.pane.Pane, name: str, x: f64, tops: Vec<f64>, w: f64, high: f64, curve: f64) {
+    let (th, shines) = (p.theme, h.menu.current >= 0 && !h.menu.entries[h.menu.current.to_u64()].disabled)
+    let glow = p.go_from("$name/glow", 0.0, if shines { 1.0 } else { 0.0 }, abdm.theme.QUICK, .Linear)
+    let glides = h.menu.lit >= 0 && glow > 0.05 && !p.calm
+    if shines { h.menu.lit = h.menu.current }
+    if h.menu.lit < 0 { return }
+    let row = h.menu.lit.to_u64()
+    // From the first row on: the menu itself may still be on its way.
+    let y = tops[0] + p.go("$name/y", tops[row] - tops[0], if glides { abdm.theme.QUICK } else { 0.0 }, .Out)
+    let (fill, edge): (u32, u32) = if h.menu.entries[row].danger { (abdm.paint.with_alpha(th.bad, 0.14), abdm.paint.with_alpha(th.bad, 0.3)) } else if th.classic { (0xFFD5E7F9, 0xFFA9CBEC) } else { (abdm.paint.with_alpha(th.accent, if th.dark { 0.22 } else { 0.1 }), abdm.paint.with_alpha(th.accent_ink, if th.dark { 0.26 } else { 0.18 })) }
+    let (fill, edge) = (abdm.shine.colour(mut p, "$name/fill", fill, abdm.theme.QUICK), abdm.shine.colour(mut p, "$name/edge", edge, abdm.theme.QUICK))
+    if glow <= 0.0 { return }
+    let (area, old) = (abdm.paint.rect(x + 6.0, y, w - 12.0, high), p.canvas.opacity)
+    p.canvas.opacity = old * glow
+    p.canvas.fill_plain(area, curve, fill)
+    abdm.compact.edge(mut p, area, curve, edge)
+    if !th.classic {
+        let bar = abdm.paint.rect(area.x, y + (high - 16.0) / 2.0, 3.0, 16.0)
+        p.canvas.fill(bar, 1.5, if h.menu.entries[row].danger { abdm.paint.plain(th.bad) } else { abdm.pieces.down(th) })
     }
     p.canvas.opacity = old
 }
 
-fn Home.show_question(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi } {
-    let here = p.go_from("question",0.0,if h.is_asking { 1.0 } else { 0.0 },if h.is_asking { 260.0 } else { 130.0 },.Glide)
-    if h.is_asking { p.modal(); p.region("scrim",abdm.paint.rect(0.0,0.0,p.w,p.h)); p.region_with("scrim",abdm.paint.rect(0.0,0.0,p.w,p.h),.Arrow,true) }
-    if here <= 0.0 && !h.is_asking { return }
-    let (q,th,old) = (h.question.clone(),p.theme,p.canvas.opacity)
-    let title = abdm.letters.body().sized(17.0).weighing(600)
-    let a = p.lines_height(q.title,title,326.0)
-    let b = p.lines_height(q.text,abdm.letters.body(),326.0)
-    let extra = if q.option.len() > 0 { 16.0 + p.tick_height(q.option,326.0) } else { 0.0 }
-    let height = 102.0 + std.f64.max(48.0,a+6.0+b+extra)
-    let (x,y) = ((p.w-440.0)/2.0,(p.h-height)*0.42+(1.0-here)*18.0)
+priv fn Home.menu_row(h: Home, mut p: abdm.pane.Pane, i: u64, x: f64, top: f64, w: f64, high: f64, curve: f64) needs { abdm.letters.Gdi } {
+    let (th, e, body, small) = (p.theme, h.menu.entries[i].clone(), abdm.letters.body(), abdm.letters.small())
+    let key = "entry/${h.menu.kind}/$i"
+    let here = abdm.shine.once(mut p, "$key/here", 14.0 * std.num.min(i, 12).to_f64(), 180.0, abdm.pieces.arrival())
+    let (lit, old) = (h.menu.current == i.to_i64() && !e.disabled, p.canvas.opacity)
     p.canvas.opacity = old * here
-    p.canvas.fill_plain(abdm.paint.rect(0.0,0.0,p.w,p.h),0.0,th.scrim)
-    p.canvas.shadow(abdm.paint.rect(x,y+18.0,440.0,height),48.0,th.shadow)
-    let panel = abdm.paint.rect(x,y,440.0,height)
-    p.canvas.fill_plain(panel,20.0,th.floating)
-    p.canvas.border(panel,20.0,1.0,th.line_2)
-    p.canvas.fill_plain(abdm.paint.rect(x+24.0,y+24.0,48.0,48.0),15.0,abdm.paint.with_alpha(if q.danger { th.bad } else { th.accent },0.15))
-    p.icon(q.glyph,24.0,x+36.0,y+36.0,if q.danger { th.bad } else { th.accent_ink })
-    let _ = p.lines(q.title,title,x+90.0,y+24.0,326.0,th.text)
-    let _ = p.lines(q.text,abdm.letters.body(),x+90.0,y+30.0+a,326.0,th.muted)
+    if e.apart { p.canvas.fill_plain(abdm.paint.rect(x + 16.0, top - 5.0, w - 32.0, 1.0), 0.0, th.line) }
+    let area = abdm.paint.rect(x + 6.0, top - (1.0 - here) * 6.0, w - 12.0, high)
+    if !e.disabled && p.is_down(key) { p.canvas.fill_plain(area, curve, th.press) }
+    let ink = if e.disabled { abdm.paint.with_alpha(th.faint, 0.7) } else if e.danger { th.bad } else { th.text }
+    let middle = area.y + (high - 16.0) / 2.0
+    p.icon(e.glyph, 16.0, x + 18.0, middle, if e.disabled || e.danger { ink } else if e.checked || lit { th.accent_ink } else { th.muted })
+    p.line(e.title, body.weighing(if e.checked { 600 } else { 400 }), abdm.paint.rect(x + 46.0, area.y, w - 46.0, high), .Left, ink)
+    if e.checked { p.icon(.Check, 16.0, x + w - 34.0, middle, th.accent_ink) }
+    if e.opens != .None {
+        // It points to where the next menu comes from.
+        let off = if p.calm { 0.0 } else { 3.0 * p.fade("$key/points", lit, abdm.theme.QUICK) }
+        p.icon(.ChevronRight, 12.0, x + w - 30.0 + off, middle + 2.0, if lit { th.accent_ink } else { th.faint })
+    }
+    if e.shortcut.len() > 0 { p.line(e.shortcut, small, abdm.paint.rect(x, area.y, w - 18.0, high), .Right, if lit { th.muted } else { th.faint }) }
+    p.canvas.opacity = old
+}
+
+fn Home.show_question(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi } {
+    let here = p.go_from("question", 0.0, if h.is_asking { 1.0 } else { 0.0 }, if p.calm { 0.0 } else if h.is_asking { 260.0 } else { 130.0 }, .Glide)
+    let all = abdm.paint.rect(0.0, 0.0, p.w, p.h)
+    if h.is_asking { p.modal(); p.region("scrim", all); p.region_with("scrim", all, .Arrow, true) }
+    if here <= 0.0 && !h.is_asking { return }
+    let (q, th, old) = (h.question.clone(), p.theme, p.canvas.opacity)
+    let title = abdm.letters.body().sized(17.0).weighing(600)
+    let a = p.lines_height(q.title, title, 326.0)
+    let b = p.lines_height(q.text, abdm.letters.body(), 326.0)
+    let extra = if q.option.len() > 0 { 16.0 + p.tick_height(q.option, 326.0) } else { 0.0 }
+    let height = 102.0 + std.f64.max(48.0, a + 6.0 + b + extra)
+    let (x, y) = ((p.w - 440.0) / 2.0, (p.h - height) * 0.42 + (1.0 - here) * 18.0)
+    let (tint, curve): (u32, f64) = (if q.danger { th.bad } else { th.accent_ink }, if th.classic { 8.0 } else { 20.0 })
+    p.canvas.fill_plain(all, 0.0, abdm.paint.with_alpha(th.scrim, abdm.paint.alpha_of(th.scrim) * here))
+    p.canvas.opacity = old * abdm.pieces.cover(here)
+    p.canvas.shadow(abdm.paint.rect(x, y + 18.0, 440.0, height), 48.0, abdm.paint.with_alpha(th.shadow, abdm.paint.alpha_of(th.shadow) * here))
+    let panel = abdm.paint.rect(x, y, 440.0, height)
+    p.canvas.fill(panel, curve, .Linear { angle: 180.0, stops: [(0.0, abdm.paint.mix(th.floating, tint, if th.dark { 0.07 } else { 0.03 })), (0.46, th.floating)] })
+    abdm.compact.edge(mut p, panel, curve, th.line_2)
+    abdm.pieces.edge_light(mut p, x + curve, y, 440.0 - 2.0 * curve, 2.0, if q.danger { th.bad } else { th.accent }, if q.danger { th.bad } else { th.accent_2 })
+    // Its parts come in one after the other.
+    if h.is_asking { abdm.shine.ripple(mut p, "question/ripple", x + 48.0, y + 48.0, 44.0, 92.0, 150.0, tint) }
+    let first = abdm.pieces.turn(mut p, "question/tile", 0.0)
+    abdm.pieces.tile(mut p, q.glyph, x + 24.0, y + 24.0 + first.off(10.0), 48.0, 24.0, tint)
+    abdm.pieces.turned(mut p, first)
     let yes = h.is_asking && p.take(.Return).is_some()
     let no = h.is_asking && p.take(.Escape).is_some()
-    if extra > 0.0 && p.tick("question/tick",x+90.0,y+46.0+a+b,326.0,q.option,h.option,h.is_asking) { h.option = !h.option }
-    let kind: abdm.pane.Kind = if q.danger { .Danger } else { .Primary }
-    let w = p.button_width(q.yes,.None,kind)
+    let second = abdm.pieces.turn(mut p, "question/words", 40.0)
+    let top = y + 24.0 + second.off(10.0)
+    let _ = p.lines(q.title, title, x + 90.0, top, 326.0, th.text)
+    let _ = p.lines(q.text, abdm.letters.body(), x + 90.0, top + 6.0 + a, 326.0, th.muted)
+    if extra > 0.0 && p.tick("question/tick", x + 90.0, top + 22.0 + a + b, 326.0, q.option, h.option, h.is_asking) { h.option = !h.option }
+    abdm.pieces.turned(mut p, second)
+    let third = abdm.pieces.turn(mut p, "question/buttons", 80.0)
+    let (kind, bottom): (abdm.pane.Kind, f64) = (if q.danger { .Danger } else { .Primary }, y + height - 58.0 + third.off(10.0))
+    let w = p.button_width(q.yes, .None, kind)
     if q.no.len() > 0 {
-        let v = p.button_width(q.no,.None,.Plain)
-        if p.button("question/no",abdm.paint.rect(x+406.0-w-v,y+height-58.0,v,34.0),q.no,.None,.Plain,h.is_asking) { no = true }
+        let v = p.button_width(q.no, .None, .Plain)
+        if p.button("question/no", abdm.paint.rect(x + 406.0 - w - v, bottom, v, 34.0), q.no, .None, .Plain, h.is_asking) { no = true }
     }
-    if p.button("question/yes",abdm.paint.rect(x+416.0-w,y+height-58.0,w,34.0),q.yes,.None,kind,h.is_asking) { yes = true }
+    if p.button("question/yes", abdm.paint.rect(x + 416.0 - w, bottom, w, 34.0), q.yes, .None, kind, h.is_asking) { yes = true }
+    abdm.pieces.turned(mut p, third)
     if h.is_asking && (yes || no) {
         h.is_asking = false
         p.set_focus(if h.page == .Downloads { "list" } else { "" })
@@ -152,21 +224,43 @@ fn Home.show_question(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.G
     p.canvas.opacity = old
 }
 
+/// Short news at the bottom of the window. They leave by themselves, but not from under the mouse.
 fn Home.show_toast(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi } {
     if h.toast.until < 0.0 { return }
-    if h.toast.until == 0.0 { h.toast.until = p.now + if h.toast.bad { 6000.0 } else { 2800.0 } }
+    let (th, held): (abdm.theme.Theme, bool) = (p.theme, p.hover("toast"))
+    let lasts: f64 = if h.toast.bad { 6000.0 } else { 2800.0 }
+    if h.toast.until == 0.0 { h.toast.since = p.now; h.toast.until = p.now + lasts }
+    // Its time stands still under the mouse, and begins anew when the mouse leaves.
+    else if h.toast.held || (held && p.now < h.toast.until) { h.toast.until = p.now + lasts }
+    h.toast.held = held
+    if p.clicked("toast") { h.toast.held = false; h.toast.until = p.now; p.again(0.0) }
     let shown = p.now < h.toast.until
-    if shown { p.again(h.toast.until-p.now) }
-    let up = p.go_from("toast",0.0,if shown { 1.0 } else { 0.0 },400.0,.Spring { bounce: 15 })
+    if shown && !held { p.again(h.toast.until - p.now) }
+    let up = p.go_from("toast", 0.0, if shown { 1.0 } else { 0.0 }, abdm.theme.SLOW, .Spring { bounce: 15 })
     if up <= 0.01 { return }
-    let font = abdm.letters.body().weighing(500)
-    let w = std.f64.min(p.w-80.0,62.0+p.letters.width(h.toast.text,font))
-    let (x,y) = ((p.w-w)/2.0,p.h-66.0*up)
-    let area = abdm.paint.rect(x,y,w,46.0)
-    if p.press_by_mouse("toast",area) { h.toast.until = p.now; p.again(0.0) }
-    p.canvas.shadow(abdm.paint.rect(x,y+10.0,w,46.0),28.0,p.theme.shadow)
-    p.canvas.fill_plain(area,23.0,if p.theme.dark { 0xFF262C3D } else { 0xFF1C2136 })
-    p.canvas.border(area,23.0,1.0,0x22FFFFFF)
-    p.icon(h.toast.glyph,16.0,x+16.0,y+15.0,if h.toast.bad { 0xFFFB7185 } else { 0xFF34D399 })
-    p.line(h.toast.text,font,abdm.paint.rect(x+42.0,y,w-62.0,46.0),.Left,0xFFF4F5FA)
+    // Everything in it comes anew with each of them.
+    let name = "toast/${h.toast.since}"
+    let (font, tint): (abdm.letters.Font, u32) = (abdm.letters.body().weighing(500), if h.toast.bad { 0xFFFB7185 } else { 0xFF34D399 })
+    let (w, curve): (f64, f64) = (std.f64.min(p.w - 80.0, 68.0 + p.letters.width(h.toast.text, font)), if th.classic { 8.0 } else { 23.0 })
+    let (x, y) = ((p.w - w) / 2.0, p.h - 66.0 * up)
+    let area = abdm.paint.rect(x, y, w, 46.0)
+    p.region("toast", area)
+    let ground: u32 = if th.oled { 0xFF1D1D21 } else if th.blood { 0xFF3A1F2B } else if th.dark { 0xFF262C3D } else { 0xFF1C2136 }
+    p.canvas.shadow(abdm.paint.rect(x, y + 10.0, w, 46.0), 28.0, th.shadow)
+    p.canvas.fill(area, curve, .Linear { angle: 180.0, stops: [(0.0, abdm.paint.mix(ground, 0xFFFFFFFF, 0.07)), (1.0, ground)] })
+    abdm.compact.edge(mut p, area, curve, 0x22FFFFFF)
+    abdm.pieces.edge_light(mut p, x + curve, y, w - 2.0 * curve, 1.0, 0x3DFFFFFF, 0x3DFFFFFF)
+    if !p.calm {
+        // It runs out with its time.
+        let left = abdm.pieces.running_out(mut p, name, held, lasts, 200.0, 16.0)
+        if left > 0.0 { p.canvas.fill(abdm.paint.rect(x + curve, y + 43.0, (w - 2.0 * curve) * left, 2.0), 1.0, .Linear { angle: 90.0, stops: [(0.0, abdm.paint.with_alpha(tint, 0.25)), (1.0, tint)] }) }
+    }
+    if shown { abdm.shine.ripple(mut p, "$name/ripple", x + 23.0, y + 23.0, 26.0, 44.0, 180.0, tint) }
+    let badge = abdm.paint.rect(x + 9.0, y + 9.0, 28.0, 28.0)
+    p.canvas.fill_plain(badge, if th.classic { 6.0 } else { 14.0 }, abdm.paint.with_alpha(tint, 0.2))
+    abdm.compact.edge(mut p, badge, if th.classic { 6.0 } else { 14.0 }, abdm.paint.with_alpha(tint, 0.34))
+    p.icon_in(h.toast.glyph, 16.0, badge, tint)
+    let words = abdm.pieces.turn(mut p, name, 60.0)
+    p.line(h.toast.text, font, abdm.paint.rect(x + 48.0 + words.off(8.0), y, w - 68.0, 46.0), .Left, 0xFFF4F5FA)
+    abdm.pieces.turned(mut p, words)
 }

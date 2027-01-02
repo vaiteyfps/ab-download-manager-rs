@@ -1,0 +1,76 @@
+/// What lies under something opaque that changes all the time need not be painted with it: the window, its light, the shadow and the
+/// panel under the graph would take longer than the graph itself.
+namespace abdm.home
+
+/// An opaque part of the window, in physical pixels. `hidden` is what had to be painted there in this picture.
+struct Cover { area: (i64, i64, i64, i64), hidden: Vec<(i64, i64, i64, i64)> = [] }
+
+priv fn meet(a: (i64, i64, i64, i64), b: (i64, i64, i64, i64)) -> (i64, i64, i64, i64) { (std.num.max(a.0, b.0), std.num.max(a.1, b.1), std.num.min(a.2, b.2), std.num.min(a.3, b.3)) }
+
+/// What is left of a place without this part of it.
+priv fn around(place: (i64, i64, i64, i64), part: (i64, i64, i64, i64)) -> Vec<(i64, i64, i64, i64)> {
+    let out: Vec<(i64, i64, i64, i64)> = []
+    for r in [(place.0, place.1, place.2, part.1), (place.0, part.3, place.2, place.3), (place.0, part.1, part.0, part.3), (part.2, part.1, place.2, part.3)] { if r.0 < r.2 && r.1 < r.3 { out.push(r) } }
+    out
+}
+
+/// At the beginning of a picture. What was opaque when it was looked at is opaque when it is painted.
+fn Home.begin_covers(mut h: Home, mut p: abdm.pane.Pane) {
+    if p.canvas.is_looking() { h.covers = []; return }
+    for i in 0..h.covers.len() {
+        let area = h.covers[i].area
+        let left: Vec<(i64, i64, i64, i64)> = []
+        let hidden: Vec<(i64, i64, i64, i64)> = []
+        for place in p.canvas.places {
+            let part = meet(place, area)
+            // More places also take time: a small one is not worth it.
+            if (part.2 - part.0) * (part.3 - part.1) < 2000 || part.0 >= part.2 || part.1 >= part.3 { left.push(place); continue }
+            hidden.push(part)
+            for rest in around(place, part) { left.push(rest) }
+        }
+        h.covers[i].hidden = hidden
+        p.canvas.places = left
+    }
+}
+
+/// From here on everything of this part is painted. What comes next has to cover it completely. Returns false if that cannot be.
+fn Home.cover(mut h: Home, mut p: abdm.pane.Pane, room: abdm.paint.Rect) -> bool {
+    if p.canvas.opacity < 1.0 { return false }
+    let area = p.canvas.snapped(p.canvas.seen_of(room))
+    if area.0 >= area.2 || area.1 >= area.3 { return false }
+    if p.canvas.is_looking() { h.covers.push(Cover { area }); return true }
+    for i in 0..h.covers.len() { if h.covers[i].area == area {
+        for place in h.covers[i].hidden { p.canvas.places.push(place) }
+        h.covers[i].hidden = []
+    } }
+    true
+}
+
+/// At the end of a picture. Should something opaque be missing after all, all of it is painted again.
+fn Home.end_covers(h: Home, mut p: abdm.pane.Pane) {
+    if p.canvas.is_looking() { return }
+    for c in h.covers { if !c.hidden.is_empty() { p.canvas.forget_picture(); p.again(0.0); return } }
+}
+
+test "what is under something opaque is left out, and nothing else" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        let p = abdm.pane.pane(200.0, 200.0, 1.0, abdm.theme.dark())
+        defer { p.letters.end() }
+        let h = home(abdm.listing.new(abdm.listing.View {}, [], [], []))
+        let room = abdm.paint.rect(50.0, 50.0, 100.0, 100.0)
+        p.canvas.look()
+        h.begin_covers(mut p)
+        assert h.cover(mut p, room)
+        assert p.canvas.places.len() == 1 || !p.canvas.looked()
+        p.canvas.is_dry = false
+        p.canvas.places = [(0, 0, 200, 200)]
+        h.begin_covers(mut p)
+        p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, 200.0, 200.0), 0.0, 0xFF112233)
+        assert p.canvas.px[10 * 200 + 10] == 0xFF112233 && p.canvas.px[100 * 200 + 49] == 0xFF112233 && p.canvas.px[149 * 200 + 150] == 0xFF112233
+        assert p.canvas.px[50 * 200 + 50] == 0xFF000000 && p.canvas.px[149 * 200 + 149] == 0xFF000000
+        assert h.cover(mut p, room)
+        p.canvas.fill_plain(room, 0.0, 0xFF445566)
+        h.end_covers(mut p)
+        assert p.canvas.px[50 * 200 + 50] == 0xFF445566 && p.canvas.px[149 * 200 + 149] == 0xFF445566 && p.canvas.px[49 * 200 + 100] == 0xFF112233
+    }
+}

@@ -1,76 +1,110 @@
 namespace abdm.home
 
-/// The same status layout is used for video tools and application updates.
-fn Home.status_panel(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) -> f64 needs { abdm.letters.Gdi } {
-    let (th,video,u) = (p.theme,h.prefs.section == .Video,h.prefs.update.clone())
-    let installed = h.prefs.tools.ytdlp.is_some() || h.prefs.tools.ffmpeg.is_some()
-    let ready = if video { h.prefs.tools.ready() } else { u.available.len() > 0 }
-    let busy = if video { !h.prefs.changing.is_empty() } else { match u.step { .Downloading { .. } | .Installing | .Checking => true, _ => false } }
-    let progress = if video { h.prefs.progress } else { match u.step {
-        .Downloading { received,size } if size > 0 => received.to_f64()/size.to_f64()
-        .Installing => 1.0
-        _ => -1.0
-    } }
-    let mood: abdm.pane.Mood = if busy { .Busy } else if !video && (u.step is .Failed { .. }) { .Bad } else { .Plain }
-    let text = if video { h.prefs.tools_text() } else { u.words(h.prefs.version) }
-    let title = if video { "Videos from YouTube and many other sites" } else if ready { "Version ${u.available} is ready" } else { "Vaitex ${h.prefs.version}" }
-    let font = abdm.letters.strong().sized(if video { 14.0 } else { 16.0 }).weighing(600)
-    let size: f64 = if video { 48.0 } else { 52.0 }
-    let gap: f64 = if video { 8.0 } else { 6.0 }
-    let actions: Vec<(str,abdm.pane.Kind)> = []
-    if video {
-        if installed { actions.push(("Remove",.Quiet)); actions.push(("Update",.Plain)) }
-        else { actions.push(("Set up",.Primary)) }
-    } else {
-        actions.push(("Check now",.Plain))
-        if ready { actions.push(("Install and restart",.Primary)) }
-    }
-    let left = x+34.0+size
-    let right = x+w-18.0
-    for (label,kind) in actions { right -= 16.0+p.button_width(label,.None,kind) }
-    let room = right-left
-    let lines = p.lines_height(title,font,room)
-    let words = p.notice_height(text,mood,room)
-    let column = lines+gap+words+if progress >= 0.0 { gap+6.0 } else { 0.0 }
-    let height = 36.0+std.f64.max(size,column)
-    p.panel(abdm.paint.rect(x,y,w,height))
-    let center = y+height/2.0
-    let badge = abdm.paint.rect(x+18.0,center-size/2.0,size,size)
-    if video {
-        p.canvas.fill_plain(badge,15.0,abdm.paint.with_alpha(if ready { th.good } else { th.accent },0.15))
-        p.icon_in(.Video,24.0,badge,if ready { th.good } else { th.accent_ink })
-    } else {
-        p.canvas.shadow(badge,16.0,abdm.paint.with_alpha(th.accent,0.4))
-        p.canvas.fill(badge,16.0,th.gradient())
-        p.icon_in(if ready { .Sparkle } else { .Download },24.0,badge,0xFFFFFFFF)
-    }
-    let top = center-column/2.0
-    let _ = p.lines(title,font,left,top,room,th.text)
-    let _ = p.notice(text,mood,left,top+lines+gap,room)
-    if progress >= 0.0 { p.bar("progress/$video",abdm.paint.rect(left,top+column-6.0,room,6.0),progress,.Running) }
+/// The buttons at the right end of a panel, from left to right, with this much room between them. Returns the one that was pressed.
+priv fn panel_buttons(mut p: abdm.pane.Pane, actions: Vec<(str,abdm.pane.Kind)>, x: f64, middle: f64, gap: f64, enabled: bool) -> str needs { abdm.letters.Gdi } {
+    let (at,chosen) = (x,"")
     for (label,kind) in actions {
         let width = p.button_width(label,.None,kind)
-        if p.button("status/$label",abdm.paint.rect(right+16.0,center-17.0,width,34.0),label,.None,kind,!busy) {
-            if video {
-                let remove = label == "Remove"
-                h.prefs.changing = if remove { "Removing…" } else { "Starting…" }
-                h.prefs.progress = -1.0
-                h.asks.push(.ChangeTools { remove })
-            } else { h.ask_for(if kind == .Primary { .InstallUpdate } else { .CheckForUpdates },0) }
-        }
-        right += 16.0+width
+        if p.button("status/$label",abdm.paint.rect(at,middle-17.0,width,34.0),label,.None,kind,enabled) { chosen = label.clone() }
+        at += gap+width
+    }
+    chosen
+}
+priv fn buttons_width(mut p: abdm.pane.Pane, actions: Vec<(str,abdm.pane.Kind)>, gap: f64) -> f64 needs { abdm.letters.Gdi } {
+    let w = 0.0f64
+    for (label,kind) in actions { w += gap+p.button_width(label,.None,kind) }
+    w
+}
+
+/// What downloads videos, and how it is.
+fn Home.video_panel(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) -> f64 needs { abdm.letters.Gdi } {
+    let (th,ready,busy) = (p.theme,h.prefs.tools.ready(),!h.prefs.changing.is_empty())
+    let installed = h.prefs.tools.ytdlp.is_some() || h.prefs.tools.ffmpeg.is_some()
+    let actions: Vec<(str,abdm.pane.Kind)> = if installed { [("Remove",.Quiet),("Update",.Plain)] } else { [("Set up",.Primary)] }
+    let (title,text,mood): (str,str,abdm.pane.Mood) = ("Videos from YouTube and many other sites",h.prefs.tools_text(),if busy { .Busy } else { .Plain })
+    let (font,left,buttons) = (abdm.letters.strong().weighing(600),x+82.0,buttons_width(mut p,actions,16.0))
+    let room = w-100.0-buttons
+    let lines = p.lines_height(title,font,room)
+    let words = abdm.pieces.notice_height(mut p,text,mood,room)
+    let column = lines+8.0+words+if h.prefs.progress >= 0.0 { 14.0 } else { 0.0 }
+    let height = 36.0+std.f64.max(48.0,column)
+    abdm.pieces.panel(mut p,abdm.paint.rect(x,y,w,height))
+    abdm.pieces.tile(mut p,.Video,x+18.0,y+height/2.0-24.0,48.0,24.0,if ready { th.good } else { th.accent_ink })
+    let top = y+(height-column)/2.0
+    let _ = p.lines(title,font,left,top,room,th.text)
+    let _ = abdm.pieces.notice(mut p,text,mood,left,top+lines+8.0,room)
+    if h.prefs.progress >= 0.0 { p.bar("progress/video",abdm.paint.rect(left,top+column-6.0,room,6.0),h.prefs.progress,.Running) }
+    let pressed = panel_buttons(mut p,actions,x+w-2.0-buttons,y+height/2.0,16.0,!busy)
+    if pressed.len() > 0 {
+        let remove = pressed == "Remove"
+        h.prefs.changing = if remove { "Removing…" } else { "Starting…" }
+        h.prefs.progress = -1.0
+        h.asks.push(.ChangeTools { remove })
     }
     height
 }
 
-fn Home.browser_panels(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) -> f64 needs { abdm.letters.Gdi } {
-    let (th,left,room) = (p.theme,x+18.0,w-36.0)
+/// The app itself, in its own light, and whether there is a newer one.
+fn Home.update_panel(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) -> f64 needs { abdm.letters.Gdi } {
+    let (th,u) = (p.theme,h.prefs.update.clone())
+    let ready = u.available.len() > 0
+    let busy = match u.step { .Downloading { .. } | .Installing | .Checking => true, _ => false }
+    let progress = match u.step {
+        .Downloading { received,size } if size > 0 => received.to_f64()/size.to_f64()
+        .Installing => 1.0
+        _ => -1.0
+    }
+    let actions: Vec<(str,abdm.pane.Kind)> = [("Check now",.Plain)]
+    if ready { actions.push(("Install and restart",.Primary)) }
+    let mood: abdm.pane.Mood = if busy { .Busy } else if u.step is .Failed { .. } { .Bad } else { .Plain }
+    let (title,text) = (if ready { "Version ${u.available} is ready" } else { "Vaitex ${h.prefs.version}" },u.words(h.prefs.version))
+    let (font,left,buttons) = (abdm.letters.display(20.0,700),x+106.0,buttons_width(mut p,actions,20.0))
+    let room = w-128.0-buttons
+    let lines = p.lines_height(title,font,room)
+    let words = abdm.pieces.notice_height(mut p,text,mood,room)
+    let column = lines+6.0+words+if progress >= 0.0 { 14.0 } else { 0.0 }
+    let height = 44.0+std.f64.max(64.0,column)
+    abdm.pieces.panel(mut p,abdm.paint.rect(x,y,w,height))
+    let (inner,curve) = (abdm.paint.rect(x+1.0,y+1.0,w-2.0,height-2.0),th.radius_card()-1.0)
+    h.prefs.wash.show(mut p,inner,curve,true,0.0,abdm.pieces.Glow { x: 54.0, y: inner.h/2.0, reach: 227.7, strength: if th.dark { 0.36 } else { 0.18 } },th.accent)
+    h.prefs.wash_2.show(mut p,inner,curve,true,0.0,abdm.pieces.Glow { x: inner.w*0.62, y: inner.h, reach: 207.9, strength: if th.dark { 0.16 } else { 0.1 } },th.accent_2)
+    let logo = abdm.paint.rect(x+22.0,y+height/2.0-32.0,64.0,64.0)
+    p.canvas.shadow(abdm.paint.rect(logo.x,logo.y+5.0,64.0,64.0),22.0,abdm.paint.with_alpha(th.accent,if th.dark { 0.55 } else { 0.35 }))
+    p.icon_in(.Logo,64.0,logo,0)
+    if ready {
+        // There is something new.
+        let badge = abdm.paint.rect(logo.x+47.0,logo.y-6.0,24.0,24.0)
+        p.canvas.fill_plain(badge,12.0,th.surface)
+        p.canvas.fill(badge.inset(2.0),10.0,th.gradient_fill())
+        p.icon_in(.Sparkle,12.0,badge,0xFFFFFFFF)
+    }
+    let top = y+(height-column)/2.0
+    let _ = p.lines(title,font,left,top,room,th.text)
+    let _ = abdm.pieces.notice(mut p,text,mood,left,top+lines+6.0,room)
+    if progress >= 0.0 { p.bar("progress/update",abdm.paint.rect(left,top+column-8.0,room,8.0),progress,.Running) }
+    let pressed = panel_buttons(mut p,actions,x+w-2.0-buttons,y+height/2.0,20.0,!busy)
+    if pressed.len() > 0 { h.ask_for(if pressed == "Check now" { .CheckForUpdates } else { .InstallUpdate },0) }
+    height
+}
+
+/// How to get the extension for the browser.
+priv fn Home.extension_panel(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) -> f64 needs { abdm.letters.Gdi } {
+    let (th,left,body) = (p.theme,x+18.0,abdm.letters.body())
     let title = abdm.letters.strong().weighing(600)
-    let text = "1.  Get the free AB Download Manager extension for your browser.\n2.  Keep this app running. It may be closed to the notification area.\n3.  Click any download. It opens here instead of in the browser."
-    let height = 94.0+title.height()+p.lines_height(text,abdm.letters.body(),room)
-    p.panel(abdm.paint.rect(x,y,w,height))
+    let steps = ["Get the free AB Download Manager extension for your browser.","Keep this app running. It may be closed to the notification area.","Click any download. It opens here instead of in the browser."]
+    let height = 94.0+title.height()+14.0
+    for step in steps { height += std.f64.max(20.0,p.lines_height(step,body,w-66.0)) }
+    abdm.pieces.panel(mut p,abdm.paint.rect(x,y,w,height))
     p.write("Catch downloads from your browser",title,left,y+18.0,th.text)
-    let _ = p.lines(text,abdm.letters.body(),left,y+30.0+title.height(),room,th.muted)
+    let top = y+30.0+title.height()
+    for i in 0..steps.len() {
+        let high = p.lines_height(steps[i],body,w-66.0)
+        let disc = abdm.paint.rect(left,top,20.0,20.0)
+        p.canvas.fill_plain(disc,if th.classic { 4.0 } else { 10.0 },abdm.paint.with_alpha(th.accent,if th.dark { 0.16 } else { 0.1 }))
+        p.line("${i+1}",body.sized(11.0).weighing(700),disc,.Middle,th.accent_ink)
+        let _ = p.lines(steps[i],body,left+30.0,top+std.f64.max(20.0-high,0.0)/2.0,w-66.0,th.muted)
+        top += std.f64.max(20.0,high)+7.0
+    }
     let at = left
     for firefox in [false,true] {
         let label = if firefox { "Firefox" } else { "Chrome, Edge and Brave" }
@@ -81,11 +115,19 @@ fn Home.browser_panels(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f6
         }
         at += width+10.0
     }
-    let top = y+height+14.0
+    height
+}
+
+fn Home.browser_panels(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) -> f64 needs { abdm.letters.Gdi } {
+    let first = h.arrive(mut p,"extension",1)
+    let next = y+14.0+h.extension_panel(mut p,x,y+first.off(14.0),w)
+    abdm.pieces.turned(mut p,first)
+    let second = h.arrive(mut p,"key",2)
+    let (th,left,room,top) = (p.theme,x+18.0,w-36.0,next+second.off(14.0))
     let mood: abdm.pane.Mood = if h.prefs.ready { .Good } else { .Plain }
-    let news = p.notice_height(h.prefs.browser,mood,room)
-    p.panel(abdm.paint.rect(x,top,w,84.0+news))
-    let _ = p.notice(h.prefs.browser,mood,left,top+18.0,room)
+    let news = abdm.pieces.notice_height(mut p,h.prefs.browser,mood,room)
+    abdm.pieces.panel(mut p,abdm.paint.rect(x,top,w,84.0+news))
+    let _ = abdm.pieces.notice(mut p,h.prefs.browser,mood,left,top+18.0,room)
     let line = top+30.0+news
     let font = abdm.letters.body().weighing(500)
     p.write("API key",font,left,line+18.0-font.height()/2.0,th.text)
@@ -99,7 +141,8 @@ fn Home.browser_panels(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f6
         h.put_question(Question { glyph: .Key, title: "Make a new key?", text: "Scripts and extensions that use the old one have to get the new one.", yes: "New key", no: "Cancel" })
         h.rekey = true
     }
-    top+84.0+news
+    abdm.pieces.turned(mut p,second)
+    next+84.0+news
 }
 
 fn Home.about_panel(h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) -> f64 needs { abdm.letters.Gdi } {
@@ -107,7 +150,7 @@ fn Home.about_panel(h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) -> f
     let small = abdm.letters.small()
     let a = "A fast and careful download manager, written in Blood. Based on AB Download Manager by amir1376 (Apache License 2.0)."
     let height = 42.0+font.height()+p.lines_height(a,small,w-36.0)
-    p.panel(abdm.paint.rect(x,y,w,height))
+    abdm.pieces.panel(mut p,abdm.paint.rect(x,y,w,height))
     p.write("${abdm.identity.NAME} ${h.prefs.version}",font,x+18.0,y+18.0,p.theme.text)
     let top = y+24.0+font.height()
     let _ = p.lines(a,small,x+18.0,top,w-36.0,p.theme.muted)

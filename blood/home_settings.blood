@@ -29,12 +29,9 @@ priv fn Home.setting_row(mut h: Home, mut p: abdm.pane.Pane, row: Item, first: b
     let b = if hint.is_empty() { 0.0 } else { 2.0+p.lines_height(hint,small,room) }
     let height = 26.0+std.f64.max(36.0,a+b)
     let box = abdm.paint.rect(x,y,w,height)
-    p.canvas.fill_plain(box,if first || last { 16.0 } else { 0.0 },th.surface)
-    if !first {
-        if last { p.canvas.fill_plain(abdm.paint.rect(x,y,w,16.0),0.0,th.surface) }
-        p.canvas.fill_plain(abdm.paint.rect(x,y,w,1.0),0.0,th.line)
-    }
-    if first && !last { p.canvas.fill_plain(abdm.paint.rect(x,y+height-16.0,w,16.0),0.0,th.surface) }
+    abdm.pieces.row(mut p,box,first,last)
+    abdm.pieces.row_light(mut p,id,box,h.is_covered())
+    if !first { abdm.pieces.divider(mut p,x+18.0,y,w-36.0) }
     let top = y+(height-a-b)/2.0
     let _ = p.lines(row.title,font,x+18.0,top,room,th.text)
     if b > 0.0 { let _ = p.lines(hint,small,x+18.0,top+a+2.0,room,if why.len() > 0 { th.bad } else { th.faint }) }
@@ -59,7 +56,7 @@ priv fn Home.category_row(mut h: Home, mut p: abdm.pane.Pane, index: u64, x: f64
     let (th,key,c) = (p.theme,"category/$index",h.prefs.settings.categories[index].clone())
     let font = abdm.letters.small().weighing(600)
     let height = 72.0+font.height()
-    p.panel(abdm.paint.rect(x,y,w,height))
+    abdm.pieces.panel(mut p,abdm.paint.rect(x,y,w,height))
     p.tile(abdm.state.of_category(c.extensions),x+14.0,y+height/2.0-22.0,44.0,0.0)
     let (left,right) = (x+72.0,x+w-60.0)
     let name = p.field("$key/name",abdm.paint.rect(left,y+14.0,150.0,36.0),c.name,abdm.pane.FieldLook {})
@@ -82,7 +79,7 @@ priv fn Home.category_row(mut h: Home, mut p: abdm.pane.Pane, index: u64, x: f64
     let change = right-p.letters.width("Change folder…",font)
     let end = if own { change-8.0-p.letters.width("Reset",font) } else { change }
     p.line(folder,abdm.letters.small(),abdm.paint.rect(left+24.0,y+58.0,end-left-32.0,font.height()),.Left,tint)
-    if own && p.link("$key/reset",end,y+58.0,"Reset") { h.edit(.Folder { index,folder: .None }) }
+    if own && p.link_in("$key/reset",end,y+58.0,"Reset",th.muted) { h.edit(.Folder { index,folder: .None }) }
     if p.link("$key/change",change,y+58.0,"Change folder…") { h.asks.push(.Browse { category: .Some(index),start: folder }) }
     p.icon_button("$key/remove",abdm.paint.rect(x+w-46.0,y+height/2.0-18.0,36.0,36.0),.Trash,"Remove category",abdm.pane.IconLook { hover_tint: th.bad })
 }
@@ -95,8 +92,8 @@ priv fn Home.rule_edit(mut h: Home, index: u64, move edit: Edit) {
 priv fn Home.rule_row(mut h: Home, mut p: abdm.pane.Pane, index: u64, x: f64, y: f64, w: f64) -> (f64,bool) needs { abdm.letters.Gdi } {
     let (th,key,r) = (p.theme,"rule/$index",h.prefs.settings.speed_schedule[index].clone())
     let why = h.prefs.rules.lookup(index) ?? ""
-    let height = 116.0+if why.len() > 0 { 12.0+p.notice_height(why,.Bad,w-32.0) } else { 0.0 }
-    p.panel(abdm.paint.rect(x,y,w,height))
+    let height = 116.0+if why.len() > 0 { 12.0+abdm.pieces.notice_height(mut p,why,.Bad,w-32.0) } else { 0.0 }
+    abdm.pieces.panel(mut p,abdm.paint.rect(x,y,w,height))
     if p.days(key,x+16.0,y+18.0,day_mask(r.days),true) is .Some(day) {
         let days = toggled(r.days,day)
         if days.is_empty() { h.prefs.rules.insert(index,"At least one day is needed.") }
@@ -123,80 +120,115 @@ priv fn Home.rule_row(mut h: Home, mut p: abdm.pane.Pane, index: u64, x: f64, y:
         }
         left += width+10.0
     }
-    if why.len() > 0 { let _ = p.notice(why,.Bad,x+16.0,y+112.0,w-32.0) }
+    if why.len() > 0 { let _ = abdm.pieces.notice(mut p,why,.Bad,x+16.0,y+112.0,w-32.0) }
     (height,remove)
 }
 
+/// What belongs together comes up one thing after the other, from the top of the page to its end. Another section comes in anew.
+fn Home.arrive(h: Home, mut p: abdm.pane.Pane, name: str, place: u64) -> abdm.pieces.Turn { abdm.pieces.turn_in(mut p,"${h.prefs.section}/$name",16.0*std.num.min(place,7).to_f64(),240.0) }
+
 priv fn Home.settings_lists(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) -> f64 needs { abdm.letters.Gdi } {
     let folders = h.prefs.section == .Folders
-    let font = abdm.letters.strong().weighing(600)
-    p.write(if folders { "Categories" } else { "Schedule" },font,x,y+22.0,p.theme.text)
     let hint = if folders { "Files go into a category by their type. Separate the types with spaces." } else { "Another limit at set times, for example slower while you work. The first rule that applies counts." }
-    let top = y+32.0+font.height()
-    top += p.lines(hint,abdm.letters.small(),x,top,w,p.theme.faint)+10.0
+    let title = h.arrive(mut p,"heading",1)
+    let top = y+22.0+abdm.letters.strong().height()
+    abdm.pieces.heading(mut p,if folders { "Categories" } else { "Schedule" },x,top+title.off(14.0))
+    top += 20.0+p.lines(hint,abdm.letters.small(),x,top+10.0+title.off(14.0),w,p.theme.faint)
+    abdm.pieces.turned(mut p,title)
     let gone: Option<u64> = .None
-    if folders {
-        for i in 0..h.prefs.settings.categories.len() {
-            if h.category_row(mut p,i,x,top,w) { gone = .Some(i) }
-            top += 82.0+abdm.letters.small().height()
-        }
-    } else {
-        for i in 0..h.prefs.settings.speed_schedule.len() {
-            let (height,remove) = h.rule_row(mut p,i,x,top,w)
-            if remove { gone = .Some(i) }
-            top += height+10.0
-        }
+    let n = if folders { h.prefs.settings.categories.len() } else { h.prefs.settings.speed_schedule.len() }
+    for i in 0..n {
+        let turn = h.arrive(mut p,"$i",i+2)
+        let (height,remove) = if folders { (72.0+abdm.letters.small().height(),h.category_row(mut p,i,x,top+turn.off(14.0),w)) } else { h.rule_row(mut p,i,x,top+turn.off(14.0),w) }
+        abdm.pieces.turned(mut p,turn)
+        if remove { gone = .Some(i) }
+        top += height+10.0
     }
     if gone is .Some(index) {
         if folders { h.edit(.RemoveCategory { index }) }
         else { h.prefs.rules.clear(); h.edit(.RemoveRule { index }) }
     }
     let text = if folders { "Add category" } else { "Add rule" }
-    let width = p.button_width(text,.Plus,.Plain)
-    if p.button(text,abdm.paint.rect(x,top,width,34.0),text,.Plus,.Plain,true) { h.edit(if folders { .AddCategory } else { .AddRule }) }
+    let (width,last) = (p.button_width(text,.Plus,.Plain),h.arrive(mut p,"add",n+2))
+    if p.button(text,abdm.paint.rect(x,top+last.off(14.0),width,34.0),text,.Plus,.Plain,true) { h.edit(if folders { .AddCategory } else { .AddRule }) }
+    abdm.pieces.turned(mut p,last)
     top+34.0
 }
 
-fn Home.show_settings(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi } {
+/// The light behind the chosen section. It moves like a drop: its front is there first, and the rest follows.
+priv fn Home.section_light(mut h: Home, mut p: abdm.pane.Pane, x: f64, top: f64, to: f64) {
+    let (th,down) = (p.theme,to > h.prefs.light_at)
+    let (first,last): (f64,f64) = if p.calm { (0.0,0.0) } else if down { (abdm.theme.SLOW,200.0) } else { (200.0,abdm.theme.SLOW) }
+    let (upper,lower) = (p.go("section light/upper",to,first,.Settle),p.go("section light/lower",to+42.0,last,.Settle))
+    h.prefs.light_at = upper
+    let (area,curve): (abdm.paint.Rect,f64) = (abdm.paint.rect(x,top+upper,178.0,lower-upper),if th.classic { 6.0 } else { 12.0 })
+    if th.classic {
+        p.canvas.fill(area,curve,.Linear { angle: 180.0, stops: [(0.0,abdm.paint.mix(th.accent,0xFFFFFFFF,0.87)),(1.0,abdm.paint.mix(th.accent,0xFFFFFFFF,0.75))] })
+    } else { p.canvas.fill(area,curve,.Linear { angle: 90.0, stops: [(0.0,abdm.paint.with_alpha(th.accent,if th.dark { 0.3 } else { 0.17 })),(1.0,abdm.paint.with_alpha(th.accent,if th.dark { 0.15 } else { 0.08 }))] }) }
+    abdm.compact.edge(mut p,area,curve,if th.classic { abdm.paint.mix(th.accent,0xFFFFFFFF,0.58) } else { abdm.paint.with_alpha(th.accent_ink,if th.dark { 0.22 } else { 0.16 }) })
+    abdm.pieces.mark(mut p,x,area.y+11.0,area.h-22.0)
+}
+
+priv fn Home.section_list(mut h: Home, mut p: abdm.pane.Pane, left: f64, y: f64) needs { abdm.letters.Gdi } {
     let sections: Vec<(Section,abdm.icons.Glyph,str)> = [
         (.General,.Sliders,"General"),(.Folders,.Folder,"Folders"),(.Downloads,.Download,"Downloads"),(.Speed,.Gauge,"Speed limit"),
         (.Connection,.Globe,"Connection"),(.Video,.Video,"Video sites"),(.Browser,.Link,"Browser"),(.Updates,.Sparkle,"Updates and about")
     ]
-    let (th,left,top) = (p.theme,area.x+24.0,area.y+4.0)
+    let th = p.theme
+    for (section,_,_) in sections { if p.press("section/$section",abdm.paint.rect(left,y+4.0+46.0*section_place(section),178.0,42.0),true) { h.prefs.choose(section) } }
+    h.section_light(mut p,left,y+4.0,46.0*section_place(h.prefs.section))
     for (section,glyph,text) in sections {
-        let id = "section/$section"
+        let (id,top) = ("section/$section",y+4.0+46.0*section_place(section))
         let box = abdm.paint.rect(left,top,178.0,42.0)
-        if p.press(id,box,true) { h.prefs.choose(section) }
-        let selected = h.prefs.section == section
-        let lit = p.fade("$id/lit",selected,abdm.theme.QUICK)
-        let over = p.fade("$id/over",p.hover(id),abdm.theme.QUICK)
-        let base = if p.is_down(id) { th.press } else { abdm.paint.with_alpha(th.hover,abdm.paint.alpha_of(th.hover)*over) }
-        p.canvas.fill_plain(box,12.0,abdm.paint.mix(base,abdm.paint.with_alpha(th.accent,if th.dark { 0.22 } else { 0.13 }),lit))
-        p.icon(glyph,20.0,left+14.0,top+11.0,if selected { th.accent_ink } else { th.muted })
-        p.line(text,abdm.letters.body().weighing(if selected { 600 } else { 500 }),abdm.paint.rect(left+46.0,top,132.0,42.0),.Left,if selected { th.text } else { th.muted })
-        p.ring(id,box,12.0)
-        top += 46.0
+        let (selected,hover,curve): (bool,bool,f64) = (h.prefs.section == section,p.hover(id),if th.classic { 6.0 } else { 12.0 })
+        let ground = if selected { abdm.paint.with_alpha(th.hover,0.0) } else if p.is_down(id) { th.press } else if hover { th.hover } else { abdm.paint.with_alpha(th.hover,0.0) }
+        p.canvas.fill_plain(box,curve,abdm.shine.colour(mut p,"$id/ground",ground,abdm.theme.QUICK))
+        p.icon(glyph,20.0,left+14.0,top+11.0,abdm.shine.colour(mut p,"$id/icon",if selected { th.accent_ink } else if hover { th.text } else { th.muted },abdm.theme.NORMAL))
+        p.line(text,abdm.letters.body().weighing(if selected { 600 } else { 500 }),abdm.paint.rect(left+46.0,top,132.0,42.0),.Left,abdm.shine.colour(mut p,"$id/text",if selected || hover { th.text } else { th.muted },abdm.theme.NORMAL))
+        p.ring(id,box,curve)
     }
+}
+/// The place of a section in the list.
+priv fn section_place(section: Section) -> f64 {
+    match section { .General => 0.0, .Folders => 1.0, .Downloads => 2.0, .Speed => 3.0, .Connection => 4.0, .Video => 5.0, .Browser => 6.0, .Updates => 7.0 }
+}
+
+fn Home.show_settings(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi } {
+    let left = area.x+24.0
+    h.section_list(mut p,left,area.y)
     if h.prefs.reset { p.scroll_to("settings",0.0,0.0); h.prefs.reset = false }
     let s = p.scroll("settings",abdm.paint.rect(left+186.0,area.y,area.w-210.0,area.h),h.prefs.height)
     let (x,y,w,section) = (left+200.0,s.y,area.w-248.0,h.prefs.section)
-    if section == .Video || section == .Updates { y += h.status_panel(mut p,x,y,w) }
-    let rows = rows_of(h.prefs)
+    // Something of its own is above the rows.
+    let has_top = section == .Video || section == .Updates
+    if has_top {
+        let turn = h.arrive(mut p,"status",0)
+        y += if section == .Video { h.video_panel(mut p,x,y+turn.off(14.0),w) } else { h.update_panel(mut p,x,y+turn.off(14.0),w) }
+        abdm.pieces.turned(mut p,turn)
+    }
+    if section != .Updates { h.prefs.wash = abdm.pieces.Wash {}; h.prefs.wash_2 = abdm.pieces.Wash {} }
+    let (rows,place): (Vec<Item>,u64) = (rows_of(h.prefs),if has_top { 1 } else { 0 })
     for i in 0..rows.len() {
         let row = rows[i].clone()
+        if i > 0 && row.group.len() > 0 { place += 1 }
+        let turn = h.arrive(mut p,"${row.key}",place)
         if row.group.len() > 0 {
-            y += if i == 0 && section != .Video && section != .Updates { 24.0 } else { 46.0 }
-            let font = abdm.letters.strong().weighing(600)
-            p.write(row.group,font,x,y-font.height(),th.text)
+            y += if i == 0 && !has_top { 24.0 } else { 46.0 }
+            abdm.pieces.heading(mut p,row.group,x,y+turn.off(14.0))
             y += 10.0
         }
         let (first,last) = ends(rows,i)
-        y += h.setting_row(mut p,row,first,last,x,y,w)
+        y += h.setting_row(mut p,row,first,last,x,y+turn.off(14.0),w)
+        abdm.pieces.turned(mut p,turn)
     }
     match section {
         .Folders | .Speed => y = h.settings_lists(mut p,x,y,w)
         .Browser => y = h.browser_panels(mut p,x,y+14.0,w)
-        .Updates => y = h.about_panel(mut p,x,y+14.0,w)
+        .Updates => {
+            let turn = h.arrive(mut p,"about",2)
+            y = h.about_panel(mut p,x,y+14.0+turn.off(14.0),w)-turn.off(14.0)
+            abdm.pieces.turned(mut p,turn)
+        }
         _ => ()
     }
     let height = y-s.y+28.0

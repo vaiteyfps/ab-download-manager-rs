@@ -53,92 +53,134 @@ priv fn Home.change_queue(mut h: Home, move change: QueueChange) {
     h.asks.push(.Queue { id: h.schedule.current, change })
 }
 
-priv fn Home.edit_plan(mut h: Home, mut p: abdm.pane.Pane, q: abdm.queue.Queue, x: f64, y: f64, w: f64) needs { abdm.letters.Gdi } {
-    let (th,plan) = (p.theme,q.schedule.clone())
-    let visible = plan.start_enabled || plan.stop_enabled
-    p.panel(abdm.paint.rect(x,y,w,if visible { 188.0 } else { 124.0 }))
+/// The light under the mouse, the line above and the words of a row. Returns where what is at its right side begins.
+priv fn plan_line(mut p: abdm.pane.Pane, title: str, hint: str, first: bool, row: abdm.paint.Rect, covered: bool) -> f64 needs { abdm.letters.Gdi } {
+    let (th,font,small) = (p.theme,abdm.letters.body().weighing(500),abdm.letters.small())
+    abdm.pieces.row_light(mut p,title,row,covered)
+    let high = font.height()+if hint.len() > 0 { 2.0+small.height() } else { 0.0 }
+    let y = row.y+(row.h-high)/2.0
+    p.write(title,font,row.x+18.0,y,th.text)
+    if hint.len() > 0 { p.line(hint,small,abdm.paint.rect(row.x+18.0,y+font.height()+2.0,row.w-190.0,small.height()),.Left,th.faint) }
+    if !first { abdm.pieces.divider(mut p,row.x+18.0,row.y,row.w-36.0) }
+    row.y+13.0
+}
+
+priv fn Home.edit_plan(mut h: Home, mut p: abdm.pane.Pane, q: abdm.queue.Queue, x: f64, y: f64, w: f64, unrolled: f64) needs { abdm.letters.Gdi } {
+    let plan = q.schedule.clone()
+    abdm.pieces.panel(mut p,abdm.paint.rect(x,y,w,124.0+65.0*unrolled))
     for start in [true,false] {
-        let top = y + if start { 0.0 } else { 62.0 }
-        if !start { p.canvas.fill_plain(abdm.paint.rect(x,top,w,1.0),0.0,th.line) }
         let on = if start { plan.start_enabled } else { plan.stop_enabled }
         let title = if start { "Start by itself" } else { "Stop by itself" }
         let hint = if start { "The queue starts at this time on the days below." } else { "A time earlier than the start means the next morning." }
-        p.write(title,abdm.letters.body().weighing(500),x+18.0,top+13.0,th.text)
-        let _ = p.lines(hint,abdm.letters.small(),x+18.0,top+33.0,w-if on { 190.0 } else { 92.0 },th.faint)
-        if on {
+        let top = plan_line(mut p,title,hint,start,abdm.paint.rect(x,y+if start { 0.0 } else { 62.0 },w,62.0),h.is_covered())
+        // The time glides out of the switch.
+        let here = p.go("$title/here",if on { 1.0 } else { 0.0 },if p.calm { 0.0 } else { 260.0 },abdm.pieces.arrival())
+        if here > 0.0 {
+            let old = p.canvas.opacity
+            p.canvas.opacity = old*here
             let time = abdm.words.time(if start { plan.start_minute } else { plan.stop_minute })
-            let news = p.field("time/${q.id}/$title",abdm.paint.rect(x+w-158.0,top+13.0,84.0,36.0),time,abdm.pane.FieldLook {})
-            if news.entered {
+            let news = p.field("time/${q.id}/$title",abdm.paint.rect(x+w-158.0+(1.0-here)*24.0,top,84.0,36.0),time,abdm.pane.FieldLook { disabled: !on })
+            p.canvas.opacity = old
+            if news.entered && on {
                 if abdm.words.parse_time(news.text) is .Some(minute) {
                     if start { plan.start_minute = minute } else { plan.stop_minute = minute }
                     h.change_queue(.Plan { plan: plan.clone() })
                 } else { h.schedule.problem = "This is not a time. Write it like 09:30." }
             }
         }
-        if p.switch(title,x+w-60.0,top+19.0,on,true) {
+        if p.switch(title,x+w-60.0,top+6.0,on,true) {
             if start { plan.start_enabled = !on } else { plan.stop_enabled = !on }
             h.change_queue(.Plan { plan: plan.clone() })
         }
     }
-    if visible {
-        p.canvas.fill_plain(abdm.paint.rect(x,y+124.0,w,1.0),0.0,th.line)
-        if p.days("days",x+18.0,y+140.0,day_mask(plan.days),true) is .Some(day) {
-            plan.days = toggled(plan.days,day)
-            if plan.days.is_empty() { h.schedule.problem = "At least one day is needed." }
-            else { h.change_queue(.Plan { plan }) }
-        }
+    if unrolled <= 0.0 { return }
+    // The days unroll below.
+    let (old,clip) = (p.canvas.opacity,p.canvas.clip_to(abdm.paint.rect(x,y+124.0,w,65.0*unrolled)))
+    p.canvas.opacity = old*unrolled
+    abdm.pieces.divider(mut p,x+18.0,y+124.0,w-36.0)
+    if p.days("days",x+18.0,y+141.0,day_mask(plan.days),plan.start_enabled || plan.stop_enabled) is .Some(day) {
+        plan.days = toggled(plan.days,day)
+        if plan.days.is_empty() { h.schedule.problem = "At least one day is needed." }
+        else { h.change_queue(.Plan { plan }) }
     }
+    p.canvas.unclip(clip)
+    p.canvas.opacity = old
+}
+
+/// A queue in the list. It rises a little under the mouse, and the chosen one has the gradient along its edge. Returns whether it was
+/// pressed.
+priv fn queue_card(mut p: abdm.pane.Pane, q: abdm.queue.Queue, selected: bool, arrived: bool, x: f64, y: f64) -> bool needs { abdm.letters.Gdi } {
+    let (th,key,radius) = (p.theme,"queue/${q.id}",p.theme.radius_card())
+    let done = p.press(key,abdm.paint.rect(x,y,276.0,66.0),true)
+    let hover = p.hover(key)
+    let risen = p.fade("$key/risen",hover && !p.is_down(key),abdm.theme.QUICK)
+    let (lit,y) = (p.fade("$key/lit",hover,abdm.theme.QUICK),y-if p.calm { 0.0 } else { risen })
+    // Before it is at its place, what is under its surface would shine through.
+    let chosen = p.go_from("$key/on",if p.calm && selected { 1.0 } else { 0.0 },if selected && arrived { 1.0 } else { 0.0 },abdm.theme.NORMAL,.Out)
+    let box = abdm.paint.rect(x,y,276.0,66.0)
+    p.canvas.shadow(abdm.paint.rect(x,y+4.0,276.0,66.0),11.0,abdm.paint.with_alpha(th.shadow,0.3*risen))
+    p.canvas.fill_plain(box,radius,abdm.paint.mix(th.line,abdm.paint.with_alpha(th.accent,0.5),lit))
+    p.fill_faded(box,radius,th.gradient(),chosen)
+    let inner = box.inset(1.0+0.5*chosen)
+    let ground = if selected { abdm.paint.mix(th.surface,th.accent,if th.dark { 0.2 } else { 0.09 }) } else if hover { th.surface_2 } else { th.surface }
+    p.canvas.fill_plain(inner,radius-1.0-0.5*chosen,abdm.shine.colour(mut p,"$key/ground",ground,abdm.theme.QUICK))
+    p.canvas.fill(inner,radius-1.0-0.5*chosen,.Linear { angle: 180.0, stops: [(0.0,th.gloss()),(0.6,abdm.paint.with_alpha(th.gloss(),0.0))] })
+    p.ring(key,box,radius)
+    abdm.pieces.tile(mut p,if q.active { .ListPlay } else { .Layers },x+14.0,y+14.0,38.0,20.0,if q.active { th.good } else { th.accent_ink })
+    if q.active { abdm.shine.beat(mut p,"$key/beat",x+47.0,y+11.0,8.0,th.good,!p.canvas.is_hidden(box)) }
+    let (name,small) = (abdm.letters.strong().weighing(600),abdm.letters.small())
+    let top = y+(66.0-name.height()-2.0-small.height())/2.0
+    p.line(q.name,name,abdm.paint.rect(x+65.0,top,197.0,name.height()),.Left,th.text)
+    let files = abdm.words.count(q.items.len(),"file")
+    p.line("$files  ·  ${plan_in_words(q.schedule)}",small,abdm.paint.rect(x+65.0,top+name.height()+2.0,197.0,small.height()),.Left,th.muted)
+    done
 }
 
 fn Home.show_schedule(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi } {
-    let (th,left,n) = (p.theme,area.x+24.0,h.list.queues.len())
-    let side = p.scroll("queues",abdm.paint.rect(left,area.y,288.0,area.h),74.0*n.to_f64()+40.0)
+    let (left,n) = (area.x+24.0,h.list.queues.len())
+    let side = p.scroll("queues",abdm.paint.rect(left,area.y,288.0,area.h),74.0*n.to_f64()+42.0)
     let at = 0u64
     let names: Vec<str> = []
     for i in 0..n {
-        let q = h.list.queues[i].clone()
-        names.push(q.name.clone())
-        if q.id == h.schedule.current { at = i }
+        names.push(h.list.queues[i].name.clone())
+        if h.list.queues[i].id == h.schedule.current { at = i }
     }
     for i in 0..n {
         let q = h.list.queues[i].clone()
-        let (key,y) = ("queue/${q.id}",side.y+i.to_f64()*74.0)
-        let box = abdm.paint.rect(left,y,276.0,66.0)
-        if p.press(key,box,true) { at = i; h.schedule.choose(q.id) }
-        let lit = p.fade("$key/lit",p.hover(key),abdm.theme.QUICK)
-        let selected = p.fade("$key/on",at == i,abdm.theme.QUICK)
-        p.canvas.fill_plain(box,16.0,abdm.paint.mix(abdm.paint.mix(th.surface,th.surface_2,lit),abdm.paint.mix(th.surface,th.accent,if th.dark { 0.2 } else { 0.1 }),selected))
-        p.canvas.border(box,16.0,1.0,abdm.paint.mix(abdm.paint.mix(th.line,th.line_2,lit),abdm.paint.with_alpha(th.accent_ink,0.8),selected))
-        p.ring(key,box,16.0)
-        p.canvas.fill_plain(abdm.paint.rect(left+14.0,y+14.0,38.0,38.0),12.0,abdm.paint.with_alpha(if q.active { th.good } else { th.accent },0.15))
-        p.icon(if q.active { .ListPlay } else { .Layers },20.0,left+23.0,y+23.0,if q.active { th.good } else { th.accent_ink })
-        p.line(q.name,abdm.letters.strong().weighing(600),abdm.paint.rect(left+65.0,y+14.0,197.0,20.0),.Left,th.text)
-        let files = abdm.words.count(q.items.len(),"file")
-        p.line("$files  ·  ${plan_in_words(q.schedule)}",abdm.letters.small(),abdm.paint.rect(left+65.0,y+36.0,197.0,16.0),.Left,th.muted)
+        let turn = abdm.pieces.turn(mut p,"queue/${q.id}",12.0*std.num.min(i,8).to_f64())
+        if queue_card(mut p,q,at == i,turn.here >= 1.0,left-turn.off(14.0),side.y+2.0+i.to_f64()*74.0) { at = i; h.schedule.choose(q.id); p.again(0.0) }
+        abdm.pieces.turned(mut p,turn)
     }
-    if p.button("new queue",abdm.paint.rect(left,side.y+74.0*n.to_f64()+6.0,p.button_width("New queue",.Plus,.Plain),34.0),"New queue",.Plus,.Plain,true) {
+    let last = abdm.pieces.turn(mut p,"new queue",12.0*std.num.min(n,8).to_f64())
+    if p.button("new queue",abdm.paint.rect(left-last.off(14.0),side.y+8.0+74.0*n.to_f64(),p.button_width("New queue",.Plus,.Plain),34.0),"New queue",.Plus,.Plain,true) {
         h.asks.push(.AddQueue { name: free_name(names) })
     }
+    abdm.pieces.turned(mut p,last)
     p.scrolled("queues",side)
     if n == 0 { return }
     let q = h.list.queues[at].clone()
     h.schedule.current = q.id
     let (x,w) = (left+310.0,area.w-358.0)
-    let days: f64 = if q.schedule.start_enabled || q.schedule.stop_enabled { 64.0 } else { 0.0 }
-    let extra = if h.schedule.problem.len() > 0 { p.notice_height(h.schedule.problem,.Bad,w)+14.0 } else { 0.0 }
-    let s = p.scroll("plan",abdm.paint.rect(left+296.0,area.y,w+38.0,area.h),338.0+days+extra)
-    let y = s.y
-    p.panel(abdm.paint.rect(x,y,w,124.0))
-    p.canvas.fill_plain(abdm.paint.rect(x,y+62.0,w,1.0),0.0,th.line)
-    let font = abdm.letters.body().weighing(500)
-    p.write("Name",font,x+18.0,y+22.0,th.text)
-    let name = p.field("name/${q.id}",abdm.paint.rect(x+w-308.0,y+13.0,290.0,36.0),q.name,abdm.pane.FieldLook {})
+    let unrolled = p.fade("days/here",q.schedule.start_enabled || q.schedule.stop_enabled,abdm.theme.NORMAL)
+    let extra = if h.schedule.problem.len() > 0 { abdm.pieces.notice_height(mut p,h.schedule.problem,.Bad,w)+14.0 } else { 0.0 }
+    let s = p.scroll("plan",abdm.paint.rect(left+296.0,area.y,w+38.0,area.h),340.0+65.0*unrolled+extra)
+    // What belongs to another queue comes in anew.
+    let first = abdm.pieces.turn(mut p,"plan/${q.id}/name",20.0)
+    let y = s.y+2.0+first.off(14.0)
+    abdm.pieces.panel(mut p,abdm.paint.rect(x,y,w,124.0))
+    let top = plan_line(mut p,"Name","",true,abdm.paint.rect(x,y,w,62.0),h.is_covered())
+    let name = p.field("name/${q.id}",abdm.paint.rect(x+w-308.0,top,290.0,36.0),q.name,abdm.pane.FieldLook {})
     if name.entered { h.change_queue(.Rename { name: name.text }) }
-    p.write("Downloads at the same time",font,x+18.0,y+84.0,th.text)
-    if p.stepper("concurrent",x+w-134.0,y+75.0,q.max_concurrent,1,32,true) is .Some(count) { h.change_queue(.AtOnce { count }) }
-    h.edit_plan(mut p,q,x,y+138.0,w)
-    let bottom = y+276.0+days
-    if h.schedule.problem.len() > 0 { bottom += p.notice(h.schedule.problem,.Bad,x,bottom,w)+14.0 }
+    let next = plan_line(mut p,"Downloads at the same time","",false,abdm.paint.rect(x,y+62.0,w,62.0),h.is_covered())
+    if p.stepper("concurrent",x+w-134.0,next,q.max_concurrent,1,32,true) is .Some(count) { h.change_queue(.AtOnce { count }) }
+    abdm.pieces.turned(mut p,first)
+    let second = abdm.pieces.turn(mut p,"plan/${q.id}/times",55.0)
+    h.edit_plan(mut p,q,x,s.y+140.0+second.off(14.0),w,unrolled)
+    abdm.pieces.turned(mut p,second)
+    let bottom = s.y+278.0+65.0*unrolled
+    if extra > 0.0 && h.schedule.problem.len() > 0 { bottom += abdm.pieces.notice(mut p,h.schedule.problem,.Bad,x,bottom,w)+14.0 }
+    let third = abdm.pieces.turn(mut p,"plan/${q.id}/buttons",90.0)
+    bottom += third.off(14.0)
     let text = if q.active { "Stop now" } else { "Start now" }
     let glyph: abdm.icons.Glyph = if q.active { .ListStop } else { .ListPlay }
     let kind: abdm.pane.Kind = if q.active { .Plain } else { .Primary }
@@ -149,6 +191,7 @@ fn Home.show_schedule(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect)
         h.put_question(Question { glyph: .Trash, title: "Delete the queue \"${abdm.words.middle(q.name,40)}\"?", text: "Its downloads stay, and go to the main queue.", yes: "Delete", no: "Cancel", danger: true })
         h.deleting = .Some(q.id)
     }
+    abdm.pieces.turned(mut p,third)
     p.scrolled("plan",s)
 }
 

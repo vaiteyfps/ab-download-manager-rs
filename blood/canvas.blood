@@ -233,8 +233,12 @@ priv fn distance(x: f64, y: f64, half_w: f64, half_h: f64, radius: f64) -> f64 {
 
 pub fn Canvas.fill(mut c: Canvas, r: Rect, radius: f64, brush: Brush) { c.shape(r, r, radius, 0.0, brush) }
 pub fn Canvas.fill_plain(mut c: Canvas, r: Rect, radius: f64, colour: u32) { if colour >> 24 != 0 { c.shape(r, r, radius, 0.0, .Plain { colour }) } }
-/// A line of this width along the inside of a rectangle.
-pub fn Canvas.border(mut c: Canvas, r: Rect, radius: f64, width: f64, colour: u32) { if width > 0.0 && colour >> 24 != 0 { c.shape(r, r, radius, width, .Plain { colour }) } }
+/// A line of this width along the inside of a rectangle. Parts of a pixel do not count: on a screen with 150 % a width of 1 is as
+/// thin as on one with 100 %.
+pub fn Canvas.border(mut c: Canvas, r: Rect, radius: f64, width: f64, colour: u32) { if width > 0.0 && colour >> 24 != 0 { c.shape(r, r, radius, c.whole(width), .Plain { colour }) } }
+priv fn Canvas.whole(c: Canvas, width: f64) -> f64 { std.f64.max(1.0, std.f64.floor(width * c.scale + 0.01)) / c.scale }
+/// The same with a gradient.
+pub fn Canvas.border_with(mut c: Canvas, r: Rect, radius: f64, width: f64, brush: Brush) { if width > 0.0 { c.shape(r, r, radius, c.whole(width), brush) } }
 
 /// What of `part` lies in a rectangle with round corners. The brush goes over `part`.
 pub fn Canvas.fill_part(mut c: Canvas, r: Rect, radius: f64, part: Rect, brush: Brush) {

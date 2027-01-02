@@ -1,5 +1,5 @@
-/// The small windows in the app's own look: the offer to download a copied link, the countdown to what the PC does when all
-/// downloads are finished, and messages.
+/// More small windows: the offer to download a copied link, the countdown to what the PC does when all downloads are finished, and
+/// messages. They look like the ones around a download.
 namespace abdm.small
 
 pub const TITLE: f64 = 32.0
@@ -8,13 +8,7 @@ pub const TITLE: f64 = 32.0
 @derive(Copy, Eq, std.Show)
 pub enum Reply { None, Yes, No, Never, Move, Minimize, ToggleSize }
 
-/// The title bar of a small window.
-pub fn title_bar(mut p: abdm.pane.Pane, text: str) -> Reply needs { abdm.letters.Gdi } {
-    let th = p.theme
-    title_bar_in(mut p, text, abdm.letters.small(), abdm.home.Caption { text: th.muted, away: th.faint, hover: th.hover, window: th.window }, false, false)
-}
-
-/// The same in other colours. A window whose size can be changed has a button for that, too.
+/// The title bar of a small window, in these colours. A window whose size can be changed has a button for that, too.
 pub fn title_bar_in(mut p: abdm.pane.Pane, text: str, font: abdm.letters.Font, c: abdm.home.Caption, can_maximize: bool, is_maximized: bool) -> Reply needs { abdm.letters.Gdi } {
     let buttons = if can_maximize { 147.0 } else { 98.0 }
     p.region("move", abdm.paint.rect(0.0, 0.0, p.w - buttons, TITLE))
@@ -29,70 +23,180 @@ pub fn title_bar_in(mut p: abdm.pane.Pane, text: str, font: abdm.letters.Font, c
 
 pub struct Message { pub question: abdm.home.Question = abdm.home.Question {}, pub option: bool = false }
 
-priv fn heading() -> abdm.letters.Font { abdm.letters.body().sized(17.0).weighing(600) }
+/// A question or a message has larger words than the rest of these windows.
+priv fn heading() -> abdm.letters.Font { abdm.compact.body().sized(16.0).weighing(600) }
 
 /// How high its window is.
-pub fn Message.height(m: Message, mut p: abdm.pane.Pane) -> f64 needs { abdm.letters.Gdi } { TITLE + 104.0 + std.f64.max(48.0, m.words_height(mut p)) }
+pub fn Message.height(m: Message, mut p: abdm.pane.Pane) -> f64 needs { abdm.letters.Gdi } { TITLE + 32.0 + std.f64.max(48.0, m.words_height(mut p)) + abdm.compact.FOOTER }
+
+/// The room for its words.
+const WORDS: f64 = 336.0
+
+priv fn high_in(mut p: abdm.pane.Pane, text: str, font: abdm.letters.Font) -> f64 needs { abdm.letters.Gdi } { std.f64.ceil(p.lines_height(text, font, WORDS) - 0.01) }
 
 priv fn Message.words_height(m: Message, mut p: abdm.pane.Pane) -> f64 needs { abdm.letters.Gdi } {
     let q = m.question
-    p.lines_height(q.title, heading(), 326.0) + 6.0 + p.lines_height(q.text, abdm.letters.body(), 326.0) + if q.option.is_empty() { 0.0 } else { 16.0 + p.tick_height(q.option, 326.0) }
+    high_in(mut p, q.title, heading()) + 6.0 + high_in(mut p, q.text, abdm.compact.body()) + if q.option.is_empty() { 0.0 } else { 36.0 }
 }
 
 pub fn Message.show(mut m: Message, mut p: abdm.pane.Pane) -> Reply needs { abdm.letters.Gdi } {
-    let (q, th) = (m.question.clone(), p.theme)
-    p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, p.w, p.h), 0.0, th.window)
-    let reply = title_bar(mut p, "Vaitex")
-    let y = TITLE + 24.0
-    p.canvas.fill_plain(abdm.paint.rect(24.0, y, 48.0, 48.0), 15.0, abdm.paint.with_alpha(if q.danger { th.bad } else { th.accent }, 0.15))
-    p.icon(q.glyph, 24.0, 36.0, y + 12.0, if q.danger { th.bad } else { th.accent_ink })
-    let below = y + p.lines(q.title, heading(), 90.0, y, 326.0, th.text) + 6.0
-    below += p.lines(q.text, abdm.letters.body(), 90.0, below, 326.0, th.muted)
-    if !q.option.is_empty() && p.tick("tick", 90.0, below + 16.0, 326.0, q.option, m.option, true) { m.option = !m.option }
-    let (line, kind): (f64, abdm.pane.Kind) = (p.h - 58.0, if q.danger { .Danger } else { .Primary })
-    let w = p.button_width(q.yes, .None, kind)
-    if !q.no.is_empty() {
-        let v = p.button_width(q.no, .None, .Plain)
-        if p.button("no", abdm.paint.rect(p.w - 24.0 - w - 10.0 - v, line, v, 34.0), q.no, .None, .Plain, true) { reply = .No }
+    p.compact = true
+    let (q, c, body) = (m.question.clone(), abdm.compact.of(p), abdm.compact.body())
+    let reply = abdm.compact.frame(mut p, "Vaitex", false, false)
+    let (tint, top): (u32, f64) = (if q.danger { c.bad } else { c.link }, TITLE + 12.0)
+    abdm.shine.ripple(mut p, "ripple", 44.0, top + 24.0, 44.0, 88.0, 150.0, tint)
+    let first = abdm.compact.arriving(mut p, "tile", 0.0)
+    abdm.pieces.tile(mut p, q.glyph, 20.0, top + first.off(8.0), 48.0, 24.0, tint)
+    abdm.compact.arrived(mut p, first)
+    let (words, second) = (m.words_height(mut p), abdm.compact.arriving(mut p, "words", 40.0))
+    let y = top + std.f64.max(48.0 - words, 0.0) / 2.0 + second.off(8.0)
+    let _ = p.lines(q.title, heading(), 84.0, y, WORDS, c.strong)
+    y += high_in(mut p, q.title, heading()) + 6.0
+    let _ = p.lines(q.text, body, 84.0, y, WORDS, c.text)
+    if !q.option.is_empty() {
+        let row = abdm.paint.rect(84.0, y + high_in(mut p, q.text, body) + 14.0, WORDS, 22.0)
+        if p.press("tick", row, true) { m.option = !m.option }
+        abdm.compact.tick_box(mut p, "tick", row.x, row.y + 2.0, 18.0, m.option, p.hover("tick"), abdm.compact.is_focused(p, "tick"))
+        p.line(q.option, body, abdm.paint.rect(row.x + 27.0, row.y, row.w - 27.0, 22.0), .Left, if p.hover("tick") { c.strong } else { c.text })
     }
-    if p.button("yes", abdm.paint.rect(p.w - 24.0 - w, line, w, 34.0), q.yes, .None, kind, true) { reply = .Yes }
+    abdm.compact.arrived(mut p, second)
+    let (line, main, plain) = (abdm.compact.footer(mut p), abdm.compact.ButtonLook { primary: true }, abdm.compact.ButtonLook {})
+    let x = p.w - 16.0 - if q.danger { abdm.compact.words(mut p, q.yes, body.weighing(600)) + 44.0 } else { abdm.compact.button_width(mut p, q.yes, main) }
+    if !q.no.is_empty() && abdm.compact.button(mut p, "no", x - 8.0 - abdm.compact.button_width(mut p, q.no, plain), line, q.no, plain) { reply = .No }
+    if if q.danger { danger_button(mut p, "yes", x, line, q.yes) } else { abdm.compact.button(mut p, "yes", x, line, q.yes, main) } { reply = .Yes }
     if p.take(.Escape).is_some() { reply = .No } else if p.take(.Return).is_some() { reply = .Yes }
     reply
 }
 
+/// Like the filled button of these windows, for something that is lost by it.
+priv fn danger_button(mut p: abdm.pane.Pane, id: str, x: f64, y: f64, text: str) -> bool needs { abdm.letters.Gdi } {
+    let (radius, font) = (abdm.compact.of(p).radius, abdm.compact.body().weighing(600))
+    let area = abdm.paint.rect(x, y, abdm.compact.words(mut p, text, font) + 44.0, abdm.compact.BUTTON)
+    let done = p.press(id, area, true)
+    let (hover, down) = (p.hover(id), p.is_down(id))
+    let glow = p.go("$id/glow", if hover && !down { 1.0 } else { 0.0 }, abdm.theme.QUICK, .Linear)
+    p.canvas.shadow(abdm.paint.rect(x, y + 2.0, area.w, area.h), 9.0, abdm.paint.with_alpha(0xFFE11D48, 0.2 + 0.22 * glow))
+    p.canvas.fill(area, radius, .Linear { angle: 120.0, stops: [(0.0, 0xFFE11D48), (1.0, 0xFFBE123C)] })
+    p.fill_faded(area.inset(1.0), radius - 1.0, abdm.pane.filled_gloss(), p.go("$id/gloss", if down { 0.0 } else { 1.0 }, abdm.theme.QUICK, .Linear))
+    abdm.compact.shade(mut p, id, area, radius, 0x1CFFFFFF, 0x38000000, hover, down)
+    abdm.shine.sheen(mut p, id, area, radius, hover)
+    if abdm.compact.is_focused(p, id) { abdm.compact.edge(mut p, area.inset(3.0), radius - 3.0, 0xFFFFFFFF) }
+    // It gives way a little under the finger.
+    p.line(text, font, abdm.paint.rect(x + 22.0, y + if down { 1.0 } else { 0.0 }, area.w - 22.0, area.h), .Left, 0xFFFFFFFF)
+    done
+}
+
 // -------------------------------------------------------------- the countdown
 
-pub struct Countdown { pub heading: str = "", pub total: u32 = abdm.power.COUNTDOWN_SECONDS, since: f64 = -1.0 }
+pub struct Countdown { pub heading: str = "", pub total: u32 = abdm.power.COUNTDOWN_SECONDS, since: f64 = -1.0, glow: Halo = Halo {} }
 
 pub const POWER_WIDTH: f64 = 420.0
 pub const POWER_HEIGHT: f64 = 192.0
 
 pub fn Countdown.show(mut c: Countdown, mut p: abdm.pane.Pane) -> Reply needs { abdm.letters.Gdi } {
-    let th = p.theme
+    p.compact = true
+    let th = abdm.compact.of(p)
     if c.since < 0.0 { c.since = p.now }
     let gone = std.f64.floor((p.now - c.since) / 1000.0)
     let seconds = std.f64.max(c.total.to_f64() - gone, 0.0)
     if seconds > 0.0 { p.again(std.f64.max(c.since + (gone + 1.0) * 1000.0 - p.now, 1.0)) }
-    p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, p.w, p.h), 0.0, th.window)
-    let reply = title_bar(mut p, "Vaitex")
-    // The ring empties evenly, though the number goes down by one each second.
-    let left = std.f64.clamp(p.go("left", seconds / c.total.to_f64(), 1000.0, .Linear), 0.0, 1.0)
-    let middle = TITLE + (p.h - TITLE) / 2.0
-    let ring = abdm.paint.rect(24.0, middle - 48.0, 96.0, 96.0)
-    p.canvas.fill(ring, 48.0, .Conic { stops: [(0.0, th.accent), (left, th.accent_2), (left, th.surface_3), (1.0, th.surface_3)] })
-    let inner = ring.inset(7.0)
-    p.canvas.fill_plain(inner, 41.0, th.window)
-    p.line("${seconds.to_u64()}", abdm.letters.display(34.0, 700), inner, .Middle, th.text)
-    let (small, big) = (abdm.letters.small(), abdm.letters.body().sized(16.0).weighing(600))
-    let words = "${c.heading}."
-    let b = p.lines_height(words, big, 254.0)
-    let y = middle - (small.height() + 3.0 + b + 14.0 + 34.0) / 2.0
-    p.write("All downloads are finished", small, 142.0, y, th.muted)
-    let _ = p.lines(words, big, 142.0, y + small.height() + 3.0, 254.0, th.text)
-    let w = p.button_width("Keep the PC on", .None, .Primary)
-    if p.button("keep", abdm.paint.rect(142.0, y + small.height() + 17.0 + b, w, 34.0), "Keep the PC on", .None, .Primary, true) { reply = .No }
+    let reply = abdm.compact.frame(mut p, "Vaitex", false, false)
+    // It is there at once: its light would shine through the number while it fades in.
+    c.show_ring(mut p, 24.0, 50.0, seconds)
+    let (body, words) = (abdm.compact.body(), "${c.heading}.")
+    let high = abdm.compact.high_in(mut p, words, heading(), 254.0)
+    let first = abdm.compact.arriving(mut p, "words", 40.0)
+    let top = 98.0 - (abdm.compact.high(body) + 3.0 + high + 14.0 + abdm.compact.BUTTON) / 2.0
+    p.write("All downloads are finished", body, 142.0, top + first.off(14.0), th.text)
+    abdm.compact.lines(mut p, words, heading(), 142.0, top + abdm.compact.high(body) + 3.0 + first.off(14.0), 254.0, th.strong)
+    abdm.compact.arrived(mut p, first)
+    let second = abdm.compact.arriving(mut p, "button", 80.0)
+    if abdm.compact.button(mut p, "keep", 142.0, top + abdm.compact.high(body) + 17.0 + high + second.off(14.0), "Keep the PC on", abdm.compact.ButtonLook { primary: true }) { reply = .No }
+    abdm.compact.arrived(mut p, second)
     if p.take(.Escape).is_some() { reply = .No }
     reply
+}
+
+/// The seconds, in a ring that empties with them. It turns red when hardly any are left.
+priv fn Countdown.show_ring(mut d: Countdown, mut p: abdm.pane.Pane, x: f64, y: f64, seconds: f64) needs { abdm.letters.Gdi } {
+    let (c, late, total) = (abdm.compact.of(p), seconds <= 10.0, d.total.to_f64())
+    let (from, to) = (abdm.shine.colour(mut p, "ring/from", if late { c.bad } else { c.blue }, 600.0), abdm.shine.colour(mut p, "ring/to", if late { 0xFFFF9F5A } else { c.violet }, 600.0))
+    // The ring empties evenly, though the number goes down by one each second.
+    let left = std.f64.clamp(p.go("ring/left", seconds / std.f64.max(total, 1.0), if p.calm || seconds >= total { 0.0 } else { 1000.0 }, .Linear), 0.0, 1.0)
+    let (ring, middle) = (abdm.paint.rect(x, y, 96.0, 96.0), (x + 48.0, y + 48.0))
+    // At the end a ring spreads from it every second.
+    let beat = if late && seconds > 0.0 { p.wave(1000.0) } else { 0.0 }
+    if beat > 0.0 {
+        let size = 94.0 + 24.0 * beat
+        p.canvas.border(abdm.paint.rect(middle.0 - size / 2.0, middle.1 - size / 2.0, size, size), size / 2.0, 2.0, abdm.paint.with_alpha(from, 0.5 * (1.0 - beat) * (1.0 - beat)))
+    }
+    d.glow.show(mut p, middle.0, middle.1, 48.0, 18.0, abdm.paint.with_alpha(from, 0.34))
+    p.canvas.fill_plain(ring, 48.0, c.background)
+    p.canvas.fill_plain(ring, 48.0, c.track)
+    if left > 0.0 {
+        let none = abdm.paint.with_alpha(to, 0.0)
+        p.canvas.fill(ring, 48.0, .Conic { stops: [(0.0, from), (left, to), (left, none), (1.0, none)] })
+        // Where it begins, and its bright head.
+        p.canvas.fill_plain(abdm.paint.rect(x + 44.0, y, 8.0, 8.0), 4.0, from)
+        let way = left * 2.0 * std.f64.PI
+        let head = abdm.paint.rect(x + 44.0 + 44.0 * std.f64.sin(way), y + 44.0 - 44.0 * std.f64.cos(way), 8.0, 8.0)
+        p.canvas.shadow(head, 8.0, to)
+        p.canvas.fill_plain(head, 4.0, 0xFFFFFFFF)
+    }
+    let inner = ring.inset(8.0)
+    p.canvas.fill_plain(inner, 40.0, c.card)
+    abdm.compact.edge(mut p, inner, 40.0, c.line)
+    p.canvas.fill(inner, 40.0, .Linear { angle: 180.0, stops: [(0.0, c.gloss), (0.58, abdm.paint.with_alpha(c.gloss, 0.0))] })
+    p.line("${seconds.to_u64()}", abdm.compact.body().sized(34.0).weighing(700), inner, .Middle, abdm.shine.colour(mut p, "ring/number", if late { c.bad } else { c.strong }, 600.0))
+}
+
+/// The soft light around a disc. (`Canvas.shadow` is for rectangles: a large round one would have corners.) It is painted once.
+pub struct Halo { mask: Option<abdm.paint.Mask> = .None, scale: f64 = 0.0 }
+
+priv fn Halo.show(mut h: Halo, mut p: abdm.pane.Pane, x: f64, y: f64, radius: f64, blur: f64, colour: u32) {
+    let scale = p.canvas.scale
+    if h.mask.is_none() || h.scale != scale { h.mask = .Some(blurred_disc(radius * scale, blur * scale / 2.0)); h.scale = scale }
+    if h.mask is .Some(mask) {
+        let half = mask.w.to_f64() / 2.0
+        p.canvas.stamp(mask, std.f64.floor(x * scale - half + 0.5).to_i64(), std.f64.floor(y * scale - half + 0.5).to_i64(), colour)
+    }
+}
+
+/// A disc that is blurred over `soft`. How much is left of it only depends on how far away its middle is.
+priv fn blurred_disc(radius: f64, soft: f64) -> abdm.paint.Mask {
+    let half = std.f64.ceil(radius + 3.0 * soft)
+    let (size, far) = ((half * 2.0).to_u64(), (half * 1.5).to_u64())
+    let (strengths, wide): (Vec<f64>, f64) = ([], soft * std.f64.sqrt(2.0))
+    for away in 0..far {
+        // The sum of its strips, each of them blurred along and across.
+        let (sum, strips): (f64, f64) = (0.0, std.f64.ceil(radius * 2.0))
+        for i in 0..strips.to_u64() {
+            let v = -radius + (i.to_f64() + 0.5) * 2.0 * radius / strips
+            let end = std.f64.sqrt(radius * radius - v * v)
+            sum += std.f64.exp(-v * v / (wide * wide)) * (std.f64.erf((end - away.to_f64()) / wide) + std.f64.erf((end + away.to_f64()) / wide))
+        }
+        strengths.push(sum * 0.5 * (2.0 * radius / strips) / (wide * std.f64.sqrt(std.f64.PI)))
+    }
+    let cover = Vec.with_capacity<u8>(size * size)
+    for row in 0..size { for column in 0..size {
+        let (over, under) = (column.to_f64() + 0.5 - half, row.to_f64() + 0.5 - half)
+        let away = std.f64.sqrt(over * over + under * under)
+        let near = away.to_u64()
+        let part = away - near.to_f64()
+        cover.push(if near + 1 < far { ((strengths[near] * (1.0 - part) + strengths[near + 1] * part) * 255.0 + 0.5).to_u8() } else { 0 })
+    } }
+    abdm.paint.Mask { w: size, h: size, cover, tag: abdm.paint.tagged(std.f64.to_bits(radius), std.f64.to_bits(soft)) }
+}
+
+test "the light around a disc is round" {
+    let m = blurred_disc(72.0, 13.5)
+    let (w, middle) = (m.w, m.w / 2)
+    assert m.cover.len() == w * w && m.cover[middle * w + middle] >= 254
+    // Half of it at the edge, as far in every direction, and nothing in the corners.
+    let edge = m.cover[middle * w + middle + 72]
+    assert edge > 110 && edge < 128
+    let across = m.cover[(middle + 51) * w + middle + 51]
+    assert across + 4 >= edge && across <= edge + 4 && m.cover[0] == 0 && m.cover[middle * w] <= 1
 }
 
 // -------------------------------------------------------------- the offer
@@ -101,34 +205,61 @@ pub const CLIP_WIDTH: f64 = 404.0
 pub const CLIP_HEIGHT: f64 = 128.0
 /// It goes away by itself after this time.
 const LASTS: f64 = 12_000.0
+const NEVER: str = "Don't offer again"
 
-pub struct Clip { pub offer: abdm.clipboard.Offer, until: f64 = -1.0, pub over: bool = false }
+pub struct Clip { pub offer: abdm.clipboard.Offer, since: f64 = -1.0, until: f64 = -1.0, over: bool = false }
 
 /// Yes: download it. No: not now. Never: do not offer links again.
 pub fn Clip.show(mut c: Clip, mut p: abdm.pane.Pane) -> Reply needs { abdm.letters.Gdi } {
-    let th = p.theme
-    // It waits while the mouse is on it.
-    if c.until < 0.0 || p.mouse.0 >= 0.0 { c.until = p.now + LASTS }
+    p.compact = true
+    let (th, over) = (abdm.compact.of(p), p.mouse.0 >= 0.0)
+    if c.since < 0.0 { c.since = p.now; c.until = p.now + LASTS }
+    // It waits while the mouse is on it, and its time begins anew when the mouse has gone.
+    else if over || c.over { c.until = p.now + LASTS }
+    c.over = over
     if p.now >= c.until { return .No }
-    if p.mouse.0 < 0.0 { p.again(c.until - p.now) }
+    if !over { p.again(c.until - p.now) }
     let (name, kind): (str, abdm.state.FileKind) = match c.offer.what { .File { name } => (name.clone(), abdm.state.of_name(name)), .Video => ("Download the video of this page?", .Video) }
-    p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, p.w, p.h), 0.0, th.floating)
-    p.canvas.border(abdm.paint.rect(0.0, 0.0, p.w, p.h), 0.0, 1.0, th.line_2)
-    // It looks up from below.
-    let here = p.go_from("here", 0.0, 1.0, 380.0, .Glide)
-    p.canvas.fill(abdm.paint.rect(0.0, 0.0, p.w * here, 3.0), 0.0, th.gradient())
-    let y = 16.0 + (1.0 - here) * 26.0
-    p.tile(kind, 16.0, y, 48.0, 0.0)
-    let (strong, small) = (abdm.letters.strong().weighing(600), abdm.letters.small())
-    let width = p.w - 10.0 - 28.0 - 14.0 - 78.0
-    p.line(name, strong, abdm.paint.rect(78.0, y, width, strong.height()), .Left, th.text)
-    p.line(c.offer.host, small, abdm.paint.rect(78.0, y + strong.height() + 1.0, width, small.height()), .Left, th.muted)
-    let reply: Reply = .None
-    let w = p.button_width("Download", .Download, .Primary)
-    if p.button("download", abdm.paint.rect(78.0, y + 62.0, w, 34.0), "Download", .Download, .Primary, true) { reply = .Yes }
-    if p.link_in("never", 78.0 + w + 14.0, y + 62.0 + (34.0 - small.height()) / 2.0, "Don't offer again", th.muted) { reply = .Never }
-    if p.icon_button("dismiss", abdm.paint.rect(p.w - 38.0, y, 28.0, 28.0), .Close, "Not now", abdm.pane.IconLook { glyph_size: 12.0 }) { reply = .No }
+    backdrop(mut p, th)
+    // A line along the upper edge runs in, and runs out with the time. All of it comes anew with another link.
+    let id = "offer/${c.since}"
+    let (here, left) = (p.go_from("$id/line", 0.0, 1.0, abdm.theme.SLOW, .Glide), abdm.pieces.running_out(mut p, id, over, LASTS, abdm.theme.NORMAL, 24.0))
+    p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, p.w, 3.0), 0.0, th.track)
+    p.canvas.fill(abdm.paint.rect(0.0, 0.0, p.w * if p.calm { 1.0 } else { std.f64.min(here, left) }, 3.0), 0.0, th.gradient(1.0))
+    let first = abdm.pieces.turn(mut p, "$id/tile", 0.0)
+    abdm.shine.tile(mut p, kind, 16.0, 16.0 + first.off(22.0), 48.0)
+    abdm.pieces.turned(mut p, first)
+    let (strong, body, look) = (abdm.compact.heading().weighing(600), abdm.compact.body(), abdm.compact.ButtonLook { primary: true, glyph: .Download })
+    let (host, main) = (c.offer.host.clone(), abdm.compact.button_width(mut p, "Download", look))
+    let x = 78.0
+    let second = abdm.pieces.turn(mut p, "$id/words", 40.0)
+    let y = 16.0 + second.off(22.0)
+    p.line(name, strong, abdm.paint.rect(x, y, p.w - 52.0 - x, abdm.compact.high(strong)), .Left, th.strong)
+    p.line(host, body, abdm.paint.rect(x, y + abdm.compact.high(strong) + 2.0, p.w - 52.0 - x, abdm.compact.high(body)), .Left, th.text)
+    abdm.pieces.turned(mut p, second)
+    let third = abdm.pieces.turn(mut p, "$id/buttons", 80.0)
+    let (reply, line): (Reply, f64) = (.None, p.h - 46.0 + third.off(22.0))
+    if abdm.compact.button(mut p, "download", x, line, "Download", look) { reply = .Yes }
+    if abdm.compact.flat_button(mut p, "never", x + main + 6.0, line, NEVER, .None) { reply = .Never }
+    abdm.pieces.turned(mut p, third)
+    // The cross in the corner of a window without a title bar.
+    let cross = abdm.paint.rect(p.w - 38.0, 16.0, 28.0, 28.0)
+    if p.press("dismiss", cross, true) { reply = .No }
+    abdm.compact.shade(mut p, "dismiss", cross, th.radius, th.hover, th.press, p.hover("dismiss") || abdm.compact.is_focused(p, "dismiss"), p.is_down("dismiss"))
+    p.icon_in(.Close, 12.0, cross, if p.hover("dismiss") { th.strong } else { th.text })
     reply
+}
+
+/// The ground of a window without a title bar: the same as in `abdm.compact.frame`.
+priv fn backdrop(mut p: abdm.pane.Pane, c: abdm.compact.Colours) {
+    p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, p.w, p.h), 0.0, c.background)
+    if p.theme.oled { p.light = .None; return }
+    let wanted = abdm.paint.tagged(std.f64.to_bits(p.canvas.scale), c.background.to_u64() ^ c.blue.to_u64() << 20 ^ c.violet.to_u64() << 32)
+    if p.light.is_none() || p.light_for != wanted {
+        p.light = .Some(abdm.lights.small(p.w * p.canvas.scale, p.h * p.canvas.scale, c.background, c.blue, c.violet, c.dark, 1.0))
+        p.light_for = wanted
+    }
+    if p.light is .Some(picture) { p.canvas.show(picture, 0, 0) }
 }
 
 // -------------------------------------------------------------- tests
@@ -147,7 +278,7 @@ test "a message is answered with the keyboard" {
         defer { p.letters.end() }
         let m = Message { question: abdm.home.Question { title: "Delete \"setup.exe\"?", text: "The file stays on the disk unless you tick the box.", yes: "Delete", no: "Cancel", danger: true, option: "Also delete the file from the disk" } }
         let height = m.height(mut p)
-        assert height > 184.0 && height < 260.0
+        assert height > 184.0 && height < 260.0 && m.question.option.len() > 0
         p.resize(440.0, height, 1.0)
         assert once(mut p, 0.0, { mut p => m.show(mut p) }) == .None
         press(mut p, .Tab)
@@ -171,7 +302,9 @@ test "the countdown goes down by one each second" {
         let p = abdm.pane.pane(POWER_WIDTH, POWER_HEIGHT, 1.0, abdm.theme.dark())
         defer { p.letters.end() }
         let c = Countdown { heading: "The PC will shut down" }
-        assert once(mut p, 100.0, { mut p => c.show(mut p) }) == .None && p.next == 1000.0
+        assert once(mut p, 100.0, { mut p => c.show(mut p) }) == .None && p.next == 0.0
+        // The words have come. Nothing happens until the next second.
+        assert once(mut p, 600.0, { mut p => c.show(mut p) }) == .None && p.next == 500.0
         assert once(mut p, 20_099.0, { mut p => c.show(mut p) }) == .None && p.next <= 1.0
         press(mut p, .Escape)
         assert once(mut p, 21_100.0, { mut p => c.show(mut p) }) == .No
@@ -191,7 +324,44 @@ test "the offer goes away by itself, but not under the mouse" {
         assert once(mut p, 11_000.0, { mut p => c.show(mut p) }) == .None
         assert once(mut p, 30_000.0, { mut p => c.show(mut p) }) == .None
         p.happen(.MouseLeft)
-        assert once(mut p, 41_999.0, { mut p => c.show(mut p) }) == .None
-        assert once(mut p, 42_000.0, { mut p => c.show(mut p) }) == .No
+        // Its time begins anew when the mouse leaves, however long it was there.
+        assert once(mut p, 45_000.0, { mut p => c.show(mut p) }) == .None
+        assert once(mut p, 56_999.0, { mut p => c.show(mut p) }) == .None
+        assert once(mut p, 57_000.0, { mut p => c.show(mut p) }) == .No
+    }
+}
+
+test "the small windows look right in every theme, and rest" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.letters.Gdi } {
+        for theme in [abdm.settings.Theme.Dark, .Light, .Oled, .Blood, .Classic] {
+            let p = abdm.pane.pane(CLIP_WIDTH, CLIP_HEIGHT, 1.5, abdm.theme.styled(theme != .Light, abdm.settings.Behavior { theme }))
+            defer { p.letters.end() }
+            let offer = Clip { offer: abdm.clipboard.Offer { link: "https://files.example.com/a", host: "files.example.com", what: .File { name: "Big Buck Bunny 1080p.mp4" } } }
+            for ms in [0.0f64, 400.0, 800.0] { assert once(mut p, ms, { mut p => offer.show(mut p) }) == .None }
+            abdm.bitmap.keep("clip-$theme", p)
+            let counting = Countdown { heading: "The PC will shut down", total: 13 }
+            p.resize(POWER_WIDTH, POWER_HEIGHT, 1.5)
+            for ms in [1000.0f64, 1500.0, 2000.0, 3000.0] { assert once(mut p, ms, { mut p => counting.show(mut p) }) == .None }
+            abdm.bitmap.keep("power-$theme", p)
+            // Hardly any time is left: it beats.
+            for ms in [5000.0f64, 5700.0] { assert once(mut p, ms, { mut p => counting.show(mut p) }) == .None && p.next == 0.0 }
+            abdm.bitmap.keep("power-late-$theme", p)
+            // And it does not in the calm look.
+            p.calm = true
+            assert once(mut p, 6100.0, { mut p => counting.show(mut p) }) == .None && p.next > 800.0
+            p.calm = false
+            let asked = Message { question: abdm.home.Question { glyph: .Trash, title: "Delete “Big Buck Bunny 1080p.mp4”?", text: "It is taken off the list. What has been downloaded of it is lost.", yes: "Delete", no: "Cancel", danger: true, option: "Also delete the file from the disk" } }
+            let told = Message { question: abdm.home.Question { glyph: .Alert, title: "The file could not be opened", text: "Windows does not know which program opens this file. Choose one in Explorer, and then try again.", yes: "OK" } }
+            let height = asked.height(mut p)
+            p.resize(440.0, height, 1.5)
+            for ms in [7000.0f64, 7300.0, 9000.0] { assert once(mut p, ms, { mut p => asked.show(mut p) }) == .None }
+            assert p.next < 0.0
+            abdm.bitmap.keep("message-$theme", p)
+            height = told.height(mut p)
+            p.resize(440.0, height, 1.5)
+            for ms in [10_000.0f64, 12_000.0] { assert once(mut p, ms, { mut p => told.show(mut p) }) == .None }
+            assert p.next < 0.0
+            abdm.bitmap.keep("told-$theme", p)
+        }
     }
 }

@@ -275,7 +275,9 @@ fn Windows.follow_downloads(mut ui: Windows, changed: Vec<abdm.manager.Snapshot>
         if ui.small.find_index({ s => s.body.progress_of() == .Some(d.id) }) is .Some(i) {
             // The news are a moment old. They must not bring back an older limit while the user types.
             let limit: Option<u64> = match abdm.manager.item(d.id) { .Some(item) => .Some(item.speed_limit), .None => .None }
-            ui.small[i].body.with_progress({ mut w => { w.take_in(d); if limit is .Some(limit) { w.follow_limit(limit) } } })
+            // Its speed is told as well while the window is minimized.
+            let now = abdm.desktop.Port.now().to_f64()
+            ui.small[i].body.with_progress({ mut w => { w.take_in(d); w.tick(now); if limit is .Some(limit) { w.follow_limit(limit) } } })
             ui.small[i].win.dirty = true
         }
         // It runs again.

@@ -47,6 +47,8 @@ pub fn display(size: f64, weight: u32) -> Font { Font { face: .Display, size, we
 /// The same font in another weight, or size.
 pub fn Font.weighing(f: Font, weight: u32) -> Font { let f = f; f.weight = weight; f }
 pub fn Font.sized(f: Font, size: f64) -> Font { let f = f; f.size = size; f }
+/// The size with which Windows draws a font this many pixels high.
+pub fn size_for(pixels: f64, scale: f64) -> f64 { pixels / (scale * LARGER.to_f64()) }
 pub fn Font.key(f: Font) -> str {
     let face = match f.face { .Text => "t", .Display => "d", .Number => "n" }
     "$face${f.size}/${f.weight}/${f.spacing}"

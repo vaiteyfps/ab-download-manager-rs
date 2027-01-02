@@ -95,6 +95,20 @@ pub struct Media { pub auto_update: bool = true }
 @std.Json(rename_all: "snake_case")
 pub enum Theme { System, Dark, Light, Blood, Classic, Oled }
 
+/// Whether things in the windows move on their own.
+@derive(std.Json, Eq, std.Show, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum Animations {
+    /// As "Animation effects" in the settings of Windows say. The user was not asked yet.
+    Undecided
+    /// As "Animation effects" in the settings of Windows say.
+    Windows
+    /// All of them, whatever Windows says.
+    Full
+    /// Only the short changes of what the user touches.
+    Reduced
+}
+
 @derive(std.Json, Eq, std.Show)
 pub struct Behavior {
     pub close_to_tray: bool = true
@@ -109,6 +123,7 @@ pub struct Behavior {
     pub go_on_at_start: bool = true
     pub theme: Theme = .System
     pub accent: str = ""
+    pub animations: Animations = .Undecided
     pub toolbar: str = ""
     pub columns: Vec<u32> = []
 }
@@ -286,5 +301,17 @@ test "Blood and Classic use the same names as Rust in saved settings" {
         assert json.contains("\"$name\"")
         let saved = std.json.decode<Settings>(json)?
         assert saved.app.theme == choice
+    }
+}
+
+test "the choice about animations has the same names as in Rust" {
+    assert (std.json.decode<Settings>("{}")?).app.animations == .Undecided
+    for (name,choice) in [("windows",Animations.Windows),("full",Animations.Full),("reduced",Animations.Reduced)] {
+        let s = Settings {}
+        s.app.animations = choice
+        let json = std.json.encode(s)
+        assert json.contains("\"animations\":\"$name\"")
+        let saved = std.json.decode<Settings>(json)?
+        assert saved.app.animations == choice
     }
 }

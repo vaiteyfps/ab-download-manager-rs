@@ -1,0 +1,208 @@
+/// What the pages, what opens above them and the small windows are put together from.
+namespace abdm.pieces
+
+/// How everything here arrives: fast at first, and then slowly to its place.
+pub fn arrival() -> abdm.theme.Ease { .Curve { x1: 0.16, y1: 0.84, x2: 0.3, y2: 1.0 } }
+
+/// Something that comes in when its turn is up: how far it is, from 0 to 1. What is painted until `turned` has that opacity. It comes
+/// in again as soon as it has another id.
+@derive(Copy)
+pub struct Turn { pub here: f64, old: f64 }
+pub fn turn(mut p: abdm.pane.Pane, id: str, after: f64) -> Turn { turn_in(mut p, id, after, 260.0) }
+pub fn turn_in(mut p: abdm.pane.Pane, id: str, after: f64, time: f64) -> Turn {
+    let (here, old) = (abdm.shine.once(mut p, "$id/turn", after, time, arrival()), p.canvas.opacity)
+    p.canvas.opacity = old * cover(here)
+    Turn { here, old }
+}
+/// How far away it still is, from there.
+pub fn Turn.off(t: Turn, from: f64) -> f64 { (1.0 - t.here) * from }
+pub fn turned(mut p: abdm.pane.Pane, t: Turn) { p.canvas.opacity = t.old }
+
+/// The opacity of something that is so far in. What is below it does not shine through for long.
+pub fn cover(here: f64) -> f64 { std.f64.min(1.0, 1.7 * here) }
+
+/// What is left of a time that runs out evenly, from 1 to 0. While it is `held` it goes back to all of it. That it gets less is a slow
+/// movement: a picture every `step` milliseconds is enough for it.
+pub fn running_out(mut p: abdm.pane.Pane, id: str, held: bool, lasts: f64, back: f64, step: f64) -> f64 {
+    if p.calm { return 1.0 }
+    let next = p.next
+    let left = p.go_from("$id/left", 1.0, if held { 1.0 } else { 0.0 }, if held { back } else { lasts }, .Linear)
+    if !held && left > 0.0 { p.next = next; p.again(step) }
+    left
+}
+
+/// Light along the upper edge of something. It fades out at both ends.
+pub fn edge_light(mut p: abdm.pane.Pane, x: f64, y: f64, w: f64, h: f64, from: u32, to: u32) {
+    if w <= 0.0 { return }
+    p.canvas.fill(abdm.paint.rect(x, y, w, h), 0.0, .Linear { angle: 90.0, stops: [(0.0, abdm.paint.with_alpha(from, 0.0)), (0.28, from), (0.72, to), (1.0, abdm.paint.with_alpha(to, 0.0))] })
+}
+
+/// An icon on a tile in its own colour. Light falls on the upper half of it.
+pub fn tile(mut p: abdm.pane.Pane, glyph: abdm.icons.Glyph, x: f64, y: f64, size: f64, glyph_size: f64, tint: u32) {
+    let (area, curve) = (abdm.paint.rect(x, y, size, size), size * 0.3)
+    let (first, last, line, light): (f64, f64, f64, f64) = if p.theme.dark { (0.3, 0.11, 0.34, 0.13) } else { (0.2, 0.08, 0.26, 0.55) }
+    p.canvas.fill(area, curve, .Linear { angle: 150.0, stops: [(0.0, abdm.paint.with_alpha(tint, first)), (1.0, abdm.paint.with_alpha(tint, last))] })
+    p.canvas.fill(area.inset(1.0), curve - 1.0, .Linear { angle: 180.0, stops: [(0.0, abdm.paint.with_alpha(0xFFFFFFFF, light)), (0.52, 0x00FFFFFF)] })
+    abdm.compact.edge(mut p, area, curve, abdm.paint.with_alpha(tint, line))
+    p.icon_in(glyph, glyph_size, area, tint)
+}
+
+/// The accent from above to below, as on the marks before headings.
+pub fn down(t: abdm.theme.Theme) -> abdm.paint.Brush { .Linear { angle: 180.0, stops: [(0.0, t.accent), (1.0, t.accent_2)] } }
+/// The small mark before a heading.
+pub fn mark(mut p: abdm.pane.Pane, x: f64, y: f64, h: f64) { p.canvas.fill(abdm.paint.rect(x, y, 3.0, h), 1.5, down(p.theme)) }
+
+/// A heading, whose words stand on `bottom`.
+pub fn heading(mut p: abdm.pane.Pane, text: str, x: f64, bottom: f64) needs { abdm.letters.Gdi } {
+    let font = abdm.letters.strong().weighing(600)
+    mark(mut p, x, bottom - 16.0, 13.0)
+    p.write(text, font, x + 12.0, bottom - font.height(), p.theme.text)
+}
+
+/// Holds what belongs together. Its edge is one pixel of the screen wide.
+pub fn panel(mut p: abdm.pane.Pane, area: abdm.paint.Rect) {
+    let radius = p.theme.radius_card()
+    p.canvas.fill(area, radius, p.theme.raised())
+    abdm.compact.edge(mut p, area, radius, p.theme.line)
+    p.edge(area, radius)
+}
+
+/// One row of a panel that is made of rows. What is behind its surface shows as the edge of the panel.
+pub fn row(mut p: abdm.pane.Pane, area: abdm.paint.Rect, first: bool, last: bool) {
+    let (th, r) = (p.theme, p.theme.radius_card())
+    banded(mut p, area, first, last, r, abdm.paint.plain(if th.dark { abdm.paint.mix(th.surface, 0xFFFFFFFF, 0.07) } else { abdm.paint.mix(th.surface, 0xFF101828, 0.1) }))
+    let top: f64 = if first { 1.0 } else { 0.0 }
+    let inner = abdm.paint.rect(area.x + 1.0, area.y + top, area.w - 2.0, area.h - top - if last { 1.0 } else { 0.0 })
+    banded(mut p, inner, first, last, r - 1.0, if first { th.raised() } else { abdm.paint.plain(th.surface) })
+    // The upper edge catches the light.
+    if first && th.dark { edge_light(mut p, area.x + r, area.y, area.w - 2.0 * r, 1.0, th.edge(), th.edge()) }
+}
+/// Only those corners are round that lie at the end of the whole. So the others are painted further away, where nobody sees them.
+priv fn banded(mut p: abdm.pane.Pane, area: abdm.paint.Rect, first: bool, last: bool, radius: f64, brush: abdm.paint.Brush) {
+    let (up, down): (f64, f64) = (if first { 0.0 } else { radius + 1.0 }, if last { 0.0 } else { radius + 1.0 })
+    p.canvas.fill_part(abdm.paint.rect(area.x, area.y - up, area.w, area.h + up + down), radius, area, brush)
+}
+
+/// Between two rows of a panel.
+pub fn divider(mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) { p.canvas.fill_plain(abdm.paint.rect(x, y, w, 1.0), 0.0, p.theme.line) }
+
+/// The light under the mouse in a row of a panel. It stays away from the edges, so it does not meet the round corners. Nothing is lit
+/// while something lies above the page.
+pub fn row_light(mut p: abdm.pane.Pane, id: str, area: abdm.paint.Rect, covered: bool) {
+    let over = !covered && p.canvas.seen_of(area).has(p.mouse.0, p.mouse.1)
+    let lit = p.go("$id/row", if over { 1.0 } else { 0.0 }, abdm.theme.QUICK, .Linear)
+    if lit > 0.0 { p.canvas.fill_plain(abdm.paint.rect(area.x + 5.0, area.y + 3.0, area.w - 10.0, area.h - 6.0), if p.theme.classic { 4.0 } else { 12.0 }, abdm.paint.with_alpha(p.theme.hover, abdm.paint.alpha_of(p.theme.hover) * lit)) }
+}
+
+// ------------------------------------------------------------------ how something is going
+
+/// Three dots that take turns: something is going on. Each of them rises a little in its turn. They are 26 wide and 6 high.
+pub fn busy(mut p: abdm.pane.Pane, x: f64, y: f64, tint: u32) {
+    let phase = p.wave(1200.0)
+    for i in 0..3u32 {
+        let lit = if p.calm { 0.73 } else { std.f64.max(0.0, std.f64.sin((phase - i.to_f64() * 0.16) * 2.0 * std.f64.PI)) }
+        p.canvas.fill_plain(abdm.paint.rect(x + i.to_f64() * 10.0, y - if p.calm { 0.0 } else { 2.5 * lit }, 6.0, 6.0), 3.0, abdm.paint.with_alpha(tint, 0.25 + 0.75 * lit))
+    }
+}
+
+priv fn notice_indent(mood: abdm.pane.Mood) -> f64 { match mood { .Plain => 0.0, .Busy => 34.0, _ => 32.0 } }
+/// How high a sentence about how something is going is, in this room.
+pub fn notice_height(mut p: abdm.pane.Pane, text: str, mood: abdm.pane.Mood, w: f64) -> f64 needs { abdm.letters.Gdi } {
+    let high = p.lines_height(text, abdm.letters.small(), w - notice_indent(mood))
+    if text.len() > 0 && mood != .Plain && mood != .Busy { std.f64.max(24.0, high) } else { high }
+}
+/// A sentence about how something is going, with an icon on a small tile in its colour. Returns how high it is.
+pub fn notice(mut p: abdm.pane.Pane, text: str, mood: abdm.pane.Mood, x: f64, y: f64, w: f64) -> f64 needs { abdm.letters.Gdi } {
+    let (th, h, indent, small) = (p.theme, notice_height(mut p, text, mood, w), notice_indent(mood), abdm.letters.small())
+    let tint = match mood { .Good => th.good, .Caution => th.caution, .Bad => th.bad, _ => th.muted }
+    if mood == .Busy { busy(mut p, x, y + (h - 6.0) / 2.0, th.accent_ink) }
+    if text.len() == 0 { return h }
+    if mood != .Plain && mood != .Busy {
+        let (badge, curve): (abdm.paint.Rect, f64) = (abdm.paint.rect(x, y + (h - 24.0) / 2.0, 24.0, 24.0), if th.classic { 4.0 } else { 8.0 })
+        p.canvas.fill(badge, curve, .Linear { angle: 150.0, stops: [(0.0, abdm.paint.with_alpha(tint, 0.26)), (1.0, abdm.paint.with_alpha(tint, 0.1))] })
+        abdm.compact.edge(mut p, badge, curve, abdm.paint.with_alpha(tint, 0.28))
+        p.icon_in(if mood == .Good { .CheckCircle } else { .Alert }, 14.0, badge, tint)
+    }
+    let high = p.lines_height(text, small, w - indent)
+    let _ = p.lines(text, small, x + indent, y + (h - high) / 2.0, w - indent, if mood == .Good { th.muted } else { tint })
+    h
+}
+
+// ------------------------------------------------------------------ soft light
+
+/// A round light that fades out evenly: its middle in the area it falls on, how far it reaches, and its strength in the middle.
+@derive(Copy)
+pub struct Glow { pub x: f64, pub y: f64, pub reach: f64, pub strength: f64 }
+
+/// Soft light in one colour in a part of a panel. It is painted once, pixel by pixel, with a little noise that hides the steps between
+/// its few shades (see `abdm.lights`). After that it only costs as much as an icon of its size.
+pub struct Wash { mask: Option<abdm.paint.Mask> = .None, w: f64 = 0.0, h: f64 = 0.0, scale: f64 = 0.0, strength: f64 = 0.0 }
+
+/// Show it. Its upper corners are as round as the panel, the lower ones only where `whole` says so. `above` is the strength of a light
+/// that falls in from the whole upper edge.
+pub fn Wash.show(mut w: Wash, mut p: abdm.pane.Pane, area: abdm.paint.Rect, radius: f64, whole: bool, above: f64, glow: Glow, colour: u32) {
+    if w.mask.is_none() || w.w != area.w || w.h != area.h || w.scale != p.canvas.scale || w.strength != glow.strength {
+        w.w = area.w
+        w.h = area.h
+        w.scale = p.canvas.scale
+        w.strength = glow.strength
+        w.mask = .Some(washed(area.w, area.h, p.canvas.scale, radius, whole, above, glow))
+    }
+    let (x, y, _, _) = p.canvas.snapped(area)
+    if w.mask is .Some(mask) { p.canvas.stamp(mask, x, y, colour | 0xFF000000) }
+}
+
+priv fn washed(width: f64, height: f64, scale: f64, radius: f64, whole: bool, above: f64, glow: Glow) -> abdm.paint.Mask {
+    let (w, h, r) = (std.f64.floor(width * scale + 0.5), std.f64.floor(height * scale + 0.5), radius * scale)
+    let cover = Vec.with_capacity<u8>((w * h).to_u64())
+    for row in 0..h.to_u64() {
+        let y = row.to_f64() + 0.5
+        // From the middle of the next round corner, if there is one in this row.
+        let down = if y < r { r - y } else if whole && y > h - r { y - h + r } else { 0.0 }
+        let falls = above * (1.0 - y / h)
+        for column in 0..w.to_u64() {
+            let x = column.to_f64() + 0.5
+            let (over, under) = (x / scale - glow.x, y / scale - glow.y)
+            let round = glow.strength * std.f64.max(1.0 - std.f64.sqrt(over * over + under * under) / glow.reach, 0.0)
+            let strength = 1.0 - (1.0 - falls) * (1.0 - round)
+            let across = if x < r { r - x } else if x > w - r { x - w + r } else { 0.0 }
+            if down > 0.0 && across > 0.0 { strength *= std.f64.clamp(r + 0.5 - std.f64.sqrt(across * across + down * down), 0.0, 1.0) }
+            if strength <= 0.0 { cover.push(0); continue }
+            let n = fraction(52.982918 * fraction(0.06711056 * x + 0.00583715 * y))
+            cover.push(std.f64.min(strength * 255.0 + n, 255.0).to_u8())
+        }
+    }
+    let tag = abdm.paint.tagged(std.f64.to_bits(w * 8191.0 + h), std.f64.to_bits(glow.x + glow.reach * 7.0 + glow.strength + above))
+    abdm.paint.Mask { w: w.to_u64(), h: h.to_u64(), cover, tag }
+}
+priv fn fraction(x: f64) -> f64 { x - std.f64.floor(x) }
+
+test "soft light is strongest in its middle and stays in round corners" {
+    let m = washed(100.0, 40.0, 1.5, 12.0, true, 0.0, Glow { x: 30.0, y: 20.0, reach: 40.0, strength: 0.5 })
+    assert m.w == 150 && m.h == 60 && m.tag != 0 && m.cover.len() == 9000
+    let middle = m.cover[30 * 150 + 45]
+    assert middle >= 126 && middle <= 128
+    assert m.cover[0] == 0 && m.cover[8999] == 0 && m.cover[30 * 150 + 120] == 0 && m.cover[30 * 150 + 75] > 50
+    // Without round corners below, light that falls in from above reaches into them.
+    let open = washed(100.0, 40.0, 1.0, 12.0, false, 1.0, Glow { x: 0.0, y: 0.0, reach: 1.0, strength: 0.0 })
+    assert open.cover[0] == 0 && open.cover[20] > 250 && open.cover[20 * 100] > 120
+}
+
+test "what comes in begins when its turn is up and then rests" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        let p = abdm.pane.pane(200.0, 120.0, 1.0, abdm.theme.dark())
+        defer { p.letters.end() }
+        let seen: Vec<f64> = []
+        for (now, calm) in [(0.0f64, false), (50.0, false), (180.0, false), (320.0, false), (400.0, true)] {
+            p.calm = calm
+            p.begin(now)
+            let t = turn(mut p, if calm { "b" } else { "a" }, 50.0)
+            assert p.canvas.opacity == cover(t.here)
+            turned(mut p, t)
+            p.end()
+            assert p.canvas.opacity == 1.0 && (p.next < 0.0) == (t.here == 1.0)
+            seen.push(t.here)
+        }
+        assert seen[0] == 0.0 && seen[1] == 0.0 && seen[2] > 0.5 && seen[2] < 1.0 && seen[3] == 1.0 && seen[4] == 1.0
+    }
+}

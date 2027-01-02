@@ -3,6 +3,8 @@ namespace abdm.desktop
 
 const IN_USE: f64 = 1200.0
 const CALM: f64 = 28.0
+/// The same while a game has the whole screen. It needs the processor more.
+const BEHIND_A_GAME: f64 = 1000.0
 
 @derive(Copy, Eq)
 pub enum Event { Redraw, Occluded, AxisMotion, Input }
@@ -11,6 +13,9 @@ pub struct Pace {
     drawn: Option<f64> = .None
     used: Option<f64> = .None
     pub later: Option<f64> = .None
+    /// Whether a game has the whole screen, and when that was asked. It is asked once a second.
+    game: bool = false
+    asked: Option<f64> = .None
 }
 
 priv fn is_use(event: Event) -> bool { event == .Input }
@@ -18,8 +23,15 @@ priv fn is_use(event: Event) -> bool { event == .Input }
 fn Pace.wait(p: Pace, now: f64) -> Option<f64> {
     if p.used is .Some(at) { if now-at < IN_USE { return .None } }
     let .Some(at) = p.drawn else { return .None }
-    let wait = CALM-(now-at)
+    let wait = (if p.game { BEHIND_A_GAME } else { CALM })-(now-at)
     if wait > 0.0 { .Some(wait) } else { .None }
+}
+
+/// Look whether a game has the whole screen, if that is not known.
+pub fn Pace.look_for_a_game(mut p: Pace, now: f64) needs { Platform } {
+    if p.asked is .Some(at) { if now-at < 1000.0 { return } }
+    p.asked = .Some(now)
+    p.game = is_full_screen()
 }
 
 pub fn Pace.lets(mut p: Pace, event: Event, now: f64) -> bool {
@@ -50,6 +62,8 @@ test "a window that nobody uses is drawn less often" {
     assert pace.wait(4.0).is_none()
     pace.drawn = .Some(1300.0)
     assert pace.wait(1301.0) == .Some(27.0)
+    pace.game = true
+    assert pace.wait(1400.0) == .Some(900.0)
 }
 
 test "everything but pictures goes on" {

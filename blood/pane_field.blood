@@ -35,6 +35,8 @@ pub struct FieldLook {
     pub clearable: bool = false
     /// This much of its right end is for other buttons.
     pub buttons: f64 = 0.0
+    /// Something is being looked up for what is in it.
+    pub busy: bool = false
 }
 
 /// What came of a field in this picture.
@@ -202,10 +204,10 @@ pub fn Pane.field(mut p: Pane, id: str, area: abdm.paint.Rect, value: str, look:
     let leaves = !focus && t.has_focus
     t.has_focus = focus
 
-    let left = area.x + if p.compact { 8.0 } else if look.pill { 14.0 } else { 12.0 } + if look.glyph != .None { 24.0 } else { 0.0 }
+    let left = area.x + if p.compact { 10.0 } else if look.pill { 14.0 } else { 12.0 } + if look.glyph != .None { 24.0 } else { 0.0 }
     let has_clear = look.clearable && t.text.len() > 0
     let unit_width = if look.unit.len() > 0 { p.letters.width(look.unit, abdm.letters.small()) + 8.0 } else { 0.0 }
-    let room = abdm.paint.rect(left, area.y + (area.h - 22.0) / 2.0, std.f64.max(area.right() - (if has_clear { 40.0 } else if p.compact { 8.0 + look.buttons } else { 12.0 }) - unit_width - left, 0.0), 22.0)
+    let room = abdm.paint.rect(left, area.y + (area.h - 22.0) / 2.0, std.f64.max(area.right() - (if has_clear { 40.0 } else if p.compact { if look.buttons > 0.0 { look.buttons + 9.0 } else { 8.0 } } else { 12.0 }) - unit_width - left, 0.0), 22.0)
     if !look.disabled {
         p.region_with(id, area, .Text, false)
         if p.pressed(id) {
@@ -237,12 +239,17 @@ pub fn Pane.field(mut p: Pane, id: str, area: abdm.paint.Rect, value: str, look:
 
     // How it looks.
     if p.compact { p.paint_compact_field(id, area, room, mut t, look, focus); news.edited = t.text != before; news.text = t.text.clone(); p.fields.insert(id.clone(), t); return news }
-    let radius = if look.pill { area.h / 2.0 } else { 10.0 }
+    let radius = if look.pill && !th.classic { area.h / 2.0 } else { th.radius() }
     let rim = if look.wrong { th.bad } else if focus { th.accent_ink } else if p.hover(id) { abdm.paint.with_alpha(th.accent, 0.5) } else { th.line_2 }
-    let halo = p.fade("$id/halo", focus, abdm.theme.QUICK)
-    if halo > 0.0 { p.canvas.border(area.inset(-3.0), radius + 3.0, 3.0, abdm.paint.with_alpha(if look.wrong { th.bad } else { th.accent }, 0.22 * halo)) }
     if !look.disabled { p.canvas.fill_plain(area, radius, th.surface_2) }
     p.canvas.border(area, radius, 1.0, rim)
+    // A soft light around it while somebody types there, and its edge has the gradient then.
+    let halo = p.fade("$id/halo", focus, abdm.theme.NORMAL)
+    if halo > 0.0 && !look.disabled {
+        p.canvas.fill_plain(area.inset(-3.0 * halo), radius + 3.0 * halo, abdm.paint.with_alpha(if look.wrong { th.bad } else { th.accent }, 0.22 * halo))
+        p.fill_faded(area, radius, if look.wrong { abdm.paint.plain(th.bad) } else { th.gradient() }, halo)
+        p.canvas.fill_plain(area.inset(1.5), radius - 1.5, th.surface_2)
+    }
     if look.glyph != .None { p.icon(look.glyph, 16.0, left - 24.0, area.y + (area.h - 16.0) / 2.0, if focus { th.accent_ink } else { th.faint }) }
     if look.unit.len() > 0 { p.line(look.unit, abdm.letters.small(), abdm.paint.rect(room.right() + 8.0, area.y, unit_width - 8.0, area.h), .Left, th.faint) }
     if t.text.len() == 0 { p.line(look.placeholder, abdm.letters.body(), room, .Left, th.faint) }
@@ -284,13 +291,29 @@ priv fn Typing.keep_in_view(mut t: Typing, at: f64, whole: f64, room: f64, focus
     t.shift = std.f64.min(0.0, std.f64.max(room - whole - 1.0, t.shift))
 }
 
-/// A field of the small windows.
+/// A field of the small windows. While somebody types in it, its edge has the gradient, with a soft halo around it.
 priv fn Pane.paint_compact_field(mut p: Pane, id: str, area: abdm.paint.Rect, room: abdm.paint.Rect, mut t: Typing, look: FieldLook, focus: bool) needs { abdm.letters.Gdi } {
     let (c, font) = (abdm.compact.of(p), abdm.compact.body())
-    let lit = p.fade("$id/edge", focus && p.active, abdm.theme.QUICK)
-    p.canvas.fill_plain(area, 6.0, c.field)
-    p.canvas.border(area, 6.0, 1.0, abdm.paint.mix(c.line, c.blue, lit))
-    if look.buttons > 0.0 { p.canvas.fill_plain(abdm.paint.rect(area.right() - look.buttons - 1.0, area.y + 1.0, 1.0, area.h - 2.0), 0.0, abdm.paint.with_alpha(c.text, 0.1 * lit)) }
+    let (here, lit) = (p.fade("$id/halo", focus && p.active, abdm.theme.NORMAL), p.go("$id/edge", if p.hover(id) { 1.0 } else { 0.0 }, abdm.theme.QUICK, .Linear))
+    if here > 0.0 { p.canvas.fill_plain(area.inset(-3.0 * here), c.radius + 3.0 * here, abdm.paint.with_alpha(c.blue, 0.2 * here)) }
+    // The field covers the inner half of its edge.
+    p.canvas.fill_plain(area, c.radius, c.background)
+    p.canvas.fill_plain(area, c.radius, abdm.paint.mix(c.line, c.faded(0.34), lit))
+    if here > 0.0 {
+        let opacity = p.canvas.opacity
+        p.canvas.opacity = opacity * here
+        p.canvas.border_with(area, c.radius, 2.0, c.gradient(1.0))
+        p.canvas.opacity = opacity
+    }
+    let inner = area.inset(1.0)
+    p.canvas.fill_plain(inner, c.radius - 1.0, c.background)
+    p.canvas.fill_plain(inner, c.radius - 1.0, c.field)
+    if look.busy {
+        // A light that goes along the lower edge.
+        let (phase, wide) = (p.wave(1300.0), if p.calm { inner.w } else { inner.w * 0.4 })
+        p.canvas.fill_part(inner, c.radius - 1.0, abdm.paint.rect(if p.calm { inner.x } else { inner.x + phase * (inner.w + wide) - wide }, inner.bottom() - 2.0, wide, 2.0), c.light(0.35, 0.75))
+    }
+    if look.buttons > 0.0 { p.canvas.fill_plain(abdm.paint.rect(area.right() - look.buttons - 1.0, area.y + 8.0, 1.0, area.h - 16.0), 0.0, c.line) }
     if t.text.len() == 0 { p.line(look.placeholder, font, room, .Left, c.faded(0.75)) }
     let (whole, at) = (p.reach(t.text, t.text.len(), look.secret), p.reach(t.text, t.caret, look.secret))
     t.keep_in_view(at, whole, room.w, focus)
@@ -298,11 +321,11 @@ priv fn Pane.paint_compact_field(mut p: Pane, id: str, area: abdm.paint.Rect, ro
     let (a, b) = t.range()
     let (high, x) = (font.height(), room.x + t.shift)
     let (top, words) = (room.y + (room.h - high) / 2.0, written(t.text, look.secret))
-    if a == b { p.write(words, font, x, top, c.text) } else {
+    if a == b { p.write(words, font, x, top, c.strong) } else {
         let (from, to) = (x + p.reach(t.text, a, look.secret), x + p.reach(t.text, b, look.secret))
         p.canvas.fill_plain(abdm.paint.rect(from, top, to - from, high), 0.0, abdm.paint.with_alpha(c.blue, 0.45))
         // What is selected has another colour.
-        for (left, right, ink) in [(room.x, from, c.text), (from, to, if c.dark { 0xFFFFFFFFu32 } else { 0xFF000000 }), (to, room.right(), c.text)] {
+        for (left, right, ink) in [(room.x, from, c.strong), (from, to, if c.dark { 0xFFFFFFFFu32 } else { 0xFF000000 }), (to, room.right(), c.strong)] {
             if right <= left { continue }
             let clip = p.canvas.clip_to(abdm.paint.rect(left, room.y, right - left, room.h))
             p.write(words, font, x, top, ink)
@@ -312,7 +335,7 @@ priv fn Pane.paint_compact_field(mut p: Pane, id: str, area: abdm.paint.Rect, ro
     if focus && p.active {
         let since = p.now - t.blink
         let half = std.f64.floor(since / 500.0)
-        if half.to_i64() % 2 == 0 { p.canvas.fill_plain(abdm.paint.rect(x + at, top, 1.0, high), 0.0, c.text) }
+        if half.to_i64() % 2 == 0 { p.canvas.fill_plain(abdm.paint.rect(x + at, top, 1.0, high), 0.0, c.strong) }
         p.again((half + 1.0) * 500.0 - since)
     }
     p.canvas.unclip(old)

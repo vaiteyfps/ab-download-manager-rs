@@ -37,7 +37,11 @@ pub enum PieceState {
 
 /// A piece as a row of the table.
 @derive(Eq, std.Show)
-pub struct Row { pub number: u64, pub state: PieceState, pub received: str, pub size: str, pub rate: str = "", pub percent: u64 = 0 }
+pub struct Row {
+    pub number: u64, pub state: PieceState, pub received: str, pub size: str, pub rate: str = ""
+    /// How fast it is, next to the fastest one.
+    pub share: f64 = 0.0
+}
 
 pub struct Progress {
     pub id: u64
@@ -46,6 +50,7 @@ pub struct Progress {
     info: Vec<Info> = []
     states: Vec<PieceState> = []
     rows: Vec<Row> = []
+    curve: Curve
     problem: str = ""
     /// The speed limit that the window shows, in bytes per second.
     limit: u64 = 0
@@ -64,7 +69,7 @@ pub struct Progress {
 }
 
 pub fn progress(d: abdm.manager.Snapshot, show_completed: bool, when_done: u64) -> Progress {
-    let w = Progress { id: d.id, d: d.clone(), show_completed, when_done }
+    let w = Progress { id: d.id, d: d.clone(), curve: curve(), show_completed, when_done }
     w.show_limit(d.speed_limit)
     w.take_in(d)
     w
@@ -171,7 +176,7 @@ fn rows(d: abdm.manager.Snapshot, states: Vec<PieceState>) -> Vec<Row> {
         if state == .Idle || state == .Finished { continue }
         rows.push(Row {
             rate: if part.busy { abdm.words.rate(part.rate) } else { "" }
-            percent: (100.0 * part.rate.to_f64() / fastest.to_f64()).to_u64()
+            share: part.rate.to_f64() / fastest.to_f64()
             number: i + 1, state, received: abdm.words.size((std.f64.max(part.current - part.from, 0.0) * size + 1e-6).to_u64())
             size: if size > 0.0 { abdm.words.size((std.f64.max(part.to - part.from, 0.0) * size + 1e-6).to_u64()) } else { "Unknown" }
         })
@@ -181,22 +186,31 @@ fn rows(d: abdm.manager.Snapshot, states: Vec<PieceState>) -> Vec<Row> {
 
 // -------------------------------------------------------------- the window
 
+/// The colour of a state: of the bar, and of the lamp before its words.
+priv fn tint_of(c: abdm.compact.Colours, state: abdm.state.State) -> u32 { match state { .Running => c.blue, .Busy => c.busy, .Done => c.good, .Failed => c.bad, _ => c.caution } }
+
 pub fn Progress.show(mut w: Progress, mut p: abdm.pane.Pane) -> abdm.small.Reply needs { abdm.letters.Gdi } {
+    w.tick(p.now)
+    if is_receiving(w.d) { p.again(std.f64.max(w.curve.since + 1000.0 - p.now, 1.0)) }
     w.above.begin(mut p)
     if w.is_warning && p.take(.Escape).is_some() { w.is_warning = false; p.again(0.0) }
     let reply = abdm.compact.frame(mut p, caption(w.d), false, false)
     let c = abdm.compact.of(p)
     let room = p.w - 32.0
-    // The two tabs. The open one is one with what is under it.
-    p.canvas.fill_plain(abdm.paint.rect(16.0, 32.0, room, 181.0), 6.0, c.surface)
-    let (first, second) = (tab_width(mut p, "Info"), tab_width(mut p, "Settings"))
-    let x = p.go("tab/x", if w.is_in_settings { first } else { 0.0 }, abdm.theme.NORMAL, .Out)
-    let width = p.go("tab/w", if w.is_in_settings { second } else { first }, abdm.theme.NORMAL, .Out)
-    p.canvas.fill_part(abdm.paint.rect(25.0 + x, 33.0, width, 50.0), 6.0, abdm.paint.rect(25.0 + x, 33.0, width, 30.0), abdm.paint.plain(c.background))
-    if tab(mut p, "tab/info", 25.0, first, "Info", .CompactInfo, !w.is_in_settings) { w.is_in_settings = false; p.again(0.0) }
-    if tab(mut p, "tab/settings", 25.0 + first, second, "Settings", .CompactSettings, w.is_in_settings) { w.is_in_settings = true; p.again(0.0) }
+    let whole = abdm.paint.rect(16.0, 32.0, room, 181.0)
+    p.canvas.fill_plain(whole, c.radius_card, if c.dark { 0x3D000000 } else { 0x0F101828 })
+    abdm.compact.edge(mut p, whole, c.radius_card, c.line)
+    // The two tabs. The open one is one with what is under it, and the accent runs along its top.
+    let (first, second) = (tab_width(mut p, "Info", !w.is_in_settings), tab_width(mut p, "Settings", w.is_in_settings))
+    let slide: abdm.theme.Ease = .Curve { x1: 0.2, y1: 0.9, x2: 0.3, y2: 1.0 }
+    let x = 26.0 + p.go("tab/x", if w.is_in_settings { first } else { 0.0 }, abdm.theme.SLOW, slide)
+    let open = abdm.paint.rect(x, 35.0, p.go("tab/w", if w.is_in_settings { second } else { first }, abdm.theme.SLOW, slide), 28.0)
+    p.canvas.fill_part(abdm.paint.rect(open.x, open.y, open.w, open.h + 20.0), c.radius, open, abdm.paint.plain(c.card))
+    p.canvas.fill(abdm.paint.rect(open.x + 10.0, open.y, open.w - 20.0, 2.0), 1.0, c.gradient(1.0))
+    if tab(mut p, "tab/info", 26.0, first, "Info", .CompactInfo, !w.is_in_settings) { w.is_in_settings = false; p.again(0.0) }
+    if tab(mut p, "tab/settings", 26.0 + first, second, "Settings", .CompactSettings, w.is_in_settings) { w.is_in_settings = true; p.again(0.0) }
     let inside = abdm.paint.rect(17.0, 62.0, room - 2.0, 150.0)
-    p.canvas.fill_part(abdm.paint.rect(inside.x, inside.y - 20.0, inside.w, 170.0), 5.0, inside, abdm.paint.plain(c.background))
+    p.canvas.fill_part(abdm.paint.rect(inside.x, inside.y - 20.0, inside.w, 170.0), c.radius_card - 1.0, inside, abdm.paint.plain(c.card))
     if w.is_in_settings { w.show_settings(mut p, inside) } else { w.show_info(mut p, inside) }
 
     bar(mut p, abdm.paint.rect(16.0, 221.0, room, 14.0), abdm.state.progress(w.d) ?? -1.0, abdm.state.of(w.d))
@@ -204,25 +218,27 @@ pub fn Progress.show(mut w: Progress, mut p: abdm.pane.Pane) -> abdm.small.Reply
     // The buttons.
     let y = 243.0
     let glyph: abdm.icons.Glyph = if w.show_pieces { .CompactChevronUp } else { .CompactChevronDown }
-    if abdm.compact.flat_button(mut p, "pieces", 16.0, y, "Part Info", glyph, c.text, true) { w.show_pieces = !w.show_pieces; p.again(0.0) }
+    if abdm.compact.flat_button(mut p, "pieces", 16.0, y, "Part Info", glyph) { w.show_pieces = !w.show_pieces; p.again(0.0) }
     if !w.problem.is_empty() {
-        let a = abdm.compact.arriving(mut p, "problem")
-        if abdm.compact.icon_button(mut p, "explain", 24.0 + abdm.compact.flat_width(mut p, "Part Info", glyph), y + 2.0, .CompactQuestion, w.problem, c.bad, false) { w.wishes.push(.Explain) }
+        let a = abdm.compact.arriving(mut p, "problem", 0.0)
+        if abdm.compact.icon_button(mut p, "explain", 24.0 + abdm.compact.flat_width(mut p, "Part Info", glyph), y, .CompactQuestion, w.problem, c.bad, false) { w.wishes.push(.Explain) }
         abdm.compact.arrived(mut p, a)
     }
-    let close = p.w - 16.0 - abdm.compact.flat_width(mut p, "Close", .None)
+    let plain = abdm.compact.ButtonLook {}
+    let close = p.w - 16.0 - abdm.compact.button_width(mut p, "Close", plain)
     let is_running = w.d.status == .Downloading
-    let (text, icon): (str, abdm.icons.Glyph) = if is_running { ("Pause", .CompactPause) } else { ("Resume", .CompactResume) }
     // The server cannot go on with it: what is there is lost when it is paused.
     let loses = is_running && w.d.resume_support == .Some(false)
     let can_toggle = w.d.status != .Completed && w.d.activity == .Receiving
-    let toggle = close - abdm.compact.flat_width(mut p, text, icon)
-    if abdm.compact.flat_button(mut p, "toggle", toggle, y, text, icon, if loses { c.bad } else { c.text }, can_toggle) { if loses { w.is_warning = true; p.again(0.0) } else { w.wishes.push(.Toggle) } }
-    if abdm.compact.flat_button(mut p, "close", close, y, "Close", .None, c.text, true) { reply = .No }
+    let text = if is_running { "Pause" } else { "Resume" }
+    // Going on is the thing to do once it has stopped.
+    let look = abdm.compact.ButtonLook { primary: !is_running && can_toggle, glyph: if is_running { .CompactPause } else { .CompactResume }, ink: if loses { c.bad } else { 0 }, disabled: !can_toggle }
+    if abdm.compact.button(mut p, "toggle", close - 8.0 - abdm.compact.button_width(mut p, text, look), y, text, look) { if loses { w.is_warning = true; p.again(0.0) } else { w.wishes.push(.Toggle) } }
+    if abdm.compact.button(mut p, "close", close, y, "Close", plain) { reply = .No }
 
     w.unrolled = p.go("unrolled", if w.show_pieces { PIECES } else { 0.0 }, abdm.theme.NORMAL, .Out)
     if w.unrolled > 8.0 {
-        let area = abdm.paint.rect(16.0, 283.0, room, 142.0)
+        let area = abdm.paint.rect(16.0, 281.0, room, 142.0)
         let old = p.canvas.clip_to(abdm.paint.rect(area.x, area.y, area.w, w.unrolled - 8.0))
         w.show_table(mut p, area)
         p.canvas.unclip(old)
@@ -233,62 +249,73 @@ pub fn Progress.show(mut w: Progress, mut p: abdm.pane.Pane) -> abdm.small.Reply
     reply
 }
 
-priv fn tab_width(mut p: abdm.pane.Pane, text: str) -> f64 needs { abdm.letters.Gdi } { 44.0 + p.letters.width(text, abdm.compact.body()) }
+priv fn tab_font(selected: bool) -> abdm.letters.Font { if selected { abdm.compact.body().weighing(600) } else { abdm.compact.body() } }
+priv fn tab_width(mut p: abdm.pane.Pane, text: str, selected: bool) -> f64 needs { abdm.letters.Gdi } { 49.0 + abdm.compact.words(mut p, text, tab_font(selected)) }
 
 priv fn tab(mut p: abdm.pane.Pane, id: str, x: f64, w: f64, text: str, glyph: abdm.icons.Glyph, selected: bool) -> bool needs { abdm.letters.Gdi } {
-    let (c, area) = (abdm.compact.of(p), abdm.paint.rect(x, 33.0, w, 29.0))
+    let (c, area) = (abdm.compact.of(p), abdm.paint.rect(x, 34.0, w, 29.0))
     let done = p.press(id, area, true)
-    let ink = c.faded(p.go("$id/ink", if selected { 1.0 } else if p.hover(id) { 0.9 } else { 0.75 }, abdm.theme.QUICK, .Out))
-    p.icon(glyph, 16.0, x + 12.0, area.y + 6.5, ink)
-    p.line(text, abdm.compact.body(), abdm.paint.rect(x + 32.0, area.y, w, area.h), .Left, ink)
+    let ink = if selected || p.hover(id) { c.strong } else { c.text }
+    let old = p.canvas.opacity
+    p.canvas.opacity = old * p.go("$id/ink", if selected { 1.0 } else if p.hover(id) { 0.95 } else { 0.8 }, abdm.theme.QUICK, .Linear)
+    p.icon(glyph, 15.0, x + 14.0, area.y + 7.0, if selected { c.link } else { ink })
+    p.line(text, tab_font(selected), abdm.paint.rect(x + 35.0, area.y, w, area.h), .Left, ink)
+    p.canvas.opacity = old
     if abdm.compact.is_focused(p, id) { p.canvas.fill_plain(abdm.paint.rect(x + 12.0, area.bottom() - 3.0, w - 24.0, 1.0), 0.0, c.blue) }
     done
 }
 
 priv fn Progress.show_info(w: Progress, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi } {
-    let (c, font, old) = (abdm.compact.of(p), abdm.compact.body(), p.canvas.clip_to(area))
-    let a = abdm.compact.arriving(mut p, "info")
-    let s = abdm.compact.scroll(mut p, "info", abdm.paint.rect(area.x + a.off(-12.0), area.y, area.w, area.h), 14.0 + w.info.len().to_f64() * 19.0, 0.0)
-    let (x, room) = (s.area.x + 16.0, area.w - 32.0)
+    let (c, font, state) = (abdm.compact.of(p), abdm.compact.body(), abdm.state.of(w.d))
+    let old = p.canvas.clip_to(area)
+    // A failure needs the room for its words.
+    if w.problem.is_empty() { w.show_live(mut p, area) }
+    let s = abdm.compact.scroll(mut p, "info", area, 14.0 + w.info.len().to_f64() * 19.0, 0.0)
+    let room = area.w - 32.0
     for i in 0..w.info.len() {
-        let y = s.y + 10.0 + i.to_f64() * 19.0
-        p.line("${w.info[i].title}:", font, abdm.paint.rect(x, y, room * 0.3, font.height()), .Left, c.faded(0.75))
-        p.line(w.info[i].text, font, abdm.paint.rect(x + room * 0.3, y, room * 0.7, font.height()), .Left, c.ink(w.info[i].tone))
+        // One after the other.
+        let a = abdm.compact.arriving(mut p, "info/$i", i.to_f64() * 26.0)
+        let (x, y, info) = (area.x + 16.0 + a.off(-10.0), s.y + 8.0 + i.to_f64() * 19.0, w.info[i].clone())
+        p.line("${info.title}:", font, abdm.paint.rect(x, y + 2.0, room * 0.3, font.height()), .Left, c.faded(0.82))
+        // The second one is its state. A light before the words tells it as well.
+        let (words, is_moving) = (x + room * 0.3 + if i == 1 { 15.0 } else { 0.0 }, state == .Running || state == .Busy)
+        if i == 1 { abdm.shine.beat(mut p, "lamp", x + room * 0.3 + 1.0, y + 7.0, 7.0, tint_of(c, state), is_moving) }
+        p.line(info.text, font, abdm.paint.rect(words, y + 2.0, x + room - words, font.height()), .Left, if info.tone == .Plain { c.strong } else { c.ink(info.tone) })
+        abdm.compact.arrived(mut p, a)
     }
-    abdm.compact.scrolled(mut p, "info", s, 12.0, 0.0)
-    abdm.compact.arrived(mut p, a)
+    abdm.compact.scrolled(mut p, "info", s, 0.0)
     p.canvas.unclip(old)
 }
 
 priv fn Progress.show_settings(mut w: Progress, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi } {
     let (c, font, small, old) = (abdm.compact.of(p), abdm.compact.body(), abdm.compact.small(), p.canvas.clip_to(area))
-    let a = abdm.compact.arriving(mut p, "settings")
+    let a = abdm.compact.arriving(mut p, "settings", 0.0)
     let room = area.w - 12.0
-    let (size, unit): ((f64, f64), f64) = ((18.0, 18.0), p.letters.width("KB/s", font))
+    let (size, list, unit): ((f64, f64), (f64, f64), f64) = (abdm.compact.SWITCH, (140.0, abdm.compact.SELECT), abdm.compact.words(mut p, "KB/s", font))
     // What rolls out under the first option.
     let words = room - 32.0 - 12.0 - 120.0 - unit
-    let limit_height = 8.0 + std.f64.max(26.0, if w.limit_problem.is_empty() { 0.0 } else { p.lines_height(w.limit_problem, small, words) })
+    let limit_height = 8.0 + std.f64.max(26.0, if w.limit_problem.is_empty() { 0.0 } else { abdm.compact.high_in(mut p, w.limit_problem, small, words) })
     let here = p.fade("limit/open", w.limited, abdm.theme.NORMAL)
     let done_hint = "Show the \"Download Completed\" window when a download finishes"
     let first = abdm.compact.option_height(mut p, room, "Speed limit", "Speed limit for this download", size)
     let second = abdm.compact.option_height(mut p, room, "Show Completion Dialog", done_hint, size)
-    let third = abdm.compact.option_height(mut p, room, "When all downloads finish", "", (140.0, 24.0))
-    let s = abdm.compact.scroll(mut p, "settings", abdm.paint.rect(area.x + a.off(12.0), area.y, area.w, area.h), first + limit_height * here + second + third, 0.0)
-    let (x, y) = (s.area.x, s.y)
+    let third = abdm.compact.option_height(mut p, room, "When all downloads finish", "", list)
+    let s = abdm.compact.scroll(mut p, "settings", area, first + limit_height * here + second + third, 0.0)
+    let (x, y) = (s.area.x + a.off(12.0), s.y)
 
     let row = abdm.compact.option_row(mut p, x, y, room, "Speed limit", "Speed limit for this download", size)
-    if abdm.compact.tick(mut p, "limited", row.x, row.y, 18.0, "", w.limited) { w.limited = !w.limited; w.ask_limit(); p.again(0.0) }
+    if abdm.compact.switch(mut p, "limited", row.x, row.y, w.limited) { w.limited = !w.limited; w.ask_limit(); p.again(0.0) }
     y += row.h
     if here > 0.0 {
         let (clip, before) = (p.canvas.clip_to(abdm.paint.rect(x, y, room, limit_height * here)), p.canvas.opacity)
         p.canvas.opacity = before * here
         let high = limit_height - 8.0
         let right = x + room - 16.0
-        p.line("KB/s", font, abdm.paint.rect(right - unit, y, unit + 0.5, high), .Left, c.text)
+        p.line("KB/s", font, abdm.paint.rect(right - unit, y, unit, high), .Left, c.text)
         let news = p.field("limit", abdm.paint.rect(right - unit - 126.0, y + (high - 26.0) / 2.0, 120.0, 26.0), w.limit_text, abdm.pane.FieldLook { placeholder: USUAL_LIMIT.clone(), number: true })
         if news.edited { w.limit_text = news.text.clone(); w.typing = p.now + PAUSE }
         if news.accepted { w.ask_limit() }
-        if !w.limit_problem.is_empty() { let _ = p.lines(w.limit_problem, small, x + 16.0, y + (high - p.lines_height(w.limit_problem, small, words)) / 2.0, words, c.bad) }
+        if !w.limit_problem.is_empty() { abdm.compact.lines(mut p, w.limit_problem, small, x + 16.0, y + (high - abdm.compact.high_in(mut p, w.limit_problem, small, words)) / 2.0, words, c.bad) }
         p.canvas.opacity = before
         p.canvas.unclip(clip)
         y += limit_height * here
@@ -296,11 +323,11 @@ priv fn Progress.show_settings(mut w: Progress, mut p: abdm.pane.Pane, area: abd
     if w.typing >= 0.0 { if p.now >= w.typing { w.ask_limit() } else { p.again(w.typing - p.now) } }
 
     let row = abdm.compact.option_row(mut p, x, y, room, "Show Completion Dialog", done_hint, size)
-    if abdm.compact.tick(mut p, "completed", row.x, row.y, 18.0, "", w.show_completed) { w.show_completed = !w.show_completed; w.wishes.push(.ShowCompleted { on: w.show_completed }); p.again(0.0) }
+    if abdm.compact.switch(mut p, "completed", row.x, row.y, w.show_completed) { w.show_completed = !w.show_completed; w.wishes.push(.ShowCompleted { on: w.show_completed }); p.again(0.0) }
     y += row.h
-    let row = abdm.compact.option_row(mut p, x, y, room, "When all downloads finish", "", (140.0, 24.0))
-    if w.above.select(mut p, "when done", row.x, row.y, 140.0, ["Do nothing", "Sleep", "Hibernate", "Shut down"], w.when_done) is .Some(i) { w.when_done = i; w.wishes.push(.WhenDone { index: i }) }
-    abdm.compact.scrolled(mut p, "settings", s, 12.0, 0.0)
+    let row = abdm.compact.option_row(mut p, x, y, room, "When all downloads finish", "", list)
+    if w.above.select(mut p, "when done", row.x, row.y, list.0, ["Do nothing", "Sleep", "Hibernate", "Shut down"], w.when_done) is .Some(i) { w.when_done = i; w.wishes.push(.WhenDone { index: i }) }
+    abdm.compact.scrolled(mut p, "settings", s, 0.0)
     abdm.compact.arrived(mut p, a)
     p.canvas.unclip(old)
 }
@@ -309,86 +336,101 @@ priv fn Progress.ask_limit(mut w: Progress) { w.typing = -1.0; w.wishes.push(.Li
 
 /// The bar. `value` is from 0 to 1, or below 0 while nobody knows how much there will be.
 priv fn bar(mut p: abdm.pane.Pane, area: abdm.paint.Rect, value: f64, state: abdm.state.State) {
-    let c = abdm.compact.of(p)
-    let tint = match state { .Busy => c.busy, .Done => c.good, .Failed => c.bad, _ => c.caution }
-    let brush: abdm.paint.Brush = if state == .Running { c.gradient(1.0) } else { .Linear { angle: 90.0, stops: [(0.0, tint), (1.0, abdm.pane.brighter(tint, 1.0 / 1.4 - 1.0))] } }
-    p.canvas.fill_plain(area, 6.0, c.faded(0.1))
+    let (c, curve, is_moving) = (abdm.compact.of(p), area.h / 2.0, state == .Running || state == .Busy)
+    let tint = tint_of(c, state)
+    let brush: abdm.paint.Brush = if state == .Running { c.gradient(1.0) } else { .Linear { angle: 90.0, stops: [(0.0, darker(tint, 0.25)), (1.0, tint)] } }
+    p.canvas.fill_plain(area, curve, c.track)
+    // The groove it runs in.
+    p.canvas.fill(area, curve, .Linear { angle: 180.0, stops: [(0.0, if c.dark { 0x30000000 } else { 0x18000000 }), (0.6, 0x00000000)] })
     let shown = p.go("bar", std.f64.clamp(value, 0.0, 1.0), abdm.compact.GLIDE, .Out)
-    if value < 0.0 && (state == .Running || state == .Busy) {
+    if value < 0.0 && is_moving {
         // A stripe that grows out of the left end and runs into the right one.
+        let phase = p.wave(2000.0)
+        let length = if phase < 0.25 { phase * 3.0 } else { 1.0 - phase }
+        let stripe = if p.calm { area } else { abdm.paint.rect(area.x + area.w * phase * (1.0 - length), area.y, area.w * phase * length, area.h) }
         let old = p.canvas.opacity
-        if p.calm { p.canvas.opacity = old * 0.4; p.canvas.fill(area, 6.0, brush) } else {
-            let phase = p.wave(2000.0)
-            let length = if phase < 0.25 { phase * 3.0 } else { 1.0 - phase }
-            p.canvas.fill_part(area, 6.0, abdm.paint.rect(area.x + area.w * phase * (1.0 - length), area.y, area.w * phase * length, area.h), brush)
-        }
+        if p.calm { p.canvas.opacity = old * 0.4 }
+        p.canvas.fill(stripe, curve, brush)
+        abdm.shine.current(mut p, stripe, curve, 0.0, false)
         p.canvas.opacity = old
         return
     }
-    let fill = abdm.paint.rect(area.x, area.y, area.w * shown, area.h)
-    p.canvas.fill_part(area, 6.0, fill, brush)
+    if shown <= 0.0 { return }
+    // Half a pixel is the smallest step that can be seen.
+    let fill = abdm.paint.rect(area.x, area.y, std.f64.max(area.h, std.f64.floor(area.w * shown * 2.0 + 0.5) / 2.0), area.h)
+    p.canvas.fill(fill, curve, brush)
+    abdm.shine.current(mut p, fill, curve, if is_moving { p.wave(2100.0) } else { 0.0 }, is_moving)
     if shown >= 1.0 {
-        let a = abdm.compact.arriving(mut p, "bar/done")
+        let a = abdm.compact.arriving(mut p, "bar/done", 0.0)
         let cell = abdm.paint.rect(fill.right() - 13.0, fill.y + 1.0, 12.0, 12.0)
-        p.canvas.fill_plain(cell, 6.0, c.text)
-        p.icon_in(.CompactCheck, 10.0, cell, c.background)
+        p.canvas.fill_plain(cell, 6.0, 0xFFFFFFFF)
+        p.icon_in(.CompactCheck, 10.0, cell, darker(c.good, 0.3))
         abdm.compact.arrived(mut p, a)
     }
 }
+/// The same colour with so much less light.
+priv fn darker(colour: u32, by: f64) -> u32 { abdm.pane.brighter(colour, 1.0 / (1.0 + by) - 1.0) }
 
-const COLUMNS: [(f64, f64); 5] = [(15.0, 22.0), (39.0, 88.0), (142.0, 76.0), (236.0, 76.0), (320.0, 80.0)]
+const COLUMNS: [(f64, f64); 5] = [(13.0, 22.0), (47.0, 80.0), (142.0, 76.0), (236.0, 76.0), (320.0, 80.0)]
 
+/// What a row says. The number is less important than the rest.
 priv fn cells(mut p: abdm.pane.Pane, x: f64, y: f64, h: f64, texts: Vec<str>, ink: u32) needs { abdm.letters.Gdi } {
-    for i in 0..5u64 { p.line(texts[i], abdm.compact.body(), abdm.paint.rect(x + COLUMNS[i].0, y, COLUMNS[i].1, h), .Left, ink) }
+    let c = abdm.compact.of(p)
+    for i in 0..5u64 { p.line(texts[i], abdm.compact.body(), abdm.paint.rect(x + COLUMNS[i].0, y, COLUMNS[i].1, h), .Left, if i == 0 { c.text } else { ink }) }
 }
 
 fn name_of(state: PieceState) -> str { match state { .Receiving => "Receiving Data", .Connecting => "Send Get", .Disconnected => "Disconnected", .Finished => "Completed", .Idle => "IDLE" } }
+priv fn piece_tint(c: abdm.compact.Colours, state: PieceState) -> u32 { match state { .Receiving => c.violet, .Connecting => c.caution, .Finished => c.good, .Disconnected => c.bad, .Idle => c.faded(0.5) } }
 
 priv fn Progress.show_table(w: Progress, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi } {
     let (c, font) = (abdm.compact.of(p), abdm.compact.body())
-    p.canvas.fill_plain(area, 6.0, c.surface)
+    abdm.compact.card(mut p, area)
     // The file from its first byte to its last one.
-    let strip = abdm.paint.rect(area.x, area.y, area.w, 8.0)
-    let whole = abdm.paint.rect(area.x, area.y, area.w, 30.0)
-    p.canvas.fill_part(whole, 6.0, strip, abdm.paint.plain(c.faded(0.145)))
+    let strip = abdm.paint.rect(area.x + 1.0, area.y + 1.0, area.w - 2.0, 10.0)
+    let (whole, curve) = (abdm.paint.rect(strip.x, strip.y, strip.w, 40.0), c.radius_card - 1.0)
+    p.canvas.fill_part(whole, curve, strip, abdm.paint.plain(c.track))
     for i in 0..w.d.parts.len() {
-        let part = w.d.parts[i]
-        let wide = p.go("piece/$i", std.f64.max(part.current - part.from, 0.0), abdm.compact.GLIDE, .Out) * area.w
-        let colour: u32 = match w.states[i] { .Receiving => 0xFF00FF00, .Connecting => 0xFFFFFF00, .Finished => 0xFF00FFFF, .Disconnected => 0xFFFF0000, .Idle => 0xFF0000FF }
-        if wide > 0.0 { p.canvas.fill_part(whole, 6.0, abdm.paint.rect(area.x + area.w * part.from, area.y, wide, 8.0), abdm.paint.plain(abdm.paint.with_alpha(colour, 0.5))) }
+        let (part, state) = (w.d.parts[i], w.states[i])
+        let wide = p.go("piece/$i", std.f64.max(part.current - part.from, 0.0), abdm.compact.GLIDE, .Out) * strip.w
+        if wide <= 0.0 { continue }
+        let piece = abdm.paint.rect(strip.x + strip.w * part.from, strip.y, wide, strip.h)
+        p.canvas.fill_part(whole, curve, piece, if state == .Receiving { c.gradient(1.0) } else { abdm.paint.plain(abdm.paint.with_alpha(piece_tint(c, state), 0.8)) })
+        // Where it is being written.
+        if state == .Receiving { let end = std.f64.min(wide, 2.0); p.canvas.fill_part(whole, curve, abdm.paint.rect(piece.right() - end, strip.y, end, strip.h), abdm.paint.plain(0xFFFFFFFF)) }
     }
-    let head = area.y + 8.0
-    cells(mut p, area.x, head, 25.0, ["#", "Status", "Downloaded", "Total", "Speed"], c.faded(0.75))
-    for x in [128.0f64, 221.0, 314.0] { p.canvas.fill_plain(abdm.paint.rect(area.x + x, head + 4.0, 1.0, 17.0), 0.0, c.line) }
-    let list = abdm.paint.rect(area.x, head + 25.0, area.w, area.h - 33.0)
+    p.canvas.fill_part(whole, curve, strip, .Linear { angle: 180.0, stops: [(0.0, 0x33FFFFFF), (0.55, 0x00FFFFFF), (1.0, 0x1F000000)] })
+    let head = strip.bottom()
+    cells(mut p, strip.x, head, 25.0, ["#", "Status", "Downloaded", "Total", "Speed"], c.text)
+    for x in [128.0f64, 221.0, 314.0] { p.canvas.fill_plain(abdm.paint.rect(strip.x + x, head + 4.0, 1.0, 17.0), 0.0, c.line) }
     if w.rows.is_empty() {
-        let lines = p.letters.wrapped(no_pieces(w.d), font, list.w - 32.0)
-        let top = list.y + (list.h - lines.len().to_f64() * font.height()) / 2.0
-        for i in 0..lines.len() { p.line(lines[i], font, abdm.paint.rect(list.x + 16.0, top + i.to_f64() * font.height(), list.w - 32.0, font.height()), .Middle, c.faded(0.75)) }
+        let lines = p.letters.wrapped(no_pieces(w.d), font, area.w - 32.0)
+        let top = area.y + 35.0 + (area.h - 35.0 - lines.len().to_f64() * font.height()) / 2.0
+        for i in 0..lines.len() { p.line(lines[i], font, abdm.paint.rect(area.x + 16.0, top + i.to_f64() * font.height(), area.w - 32.0, font.height()), .Middle, c.text) }
         return
     }
+    let list = abdm.paint.rect(strip.x, head + 25.0, strip.w, area.h - 37.0)
     let s = abdm.compact.scroll(mut p, "table", list, w.rows.len().to_f64() * 18.0, 25.0)
     for i in 0..w.rows.len() {
-        let (row, y) = (w.rows[i].clone(), s.y + i.to_f64() * 18.0)
-        if !p.canvas.is_hidden(abdm.paint.rect(list.x, y, list.w, 18.0)) {
-            cells(mut p, area.x, y, 18.0, ["${row.number}", name_of(row.state), row.received.clone(), row.size.clone(), row.rate.clone()], c.text)
-            if row.percent > 0 { p.canvas.fill_plain(abdm.paint.rect(area.x + 320.0, y + 16.0, 0.8 * row.percent.to_f64(), 2.0), 1.0, p.theme.accent) }
-        }
+        let (row, x, y) = (w.rows[i].clone(), list.x, s.y + i.to_f64() * 18.0)
+        if p.canvas.is_hidden(abdm.paint.rect(x, y, list.w, 18.0)) { continue }
+        if row.share > 0.0 { p.canvas.fill(abdm.paint.rect(x + 315.0, y + 2.0, p.go("rate/$i", std.f64.max(8.0, 86.0 * row.share), abdm.compact.GLIDE, .Out), 14.0), 4.0, .Linear { angle: 90.0, stops: [(0.0, abdm.paint.with_alpha(c.blue, 0.16)), (1.0, abdm.paint.with_alpha(c.violet, 0.42))] }) }
+        p.canvas.fill_plain(abdm.paint.rect(x + 36.0, y + 6.0, 6.0, 6.0), 3.0, abdm.shine.colour(mut p, "dot/$i", piece_tint(c, row.state), abdm.theme.NORMAL))
+        cells(mut p, x, y, 18.0, ["${row.number}", name_of(row.state), row.received.clone(), row.size.clone(), row.rate.clone()], c.strong)
     }
-    abdm.compact.scrolled(mut p, "table", s, 12.0, 25.0)
+    abdm.compact.scrolled(mut p, "table", s, 25.0)
 }
 
 /// Pausing this download means that it begins again.
 priv fn Progress.warn(mut w: Progress, mut p: abdm.pane.Pane, above: f64) needs { abdm.letters.Gdi } {
     let (c, font) = (abdm.compact.of(p), abdm.compact.body())
     let text = "This download cannot be resumed. If you stop it now, it will start again from the beginning."
-    let words = p.lines_height(text, font, 138.0)
-    let h = 35.0 + 14.0 + words + 8.0 + 28.0 + 14.0 + 2.0
+    let words = abdm.compact.high_in(mut p, text, font, 138.0)
+    let h = 35.0 + 14.0 + words + 8.0 + abdm.compact.BUTTON + 14.0 + 2.0
     let area = abdm.paint.rect(p.w - 186.0, std.f64.max(4.0, above - h - 4.0), 170.0, h)
     if abdm.compact.outside(mut p, "warning", area) { w.is_warning = false; p.again(0.0) }
     p.modal()
     let (a, y) = abdm.compact.sheet(mut p, "warning", area, "Warning", font)
-    let _ = p.lines(text, font, area.x + 16.0, y + 14.0, 138.0, c.text)
-    if abdm.compact.button_in(mut p, "stop", abdm.paint.rect(area.x + 16.0, y + 22.0 + words, 138.0, 28.0), "Stop anyway", abdm.compact.ButtonLook { ink: c.bad }) { w.is_warning = false; w.wishes.push(.Toggle); p.again(0.0) }
+    abdm.compact.lines(mut p, text, font, area.x + 16.0, y + 14.0, 138.0, c.text)
+    if abdm.compact.button_in(mut p, "stop", abdm.paint.rect(area.x + 16.0, y + 22.0 + words, 138.0, abdm.compact.BUTTON), "Stop anyway", abdm.compact.ButtonLook { ink: c.bad }) { w.is_warning = false; w.wishes.push(.Toggle); p.again(0.0) }
     abdm.compact.arrived(mut p, a)
 }

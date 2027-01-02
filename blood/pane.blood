@@ -46,8 +46,13 @@ pub struct Pane {
     pub theme: abdm.theme.Theme
     /// It is one of the small windows around a download, which look like the original app.
     pub compact: bool = false
-    /// Windows' "Animation effects" are off: nothing moves on its own.
+    /// The light behind the content of such a window, and a number that says for which size and colours it was painted.
+    pub light: Option<abdm.paint.Picture> = .None
+    pub light_for: u64 = 0
+    /// Nothing moves on its own.
     pub calm: bool
+    /// Nothing moves at all: whatever changes is there at once.
+    pub still: bool
     /// The size, in logical pixels.
     pub w: f64
     pub h: f64
@@ -109,7 +114,7 @@ pub struct Pane {
 pub fn pane(w: f64, h: f64, scale: f64, theme: abdm.theme.Theme) -> Pane needs { abdm.letters.Gdi } {
     let canvas = abdm.paint.canvas((w * scale + 0.5).to_u64(), (h * scale + 0.5).to_u64(), scale)
     Pane {
-        canvas, letters: abdm.letters.letters(scale), icons: Map.new<str, abdm.paint.Mask>(), theme, calm: false, w, h, now: 0.0, active: true
+        canvas, letters: abdm.letters.letters(scale), icons: Map.new<str, abdm.paint.Mask>(), theme, calm: false, still: false, w, h, now: 0.0, active: true
         mouse: (-1.0, -1.0), hot: "", held_on: "", click: "", press: "", press_at: (0.0, 0.0), press_held: Held {}, double: "", right: "", wheel: ("", 0.0, 0.0), rest_since: 0.0, tip_shown: false, tip_at: (0.0, 0.0), double_from: "", drag_from: (0.0, 0.0)
         focus: "", ringed: false, keys: [], ups: [], typed: "", space_down: "", order: []
         regions: [], was: [], motions: Map.new<str, Motion>(), seen: Map.new<str, bool>(), next: -1.0, cursor: .Arrow, tip: "", fields: Map.new<str, Typing>(), field_menu: FieldMenu {}, wants_selected: "", copied: .None, wants_paste: false, scrolls: Map.new<str, f64>()
@@ -305,12 +310,24 @@ pub fn Pane.pressed_by_key(mut p: Pane, id: str) -> bool {
 
 // ------------------------------------------------------------------ motion
 
+/// How much moves in the windows.
+@derive(Eq, std.Show, Copy)
+pub enum Movement {
+    /// Nothing: whatever changes is there at once.
+    Nothing
+    /// Only what the user touches, and only for a moment.
+    Short
+    Everything
+}
+
 /// A value on its way to `to`. The first time it is there at once.
 pub fn Pane.go(mut p: Pane, id: str, to: f64, time: f64, ease: abdm.theme.Ease) -> f64 { p.go_from(id, to, to, time, ease) }
 
 /// The same, but it begins at `from`.
 pub fn Pane.go_from(mut p: Pane, id: str, from: f64, to: f64, time: f64, ease: abdm.theme.Ease) -> f64 {
     p.seen.insert(id.clone(), true)
+    let from = if p.still { to } else { from }
+    let time = if p.still { 0.0 } else { time }
     let m = p.motions.lookup_str(id) ?? Motion { from, to, start: if from == to { -1.0e12 } else { p.now }, time, ease }
     let done = if m.time <= 0.0 { 99.0 } else { (p.now - m.start) / m.time }
     let at = m.from + (m.to - m.from) * abdm.theme.eased(m.ease, done)
@@ -324,18 +341,23 @@ pub fn Pane.go_from(mut p: Pane, id: str, from: f64, to: f64, time: f64, ease: a
     at
 }
 
+/// How much moves in the window.
+pub fn Pane.let_move(mut p: Pane, how: Movement) { p.calm = how != .Everything; p.still = how == .Nothing }
+
 /// 0 or 1, and between them on the way.
 pub fn Pane.fade(mut p: Pane, id: str, on: bool, time: f64) -> f64 { p.go(id, if on { 1.0 } else { 0.0 }, time, .Out) }
 
 /// 0 to 1 again and again, once every `period`. It takes about 30 steps a second, which is smooth enough for soft light.
-pub fn Pane.wave(mut p: Pane, period: f64) -> f64 {
+pub fn Pane.wave(mut p: Pane, period: f64) -> f64 { p.wave_by(32.0, period) }
+/// The same in steps of `step`, for what is so slow that fewer of them are enough.
+pub fn Pane.wave_by(mut p: Pane, step: f64, period: f64) -> f64 {
     if p.calm { return 0.0 }
-    p.again(32.0)
-    let t = std.f64.floor(p.now / 32.0) * 32.0 / period
-    t - std.f64.floor(t)
+    let at = std.f64.floor(p.now / step) * step
+    p.again(std.f64.max(at + step - p.now, 1.0))
+    at / period - std.f64.floor(at / period)
 }
-/// The same as a soft pulse that starts and ends at 0.
-pub fn Pane.pulse(mut p: Pane, period: f64) -> f64 { 0.5 - 0.5 * std.f64.cos(p.wave(period) * 2.0 * std.f64.PI) }
+/// A soft pulse that starts and ends at 0, again and again.
+pub fn Pane.pulse(mut p: Pane, period: f64) -> f64 { 0.5 - 0.5 * std.f64.cos(p.wave_by(128.0, period) * 2.0 * std.f64.PI) }
 
 // ------------------------------------------------------------------ painting
 

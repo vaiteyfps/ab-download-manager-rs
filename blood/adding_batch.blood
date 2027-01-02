@@ -144,47 +144,58 @@ pub fn Batch.show(mut b: Batch, mut p: abdm.pane.Pane) -> abdm.small.Reply needs
     let reply = abdm.compact.frame(mut p, "Add downloads", false, false)
     let (c, body, small) = (abdm.compact.of(p), abdm.compact.body(), abdm.compact.small())
     let (x, room, chosen) = (16.0f64, p.w - 32.0, b.chosen())
-    let y = 42.0
-
-    let none = p.w - 16.0 - abdm.compact.button_width(mut p, "Select none", 16.0)
-    let all = none - 8.0 - abdm.compact.button_width(mut p, "Select all", 16.0)
-    p.line("${b.rows.len()} links · $chosen selected", abdm.compact.heading().weighing(700), abdm.paint.rect(x, y, all - x - 8.0, 28.0), .Left, c.text)
-    if abdm.compact.button(mut p, "all", all, y, "Select all", abdm.compact.ButtonLook { side: 16.0 }) { b.choose_all(true); p.again(0.0) }
-    if abdm.compact.button(mut p, "none", none, y, "Select none", abdm.compact.ButtonLook { side: 16.0 }) { b.choose_all(false); p.again(0.0) }
+    // Its parts rise into their places one after the other.
+    let a = abdm.compact.arriving(mut p, "head", 0.0)
+    let y = 42.0 + a.off(8.0)
+    let slim = abdm.compact.ButtonLook { side: 16.0 }
+    let none = p.w - 16.0 - abdm.compact.button_width(mut p, "Select none", slim)
+    let all = none - 8.0 - abdm.compact.button_width(mut p, "Select all", slim)
+    p.line("${b.rows.len()} links · $chosen selected", abdm.compact.heading().weighing(700), abdm.paint.rect(x, y, all - x - 8.0, abdm.compact.BUTTON), .Left, c.strong)
+    if abdm.compact.button(mut p, "all", all, y, "Select all", slim) { b.choose_all(true); p.again(0.0) }
+    if abdm.compact.button(mut p, "none", none, y, "Select none", slim) { b.choose_all(false); p.again(0.0) }
+    abdm.compact.arrived(mut p, a)
 
     // From the bottom up: the problem, the queue, the folder, and what is left out. The list has the rest.
-    let bottom = p.h - 45.0 - 12.0
+    let bottom = p.h - abdm.compact.FOOTER - 12.0
     if !b.problem.is_empty() {
         let lines = p.letters.wrapped(b.problem, small, room)
         let most = std.num.min(lines.len(), (56.0 / small.height()).to_u64())
-        bottom -= std.f64.min(lines.len().to_f64() * small.height(), 56.0)
+        bottom -= std.f64.min(abdm.compact.high_in(mut p, b.problem, small, room), 56.0)
         for i in 0..most { p.line(if i + 1 == most && most < lines.len() { "${lines[i]}…" } else { lines[i].clone() }, small, abdm.paint.rect(x, bottom + i.to_f64() * small.height(), room, small.height()), .Left, c.bad) }
         bottom -= 10.0
     }
-    bottom -= 24.0
-    p.line("Queue", body, abdm.paint.rect(x, bottom, 64.0, 24.0), .Left, c.faded(0.75))
-    let names: Vec<str> = []
-    for q in b.queues { names.push(q.1.clone()) }
+    bottom -= abdm.compact.SELECT
     let queue_at = bottom
     bottom -= 10.0 + 32.0
-    b.show_place(mut p, bottom, room)
+    let a = abdm.compact.arriving(mut p, "where", 90.0)
+    b.show_place(mut p, bottom + a.off(8.0), room)
+    abdm.compact.arrived(mut p, a)
+    let a = abdm.compact.arriving(mut p, "waiting", 120.0)
+    queue_at += a.off(8.0)
+    p.line("Queue", body, abdm.paint.rect(x, queue_at, 64.0, abdm.compact.SELECT), .Left, c.faded(0.75))
+    let names: Vec<str> = []
+    for q in b.queues { names.push(q.1.clone()) }
     if b.above.select(mut p, "queue", x + 72.0, queue_at, 130.0, names, b.queue) is .Some(i) { b.queue = i }
+    abdm.compact.arrived(mut p, a)
     bottom -= 10.0
     let note = in_words(b.left_out)
     if !note.is_empty() {
-        let high = p.lines_height(note, small, room)
+        let high = abdm.compact.high_in(mut p, note, small, room)
         bottom -= high
-        let _ = p.lines(note, small, x, bottom, room, c.faded(0.75))
+        abdm.compact.lines(mut p, note, small, x, bottom, room, c.faded(0.75))
         bottom -= 10.0
     }
-    b.show_list(mut p, abdm.paint.rect(x, 80.0, room, bottom - 80.0))
+    let a = abdm.compact.arriving(mut p, "rows", 45.0)
+    b.show_list(mut p, abdm.paint.rect(x, 82.0 + a.off(8.0), room, bottom - 82.0))
+    abdm.compact.arrived(mut p, a)
 
     let y = abdm.compact.footer(mut p)
-    let on = b.can_add && chosen > 0
-    let next = x + abdm.compact.button_width(mut p, "Add to list", 24.0) + 8.0
-    if abdm.compact.button(mut p, "add", x, y, "Add to list", abdm.compact.ButtonLook { disabled: !on }) { b.add(false); p.again(0.0) }
-    if abdm.compact.button(mut p, "download", next, y, "Download $chosen", abdm.compact.ButtonLook { primary: true, disabled: !on }) { b.add(true); p.again(0.0) }
-    if abdm.compact.button(mut p, "cancel", p.w - 16.0 - abdm.compact.button_width(mut p, "Cancel", 24.0), y, "Cancel", abdm.compact.ButtonLook {}) { reply = .No }
+    let (off, no) = (!b.can_add || chosen == 0, abdm.compact.ButtonLook {})
+    let plain = abdm.compact.ButtonLook { disabled: off }
+    let next = x + abdm.compact.button_width(mut p, "Add to list", plain) + 8.0
+    if abdm.compact.button(mut p, "add", x, y, "Add to list", plain) { b.add(false); p.again(0.0) }
+    if abdm.compact.button(mut p, "download", next, y, "Download $chosen", abdm.compact.ButtonLook { primary: true, glyph: .Download, disabled: off }) { b.add(true); p.again(0.0) }
+    if abdm.compact.button(mut p, "cancel", p.w - 16.0 - abdm.compact.button_width(mut p, "Cancel", no), y, "Cancel", no) { reply = .No }
     b.above.end(mut p)
     if p.take(.Escape).is_some() { reply = .No }
     reply
@@ -198,14 +209,14 @@ priv fn Batch.show_place(mut b: Batch, mut p: abdm.pane.Pane, y: f64, room: f64)
     p.line("Save to", abdm.compact.body(), abdm.paint.rect(16.0, y, 64.0, 32.0), .Left, c.faded(0.75))
     let x = 88.0
     if b.can_sort {
-        if b.above.select(mut p, "place", x, y + 4.0, 130.0, ["Sort by type", "One folder"], if b.by_type { 0 } else { 1 }) is .Some(i) { b.by_type = i == 0 }
+        if b.above.select(mut p, "place", x, y + 2.0, 130.0, ["Sort by type", "One folder"], if b.by_type { 0 } else { 1 }) is .Some(i) { b.by_type = i == 0 }
         x += 138.0
         if b.by_type {
             p.line("Videos go to the Video folder, music to the Music folder, and so on.", abdm.compact.small(), abdm.paint.rect(x, y, 16.0 + room - x, 32.0), .Left, c.faded(0.75))
             return
         }
     }
-    let a = abdm.compact.arriving(mut p, "folder")
+    let a = abdm.compact.arriving(mut p, "folder", 0.0)
     let area = abdm.paint.rect(x + a.off(-8.0), y, 16.0 + room - x, 32.0)
     let news = p.field("folder", area, b.folder, abdm.pane.FieldLook { buttons: 32.0 })
     if news.edited { b.folder = news.text.clone() }
@@ -216,27 +227,26 @@ priv fn Batch.show_place(mut b: Batch, mut p: abdm.pane.Pane, y: f64, room: f64)
 
 priv fn Batch.show_list(mut b: Batch, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi } {
     let (c, body, small) = (abdm.compact.of(p), abdm.compact.body(), abdm.compact.small())
-    p.canvas.fill_plain(area, 6.0, c.field)
-    p.canvas.border(area, 6.0, 1.0, c.line)
-    let s = abdm.compact.scroll(mut p, "links", area.inset(1.0), b.rows.len().to_f64() * ROW, 0.0)
+    abdm.compact.card(mut p, area)
+    let s = abdm.compact.scroll(mut p, "links", area.inset(5.0), b.rows.len().to_f64() * ROW, 0.0)
     for i in 0..b.rows.len() {
         let (id, row) = ("link/$i", abdm.paint.rect(s.area.x, s.y + i.to_f64() * ROW, s.area.w, ROW))
         if p.canvas.is_hidden(row) { continue }
         if p.press(id, row, true) { b.rows[i].chosen = !b.rows[i].chosen; p.again(0.0) }
         let (r, focused) = (b.rows[i].clone(), abdm.compact.is_focused(p, id))
-        let (lit, deep) = (p.fade("$id/lit", p.hover(id) || focused, abdm.theme.QUICK), p.fade("$id/down", p.is_down(id), abdm.theme.QUICK))
-        p.canvas.fill_plain(row, 0.0, abdm.paint.mix(abdm.paint.mix(abdm.paint.with_alpha(c.text, 0.0), c.hover, lit), c.press, deep))
+        abdm.compact.shade(mut p, id, row, c.radius - 2.0, c.hover, c.press, p.hover(id) || focused, p.is_down(id))
         abdm.compact.tick_box(mut p, id, row.x + 12.0, row.y + 13.0, 18.0, r.chosen, p.hover(id), focused)
-        p.icon(abdm.compact.glyph(r.kind), 20.0, row.x + 42.0, row.y + 12.0, c.text)
-        let known = if r.known { p.letters.width("Already in your list", small) } else { 0.0 }
-        let (x, before) = (row.x + 74.0, p.canvas.opacity)
+        abdm.shine.tile(mut p, r.kind, row.x + 42.0, row.y + 7.0, 30.0)
+        let known = if r.known { abdm.compact.words(mut p, "Already in your list", small) } else { 0.0 }
+        let (x, before) = (row.x + 84.0, p.canvas.opacity)
         let wide = row.right() - 22.0 - x - if r.known { known + 12.0 } else { 0.0 }
-        let top = row.y + (ROW - body.height() - 1.0 - small.height()) / 2.0
-        p.canvas.opacity = before * (0.6 + 0.4 * p.fade("$id/words", r.chosen, abdm.theme.QUICK))
-        p.line(r.name, body, abdm.paint.rect(x, top, wide, body.height()), .Left, c.text)
-        p.line(r.link, small, abdm.paint.rect(x, top + body.height() + 1.0, wide, small.height()), .Left, c.faded(0.75))
+        let (first, second) = (abdm.compact.high(body), abdm.compact.high(small))
+        let top = row.y + (ROW - first - 1.0 - second) / 2.0
+        p.canvas.opacity = before * p.go("$id/words", if r.chosen { 1.0 } else { 0.6 }, abdm.theme.QUICK, .Linear)
+        p.line(r.name, body, abdm.paint.rect(x, top, wide, body.height()), .Left, c.strong)
+        p.line(r.link, small, abdm.paint.rect(x, top + first + 1.0, wide, small.height()), .Left, c.faded(0.75))
         p.canvas.opacity = before
-        if r.known { p.line("Already in your list", small, abdm.paint.rect(row.right() - 22.0 - known, row.y, known + 0.5, ROW), .Left, c.ink(.Caution)) }
+        if r.known { p.line("Already in your list", small, abdm.paint.rect(row.right() - 22.0 - known, row.y, known, ROW), .Left, c.ink(.Caution)) }
     }
-    abdm.compact.scrolled(mut p, "links", s, 12.0, 0.0)
+    abdm.compact.scrolled(mut p, "links", s, 0.0)
 }

@@ -5,7 +5,7 @@ namespace abdm.theme
 @derive(Copy)
 pub struct Theme {
     pub dark: bool
-    pub oled: bool = false, pub custom: bool = false
+    pub oled: bool = false, pub custom: bool = false, pub blood: bool = false, pub classic: bool = false
     // Surfaces, from the window up to what floats above it.
     pub window: u32, pub panel: u32, pub surface: u32, pub surface_2: u32, pub surface_3: u32, pub floating: u32, pub line: u32, pub line_2: u32
     pub text: u32, pub muted: u32, pub faint: u32
@@ -73,6 +73,8 @@ pub fn light() -> Theme {
 
 pub fn alternate(crimson: bool) -> Theme {
     let t = if crimson { dark() } else { light() }
+    t.blood = crimson
+    t.classic = !crimson
     t.window = if crimson { 0xFF100a10 } else { 0xFFedf1f6 }
     t.panel = if crimson { 0xFF1b1018 } else { 0xFFe4eaf2 }
     t.surface = if crimson { 0xFF24151e } else { 0xFFffffff }
@@ -94,6 +96,20 @@ pub fn alternate(crimson: bool) -> Theme {
 
 pub fn Theme.gradient(t: Theme) -> abdm.paint.Brush { .Linear { angle: 120.0, stops: [(0.0, t.accent), (1.0, t.accent_2)] } }
 pub fn Theme.gradient_fill(t: Theme) -> abdm.paint.Brush { .Linear { angle: 120.0, stops: [(0.0, t.fill), (1.0, t.fill_2)] } }
+
+/// How round the corners are: of a field, of a panel or a card, and of something so high that can be pressed. The classic look is
+/// nearly square.
+pub fn Theme.radius(t: Theme) -> f64 { if t.classic { 4.0 } else { 10.0 } }
+pub fn Theme.radius_card(t: Theme) -> f64 { if t.classic { 4.0 } else { 16.0 } }
+pub fn Theme.radius_of(t: Theme, h: f64) -> f64 { if t.classic { 6.0 } else { h / 2.0 } }
+/// The light from above on what can be pressed, and along the upper edge of what is raised.
+pub fn Theme.gloss(t: Theme) -> u32 { if t.dark { 0x17FFFFFF } else { 0xE6FFFFFF } }
+pub fn Theme.edge(t: Theme) -> u32 { if t.dark { 0x2EFFFFFF } else { 0xFFFFFFFF } }
+/// A panel or a card: a breath of the accent at the top.
+pub fn Theme.raised(t: Theme) -> abdm.paint.Brush {
+    if !t.dark { return abdm.paint.plain(t.surface) }
+    .Linear { angle: 180.0, stops: [(0.0, abdm.paint.mix(t.surface, t.accent, if t.oled { 0.03 } else { 0.055 })), (1.0, t.surface)] }
+}
 
 /// The colour that says what a download is doing.
 pub fn Theme.state(t: Theme, s: abdm.state.State) -> u32 {
@@ -126,6 +142,8 @@ pub enum Ease {
     Spring { bounce: u32 }
     /// Slowly off and slowly to its end, evenly.
     Sine
+    /// What CSS calls "cubic-bezier".
+    Curve { x1: f64, y1: f64, x2: f64, y2: f64 }
 }
 
 /// How far a movement is after the part `t` (0 to 1) of its time.
@@ -138,6 +156,7 @@ pub fn eased(e: Ease, t: f64) -> f64 {
         .Glide => bezier(0.2, 0.9, 0.3, 1.0, t)
         .Settle => bezier(0.3, 0.0, 0.1, 1.0, t)
         .Sine => 0.5 - 0.5 * std.f64.cos(t * std.f64.PI)
+        .Curve { x1, y1, x2, y2 } => bezier(x1, y1, x2, y2, t)
         .Spring { bounce } => {
             let (zeta, w) = (1.0 - bounce.to_f64() / 100.0, 2.0 * std.f64.PI)
             let loose = std.f64.sqrt(1.0 - zeta * zeta)
@@ -163,11 +182,14 @@ priv fn bezier(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
 }
 
 test "movements begin and end where they should" {
-    let all: Vec<Ease> = [.Linear, .Out, .Glide, .Settle, .Sine]
+    let all: Vec<Ease> = [.Linear, .Out, .Glide, .Settle, .Sine, .Curve { x1: 0.16, y1: 0.84, x2: 0.3, y2: 1.0 }]
     for e in all { assert eased(e, 0.0) == 0.0 && eased(e, 1.0) == 1.0 && eased(e, 0.999) > 0.99 && eased(e, 0.001) < 0.1 }
     let spring: Ease = .Spring { bounce: 20 }
     assert eased(spring, 0.0) == 0.0 && eased(spring, 9.0) == 1.0 && std.f64.abs(eased(spring, 1.55) - 1.0) < 0.002 && eased(spring, 0.8) > 1.0
     // A linear curve, whichever way it is written.
     assert std.f64.abs(bezier(0.25, 0.25, 0.75, 0.75, 0.3) - 0.3) < 0.001
     assert eased(.Glide, 0.3) > 0.7 && eased(.Settle, 0.1) < 0.1
+    // One that goes too far comes back.
+    let bounce: Ease = .Curve { x1: 0.3, y1: 1.5, x2: 0.5, y2: 1.0 }
+    assert eased(bounce, 0.5) > 1.0 && eased(bounce, 1.0) == 1.0
 }

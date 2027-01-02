@@ -1,0 +1,147 @@
+/// The speed of the last minute. The curve glides to the left as time goes by.
+namespace abdm.home
+
+/// So many seconds are in view.
+const MINUTE: f64 = 60.0
+
+/// The curve of the last minute, and for which second and speed it was made.
+struct Curve { line: Vec<(f64, f64)> = [], second: u32 = 0, speed: f64 = -1.0 }
+
+/// The same as `go`, for something so slow that nobody sees more pictures than one in `step` milliseconds.
+fn slowly(mut p: abdm.pane.Pane, id: str, to: f64, time: f64, ease: abdm.theme.Ease, step: f64) -> f64 {
+    let next = p.next
+    let at = p.go(id, to, time, ease)
+    if p.next == 0.0 && next != 0.0 { p.next = next; p.again(step) }
+    at
+}
+
+/// A colour that is not opaque, on one that is.
+priv fn on_top(under: u32, over: u32) -> u32 { abdm.paint.mix(under, over | 0xFF000000, abdm.paint.alpha_of(over)) }
+
+/// How much of the left end is hidden: all of it comes out of the panel there.
+const HIDDEN: f64 = 0.34
+
+/// The place of all this: the lowest line of the grid is below the curve, and at the top there is room for half of its line.
+priv fn field_of(c: abdm.paint.Canvas, plot: abdm.paint.Rect) -> (i64, i64, i64, i64) { let s = c.snapped(plot); (s.0, s.1 - (3.0 * c.scale).to_i64(), s.2, s.3 + std.num.max(c.scale.to_i64(), 1)) }
+
+/// What is behind the line: the grid, and what lies under the curve. Each pixel is painted once, because this is the largest part of
+/// the window that never rests. `shows` is from which second to which, and up to which speed.
+priv fn paint_field(mut c: abdm.paint.Canvas, th: abdm.theme.Theme, plot: abdm.paint.Rect, line: Vec<(f64, f64)>, shows: (f64, f64, f64), highest: f64) {
+    let (from, to, top) = shows
+    let (s, one) = (c.snapped(plot), std.num.max(c.scale.to_i64(), 1))
+    let (w, h) = ((s.2 - s.0).to_f64(), (s.3 - s.1).to_f64())
+    if w <= 0.0 || h <= 0.0 { return }
+    let tag = abdm.paint.tagged(abdm.paint.tagged(th.accent.to_u64(), th.accent_2.to_u64()), th.surface.to_u64())
+    for n in [from, to, top, highest] { tag = abdm.paint.tagged(tag, std.f64.to_bits(n)) }
+    for q in line { tag = abdm.paint.tagged(tag, std.f64.to_bits(q.1)) }
+    let parts = c.parts(field_of(c, plot), tag)
+    if parts.is_empty() { return }
+
+    // Where the curve is in each column: the first row below it, and how much of the one above that is still under it. Then how much of
+    // the column cannot be seen.
+    let (left, right) = (parts.fold(s.2, { a, k => std.num.min(a, k.0) }), parts.fold(s.0, { a, k => std.num.max(a, k.2) }))
+    let (rows, rests, veils, at): (Vec<i64>, Vec<f64>, Vec<u32>, u64) = ([], [], [], 0)
+    let (highest_row, lowest_row) = (s.3 + 100, 0i64)
+    for x in (left - s.0)..(right - s.0) {
+        let second = from + (x.to_f64() + 0.5) / w * (to - from)
+        let hidden = 1.0 - (x.to_f64() + 0.5) / (w * HIDDEN)
+        if hidden > 0.0 { veils.push((hidden * 256.0 + 0.5).to_u32()) }
+        while at + 1 < line.len() && line[at + 1].0 < second { at += 1 }
+        let edge = h + 10.0
+        if at + 1 < line.len() && line[at].0 <= second {
+            let (a, b) = (line[at], line[at + 1])
+            edge = h * (1.0 - std.f64.clamp((a.1 + (b.1 - a.1) * (second - a.0) / std.f64.max(b.0 - a.0, 0.000001)) / top, 0.0, 1.0))
+        }
+        let row = s.1 + std.f64.ceil(edge).to_i64()
+        rows.push(row)
+        rests.push(std.f64.ceil(edge) - edge)
+        highest_row = std.num.min(highest_row, row)
+        lowest_row = std.num.max(lowest_row, row)
+    }
+    // Every ten seconds there is a line, and these move with the curve.
+    let upright: Vec<(i64, i64)> = []
+    let first = std.f64.ceil(from / 10.0) * 10.0 - from
+    for i in 0..6u32 {
+        let x = s.0 + std.f64.floor((first + i.to_f64() * 10.0) / MINUTE * w + 0.5).to_i64()
+        if x < s.2 { upright.push((x, std.num.min(x + one, s.2))) }
+    }
+    let faint = abdm.paint.with_alpha(th.line, if th.dark { 0.045 } else { 0.06 })
+    let (bright, middle) = (keep(th.surface, th.accent_2, if th.dark { 0.66 } else { 0.72 }), keep(th.surface, th.accent, if th.dark { 0.84 } else { 0.9 }))
+    let dash = abdm.paint.with_alpha(th.accent_2, if th.dark { 0.36 } else { 0.44 })
+    let peak = s.1 + std.f64.floor(h * (1.0 - std.f64.clamp(highest / std.f64.max(top, 0.0001), 0.0, 1.0)) + 0.5).to_i64()
+    let (solid, opacity) = (c.opacity >= 1.0, c.opacity)
+    for k in parts { for y in k.1..k.3 {
+        let (down, row) = ((y - s.1).to_f64(), y.to_u64() * c.w)
+        let t = std.f64.clamp((down + 0.5) / h, 0.0, 1.0)
+        let (above, under) = (th.surface, if t < 0.5 { abdm.paint.mix(bright, middle, t * 2.0) } else { abdm.paint.mix(middle, th.surface, t * 2.0 - 1.0) })
+        for i in 0..4i64 { let line = s.1 + (i.to_f64() * h / 3.0 + 0.5).to_i64(); if y >= line && y < line + one { above = on_top(above, th.line); under = on_top(under, th.line) } }
+        let old: Vec<u32> = []
+        if !solid { for x in k.0..k.2 { old.push(c.px[row + x.to_u64()]) } }
+        if y >= lowest_row || y + 1 < highest_row {
+            let colour = if y >= lowest_row { under } else { above }
+            for i in (row + k.0.to_u64())..(row + k.2.to_u64()) { c.px[i] = colour }
+        } else {
+            for x in k.0..k.2 {
+                let first = rows[(x - left).to_u64()]
+                c.px[row + x.to_u64()] = if y >= first { under } else if y + 1 < first { above } else { abdm.paint.mix(above, under, rests[(x - left).to_u64()]) }
+            }
+        }
+        c.opacity = 1.0
+        if y >= s.1 { for u in upright { for x in std.num.max(u.0, k.0)..std.num.min(u.1, k.2) { c.dot(row + x.to_u64(), faint, 1.0) } } }
+        if highest > 0.0 && y >= peak && y < peak + one {
+            let (step, long) = (12.0 * c.scale, 6.0 * c.scale)
+            for x in k.0..k.2 { let along = (x - s.0).to_f64(); if along - std.f64.floor(along / step) * step < long { c.dot(row + x.to_u64(), dash, 1.0) } }
+        }
+        c.opacity = opacity
+        for x in k.0..std.num.min(k.2, left + veils.len().to_i64()) { c.px[row + x.to_u64()] = laid_on(c.px[row + x.to_u64()], th.surface, veils[(x - left).to_u64()]) }
+        if !solid { let part = (opacity * 256.0 + 0.5).to_u32(); for i in 0..old.len() { c.px[row + k.0.to_u64() + i] = laid_on(old[i], c.px[row + k.0.to_u64() + i], part) } }
+    } }
+}
+
+fn Home.show_graph(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect) {
+    let (th, newest) = (p.theme, h.speeds.newest())
+    if h.curve.second != h.speeds.now || h.curve.speed != newest { h.curve = Curve { line: h.speeds.curve(), second: h.speeds.now, speed: newest } }
+    // It moves a few pixels a second. More steps than these cannot be seen.
+    let points = h.curve.line.len()
+    let pixels = std.f64.max((area.w - 16.0) * p.canvas.scale / MINUTE, 1.0)
+    let steps = std.f64.min(pixels, 15.0)
+    let pause = 1000.0 / steps
+    let head = std.f64.floor(slowly(mut p, "graph/head", h.speeds.now.to_f64(), 1000.0, .Linear, pause) * steps + 0.000001) / steps
+    let top = slowly(mut p, "graph/top", h.speeds.top(), 700.0, .Out, pause)
+    let highest = slowly(mut p, "graph/highest", h.speeds.peak().to_f64() / 1024.0, 700.0, .Out, pause)
+    let level = slowly(mut p, "graph/newest", newest, 1000.0, .Linear, pause)
+    // Room for the glow at the top, and for the dot at the right and at the bottom.
+    let plot = abdm.paint.rect(area.x, area.y + 14.0, area.w - 16.0, area.h - 27.0)
+    let line = abdm.progress.until(h.curve.line, head)
+    let (k, room) = (p.canvas.scale, field_of(p.canvas, plot))
+    let _ = h.cover(mut p, abdm.paint.rect(room.0.to_f64() / k, room.1.to_f64() / k, (room.2 - room.0).to_f64() / k, (room.3 - room.1).to_f64() / k))
+    paint_field(mut p.canvas, th, plot, line, (head - MINUTE, head, top), highest)
+    let (wide, opacity) = (plot.w * HIDDEN, p.canvas.opacity)
+    let strips = if points > 0 && h.curve.line[0].0 < head - MINUTE * (1.0 - HIDDEN) { 24u32 } else { 0 }
+    for i in 0..strips {
+        let (from, to) = (plot.x + wide * i.to_f64() / strips.to_f64(), plot.x + wide * (i.to_f64() + 1.0) / strips.to_f64())
+        p.canvas.opacity = opacity * (i.to_f64() + 0.5) / strips.to_f64()
+        p.canvas.graph_line_in(abdm.paint.rect(from, plot.y - 3.0, to - from, plot.h + 3.0), plot, line, head - MINUTE, head, top, 2.5, th.accent, th.accent_2)
+    }
+    p.canvas.opacity = opacity
+    p.canvas.graph_line_in(abdm.paint.rect(plot.x + wide, plot.y - 3.0, plot.w - wide, plot.h + 3.0), plot, line, head - MINUTE, head, top, 2.5, th.accent, th.accent_2)
+    let y = std.f64.floor((plot.y + plot.h * (1.0 - std.f64.clamp(level / std.f64.max(top, 0.0001), 0.0, 1.0))) * 2.0 + 0.5) / 2.0
+    abdm.shine.round(mut p, plot.right(), y, 18.0, abdm.paint.with_alpha(th.accent_2, 0.2))
+    let dot = abdm.paint.rect(plot.right() - 5.0, y - 5.0, 10.0, 10.0)
+    abdm.shine.beat(mut p, "graph/beat", dot.x, dot.y, 10.0, th.accent_2, h.totals.running > 0)
+    p.canvas.shadow(dot, 9.0, abdm.paint.with_alpha(th.accent_2, 0.7))
+    p.canvas.fill_plain(dot, 5.0, 0xFFFFFFFF)
+    p.canvas.border(dot, 5.0, std.f64.floor(2.5 * p.canvas.scale) / p.canvas.scale, th.accent_2)
+}
+
+test "the field under the curve has its colours, and the grid its lines" {
+    let (c, th) = (abdm.paint.canvas(140, 120, 1.0), abdm.theme.dark())
+    let line: Vec<(f64, f64)> = [(0.0, 50.0), (60.0, 50.0)]
+    paint_field(mut c, th, abdm.paint.rect(10.0, 10.0, 120.0, 90.0), line, (0.0, 60.0, 100.0), 0.0)
+    // Above the curve there is only the panel, and below it a colour that ends at the bottom. Nothing is painted beside it.
+    assert c.px[30 * 140 + 75] == th.surface && c.px[65 * 140 + 75] != th.surface && c.px[99 * 140 + 75] == th.surface
+    assert c.px[30 * 140 + 9] == 0xFF000000 && c.px[30 * 140 + 130] == 0xFF000000 && c.px[101 * 140 + 15] == 0xFF000000
+    for y in [10u64, 40, 70, 100] { assert c.px[y * 140 + 75] != th.surface }
+    // One every ten seconds.
+    for x in [70u64, 90, 110] { assert c.px[30 * 140 + x] != th.surface && c.px[30 * 140 + x + 1] == th.surface }
+}

@@ -41,24 +41,36 @@ pub fn Canvas.graph_area(mut c: Canvas, plot: Rect, line: Vec<(f64, f64)>, from:
 pub fn Canvas.graph_line(mut c: Canvas, plot: Rect, line: Vec<(f64, f64)>, from: f64, to: f64, top: f64, width: f64, first: u32, last: u32) {
     let s = c.snapped(plot)
     let reach = (width * c.scale + 2.0).to_i64()
-    let parts = c.parts((s.0, s.1 - reach, s.2, s.3 + reach), tagged(tag_of_line(line, from, to, top), first.to_u64() + 1))
+    c.line_in((s.0, s.1 - reach, s.2, s.3 + reach), (s.0.to_f64(), s.1.to_f64(), (s.2 - s.0).to_f64(), (s.3 - s.1).to_f64()), line, (from, to, top), width, first, last)
+}
+
+/// The same for a plot that may begin and end between two pixels. What reaches out of `room` is not painted.
+pub fn Canvas.graph_line_in(mut c: Canvas, room: Rect, plot: Rect, line: Vec<(f64, f64)>, from: f64, to: f64, top: f64, width: f64, first: u32, last: u32) {
+    c.line_in(c.snapped(room), (plot.x * c.scale, plot.y * c.scale, plot.w * c.scale, plot.h * c.scale), line, (from, to, top), width, first, last)
+}
+
+/// The place of the plot is in pixels here.
+priv fn Canvas.line_in(mut c: Canvas, room: (i64, i64, i64, i64), plot: (f64, f64, f64, f64), line: Vec<(f64, f64)>, shows: (f64, f64, f64), width: f64, first: u32, last: u32) {
+    let (from, to, top) = shows
+    let parts = c.parts(room, tagged(tagged(tag_of_line(line, from, to, top), first.to_u64() + 1), std.f64.to_bits(plot.1 * 3.0 + plot.3)))
     if parts.is_empty() || line.len() < 2 { return }
-    let (w, h, half) = ((s.2 - s.0).to_f64(), (s.3 - s.1).to_f64(), width * c.scale / 2.0)
+    let (left, upper, w, h) = plot
+    let half = width * c.scale / 2.0
     // Its points in pixels.
     let at: Vec<(f64, f64)> = []
     for q in line { at.push(((q.0 - from) / (to - from) * w, h * (1.0 - std.f64.clamp(q.1 / top, 0.0, 1.0)))) }
     for k in parts {
         let first_near = 0u64
         for x in k.0..k.2 {
-            let px = (x - s.0).to_f64() + 0.5
-            let colour = mix(first, last, px / w)
+            let px = x.to_f64() + 0.5 - left
+            let colour = mix(first, last, std.f64.clamp(px / w, 0.0, 1.0))
             while first_near + 2 < at.len() && at[first_near + 1].0 < px - half - 1.0 { first_near += 1 }
             // From the highest to the lowest place the line is near here.
             let (high, low, i) = (1.0e9f64, -1.0e9f64, first_near)
             while i + 1 < at.len() && at[i].0 <= px + half + 1.0 { high = std.f64.min(high, std.f64.min(at[i].1, at[i + 1].1)); low = std.f64.max(low, std.f64.max(at[i].1, at[i + 1].1)); i += 1 }
-            let (y0, y1) = (std.num.max(k.1, s.1 + std.f64.floor(high - half - 1.0).to_i64()), std.num.min(k.3, s.1 + std.f64.ceil(low + half + 1.0).to_i64()))
+            let (y0, y1) = (std.num.max(k.1, std.f64.floor(upper + high - half - 1.0).to_i64()), std.num.min(k.3, std.f64.ceil(upper + low + half + 1.0).to_i64()))
             for y in y0..y1 {
-                let py = (y - s.1).to_f64() + 0.5
+                let py = y.to_f64() + 0.5 - upper
                 let (near, i) = (1.0e18f64, first_near)
                 while i + 1 < at.len() && at[i].0 <= px + half + 1.0 {
                     let (a, b) = (at[i], at[i + 1])
@@ -105,6 +117,17 @@ test "curves are where they should be" {
     assert c.px[75 * 100 + 75] == 0xFF00FF00 && c.px[25 * 100 + 75] == 0xFF000000 && c.px[80 * 100 + 10] == 0xFF000000
     c.graph_line(plot, line, 0.0, 2.0, 100.0, 3.0, 0xFFFFFFFF, 0xFFFFFFFF)
     assert c.px[50 * 100 + 75] == 0xFFFFFFFF && c.px[40 * 100 + 75] == 0xFF000000 && c.px[60 * 100 + 75] == 0xFF00FF00
+}
+
+test "a line can lie between two pixels and ends with its room" {
+    let c = canvas(40, 20, 1.0)
+    let line: Vec<(f64, f64)> = [(0.0, 0.0), (1.0, 0.0)]
+    c.graph_line_in(rect(10.0, 0.0, 20.0, 20.0), rect(10.0, 5.0, 30.0, 10.5), line, 0.0, 1.0, 1.0, 2.0, 0xFFFFFFFF, 0xFFFFFFFF)
+    // Its middle is at 15.5, so two rows are half covered.
+    let rows: Vec<u32> = []
+    for y in 13..18u64 { rows.push(c.px[y * 40 + 20] & 255) }
+    assert rows[0] == 0 && rows[1] > 100 && rows[1] < 160 && rows[2] == 255 && rows[3] == rows[1] && rows[4] == 0
+    assert c.px[15 * 40 + 9] == 0xFF000000 && c.px[15 * 40 + 30] == 0xFF000000 && c.px[15 * 40 + 29] == 0xFFFFFFFF
 }
 
 test "a picture gets round corners" {

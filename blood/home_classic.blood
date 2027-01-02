@@ -8,60 +8,40 @@ const DESK_FOOT: f64 = 28.0
 /// Where one part of the window ends.
 const EDGE: u32 = 0xFFB7C8D9
 
-/// From one colour above to another below.
-priv fn down(from: u32, to: u32) -> abdm.paint.Brush { .Linear { angle: 180.0, stops: [(0.0, from), (1.0, to)] } }
-/// A colour on white, `part` of it.
-priv fn soft(tint: u32, part: f64) -> u32 { abdm.paint.mix(0xFFFFFFFF, tint, part) }
+/// Like glass, with an edge in the middle where the light ends.
+priv fn glassy(a: u32, b: u32, c: u32, d: u32) -> abdm.paint.Brush { .Linear { angle: 180.0, stops: [(0.0, a), (0.49, b), (0.51, c), (1.0, d)] } }
+/// Strips and column heads.
+priv fn glass() -> abdm.paint.Brush { glassy(0xFFFFFFFF, 0xFFF0F5FA, 0xFFE4ECF5, 0xFFD7E2EE) }
+priv fn glass_lit() -> abdm.paint.Brush { glassy(0xFFFFFFFF, 0xFFE6F2FE, 0xFFD3E7FB, 0xFFBFDBF6) }
+priv fn glass_pressed() -> abdm.paint.Brush { glassy(0xFFBCD6F0, 0xFFCFE3F7, 0xFFD9E9F9, 0xFFE6F1FC) }
+/// Under the mouse.
+priv fn soft_light() -> abdm.paint.Brush { glassy(0xFFFFFFFF, 0xFFEFF7FF, 0xFFE5F1FD, 0xFFDBEBFB) }
+/// Behind what is chosen. With the mouse on it (`over`, from 0 to 1) it is a little brighter.
+priv fn chosen_light(th: abdm.theme.Theme, over: f64) -> abdm.paint.Brush { let less = 0.03 * over; glassy(soft(th.accent, 0.08 - less), soft(th.accent, 0.16 - less), soft(th.accent, 0.23 - less), soft(th.accent, 0.28 - less)) }
 
-/// Where a download stands. A bar like polished glass shows how much of it is there, with the number in it. Without anything to
-/// measure, it is a quiet label in the colour of its state. `value` is below 0 while nobody knows.
-fn gauge(mut p: abdm.pane.Pane, id: str, area: abdm.paint.Rect, value: f64, state: abdm.state.State, text: str) needs { abdm.letters.Gdi } {
-    let (th, font) = (p.theme, abdm.letters.small().sized(11.0).weighing(600))
-    let moving = state == .Running || state == .Busy
-    let tint = match state { .Running => th.accent, .Paused => th.caution, _ => th.state(state) }
-    if !moving && (value <= 0.0 || state == .Done) {
-        p.canvas.fill(area, 9.0, down(soft(tint, 0.06), soft(tint, 0.2)))
-        p.canvas.border(area, 9.0, 1.0, soft(tint, 0.46))
-        let mark: abdm.icons.Glyph = match state { .Done => .Check, .Failed => .Alert, _ => .None }
-        let ink = abdm.paint.mix(0xFF000000, tint, 0.88)
-        if mark == .None { p.line(text, font, abdm.paint.rect(area.x + 5.0, area.y, area.w - 10.0, area.h), .Middle, ink); return }
-        p.icon(mark, 11.0, area.x + 7.0, area.y + (area.h - 11.0) / 2.0, tint)
-        p.line(text, font, abdm.paint.rect(area.x + 21.0, area.y, area.w - 26.0, area.h), .Left, ink)
-        return
-    }
-    let unknown = moving && value < 0.0
-    let shown = p.go("$id/gauge", if unknown { 1.0 } else { std.f64.clamp(value, 0.0, 1.0) }, if p.calm { 0.0 } else { 480.0 }, .Out)
-    let front = if shown <= 0.0 { 0.0 } else { std.f64.min(area.w, std.f64.max(7.0, area.w * shown)) }
-    let filled = abdm.paint.rect(area.x, area.y, front, area.h)
-    let words = abdm.paint.rect(area.x + 5.0, area.y, area.w - 10.0, area.h)
-    // What the colour turns into along the bar.
-    let tip = if state == .Running { abdm.paint.mix(th.accent_2, th.accent, 0.3) } else { soft(tint, 0.86) }
-    p.canvas.fill(area, 9.0, .Linear { angle: 180.0, stops: [(0.0, 0xFFD3DDE8), (0.6, 0xFFEFF4F9), (1.0, 0xFFF8FAFC)] })
-    if front > 0.0 {
-        let opacity = p.canvas.opacity
-        if unknown { p.canvas.opacity = opacity * 0.62 }
-        p.canvas.fill_part(area, 9.0, filled, .Linear { angle: 90.0, stops: [(0.0, tint), (1.0, tip)] })
-        p.canvas.opacity = opacity
-        // Polished: bright above, darker below.
-        p.canvas.fill_part(area, 9.0, filled, .Linear { angle: 180.0, stops: [(0.0, 0x6EFFFFFF), (0.46, 0x26FFFFFF), (0.5, 0x00FFFFFF), (0.5, 0x00000000), (1.0, 0x2B000000)] })
-        // The edge where the next bytes arrive.
-        if moving && !unknown && front < area.w { p.canvas.fill_part(area, 9.0, abdm.paint.rect(area.x + front - 2.0, area.y, 2.0, area.h), .Plain { colour: 0xA0FFFFFF }) }
-    }
-    let phase = if moving { p.wave(2000.0) } else { 0.0 }
-    if phase > 0.0 && front > 0.0 {
-        // Light runs along it.
-        let old = p.canvas.clip_to(filled)
-        p.canvas.fill_part(area, 9.0, abdm.paint.rect(area.x + phase * (front + 46.0) - 46.0, area.y, 46.0, area.h), .Linear { angle: 90.0, stops: [(0.0, 0x00FFFFFF), (0.5, 0x70FFFFFF), (1.0, 0x00FFFFFF)] })
-        p.canvas.unclip(old)
-    }
-    p.canvas.border(area, 9.0, 1.0, abdm.paint.mix(0xFF8FA3B8, tint, 0.45))
-    p.line(text, font, words, .Middle, 0xFF24405F)
-    // The same words in white, as far as the bar is behind them.
-    if front > 0.0 {
-        let old = p.canvas.clip_to(filled)
-        p.line(text, font, words, .Middle, 0xFFFFFFFF)
-        p.canvas.unclip(old)
-    }
+/// The light of the mouse on something that can be pressed. It fades in and out, and gets another one on top while it is pressed.
+priv fn plate(mut p: abdm.pane.Pane, id: str, area: abdm.paint.Rect, radius: f64, hover: bool, pressed: bool, lit: abdm.paint.Brush, deep: abdm.paint.Brush, edge: u32) {
+    let over = p.go("$id/over", if hover { 1.0 } else { 0.0 }, abdm.theme.QUICK, .Linear)
+    let under = p.go("$id/deep", if pressed { 1.0 } else { 0.0 }, abdm.theme.QUICK, .Linear)
+    if over <= 0.0 && under <= 0.0 { return }
+    p.fill_faded(area, radius, lit, over)
+    p.fill_faded(area, radius, deep, under)
+    abdm.compact.edge(mut p, area, radius, abdm.paint.with_alpha(edge, std.f64.max(over, under)))
+}
+
+/// The mark at the left end of what is chosen.
+priv fn pin(mut p: abdm.pane.Pane, area: abdm.paint.Rect) {
+    p.canvas.fill(abdm.paint.rect(area.x, area.y + 6.0, 3.0, area.h - 12.0), 1.5, down(soft(p.theme.accent, 0.8), p.theme.accent))
+}
+
+/// The light behind the chosen one of several rows. Its edge in front is faster than the one behind. `from` is where the rows begin.
+priv fn marker(mut p: abdm.pane.Pane, id: str, from: f64, at: f64) {
+    let front = p.go("$id/front", at, if p.calm { 0.0 } else { 180.0 }, .Curve { x1: 0.2, y1: 0.8, x2: 0.2, y2: 1.0 })
+    let back = p.go("$id/back", at, if p.calm { 0.0 } else { 320.0 }, .Curve { x1: 0.3, y1: 0.7, x2: 0.2, y2: 1.0 })
+    let area = abdm.paint.rect(5.0, from + std.f64.min(front, back) + 1.0, 155.0, 26.0 + std.f64.abs(front - back))
+    p.canvas.fill(area, 6.0, chosen_light(p.theme, 0.0))
+    abdm.compact.edge(mut p, area, 6.0, soft(p.theme.accent, 0.46))
+    pin(mut p, area)
 }
 
 /// The colour of a category in the tree.
@@ -72,19 +52,12 @@ priv fn glyph_ink(th: abdm.theme.Theme, glyph: abdm.icons.Glyph) -> u32 {
 priv fn branch(mut p: abdm.pane.Pane, id: str, label: str, glyph: abdm.icons.Glyph, y: f64, current: bool, nested: bool, count: u64) -> bool needs { abdm.letters.Gdi } {
     let th = p.theme
     let hit = p.press(id, abdm.paint.rect(0.0, y, 166.0, 28.0), true)
-    let inner = abdm.paint.rect(5.0, y + 1.0, 155.0, 26.0)
-    if current {
-        p.canvas.fill(inner, 6.0, down(soft(th.accent, 0.13), soft(th.accent, 0.25)))
-        p.canvas.border(inner, 6.0, 1.0, soft(th.accent, 0.42))
-        p.canvas.fill_plain(abdm.paint.rect(5.0, y + 7.0, 3.0, 14.0), 1.5, th.accent)
-    } else if p.hover(id) {
-        p.canvas.fill(inner, 6.0, if p.is_down(id) { down(0xFFD9E7F5, 0xFFE3EEF9) } else { down(0xFFF2F8FE, 0xFFE2EEFA) })
-        p.canvas.border(inner, 6.0, 1.0, 0xFFC4D9EE)
-    }
+    let hover = p.hover(id) && !current
+    plate(mut p, id, abdm.paint.rect(5.0, y + 1.0, 155.0, 26.0), 6.0, hover, hover && p.is_down(id), soft_light(), glass_pressed(), 0xFFBDD8F2)
     p.icon(if glyph == .None { .Folder } else { glyph }, 16.0, if nested { 24.0 } else { 13.0 }, y + 6.0, if current && !nested { th.accent } else if nested { glyph_ink(th, glyph) } else { 0xFF466789 })
     let (x, end) = (if nested { 46.0f64 } else { 35.0 }, 156.0f64)
     if count > 0 {
-        let small = abdm.letters.small().sized(11.0).weighing(if current { 600 } else { 400 })
+        let small = abdm.letters.Font { face: .Number, size: 11.0, weight: if current { 600 } else { 400 } }
         p.line("$count", small, abdm.paint.rect(x, y, 153.0 - x, 28.0), .Right, if current { th.accent_ink } else { th.faint })
         end = 148.0 - p.letters.width("$count", small)
     }
@@ -97,10 +70,11 @@ fn Home.classic_tree(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gd
     p.canvas.fill(abdm.paint.rect(0.0, 0.0, 166.0, 64.0), 0.0, down(0xFFFBFDFF, 0xFFE6EDF6))
     p.icon(.Logo, 32.0, 12.0, 16.0, 0)
     p.line("Vaitex", abdm.letters.display(20.0, 700), abdm.paint.rect(53.0, 0.0, 108.0, 64.0), .Left, 0xFF183759)
-    p.canvas.fill(abdm.paint.rect(0.0, 64.0, 166.0, 30.0), 0.0, down(0xFFEDF3FA, 0xFFD5E1EE))
+    p.canvas.fill(abdm.paint.rect(0.0, 64.0, 166.0, 30.0), 0.0, glass())
     for y in [64.0f64, 93.0] { p.canvas.fill_plain(abdm.paint.rect(0.0, y, 166.0, 1.0), 0.0, EDGE) }
     p.line("Categories", abdm.letters.small().weighing(600), abdm.paint.rect(11.0, 64.0, 150.0, 30.0), .Left, 0xFF233F60)
     let shelves: Vec<(str, abdm.icons.Glyph, abdm.listing.Shelf)> = [("All Downloads", .Inbox, .All), ("Active", .Download, .Active), ("Finished", .CheckCircle, .Done), ("Queues", .Layers, .Queues)]
+    marker(mut p, "shelf", 98.0, match h.list.view.shelf { .All => 0.0, .Active => 28.0, .Done => 56.0, .Queues => 84.0 })
     for i in 0..shelves.len() {
         let (label, glyph, shelf) = shelves[i].clone()
         if branch(mut p, "shelf/$i", label, glyph, 98.0 + i.to_f64() * 28.0, h.list.view.shelf == shelf, false, 0) { h.list.show_shelf(shelf); h.list_changed() }
@@ -109,6 +83,7 @@ fn Home.classic_tree(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gd
     let room = abdm.paint.rect(0.0, 219.0, 166.0, p.h - 282.0)
     let s = p.scroll("tree", room, h.chips.len().to_f64() * 28.0)
     let choice: Option<u64> = .None
+    for i in 0..h.chips.len() { if h.chips[i].selected { marker(mut p, "branch", s.y, i.to_f64() * 28.0) } }
     for i in 0..h.chips.len() {
         let y = s.y + i.to_f64() * 28.0
         if y > room.bottom() { break }
@@ -122,8 +97,7 @@ fn Home.classic_tree(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gd
     p.canvas.fill_plain(abdm.paint.rect(165.0, 0.0, 1.0, p.h), 0.0, EDGE)
 }
 
-fn Home.classic_tools(mut h: Home, mut p: abdm.pane.Pane, a: abdm.paint.Rect) needs { abdm.letters.Gdi, std.sys.Clock } {
-    let selected = h.list.selected()
+priv fn Home.show_tools(mut h: Home, mut p: abdm.pane.Pane, a: abdm.paint.Rect, selected: Vec<u64>) needs { abdm.letters.Gdi, std.sys.Clock } {
     let tools: Vec<(str,abdm.icons.Glyph,abdm.menus.Command,u32,bool)> = [
         ("Add URL", .Plus, .Add, 0xFF0874ba, true)
         ("Resume", .Play, .Resume, 0xFF138458, h.list.any(selected, { d => abdm.state.can_start(d) }))
@@ -136,29 +110,36 @@ fn Home.classic_tools(mut h: Home, mut p: abdm.pane.Pane, a: abdm.paint.Rect) ne
         ("Stop Queue", .ListStop, .StopQueue, 0xFFb86612, true)
         ("Options", .Settings, .ShowSettings, 0xFF31668c, true)
     ]
-    p.canvas.fill(abdm.paint.rect(a.x,a.y,a.w,56.0),0.0,.Linear { angle: 180.0, stops: [(0.0,0xFFFFFFFF),(0.55,0xFFEEF4FA),(1.0,0xFFDCE7F3)] })
-    for y in [0.0f64,55.0] { p.canvas.fill_plain(abdm.paint.rect(a.x,a.y+y,a.w,1.0),0.0,EDGE) }
+    p.canvas.fill(a,0.0,glass())
+    for y in [a.y,a.bottom()-1.0] { p.canvas.fill_plain(abdm.paint.rect(a.x,y,a.w,1.0),0.0,EDGE) }
     let order = button_order(h.prefs.settings.app.toolbar) ?? [0,1,2,3,4,5,6,7,8,9]
     let wide = a.w / order.len().to_f64()
     for i in 0..order.len() {
         let (label,glyph,cmd,ink,enabled) = tools[order[i]].clone()
         let id = "tool/$i"
         let x = a.x + wide*i.to_f64()
-        let button_area = abdm.paint.rect(x,a.y,wide,56.0)
-        if p.press(id,button_area,enabled) { h.ask_for(cmd,0) }
-        let (shade, pressed) = (if enabled { ink } else { 0xFF94A3B5u32 }, enabled && p.is_down(id))
-        if enabled && p.hover(id) {
-            let inner = abdm.paint.rect(x+2.0,a.y+2.0,wide-4.0,51.0)
-            p.canvas.fill(inner,7.0,if pressed { down(0xFFC3DCF6,0xFFD9EAFB) } else { down(0xFFF6FBFF,0xFFD9E9F9) })
-            p.canvas.border(inner,7.0,1.0,0xFFA5C8EA)
-        }
+        if p.press(id,abdm.paint.rect(x,a.y,wide,a.h),enabled) { h.ask_for(cmd,0) }
+        let (hover, pressed) = (enabled && p.hover(id), enabled && p.is_down(id))
+        let shade = abdm.shine.colour(mut p,"$id/shade",if enabled { ink } else { 0xFF94A3B5 },abdm.theme.NORMAL)
+        let lift = p.go("$id/lift",if hover && !pressed { 1.0 } else { 0.0 },if p.calm { 0.0 } else { abdm.theme.QUICK },.Out)
+        plate(mut p,id,abdm.paint.rect(x+2.0,a.y+2.0,wide-4.0,51.0),7.0,hover,pressed,glass_lit(),glass_pressed(),0xFF9FC4E8)
         // The icon lies on a tile in its own colour.
-        let tile = abdm.paint.rect(x+wide/2.0-15.0,a.y+if pressed { 6.0 } else { 5.0 },30.0,30.0)
-        p.canvas.fill(tile,9.0,down(soft(shade,0.05),soft(shade,0.23)))
-        p.canvas.border(tile,9.0,1.0,soft(shade,0.36))
+        let tile = abdm.paint.rect(x+wide/2.0-15.0,a.y+if pressed { 6.0 } else { 5.0-lift },30.0,30.0)
+        // Short enough to stay away from the line above.
+        p.canvas.shadow(abdm.paint.rect(tile.x,tile.y+2.0,30.0,30.0),4.0,abdm.paint.with_alpha(shade,0.34*lift))
+        p.canvas.fill(tile,9.0,.Linear { angle: 180.0, stops: [(0.0,soft(shade,0.03)),(0.48,soft(shade,0.14)),(0.52,soft(shade,0.2)),(1.0,soft(shade,0.28))] })
+        abdm.compact.edge(mut p,tile,9.0,soft(shade,0.36+0.24*lift))
+        abdm.shine.sheen(mut p,id,tile,9.0,hover)
         p.icon_in(glyph,19.0,tile,shade)
         p.line(label,abdm.letters.small().sized(11.0),abdm.paint.rect(x+2.0,a.y+36.0,wide-4.0,15.0),.Middle,if enabled { p.theme.text } else { p.theme.faint })
     }
+}
+
+/// What is above and below the table. Returns how high the part above it is now.
+fn Home.classic_tools(mut h: Home, mut p: abdm.pane.Pane, a: abdm.paint.Rect) -> f64 needs { abdm.letters.Gdi, std.sys.Clock } {
+    let selected = h.list.selected()
+    h.show_tools(mut p, abdm.paint.rect(a.x,a.y,a.w,56.0), selected)
+    let banner = h.show_motion_banner(mut p,a.x,a.y+56.0,a.w)
     if h.sizing is .None && h.prefs.settings.app.columns.len() == 5 {
         let sum = 0u64
         for w in h.prefs.settings.app.columns { sum += if w < 56 || w > 300 { 621u64 } else { w.to_u64() } }
@@ -180,35 +161,47 @@ fn Home.classic_tools(mut h: Home, mut p: abdm.pane.Pane, a: abdm.paint.Rect) ne
             if old != h.widths[i].to_f64() { h.edit(.Columns { widths: h.widths.clone() }) }
         }
     }
+    let high = whole(DESK_HEAD-56.0,p.canvas.scale)
+    h.show_columns(mut p,abdm.paint.rect(a.x,a.y+56.0+banner,a.w,high))
+    h.classic_footer(mut p,abdm.paint.rect(a.x,a.bottom()-DESK_FOOT,a.w,DESK_FOOT),selected.len())
+    56.0 + banner + high
+}
+
+priv fn Home.show_columns(mut h: Home, mut p: abdm.pane.Pane, head: abdm.paint.Rect) needs { abdm.letters.Gdi, std.sys.Clock } {
+    let (th, fresh) = (p.theme, h.is_fresh(p))
     let headers: Vec<(str,abdm.listing.SortBy)> = [("File name",.Name),("Size",.Size),("Status",.Progress),("Time left",.TimeLeft),("Transfer rate",.Speed),("Date",.Date)]
-    let head = abdm.paint.rect(a.x,a.y+56.0,a.w,27.0)
-    p.canvas.fill(head,0.0,down(0xFFFBFDFE,0xFFDFE8F2))
-    let x = a.x
+    p.canvas.fill(head,0.0,glass())
+    let x = head.x
     for i in 0..headers.len() {
         let (label,sort) = headers[i].clone()
-        let w = if i == 0 { a.w-14.0-total_width(h.widths) } else { h.widths[i-1].to_f64() }
+        let w = if i == 0 { head.w-14.0-total_width(h.widths) } else { h.widths[i-1].to_f64() }
         let gap = if i == 0 { 0.0f64 } else { 7.0f64 }
-        let (cell, current) = (abdm.paint.rect(x+gap,head.y,w-gap,27.0), h.list.view.sort == sort)
-        if p.press("column/$i",cell,true) { h.list.sort_by(sort); h.list_changed() }
-        if p.hover("column/$i") { p.canvas.fill(abdm.paint.rect(x,head.y,w,27.0),0.0,down(0xFFEDF6FF,0xFFCFE4F9)) }
-        let ink = if current { p.theme.accent_ink } else { p.theme.text }
-        p.line(label,abdm.letters.small().weighing(600),abdm.paint.rect(x+7.0,head.y,w-if current { 26.0 } else { 11.0 },27.0),.Left,ink)
-        if current { p.icon(if h.list.view.ascending { .ChevronUp } else { .ChevronDown },12.0,x+w-19.0,head.y+7.5,ink) }
-        p.canvas.fill_plain(abdm.paint.rect(x+w-1.0,head.y+5.0,1.0,16.0),0.0,EDGE)
+        let (id, current) = ("column/$i", h.list.view.sort == sort)
+        if p.press(id,abdm.paint.rect(x+gap,head.y,w-gap,head.h),true) { h.list.sort_by(sort); h.list_changed() }
+        // The light of the mouse keeps a distance from the lines beside it.
+        plate(mut p,id,abdm.paint.rect(x+2.0,head.y+2.0,w-6.0,head.h-6.0),4.0,p.hover(id),p.is_down(id),glass_lit(),glass_pressed(),0xFFA9CBEB)
+        if current {
+            // The one the list is sorted by has a line below it, which is drawn from its middle.
+            let long = (w-1.0)*coming_in(mut p,"$id/line",260.0,fresh)
+            p.canvas.fill(abdm.paint.rect(x+(w-long)/2.0,head.bottom()-3.0,long,2.0),0.0,.Linear { angle: 90.0, stops: [(0.0,th.accent),(1.0,th.accent_2)] })
+        }
+        let ink = if current { th.accent_ink } else { th.text }
+        p.line(label,abdm.letters.small().weighing(600),abdm.paint.rect(x+7.0,head.y+if p.is_down(id) { 1.0 } else { 0.0 },w-if current { 26.0 } else { 11.0 },head.h),.Left,ink)
+        if current { p.icon(if h.list.view.ascending { .ChevronUp } else { .ChevronDown },12.0,x+w-19.0,head.y+(head.h-12.0)/2.0,ink) }
+        p.canvas.fill_plain(abdm.paint.rect(x+w-1.0,head.y+5.0,1.0,head.h-11.0),0.0,EDGE)
         if i > 0 {
             let grip = "grip/${i-1}"
-            p.region(grip,abdm.paint.rect(x,head.y,gap,27.0))
-            if p.hover(grip) || p.held(grip) { p.canvas.fill_plain(abdm.paint.rect(x+2.5,head.y,2.0,27.0),0.0,p.theme.accent) }
+            p.region(grip,abdm.paint.rect(x,head.y,gap,head.h))
+            if p.hover(grip) || p.held(grip) { p.canvas.fill_plain(abdm.paint.rect(x+2.5,head.y,2.0,head.h),0.0,th.accent) }
         }
         x += w
     }
-    p.canvas.fill_plain(abdm.paint.rect(a.x,head.bottom()-1.0,a.w,1.0),0.0,EDGE)
-    h.classic_footer(mut p,abdm.paint.rect(a.x,a.bottom()-DESK_FOOT,a.w,DESK_FOOT),selected.len())
+    p.canvas.fill_plain(abdm.paint.rect(head.x,head.bottom()-1.0,head.w,1.0),0.0,EDGE)
 }
 
 priv fn Home.classic_footer(mut h: Home, mut p: abdm.pane.Pane, a: abdm.paint.Rect, selected: u64) needs { abdm.letters.Gdi, std.sys.Clock } {
     let (th, small) = (p.theme, abdm.letters.small())
-    p.canvas.fill(a,0.0,down(0xFFF6F9FC,0xFFDAE4EF))
+    p.canvas.fill(a,0.0,glass())
     p.canvas.fill_plain(abdm.paint.rect(a.x,a.y,a.w,1.0),0.0,EDGE)
     let (x, end) = (a.x+11.0, a.right()-140.0)
     for (text, strong) in [(abdm.words.count(h.rows.len(),"item"), false), ("$selected selected", selected > 0)] {
@@ -222,13 +215,14 @@ priv fn Home.classic_footer(mut h: Home, mut p: abdm.pane.Pane, a: abdm.paint.Re
     if h.totals.is_active() {
         let whole = h.totals.progress()
         let words = match whole { .Some(part) => "${std.f64.floor(std.f64.clamp(part*100.0,0.0,100.0)).to_u64()}%", .None => "Downloading" }
-        gauge(mut p,"footer",abdm.paint.rect(x,a.y+5.0,130.0,18.0),whole ?? -1.0,.Running,words)
-        x += 141.0
+        abdm.shine.beat(mut p,"footer/beat",x,a.y+10.5,7.0,if h.totals.running > 0 { th.good } else { th.caution },h.totals.running > 0)
+        gauge(mut p,"footer",abdm.paint.rect(x+18.0,a.y+5.0,130.0,18.0),whole ?? -1.0,.Running,words,false)
+        x += 159.0
     }
     p.line(h.totals.summary(),small,abdm.paint.rect(x,a.y,end-11.0-x,a.h),.Left,th.muted)
     let button = abdm.paint.rect(end,a.y,140.0,a.h)
     if p.press("sort",button,true) { h.open_menu(mut p,.Sort,a.right(),a.y) }
-    if p.hover("sort") { p.canvas.fill_plain(button,0.0,0x90FFFFFF) }
+    p.canvas.fill_plain(button,0.0,abdm.shine.colour(mut p,"sort/light",if p.is_down("sort") { 0x80C9DEF3 } else if p.hover("sort") { 0xA0FFFFFF } else { 0x00FFFFFF },abdm.theme.QUICK))
     p.line("${h.list.view.sort.name()} ${if h.list.view.ascending { "↑" } else { "↓" }}",small.weighing(600),button,.Middle,th.accent_ink)
 }
 
@@ -238,23 +232,37 @@ priv fn total_width(widths: Vec<u32>) -> f64 {
     sum
 }
 
-fn classic_line(widths: Vec<u32>, mut p: abdm.pane.Pane, r: abdm.listing.Row, area: abdm.paint.Rect, index: u64, hovered: bool) needs { abdm.letters.Gdi } {
-    let (th, running) = (p.theme, r.state == .Running)
-    p.canvas.fill(area,0.0,if r.selected { down(soft(th.accent,0.13),soft(th.accent,0.23)) } else if hovered { down(0xFFF5FAFF,0xFFE4F0FC) } else { .Plain { colour: if index % 2 == 1 { 0xFFF5F8FC } else { 0xFFFFFFFF } } })
-    p.canvas.fill_plain(abdm.paint.rect(area.x,area.bottom()-1.0,area.w,1.0),0.0,if r.selected { soft(th.accent,0.36) } else if hovered { 0xFFC9DFF4 } else { 0xFFE9EFF5 })
-    if r.selected { p.canvas.fill_plain(abdm.paint.rect(area.x,area.y,3.0,area.h),0.0,th.accent) }
-    p.tile(r.kind,area.x+8.0,area.y+4.0,22.0,0.0)
+/// A row of the table. `here` goes from 0 to 1 while it comes in. Returns how high it is.
+fn Home.show_line(mut h: Home, mut p: abdm.pane.Pane, r: abdm.listing.Row, index: u64, area: abdm.paint.Rect, here: f64, mut press: Option<Press>) -> f64 needs { abdm.letters.Gdi, std.sys.Clock } {
+    let (th, id, running) = (p.theme, "card/${r.id}", r.state == .Running)
+    p.region(id,abdm.paint.rect(area.x,area.y,area.w-14.0,area.h))
+    h.press_row(mut p,id,r.id,mut press)
+    let hovered = p.hover(id) && !(match h.dragging { .Some(drag) => drag.has_left, .None => false })
+    p.canvas.fill_plain(area,0.0,if index % 2 == 1 { 0xFFF5F8FC } else { 0xFFFFFFFF })
+    p.canvas.fill_plain(abdm.paint.rect(area.x,area.bottom()-1.0,area.w,1.0),0.0,0xFFE9EFF5)
+    // The light of the mouse and of the selection keeps a distance from the rows beside it, too.
+    let inner = abdm.paint.rect(area.x+2.0,area.y+1.0,area.w-16.0,area.h-3.0)
+    let chosen = p.go("$id/chosen",if r.selected { 1.0 } else { 0.0 },abdm.theme.QUICK,.Linear)
+    if chosen < 1.0 || hovered { plate(mut p,id,inner,5.0,hovered,false,soft_light(),soft_light(),0xFFBDD8F2) }
+    if chosen > 0.0 {
+        p.fill_faded(inner,5.0,chosen_light(th,if hovered { 1.0 } else { 0.0 }),chosen)
+        abdm.compact.edge(mut p,inner,5.0,abdm.paint.with_alpha(soft(th.accent,0.46),chosen))
+        if r.selected { pin(mut p,inner) }
+    }
+    let shift = (1.0-here)*12.0
+    p.tile(r.kind,area.x+8.0+shift,area.y+(area.h-22.0)/2.0,22.0,0.0)
     // The cells begin where the words of their headings do.
-    let (x, small) = (area.right()-7.0-total_width(widths), abdm.letters.small())
-    p.line(r.name,small.weighing(if running { 600 } else { 400 }),abdm.paint.rect(area.x+38.0,area.y,x-area.x-44.0,area.h),.Left,th.text)
+    let (x, small) = (area.right()-7.0-total_width(h.widths)+shift, abdm.letters.small())
+    p.line(r.name,small.weighing(if running { 600 } else { 400 }),abdm.paint.rect(area.x+38.0+shift,area.y,x-area.x-44.0-shift,area.h),.Left,th.text)
     let words = if running && !r.percent.is_empty() { r.percent.clone() } else if r.state == .Paused && r.progress > 0.0 { "${r.status}  ${r.percent}" } else { r.status.clone() }
     let cells = [r.amount.clone(),words,r.eta.clone(),r.rate.clone(),r.date.clone()]
     for i in 0..cells.len() {
-        let width = widths[i].to_f64()
-        if i == 1 { gauge(mut p,"card/${r.id}",abdm.paint.rect(x,area.y+6.0,width-12.0,18.0),r.progress,r.state,cells[i]) }
+        let width = h.widths[i].to_f64()
+        if i == 1 { gauge(mut p,id,abdm.paint.rect(x,area.y+(area.h-18.0)/2.0,width-12.0,18.0),r.progress,r.state,cells[i],r.finishing) }
         else { p.line(cells[i],small.weighing(if i == 3 { 600 } else { 400 }),abdm.paint.rect(x,area.y,width-4.0,area.h),.Left,if i == 3 { th.accent_2 } else if i == 4 { th.muted } else { th.text }) }
         x += width
     }
+    area.h
 }
 
 fn Home.classic_menu(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi } {
@@ -262,16 +270,18 @@ fn Home.classic_menu(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gd
     let x = 171.0f64
     for i in 0..entries.len() {
         let (title,menu,width) = entries[i].clone()
-        let enabled = menu != .Download || !h.list.selected().is_empty()
-        let cell = abdm.paint.rect(x,38.0,width,26.0)
-        if p.press("bar/$i",cell,enabled) { h.open_menu(mut p,menu,x + if menu == .Sort { 240.0 } else { 0.0 },64.0) }
-        if enabled && p.hover("bar/$i") {
-            let inner = abdm.paint.rect(x,40.0,width,21.0)
-            p.canvas.fill_plain(inner,5.0,0xFFD5E7F9)
-            p.canvas.border(inner,5.0,1.0,0xFFA9CBEC)
-        }
-        p.line(title,abdm.letters.small(),cell,.Middle,if enabled { p.theme.text } else { p.theme.faint })
+        let (id, enabled) = ("bar/$i", menu != .Download || !h.list.selected().is_empty())
+        if p.press(id,abdm.paint.rect(x,38.0,width,26.0),enabled) { h.open_menu(mut p,menu,x + if menu == .Sort { 240.0 } else { 0.0 },64.0) }
+        // Its menu hangs right below it.
+        let (pressed, open) = (enabled && p.is_down(id), h.menu.kind == menu && h.menu.at.1 == 64.0)
+        plate(mut p,id,abdm.paint.rect(x,40.0,width,21.0),5.0,enabled && p.hover(id) || open,pressed || open,down(0xFFFCFEFF,0xFFD6E7F8),down(0xFFC3DAF2,0xFFDFECFA),0xFFA3C6E8)
+        p.line(title,abdm.letters.small(),abdm.paint.rect(x,38.0+if pressed { 1.0 } else { 0.0 },width,26.0),.Middle,if enabled { p.theme.text } else { p.theme.faint })
         x += width
     }
-    if !h.new_version.is_empty() && p.button("available",abdm.paint.rect(p.w-180.0,38.0,170.0,26.0),"Update ${h.new_version}",.Sparkle,.Quiet,true) { h.ask_for(.ShowAbout,0) }
+    if !h.new_version.is_empty() {
+        let link = abdm.paint.rect(p.w-170.0,38.0,170.0,26.0)
+        if p.press("available",link,true) { h.ask_for(.ShowAbout,0) }
+        p.line("Update ${h.new_version}",abdm.letters.small(),link,.Middle,p.theme.accent)
+        p.ring("available",link,5.0)
+    }
 }

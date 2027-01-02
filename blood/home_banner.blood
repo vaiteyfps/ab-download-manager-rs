@@ -1,0 +1,95 @@
+/// What the app has to say above the downloads, until the user has answered: a new version, or that animations are off in Windows.
+namespace abdm.home
+
+/// What a banner says, and the buttons it has.
+struct Banner { id: str, shown: bool, words: str, more: str = "", no: str, yes: str }
+
+@derive(Copy, Eq)
+enum Said { Nothing, No, Yes, More }
+
+/// It pushes the page down while it comes in, and then light runs over it once. In the Classic window it is a bar from side to side.
+/// Returns what was pressed, and how much room it takes now.
+priv fn show_banner(mut p: abdm.pane.Pane, b: Banner, x: f64, y: f64, w: f64) -> (Said, f64) needs { abdm.letters.Gdi } {
+    let here = p.go(b.id, if b.shown { 1.0 } else { 0.0 }, if p.calm { 0.0 } else { abdm.theme.SLOW }, ARRIVING)
+    if here <= 0.0 { return (.Nothing, 0.0) }
+    let (th, flat) = (p.theme, p.theme.classic)
+    let (high, room, radius): (f64, f64, f64) = if flat { (44.0, 44.0, 0.0) } else { (52.0, 66.0, 16.0) }
+    let area = abdm.paint.rect(x, y, w, high)
+    let (opacity, clip) = (p.canvas.opacity, p.canvas.clip_to(if flat { abdm.paint.rect(x, y, w, high * here) } else { abdm.paint.rect(x, y, w, high) }))
+    p.canvas.opacity = opacity * here
+    let (first, last, light): (f64, f64, f64) = if th.dark { (0.32, 0.18, 0.08) } else { (0.17, 0.11, 0.45) }
+    p.canvas.fill(area, radius, .Linear { angle: 100.0, stops: [(0.0, abdm.paint.with_alpha(th.accent, first)), (1.0, abdm.paint.with_alpha(th.accent_2, last))] })
+    p.canvas.fill(area.inset(1.0), std.f64.max(radius - 1.0, 0.0), .Linear { angle: 180.0, stops: [(0.0, abdm.paint.with_alpha(0xFFFFFFFF, light)), (0.6, 0x00FFFFFF)] })
+    if flat { p.canvas.fill_plain(abdm.paint.rect(x, area.bottom() - 1.0, w, 1.0), 0.0, abdm.paint.with_alpha(th.accent, 0.4)) }
+    else { abdm.compact.edge(mut p, area, radius, abdm.paint.with_alpha(th.accent, 0.5)); upper_edge(mut p, area, radius) }
+    abdm.shine.sheen(mut p, b.id, area, radius, here > 0.96)
+    p.icon(.Sparkle, 20.0, x + 18.0, y + (high - 20.0) / 2.0, th.accent_ink)
+    let (at, said) = (area.right() - 9.0, Said.Nothing)
+    for (text, kind, answer, key) in [(b.yes.clone(), abdm.pane.Kind.Primary, Said.Yes, "yes"), (b.no.clone(), .Quiet, .No, "no"), (b.more.clone(), .Quiet, .More, "more")] {
+        if text.is_empty() { continue }
+        let wide = p.button_width(text, .None, kind)
+        at -= wide
+        // While it leaves, it has been answered already.
+        if p.button("${b.id}/$key", abdm.paint.rect(at, y + (high - 34.0) / 2.0, wide, 34.0), text, .None, kind, true) && b.shown { said = answer }
+        at -= 12.0
+    }
+    p.line(b.words, (if flat { abdm.letters.body() } else { abdm.letters.strong() }).weighing(600), abdm.paint.rect(x + 50.0, y, at - x - 50.0, high), .Left, th.text)
+    p.canvas.unclip(clip)
+    p.canvas.opacity = opacity
+    (said, room * here)
+}
+
+/// In the dark, the upper edge of something that floats catches the light.
+fn upper_edge(mut p: abdm.pane.Pane, area: abdm.paint.Rect, inset: f64) {
+    if !p.theme.dark { return }
+    p.canvas.fill(abdm.paint.rect(area.x + inset, area.y, area.w - 2.0 * inset, 1.0), 0.0, .Linear { angle: 90.0, stops: [(0.0, 0x00FFFFFF), (0.22, 0x40FFFFFF), (0.78, 0x40FFFFFF), (1.0, 0x00FFFFFF)] })
+}
+
+/// The new version that can be installed. Returns how much room it takes now.
+fn Home.show_update_banner(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) -> f64 needs { abdm.letters.Gdi } {
+    if !h.new_version.is_empty() { h.told_version = h.new_version.clone() }
+    let (said, room) = show_banner(mut p, Banner { id: "update", shown: !h.new_version.is_empty(), words: "Version ${h.told_version} is ready.", more: "What's new", no: "Later", yes: "Install and restart" }, x, y, w)
+    match said { .Nothing => (), .More => h.ask_for(.ShowAbout, 0), .No => h.ask_for(.DismissUpdate, 0), .Yes => h.ask_for(.InstallUpdate, 0) }
+    room
+}
+
+/// Some people switch the animations of Windows off only for their games. One thing at a time: a new version is more important.
+/// Returns how much room it takes now.
+fn Home.show_motion_banner(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) -> f64 needs { abdm.letters.Gdi } {
+    let (said, room) = show_banner(mut p, Banner { id: "motion", shown: h.offers_motion && h.new_version.is_empty(), words: "Animations are off in Windows, so nothing moves here either.", no: "Keep it still", yes: "Turn them on here" }, x, y, w)
+    if said == .Yes || said == .No { h.ask_for(.Animations, if said == .Yes { 1 } else { 0 }) }
+    room
+}
+
+priv fn banner_of(h: Home, p: abdm.pane.Pane) -> str { if p.area_of("update/yes").w > 0.0 { "update" } else if p.area_of("motion/yes").w > 0.0 { "motion" } else { "" } }
+
+priv fn show_once(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, std.sys.Clock } { p.begin(p.now + 100.0); h.show(mut p); p.end() }
+
+test "the offer waits for the news of a version, and each answer is saved" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        for (classic, yes) in [(false, true), (true, false)] {
+            let p = abdm.pane.pane(940.0, 580.0, 1.0, if classic { abdm.theme.light() } else { abdm.theme.dark() })
+            defer { p.letters.end() }
+            let h = home(abdm.listing.new(abdm.listing.View {}, [], [], []))
+            if classic { h.theme_choice = 4; h.prefs.settings.app.theme = .Classic }
+            // As Windows wants it, nothing moves.
+            p.let_move(.Nothing)
+            h.offers_motion = true
+            h.new_version = "9.0"
+            show_once(mut h, mut p)
+            assert banner_of(h, p) == (if classic { "" } else { "update" })
+            h.ask_for(.DismissUpdate, 0)
+            show_once(mut h, mut p)
+            assert banner_of(h, p) == "motion" && p.next < 0.0
+            let place = p.area_of(if yes { "motion/yes" } else { "motion/no" })
+            let (x, y) = (place.x + 9.0, place.y + 9.0)
+            p.happen(.MouseDown { button: .Left, x, y, double: false, held: abdm.pane.Held {} })
+            p.happen(.MouseUp { button: .Left, x, y })
+            show_once(mut h, mut p)
+            show_once(mut h, mut p)
+            assert banner_of(h, p).is_empty() && !h.offers_motion
+            assert h.prefs.settings.app.animations == (if yes { abdm.settings.Animations.Full } else { abdm.settings.Animations.Windows })
+            assert h.asks.len() == 1 && h.asks[0] is .Save { .. }
+        }
+    }
+}

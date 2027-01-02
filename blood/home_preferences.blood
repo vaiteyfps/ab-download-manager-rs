@@ -69,6 +69,11 @@ pub struct Preferences {
     pub progress: f64 = -1.0
     pub browser: str = "Turned off."
     pub ready: bool = false
+    /// Where the light behind the chosen section has just been.
+    light_at: f64 = -1.0
+    /// The two lights on the panel of the app itself, while it is there.
+    wash: abdm.pieces.Wash = abdm.pieces.Wash {}
+    wash_2: abdm.pieces.Wash = abdm.pieces.Wash {}
 }
 
 pub fn Preferences.keep(mut page: Preferences, move settings: abdm.settings.Settings) {

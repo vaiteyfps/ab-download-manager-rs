@@ -1,0 +1,117 @@
+/// What fills a bar while something arrives: light runs along it all the time. So it is painted in one go, pixel by pixel.
+namespace abdm.home
+
+/// `under` with `a` (0 to 256) of another colour on it.
+priv fn laid_on(under: u32, over: u32, a: u32) -> u32 {
+    let b = 256 - a
+    let red_blue = ((under & 0xFF_00FF) * b + (over & 0xFF_00FF) * a + 0x80_0080) >> 8 & 0xFF_00FF
+    let green = ((under & 0xFF00) * b + (over & 0xFF00) * a + 0x8000) >> 8 & 0xFF00
+    0xFF00_0000 | red_blue | green
+}
+
+/// Its colours go from `first` to `last` over the length `span`. `polish` lies on it from above to below. The light that runs along it
+/// begins at `light` and is `wide`, and the last piece (`bright`) gets brighter up to its end. All of them in logical pixels.
+struct Run { first: u32, last: u32, span: f64, polish: Vec<(f64, u32)>, light: f64, wide: f64, strength: f64, bright: f64, end: f64 }
+
+/// What makes a thin bar look round.
+priv fn round_polish() -> Vec<(f64, u32)> { [(0.0, 0x4DFFFFFF), (0.45, 0x12FFFFFF), (0.55, 0x00000000), (1.0, 0x24000000)] }
+
+/// How much of a pixel is in a shape with round ends. `x` and `y` are from its middle.
+priv fn in_pill(x: f64, y: f64, half_w: f64, half_h: f64) -> f64 {
+    let (right, down) = (std.f64.max(std.f64.abs(x) - half_w + half_h, 0.0), y)
+    std.f64.clamp(0.5 + half_h - std.f64.sqrt(right * right + down * down), 0.0, 1.0)
+}
+
+/// Paint this part of it. `shape` has round ends, and `long` is how far it is filled.
+priv fn paint_run(mut c: abdm.paint.Canvas, shape: abdm.paint.Rect, part: abdm.paint.Rect, long: f64, run: Run) {
+    let tag = abdm.paint.tagged(abdm.paint.tagged(run.first.to_u64(), run.last.to_u64()), std.f64.to_bits(run.span))
+    let parts = c.parts(c.snapped(part), tag)
+    if parts.is_empty() { return }
+    let s = c.snapped(shape)
+    let (half_w, half_h, left) = ((s.2 - s.0).to_f64() / 2.0, (s.3 - s.1).to_f64() / 2.0, shape.x * c.scale)
+    let edge = half_h.to_i64() + 2
+    for k in parts {
+        // The colour of each column with its light.
+        let (colours, lights): (Vec<u32>, Vec<u32>) = (Vec.with_capacity<u32>((k.2 - k.0).to_u64()), Vec.with_capacity<u32>((k.2 - k.0).to_u64()))
+        for x in k.0..k.2 {
+            let at = (x.to_f64() + 0.5 - left) / c.scale
+            colours.push(abdm.paint.mix(run.first, run.last, std.f64.clamp(at / run.span, 0.0, 1.0)))
+            let (along, near) = ((at - run.light) / run.wide, 1.0 - (long - at) / std.f64.max(run.bright, 0.001))
+            let runs = if along > 0.0 && along < 1.0 { run.strength * (1.0 - std.f64.abs(2.0 * along - 1.0)) } else { 0.0 }
+            lights.push(((1.0 - (1.0 - runs) * (1.0 - run.end * std.f64.clamp(near, 0.0, 1.0))) * 256.0 + 0.5).to_u32())
+        }
+        for y in k.1..k.3 {
+            let (row, down) = (y.to_u64() * c.w, (y - s.1).to_f64() + 0.5 - half_h)
+            let polish = abdm.paint.colour_at(run.polish, (down + half_h) / (2.0 * half_h))
+            let shine = (abdm.paint.alpha_of(polish) * 256.0 + 0.5).to_u32()
+            for x in k.0..k.2 {
+                let i = (x - k.0).to_u64()
+                let colour = laid_on(laid_on(colours[i], polish, shine), 0xFFFFFFFF, lights[i])
+                let cover = if x - s.0 >= edge && s.2 - x > edge { c.opacity } else { c.opacity * in_pill((x - s.0).to_f64() + 0.5 - half_w, down, half_w, half_h) }
+                if cover >= 1.0 { c.px[row + x.to_u64()] = colour } else if cover > 0.0 { c.dot(row + x.to_u64(), colour, cover) }
+            }
+        }
+    }
+}
+
+/// A bar that is filled up to `long`. While it is `moving`, its head is bright. Light can run along it, too: `phase` is where that is,
+/// from 0 to 1. Up to `settled` the bar stays the same for a while.
+priv fn show_run(mut p: abdm.pane.Pane, bar: abdm.paint.Rect, long: f64, settled: f64, moving: bool, phase: f64, colours: (u32, u32)) {
+    let light = phase * (long + 96.0) - 96.0
+    let run = Run { first: colours.0, last: colours.1, span: settled + 36.0, polish: round_polish(), light, wide: 96.0, strength: if phase > 0.0 { 0.4 } else { 0.0 }, bright: std.f64.min(long, 34.0), end: if moving { 0.45 * std.f64.min(1.0, long / 90.0) } else { 0.0 } }
+    let (fill, k) = (abdm.paint.rect(bar.x, bar.y, long, bar.h), p.canvas.scale)
+    // Where its light is, it is painted again.
+    if phase > 0.0 { note(mut p.canvas, fill.meet(abdm.paint.rect(bar.x + light, bar.y, 96.0, bar.h)), std.f64.to_bits(light * k)) }
+    note(mut p.canvas, abdm.paint.rect(fill.right() - run.bright, bar.y, run.bright, bar.h), std.f64.to_bits(long * k))
+    if settled > 0.0 { paint_run(mut p.canvas, fill_of(fill, settled), abdm.paint.rect(bar.x, bar.y, settled, bar.h), long, run) }
+    paint_run(mut p.canvas, fill, abdm.paint.rect(bar.x + settled, bar.y, long - settled, bar.h), long, run)
+}
+/// Its right end is so far away from what is settled that nothing of it can be seen there.
+priv fn fill_of(fill: abdm.paint.Rect, settled: f64) -> abdm.paint.Rect { abdm.paint.rect(fill.x, fill.y, settled + 24.0, fill.h) }
+
+/// Say that something changes here, which is painted with something else.
+priv fn note(mut c: abdm.paint.Canvas, place: abdm.paint.Rect, tag: u64) { let s = c.snapped(place); let _ = c.notes(s.0, s.1, s.2 - s.0, s.3 - s.1, tag) }
+
+/// Up to where a bar of this length stays the same for a while. So far from its end, neither its glow nor its corners can be seen.
+priv fn settled_part(long: f64) -> f64 { std.f64.max(std.f64.floor((long - 24.0) / 12.0) * 12.0, 0.0) }
+
+/// The same as `p.bar` for a download that runs. Only its head and the light that runs along it are painted again at each step.
+fn running_bar(mut p: abdm.pane.Pane, id: str, area: abdm.paint.Rect, value: f64, state: abdm.state.State) {
+    if value <= 0.0 || state != .Running { p.bar(id, area, value, state); return }
+    let th = p.theme
+    let shown = p.go("$id/shown", std.f64.min(value, 1.0), 480.0, .Out)
+    let long = std.f64.max(area.h, std.f64.floor(area.w * shown * 2.0 + 0.5) / 2.0)
+    let settled = settled_part(long)
+    p.canvas.fill_plain(area, area.h / 2.0, th.surface_3)
+    p.canvas.fill(area, area.h / 2.0, .Linear { angle: 180.0, stops: [(0.0, if th.dark { 0x4D000000 } else { 0x1A000000 }), (0.7, 0x00000000)] })
+    let (glow, around) = (abdm.paint.with_alpha(th.accent, if th.dark { 0.7 } else { 0.4 }), abdm.paint.rect(area.x - 30.0, area.y - 30.0, area.w + 60.0, area.h + 60.0))
+    if settled > 0.0 {
+        let old = p.canvas.clip_to(abdm.paint.rect(around.x, around.y, settled + 30.0, around.h))
+        p.canvas.shadow(abdm.paint.rect(area.x, area.y, settled + 24.0, area.h), 12.0, glow)
+        p.canvas.unclip(old)
+    }
+    let old = p.canvas.clip_to(if settled > 0.0 { abdm.paint.rect(area.x + settled, around.y, around.right() - area.x - settled, around.h) } else { around })
+    p.canvas.shadow(abdm.paint.rect(area.x, area.y, long, area.h), 12.0, glow)
+    p.canvas.unclip(old)
+    show_run(mut p, area, long, settled, true, if value > 0.01 { p.wave(1800.0) } else { 0.0 }, (th.accent, th.accent_2))
+    let lamp = abdm.paint.rect(area.x + std.f64.clamp(long - 6.0, 0.0, area.w - 6.0), area.y + (area.h - 10.0) / 2.0, 10.0, 10.0)
+    p.canvas.shadow(lamp, 14.0, th.accent_2)
+    p.canvas.fill_plain(lamp, 5.0, 0xFFFFFFFF)
+}
+
+test "what fills a bar has round ends, its colours, and light that runs along it" {
+    let (c, bar) = (abdm.paint.canvas(140, 20, 1.0), abdm.paint.rect(10.0, 5.0, 100.0, 10.0))
+    let run = Run { first: 0xFF800000, last: 0xFF000080, span: 100.0, polish: [(0.0, 0x00FFFFFF), (1.0, 0x00FFFFFF)], light: 40.0, wide: 20.0, strength: 0.5, bright: 10.0, end: 0.0 }
+    paint_run(mut c, bar, bar, 100.0, run)
+    let row: Vec<u32> = []
+    for x in 0..140u64 { row.push(c.px[8 * 140 + x] >> 16 & 255) }
+    assert c.px[8 * 140 + 9] == 0xFF000000 && c.px[8 * 140 + 110] == 0xFF000000 && c.px[4 * 140 + 50] == 0xFF000000
+    // The corners are open.
+    assert c.px[5 * 140 + 10] >> 16 & 255 < 20 && c.px[5 * 140 + 30] >> 16 & 255 > 60
+    assert row[20] > row[45] && row[60] > row[45] && row[100] < 20
+    // Two parts of it give the same picture as all of it.
+    let d = abdm.paint.canvas(140, 20, 1.0)
+    paint_run(mut d, abdm.paint.rect(10.0, 5.0, 84.0, 10.0), abdm.paint.rect(10.0, 5.0, 60.0, 10.0), 100.0, run)
+    paint_run(mut d, bar, abdm.paint.rect(70.0, 5.0, 40.0, 10.0), 100.0, run)
+    assert c.px == d.px
+}

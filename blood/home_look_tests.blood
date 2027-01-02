@@ -1,0 +1,128 @@
+/// What is open moves to its place, and then rests.
+namespace abdm.home
+
+priv fn picture(mut h: Home, mut p: abdm.pane.Pane, ms: f64) needs { abdm.letters.Gdi, std.sys.Clock } {
+    p.begin(ms)
+    h.show(mut p)
+    p.end()
+}
+
+/// Draw it for as long as something moves. How long that took.
+priv fn settle(mut h: Home, mut p: abdm.pane.Pane) -> f64 needs { abdm.letters.Gdi, std.sys.Clock } {
+    let (from, pictures) = (p.now + 1.0, 0u64)
+    picture(mut h, mut p, from)
+    while p.next >= 0.0 && pictures < 400 {
+        pictures += 1
+        picture(mut h, mut p, p.now + std.f64.max(p.next, 16.0))
+    }
+    assert p.next < 0.0
+    p.now - from
+}
+
+priv fn full_home(theme: abdm.settings.Theme) -> Home needs { std.sys.Clock } {
+    let finished = abdm.state.sample()
+    finished.status = .Completed
+    let failed = abdm.state.sample()
+    failed.id = 2
+    failed.status = .Error
+    let plan = abdm.queue.new(0, "Main", 1)
+    plan.schedule.start_enabled = true
+    let h = home(abdm.listing.new(abdm.listing.View {}, [finished, failed], [plan, abdm.queue.new(1, "Other", 2)], []))
+    h.prefs.settings.app.theme = theme
+    h
+}
+
+test "every open page rests in every theme, and sooner if it is to be calm" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        let sections: Vec<Section> = [.General, .Folders, .Downloads, .Speed, .Connection, .Video, .Browser, .Updates]
+        for theme in [abdm.settings.Theme.Dark, .Light, .Oled, .Blood, .Classic] { for calm in [false, true] {
+            let p = abdm.pane.pane(1100.0, 760.0, 1.0, abdm.theme.styled(theme != .Light, abdm.settings.Behavior { theme }))
+            defer { p.letters.end() }
+            p.calm = calm
+            p.canvas.look()
+            let (h, longest) = (full_home(theme), if calm { 500.0f64 } else { 1500.0 })
+            let _ = settle(mut h, mut p)
+            h.open_menu(mut p, .Theme, 800.0, 540.0)
+            assert settle(mut h, mut p) <= longest
+            h.put_question(Question { title: "Delete?", text: "Choose.", no: "Cancel", yes: "Delete", option: "Also remove the file", danger: true })
+            assert settle(mut h, mut p) <= longest
+            h.is_asking = false
+            for id in [1u64, 2] {
+                h.open_details(.Some(id))
+                assert settle(mut h, mut p) <= longest
+            }
+            h.open_details(.None)
+            // (The mark in the rail glides to another page.)
+            h.page = .Schedule
+            assert settle(mut h, mut p) <= 1500.0
+            h.schedule.choose(1)
+            assert settle(mut h, mut p) <= longest
+            h.page = .Settings
+            assert settle(mut h, mut p) <= 1500.0
+            for section in sections {
+                h.prefs.choose(section)
+                assert settle(mut h, mut p) <= longest
+            }
+        } }
+    }
+}
+
+test "the time of a short message begins anew when the mouse has gone" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        let p = abdm.pane.pane(1100.0, 760.0, 1.0, abdm.theme.dark())
+        defer { p.letters.end() }
+        let h = full_home(.Dark)
+        let _ = settle(mut h, mut p)
+        picture(mut h, mut p, 5000.0)
+        h.say(.Check, "Done")
+        picture(mut h, mut p, 5001.0)
+        picture(mut h, mut p, 6000.0)
+        let place = p.area_of("toast")
+        assert place.w > 0.0
+        p.happen(.MouseMoved { x: place.x + 20.0, y: place.y + 10.0 })
+        // It rests under the mouse, for as long as that stays.
+        picture(mut h, mut p, 6001.0)
+        let _ = settle(mut h, mut p)
+        picture(mut h, mut p, 60_000.0)
+        assert p.area_of("toast").w > 0.0
+        p.happen(.MouseLeft)
+        picture(mut h, mut p, 60_001.0)
+        picture(mut h, mut p, 62_000.0)
+        assert p.area_of("toast").w > 0.0
+        picture(mut h, mut p, 66_500.0)
+        let _ = settle(mut h, mut p)
+        assert p.area_of("toast").w <= 0.0
+    }
+}
+
+test "a scroll bar is brighter for a moment when something has scrolled" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        let p = abdm.pane.pane(940.0, 580.0, 1.0, abdm.theme.dark())
+        defer { p.letters.end() }
+        let h = full_home(.Dark)
+        h.page = .Settings
+        let _ = settle(mut h, mut p)
+        p.happen(.Wheel { x: 600.0, y: 300.0, by: -1.0, sideways: 0.0 })
+        let time = settle(mut h, mut p)
+        assert p.scroll_place("settings") > 0.0 && time >= 900.0 && time < 1500.0
+    }
+}
+
+/// Both kinds of short message, a while after they came: to look at, in the folder that `abdm.bitmap.keep` writes to.
+test "short messages in every theme" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.letters.Gdi } {
+        for theme in [abdm.settings.Theme.Dark, .Light, .Oled, .Blood, .Classic] {
+            let p = abdm.pane.pane(1100.0, 760.0, 1.5, abdm.theme.styled(theme != .Light, abdm.settings.Behavior { theme }))
+            defer { p.letters.end() }
+            let h = full_home(theme)
+            let _ = settle(mut h, mut p)
+            for bad in [false, true] {
+                if bad { h.complain("A category needs a name.") } else { h.say(.CheckCircle, "Video downloads are ready") }
+                let start = p.now + 1.0
+                for ms in [0.0f64, 60.0, 120.0, 180.0, 400.0, 800.0, 1400.0] { picture(mut h, mut p, start + ms) }
+                assert p.area_of("toast").w > 100.0
+                abdm.bitmap.keep("toast-$theme-$bad", p)
+            }
+        }
+    }
+}

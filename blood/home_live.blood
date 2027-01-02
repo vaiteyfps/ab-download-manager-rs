@@ -1,6 +1,12 @@
 /// The panel about what is going on: a slim strip while all is quiet, and the speed with its graph while something is downloading.
 namespace abdm.home
 
+/// What comes in at its own moment begins fast, and ends slowly.
+const ARRIVING: abdm.theme.Ease = .Curve { x1: 0.16, y1: 0.84, x2: 0.3, y2: 1.0 }
+
+/// From 0 to 1 once, from the moment on when this is described for the first time. `at_once`: it does not come in, it is there.
+fn coming_in(mut p: abdm.pane.Pane, id: str, time: f64, at_once: bool) -> f64 { p.go_from(id, 0.0, 1.0, if at_once || p.calm { 0.0 } else { time }, ARRIVING) }
+
 priv fn Home.queue_button(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64) needs { abdm.letters.Gdi } {
     let running = match h.list.current_queue() { .Some(q) => q.active, .None => false }
     let (text, glyph): (str, abdm.icons.Glyph) = if running { ("Stop queue", .ListStop) } else { ("Start queue", .ListPlay) }
@@ -20,60 +26,84 @@ fn Home.add_button(mut h: Home, mut p: abdm.pane.Pane, id: str, x: f64, y: f64) 
 /// Returns how high it is now.
 fn Home.show_live(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) -> f64 needs { abdm.letters.Gdi } {
     let (th, active) = (p.theme, h.totals.is_active())
-    let high = p.go("live/h", if active { 196.0 } else { 72.0 }, 420.0, .Glide)
-    let lit = p.fade("live/lit", active, 500.0)
+    let high = p.go("live/h", if active { 196.0 } else { 72.0 }, if p.calm { 0.0 } else { abdm.theme.SLOW }, .Glide)
+    // The accent glows in while something is going on.
+    let lit = p.go("live/lit", if active { 1.0 } else { 0.0 }, 500.0, .Linear)
     let area = abdm.paint.rect(x, y, w, high)
-    p.canvas.shadow(abdm.paint.rect(x, y + 6.0, w, high), 28.0, abdm.paint.with_alpha(th.accent, (if th.dark { 0.22 } else { 0.16 }) * lit))
+    p.canvas.shadow(abdm.paint.rect(x, y + 6.0, w, high), 28.0, abdm.paint.with_alpha(th.accent, (if th.dark { 0.2 } else { 0.15 }) * lit))
     p.canvas.fill_plain(area, 20.0, th.surface)
-    if lit <= 0.0 { h.live_panel = .None }
-    else if h.lights.is_some() && h.live_panel.is_none() { h.live_panel = .Some(abdm.lights.panel(th, p.canvas.scale)) }
+    let look = (th.surface, th.accent, p.canvas.scale)
+    if lit <= 0.0 || th.oled || th.classic { h.live_panel = .None }
+    else if h.live_panel.is_none() || h.panel_for != look { h.live_panel = .Some(abdm.lights.panel(th, p.canvas.scale)); h.panel_for = look }
     if h.live_panel is .Some(panel) {
         let old = p.canvas.opacity
-        p.canvas.opacity = old * lit
+        p.canvas.opacity = old * abdm.theme.eased(.Out, lit)
         p.canvas.show_round(panel, area, 20.0)
         p.canvas.opacity = old
     }
-    p.canvas.border(area, 20.0, 1.0, abdm.paint.mix(th.line, th.line_2, lit))
     let old = p.canvas.clip_to(area)
+    let opacity = p.canvas.opacity
     if active { h.show_running(mut p, x, y, w) } else { h.show_quiet(mut p, x, y, w) }
+    p.canvas.opacity = opacity
+    if active && h.totals.progress() is .Some(part) { h.show_whole(mut p, abdm.paint.rect(x + 24.0, area.bottom() - 4.0, w - 48.0, 3.0), part) }
     p.canvas.unclip(old)
+    abdm.compact.edge(mut p, area, 20.0, abdm.paint.mix(th.line, th.line_2, lit))
+    // The upper edge catches the light, right below the border.
+    let hair = 1.0 / p.canvas.scale
+    if th.dark { p.canvas.fill(abdm.paint.rect(x + 20.0, y + 1.0 - hair, w - 40.0, hair), 0.0, .Linear { angle: 90.0, stops: [(0.0, 0x00FFFFFF), (0.24, 0x3DFFFFFF), (0.7, 0x3DFFFFFF), (1.0, 0x00FFFFFF)] }) }
     high
 }
 
 priv fn Home.show_quiet(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) needs { abdm.letters.Gdi } {
     let (th, done) = (p.theme, h.totals.all_done())
-    let tile = abdm.paint.rect(x + 16.0, y + 16.0, 40.0, 40.0)
-    p.canvas.fill_plain(tile, 13.0, abdm.paint.with_alpha(if done { th.good } else { th.accent }, if th.dark { 0.16 } else { 0.1 }))
-    p.icon_in(if done { .CheckCircle } else { .Download }, 20.0, tile, if done { th.good } else { th.accent_ink })
+    // It only comes in when something has just come to its end.
+    let here = coming_in(mut p, "live/quiet", abdm.theme.SLOW, !h.has_ended)
+    p.canvas.opacity *= std.f64.min(1.0, 1.7 * here)
+    let (middle, tint) = ((x + 36.0, y + 36.0), if done { th.good } else { th.accent })
+    let size = 40.0 * (0.7 + 0.3 * here)
+    let tile = abdm.paint.rect(middle.0 - size / 2.0, middle.1 - size / 2.0, size, size)
+    let (first, last, edge, light): (f64, f64, f64, f64) = if th.dark { (0.26, 0.1, 0.26, 0.13) } else { (0.16, 0.07, 0.2, 0.55) }
+    p.canvas.fill(tile, 13.0, .Linear { angle: 150.0, stops: [(0.0, abdm.paint.with_alpha(tint, first)), (1.0, abdm.paint.with_alpha(tint, last))] })
+    abdm.compact.edge(mut p, tile, 13.0, abdm.paint.with_alpha(tint, edge))
+    p.canvas.fill(tile.inset(1.0), 12.0, .Linear { angle: 180.0, stops: [(0.0, abdm.paint.with_alpha(0xFFFFFFFF, light)), (0.52, 0x00FFFFFF)] })
+    p.icon(if done { .CheckCircle } else { .Download }, 20.0, middle.0 - 10.0, middle.1 - 10.0, if done { th.good } else { th.accent_ink })
+    if h.has_ended && done { abdm.shine.ripple(mut p, "live/ripple", middle.0, middle.1, 34.0, 66.0, 150.0, th.good) }
     let add = p.button_width("Add download", .Plus, .Primary)
     let queue = h.queue_button_width(mut p)
-    let _ = h.add_button(mut p, "add", x + w - 16.0 - add, y + 16.0)
     h.queue_button(mut p, x + w - 30.0 - add - queue, y + 16.0)
+    let _ = h.add_button(mut p, "add", x + w - 16.0 - add, y + 16.0)
     let room = w - 30.0 - add - queue - 14.0 - 70.0
     p.line(h.totals.headline(), abdm.letters.body().sized(15.0).weighing(600), abdm.paint.rect(x + 70.0, y + 17.0, room, 20.0), .Left, th.text)
     let text = if h.note.len() > 0 { "${h.totals.summary()}  ·  ${h.note}" } else { h.totals.summary() }
     p.line(text, abdm.letters.small(), abdm.paint.rect(x + 70.0, y + 39.0, room, 16.0), .Left, th.muted)
 }
 
+/// A speed in its unit: as a whole number, whether the last digit of that comes after a point, and the unit.
+fn in_unit(bytes: f64) -> (u64, bool, str) {
+    let (amount, unit): (f64, str) = if bytes < 1024.0 { (bytes, "B/s") } else if bytes < 1048576.0 { (bytes / 1024.0, "KB/s") } else if bytes < 1073741824.0 { (bytes / 1048576.0, "MB/s") } else { (bytes / 1073741824.0, "GB/s") }
+    let fine = amount < 99.95
+    ((if fine { amount * 10.0 } else { amount } + 0.5).to_u64(), fine, unit)
+}
+
 priv fn Home.show_running(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w: f64) needs { abdm.letters.Gdi } {
-    let th = p.theme
-    p.canvas.fill_plain(abdm.paint.rect(x + 24.0, y + 23.3, 8.0, 8.0), 4.0, abdm.paint.with_alpha(th.good, 1.0 - 0.65 * p.pulse(1600.0)))
+    let (th, fresh, before) = (p.theme, h.is_fresh(p), p.canvas.opacity)
+    p.canvas.opacity = before * std.f64.min(1.0, 1.7 * coming_in(mut p, "live/running", abdm.theme.SLOW, fresh))
+    abdm.shine.beat(mut p, "live/beat", x + 24.0, y + 23.3, 8.0, if h.totals.running > 0 { th.good } else { th.caution }, h.totals.running > 0)
     p.write(h.totals.headline(), abdm.letters.Font { size: 11.0, weight: 700, spacing: 1.3 }, x + 41.0, y + 20.0, th.accent_2)
-    // The number runs up and down to the speed of the moment. It runs in bytes and finds its unit on the way, or it would run
-    // through hundreds of MB/s when 900 KB/s become 1 MB/s.
-    let speed = p.go("live/speed", h.totals.speed.to_f64(), 500.0, .Out)
-    let (amount, unit): (f64, str) = if speed < 1024.0 { (speed, "B/s") } else if speed < 1048576.0 { (speed / 1024.0, "KB/s") } else if speed < 1073741824.0 { (speed / 1048576.0, "MB/s") } else { (speed / 1073741824.0, "GB/s") }
-    let number = abdm.words.fixed(amount, if amount < 100.0 { 1 } else { 0 })
-    let font = abdm.letters.Font { face: .Number, size: 44.0, weight: 700 }
-    p.write(number, font, x + 24.0, y + 34.6, th.text)
-    let after = x + 24.0 + p.letters.width(number, font) + 8.0
-    p.write(unit, abdm.letters.display(18.0, 600), after, y + 60.2, th.muted)
+    // The speed of the moment. It changes once a second, like the graph beside it.
+    let (number, fine, unit) = in_unit(if h.speeds.newest() > 0.0 { h.speeds.newest() * 1024.0 } else { h.totals.speed.to_f64() })
+    let after = x + 32.0 + h.speed_digits.show(mut p, "live/speed", x + 24.0, y + 34.6, number, fine, abdm.letters.Font { face: .Number, size: 44.0, weight: 700 }, th.text, fresh)
+    let named = p.go_from("live/unit/$unit", 0.0, 1.0, if fresh || p.calm { 0.0 } else { abdm.theme.SLOW }, .Out)
+    let opacity = p.canvas.opacity
+    p.canvas.opacity = opacity * (0.4 + 0.6 * named)
+    p.write(unit, abdm.letters.display(18.0, 600), after, y + 61.0, th.muted)
+    p.canvas.opacity = opacity
 
     let add = p.button_width("Add download", .Plus, .Primary)
     let queue = h.queue_button_width(mut p)
     let pause = p.button_width("Pause all", .Pause, .Plain)
     let left = std.f64.max(420.0, add + queue + pause + 20.0)
-    p.line(h.totals.left(), abdm.letters.body(), abdm.paint.rect(x + 24.0, y + 93.1, left, 17.3), .Left, th.muted)
+    p.line(h.totals.left(), abdm.letters.body(), abdm.paint.rect(x + 24.0, y + 93.7, left, 17.3), .Left, th.muted)
     let _ = h.add_button(mut p, "add", x + 24.0, y + 136.0)
     h.queue_button(mut p, x + 34.0 + add, y + 136.0)
     if p.button("pause all", abdm.paint.rect(x + 44.0 + add + queue, y + 136.0, pause, 40.0), "Pause all", .Pause, .Plain, true) { h.ask_for(.PauseAll, 0) }
@@ -90,23 +120,19 @@ priv fn Home.show_running(mut h: Home, mut p: abdm.pane.Pane, x: f64, y: f64, w:
     h.show_graph(mut p, abdm.paint.rect(from, y + 36.0, room, 160.0))
 }
 
-/// The speed of the last minute. The curve glides to the left as time goes by.
-priv fn Home.show_graph(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect) {
-    let th = p.theme
-    let glide = p.go("graph/head", h.speeds.now.to_f64(), 1000.0, .Linear)
-    // It moves a few pixels a second. More steps than this cannot be seen.
-    let head = std.f64.floor(glide * 30.0) / 30.0
-    let top = p.go("graph/top", h.speeds.top(), 700.0, .Out)
-    let newest = p.go("graph/newest", h.speeds.newest(), 1000.0, .Linear)
-    // Room for the glow at the top, and for the dot at the right and at the bottom.
-    let plot = abdm.paint.rect(area.x, area.y + 14.0, area.w - 16.0, area.h - 22.0)
-    let line = h.speeds.curve()
-    p.canvas.graph_area(plot, line, head - 60.0, head, top, abdm.paint.mix(th.surface, th.accent, if th.dark { 0.42 } else { 0.3 }), th.surface)
-    for i in 0..3u32 { p.canvas.fill_plain(abdm.paint.rect(area.x, plot.y + i.to_f64() * plot.h / 3.0, area.w, 1.0), 0.0, th.line) }
-    p.canvas.graph_line(plot, line, head - 60.0, head, top, 2.5, th.accent, th.accent_2)
-    let y = plot.y + plot.h * (1.0 - std.f64.clamp(newest / std.f64.max(top, 0.0001), 0.0, 1.0))
-    let dot = abdm.paint.rect(plot.right() - 5.0, std.f64.floor(y * 2.0 + 0.5) / 2.0 - 5.0, 10.0, 10.0)
-    p.canvas.shadow(dot, 14.0, th.accent_2)
-    p.canvas.fill_plain(dot, 5.0, 0xFFFFFFFF)
-    p.canvas.border(dot, 5.0, 2.5, th.accent_2)
+/// How much of everything that runs is there: a thin line at the lower edge of the panel.
+priv fn Home.show_whole(h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect, part: f64) {
+    let (th, moving) = (p.theme, h.totals.running > 0)
+    let shown = p.go("live/whole", std.f64.clamp(part, 0.0, 1.0), 480.0, .Out)
+    p.canvas.fill_plain(area, 1.5, abdm.paint.with_alpha(th.text, 0.08))
+    let long = std.f64.max(area.h, std.f64.floor(area.w * shown * 2.0 + 0.5) / 2.0)
+    // No light runs along it, as on the bars below: nobody would see it on so thin a line, but it would be painted again each time.
+    show_run(mut p, area, long, settled_part(long), moving, 0.0, (th.accent, th.accent_2))
+}
+
+test "a speed has three digits at most, or four of them without a point" {
+    for (bytes, number, fine, name) in [(0.0f64, 0u64, true, "B/s"), (1023.0, 1023, false, "B/s"), (1024.0, 10, true, "KB/s"), (102_297.0, 999, true, "KB/s"), (102_400.0, 100, false, "KB/s"), (2_200_000.0, 21, true, "MB/s"), (5_368_709_120.0, 50, true, "GB/s")] {
+        let (digits, has_point, unit) = in_unit(bytes)
+        assert digits == number && has_point == fine && unit == name
+    }
 }

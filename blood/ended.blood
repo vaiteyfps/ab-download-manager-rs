@@ -15,7 +15,7 @@ pub enum Wish {
 // -------------------------------------------------------------- "Download Completed"
 
 pub const DONE_WIDTH: f64 = 450.0
-pub const DONE_HEIGHT: f64 = 158.0
+pub const DONE_HEIGHT: f64 = 160.0
 
 /// The line under the name: what came of extracting the file, or else of the virus scan.
 @derive(Eq, std.Show)
@@ -65,8 +65,8 @@ struct Slide { is_there: bool = false, had_mouse: bool = false, since: f64 = -1.
 const REST: f64 = 1200.0
 
 priv fn Slide.show(mut s: Slide, mut p: abdm.pane.Pane, text: str, room: abdm.paint.Rect) needs { abdm.letters.Gdi } {
-    let (font, ink) = (abdm.compact.body(), abdm.compact.of(p).text)
-    let whole = p.letters.width(text, font)
+    let (font, ink) = (abdm.compact.body(), abdm.compact.of(p).strong)
+    let whole = abdm.compact.words(mut p, text, font)
     p.region("slide", room)
     let has_mouse = p.hover("slide")
     if (!s.is_there || (has_mouse && !s.had_mouse && s.since < 0.0)) && whole > room.w && !p.calm { s.since = p.now }
@@ -87,41 +87,63 @@ priv fn Slide.show(mut s: Slide, mut p: abdm.pane.Pane, text: str, room: abdm.pa
 
 pub fn Completed.show(mut w: Completed, mut p: abdm.pane.Pane) -> abdm.small.Reply needs { abdm.letters.Gdi } {
     let reply = abdm.compact.frame(mut p, w.title(), false, false)
-    let (c, body, strong) = (abdm.compact.of(p), abdm.compact.body(), abdm.compact.heading().weighing(700))
+    let c = abdm.compact.of(p)
+    // The file lands with a little bounce, and sparks fly out of it.
+    let here = abdm.shine.landing(mut p, "tile", 0.0)
+    abdm.shine.ripple(mut p, "ripple", 45.0, 69.0, 44.0, 96.0, 150.0, c.good)
+    abdm.shine.sparks(mut p, "sparks", 45.0, 69.0, 58.0, [c.good, c.blue, c.violet, c.caution])
+    let (size, old) = (52.0 * (0.55 + 0.45 * here), p.canvas.opacity)
+    p.canvas.opacity = old * std.f64.clamp(here, 0.0, 1.0)
+    abdm.shine.tile(mut p, w.kind, 45.0 - size / 2.0, 69.0 - size / 2.0, size)
+    p.canvas.opacity = old
+    // The words stand in the middle beside it.
     let has_note = !w.note.text.is_empty()
-    let (top, high) = (abdm.compact.TITLE + 8.0, if has_note { 63.0f64 } else { 48.0 })
-    // The icon and the size.
-    let left = std.f64.max(p.letters.width(w.size, body), 24.0)
-    let y = top + (high - 28.0 - body.height()) / 2.0
-    p.icon(abdm.compact.glyph(w.kind), 24.0, 16.0 + (left - 24.0) / 2.0, y, c.text)
-    p.line(w.size, body, abdm.paint.rect(16.0, y + 28.0, left + 0.5, body.height()), .Middle, c.text)
+    let (x, room) = (88.0f64, p.w - 106.0)
+    let y = 38.0 + (62.0 - if has_note { 56.0 } else { 41.0 }) / 2.0
     // The tick is drawn like with a pen, from its left end to its right one.
-    let (x, room) = (left + 32.0, p.w - left - 48.0)
-    let drawn = abdm.theme.eased(.Sine, (p.go_from("drawn", 0.0, 480.0, 480.0, .Linear) - 120.0) / abdm.theme.SLOW)
-    let old = p.canvas.clip_to(abdm.paint.rect(x, top, 24.0 * drawn, 24.0))
-    p.icon(.CompactCheck, 24.0, x, top, c.good)
-    p.canvas.unclip(old)
-    p.line("Download Completed", strong, abdm.paint.rect(x + 28.0, top, room - 28.0, 24.0), .Left, c.good)
-    let name = w.name.clone()
-    w.slide.show(mut p, name, abdm.paint.rect(x, top + 32.0, room, 16.0))
+    let disc = 20.0 * abdm.shine.landing(mut p, "disc", 90.0)
+    p.canvas.fill(abdm.paint.rect(x + 10.0 - disc / 2.0, y + 10.0 - disc / 2.0, disc, disc), disc / 2.0, .Linear { angle: 160.0, stops: [(0.0, abdm.pane.brighter(c.good, 0.15)), (1.0, abdm.pane.brighter(c.good, -0.2))] })
+    let drawn = abdm.shine.once(mut p, "drawn", 300.0, abdm.theme.SLOW, .Curve { x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 })
+    let clip = p.canvas.clip_to(abdm.paint.rect(x, y, 20.0 * drawn, 20.0))
+    p.icon(.CompactCheck, 16.0, x + 2.0, y + 2.0, 0xFFFFFFFF)
+    p.canvas.unclip(clip)
+    // The size, as wide as it has to be.
+    let (font, a) = (abdm.compact.body().sized(11.0).weighing(600), abdm.compact.arriving(mut p, "size", 200.0))
+    let wide = abdm.compact.words(mut p, w.size, font) + 18.0
+    let pill = abdm.paint.rect(x + room - wide + a.off(10.0), y + 0.5, wide, 19.0)
+    p.canvas.fill_plain(pill, 9.5, c.track)
+    p.line(w.size, font, abdm.paint.rect(pill.x + 9.0, pill.y, wide, pill.h), .Left, c.strong)
+    abdm.compact.arrived(mut p, a)
+    let a = abdm.compact.arriving(mut p, "title", 60.0)
+    p.line("Download Completed", abdm.compact.body().sized(15.0).weighing(700), abdm.paint.rect(x + 28.0 + a.off(-10.0), y, room - 36.0 - wide, 20.0), .Left, c.good)
+    abdm.compact.arrived(mut p, a)
+    let (name, a) = (w.name.clone(), abdm.compact.arriving(mut p, "name", 110.0))
+    w.slide.show(mut p, name, abdm.paint.rect(x + a.off(-10.0), y + 25.0, room, 16.0))
+    abdm.compact.arrived(mut p, a)
     if has_note {
-        let (line, ink) = (abdm.paint.rect(x, top + 48.0, room, 15.0), if w.note.tone == .Plain { c.faded(0.75) } else { c.ink(w.note.tone) })
+        let a = abdm.compact.arriving(mut p, "remark", 160.0)
+        let x = x + a.off(-10.0)
+        let (line, ink) = (abdm.paint.rect(x, y + 41.0, room, 15.0), if w.note.tone == .Plain { c.faded(0.75) } else { c.ink(w.note.tone) })
         let small = abdm.compact.small()
         if w.note.opens { if abdm.compact.link(mut p, "note", line, w.note.text, ink) { w.ask(.ShowExtracted) } }
         else { p.line(w.note.text, small, abdm.paint.rect(x, line.bottom() - small.height(), room, small.height()), .Left, ink) }
+        abdm.compact.arrived(mut p, a)
     }
+    // The bar of the progress window runs full one last time.
+    let full = abdm.shine.once(mut p, "full", 0.0, 700.0, .Curve { x1: 0.3, y1: 0.8, x2: 0.3, y2: 1.0 })
+    p.canvas.fill(abdm.paint.rect(0.0, p.h - abdm.compact.FOOTER - 2.0, p.w * full, 2.0), 0.0, .Linear { angle: 90.0, stops: [(0.0, c.blue), (0.55, c.violet), (1.0, c.good)] })
     // The buttons. Holding the first one down lets the user choose the program.
     let y = abdm.compact.footer(mut p)
-    let look = abdm.compact.ButtonLook {}
+    let (first, plain) = (abdm.compact.ButtonLook { primary: true }, abdm.compact.ButtonLook {})
     let x = 16.0
-    let pressed = abdm.compact.button(mut p, "open", x, y, "Open", look)
+    let pressed = abdm.compact.button(mut p, "open", x, y, "Open", first)
     if w.above.hold(mut p, "open") { w.wish = .Some(.OpenWith) } else if pressed && !w.above.is_over { w.ask(.Open) }
     if pressed { w.above.is_over = false }
-    x += abdm.compact.button_width(mut p, "Open", 24.0) + 8.0
-    if abdm.compact.button(mut p, "folder", x, y, "Open Folder", look) { w.ask(.ShowFolder) }
-    x += abdm.compact.button_width(mut p, "Open Folder", 24.0) + 8.0
-    w.grip(mut p, abdm.paint.rect(x, y, 28.0, 28.0))
-    if abdm.compact.button(mut p, "close", p.w - 16.0 - abdm.compact.button_width(mut p, "Close", 24.0), y, "Close", look) { reply = .No }
+    x += abdm.compact.button_width(mut p, "Open", first) + 8.0
+    if abdm.compact.button(mut p, "folder", x, y, "Open Folder", plain) { w.ask(.ShowFolder) }
+    x += abdm.compact.button_width(mut p, "Open Folder", plain) + 8.0
+    w.grip(mut p, abdm.paint.rect(x, y, abdm.compact.BUTTON, abdm.compact.BUTTON))
+    if abdm.compact.button(mut p, "close", p.w - 16.0 - abdm.compact.button_width(mut p, "Close", plain), y, "Close", plain) { reply = .No }
     if p.take(.Escape).is_some() { reply = .No }
     reply
 }
@@ -134,7 +156,7 @@ priv fn Completed.grip(mut w: Completed, mut p: abdm.pane.Pane, area: abdm.paint
     let (c, id) = (abdm.compact.of(p), "grip")
     p.region_with(id, area, .Grab, false)
     if p.pressed(id) { w.is_pulled = false }
-    abdm.compact.face(mut p, id, area, abdm.paint.plain(c.line), c.surface, abdm.paint.plain(0), p.hover(id), p.held(id))
+    abdm.compact.face(mut p, id, area, abdm.compact.Face { lit: p.hover(id), down: p.held(id) })
     p.icon_in(.CompactDrag, 16.0, area, c.text)
     p.hint(id, "Drag the file to another app")
     let (dx, dy) = p.dragged(id)
@@ -171,40 +193,46 @@ pub fn Failed.report(w: Failed) -> str { "${w.about.title}\n${w.name}\n${w.link}
 pub fn Failed.show(mut w: Failed, mut p: abdm.pane.Pane) -> abdm.small.Reply needs { abdm.letters.Gdi } {
     let reply = abdm.compact.frame(mut p, "Download Error", false, false)
     let (c, body, strong) = (abdm.compact.of(p), abdm.compact.body(), abdm.compact.heading().weighing(700))
-    let words = strong.height() + 4.0 + body.height()
-    let middle = abdm.compact.TITLE + 16.0 + words / 2.0
-    // The icon, with a ring that spreads from it once.
-    let spread = abdm.theme.eased(.Out, (p.go_from("spread", 0.0, 800.0, 800.0, .Linear) - 150.0) / 650.0)
-    if spread < 1.0 {
-        let size = 28.0 + 22.0 * spread
-        p.canvas.border(abdm.paint.rect(32.0 - size / 2.0, middle - size / 2.0, size, size), size / 2.0, 2.0, abdm.paint.with_alpha(c.bad, 0.5 * (1.0 - spread)))
-    }
-    let a = abdm.compact.arriving(mut p, "alarm")
-    p.icon(.CompactInfo, 32.0, 16.0, middle - 16.0, c.bad)
+    // The icon on a tile, with rings that spread from it once.
+    abdm.shine.ripple(mut p, "ring/1", 39.0, 65.0, 40.0, 84.0, 150.0, c.bad)
+    abdm.shine.ripple(mut p, "ring/2", 39.0, 65.0, 40.0, 66.0, 380.0, c.bad)
+    let (here, old) = (abdm.shine.landing(mut p, "alarm", 0.0), p.canvas.opacity)
+    let size = 46.0 * (0.6 + 0.4 * here)
+    let (tile, curve) = (abdm.paint.rect(39.0 - size / 2.0, 65.0 - size / 2.0, size, size), size * 0.28)
+    p.canvas.opacity = old * std.f64.clamp(here * 1.6, 0.0, 1.0)
+    p.canvas.fill(tile, curve, .Linear { angle: 150.0, stops: [(0.0, abdm.paint.with_alpha(c.bad, 0.3)), (1.0, abdm.paint.with_alpha(c.bad, 0.1))] })
+    abdm.compact.edge(mut p, tile, curve, abdm.paint.with_alpha(c.bad, 0.4))
+    p.icon_in(.Alert, 24.0, tile, c.bad)
+    p.canvas.opacity = old
+    // Two lines of 21 and 17 with 4 between them, beside the middle of the tile.
+    let (y, first) = (44.0f64, 25.0f64)
+    let a = abdm.compact.arriving(mut p, "heading", 60.0)
+    p.line(w.about.title, strong, abdm.paint.rect(76.0 + a.off(-10.0), y, p.w - 92.0, 21.0), .Left, c.strong)
     abdm.compact.arrived(mut p, a)
-    let y = middle - words / 2.0
-    p.line(w.about.title, strong, abdm.paint.rect(64.0, y, p.w - 80.0, strong.height()), .Left, c.text)
-    p.line(abdm.words.middle(w.link, LINK_LENGTH), body, abdm.paint.rect(64.0, y + strong.height() + 4.0, p.w - 80.0, body.height()), .Left, c.faded(0.8))
-    let below = middle + words / 2.0 + 8.0
-    abdm.compact.line(mut p, 16.0, below, p.w - 32.0)
+    let a = abdm.compact.arriving(mut p, "link", 110.0)
+    p.line(abdm.words.middle(w.link, LINK_LENGTH), body, abdm.paint.rect(76.0 + a.off(-10.0), y + first, p.w - 92.0, 17.0), .Left, c.faded(0.8))
+    abdm.compact.arrived(mut p, a)
     // What happened, and what to do.
-    let area = abdm.paint.rect(16.0, below + 1.0, p.w - 32.0, p.h - 45.0 - below - 1.0)
-    let (room, first) = (area.w - 26.0, "${w.name}\n\n${w.about.what_happened}")
-    let (h, more) = (p.lines_height(first, body, room), p.lines_height(w.about.what_to_do, body, room))
-    let s = abdm.compact.scroll(mut p, "why", area, 16.0 + h + 8.0 + strong.height() + 2.0 + more, 0.0)
-    let y = s.y + 8.0
-    let _ = p.lines(first, body, area.x + 8.0, y, room, c.text)
+    let a = abdm.compact.arriving(mut p, "about", 90.0)
+    let area = abdm.paint.rect(16.0, 100.0 + a.off(8.0), p.w - 32.0, p.h - abdm.compact.FOOTER - 112.0)
+    abdm.compact.card(mut p, area)
+    let (x, room, first, heading) = (area.x + 14.0, area.w - 32.0, "${w.name}\n\n${w.about.what_happened}", body.weighing(700))
+    let (h, more, line) = (abdm.compact.high_in(mut p, first, body, room), abdm.compact.high_in(mut p, w.about.what_to_do, body, room), abdm.compact.high(heading))
+    let s = abdm.compact.scroll(mut p, "why", area, 24.0 + h + 8.0 + line + 2.0 + more, 0.0)
+    let y = s.y + 12.0
+    abdm.compact.lines(mut p, first, body, x, y, room, c.strong)
     y += h + 8.0
-    p.write("Suggestion:", strong, area.x + 8.0, y, c.good)
-    let _ = p.lines(w.about.what_to_do, body, area.x + 8.0, y + strong.height() + 2.0, room, c.text)
-    abdm.compact.scrolled(mut p, "why", s, 12.0, 0.0)
+    p.write("Suggestion:", heading, x, y, c.good)
+    abdm.compact.lines(mut p, w.about.what_to_do, body, x, y + line + 2.0, room, c.text)
+    abdm.compact.scrolled(mut p, "why", s, 0.0)
+    abdm.compact.arrived(mut p, a)
     // The buttons.
-    let (y, look) = (abdm.compact.footer(mut p), abdm.compact.ButtonLook {})
+    let (y, plain) = (abdm.compact.footer(mut p), abdm.compact.ButtonLook {})
     let way = name_of(w.way_out)
-    if !way.is_empty() && abdm.compact.button(mut p, "act", 16.0, y, way, look) { w.wish = .Some(.Act) }
-    let ok = p.w - 16.0 - abdm.compact.button_width(mut p, "OK", 24.0)
-    if abdm.compact.button(mut p, "copy", ok - 8.0 - abdm.compact.button_width(mut p, "Copy", 24.0), y, "Copy", look) { w.wish = .Some(.Copy) }
-    if abdm.compact.button(mut p, "ok", ok, y, "OK", look) { reply = .No }
+    if !way.is_empty() && abdm.compact.button(mut p, "act", 16.0, y, way, abdm.compact.ButtonLook { primary: true }) { w.wish = .Some(.Act) }
+    let ok = p.w - 16.0 - abdm.compact.button_width(mut p, "OK", plain)
+    if abdm.compact.button(mut p, "copy", ok - 8.0 - abdm.compact.button_width(mut p, "Copy", plain), y, "Copy", plain) { w.wish = .Some(.Copy) }
+    if abdm.compact.button(mut p, "ok", ok, y, "OK", plain) { reply = .No }
     if p.take(.Escape).is_some() { reply = .No }
     reply
 }
@@ -246,14 +274,16 @@ test "the window of a finished download opens the file once" {
             let w = completed(d)
             assert w.title().starts_with("100%-A film")
             assert once(mut p, 0.0, { mut p => w.show(mut p) }) == .None
-            // The long name begins to move.
-            assert once(mut p, 1000.0, { mut p => w.show(mut p) }) == .None && p.next <= 200.0 && p.next > 0.0
+            assert once(mut p, 300.0, { mut p => w.show(mut p) }) == .None
+            abdm.bitmap.keep("completed-lands-$dark", p)
+            // All has landed, and the long name begins to move.
+            assert once(mut p, 1180.0, { mut p => w.show(mut p) }) == .None && p.next == 20.0
             abdm.bitmap.keep("completed-$dark", p)
             let (x, y) = at(mut p, "open")
             p.happen(.MouseDown { button: .Left, x, y, double: false, held: abdm.pane.Held {} })
-            assert once(mut p, 1100.0, { mut p => w.show(mut p) }) == .None
+            assert once(mut p, 1300.0, { mut p => w.show(mut p) }) == .None
             p.happen(.MouseUp { button: .Left, x, y })
-            assert once(mut p, 1200.0, { mut p => w.show(mut p) }) == .None && w.wish == .Some(.Open) && w.is_busy
+            assert once(mut p, 1400.0, { mut p => w.show(mut p) }) == .None && w.wish == .Some(.Open) && w.is_busy
             // Not a second time.
             w.wish = .None
             w.ask(.ShowFolder)
@@ -328,6 +358,34 @@ test "the window of a failure offers what helps" {
             p.happen(.MouseDown { button: .Left, x, y, double: false, held: abdm.pane.Held {} })
             p.happen(.MouseUp { button: .Left, x, y })
             assert once(mut p, 2200.0, { mut p => w.show(mut p) }) == .No
+        }
+    }
+}
+
+/// Whether a window wants to be drawn again after each of these moments.
+priv fn restless(how: abdm.pane.Movement, size: (f64, f64), what: (mut abdm.pane.Pane) -> abdm.small.Reply) -> Vec<bool> needs { abdm.letters.Gdi } {
+    let p = abdm.pane.pane(size.0, size.1, 1.0, abdm.theme.dark())
+    p.compact = true
+    p.let_move(how)
+    defer { p.letters.end() }
+    let seen: Vec<bool> = []
+    for now in [0.0f64, 300.0, 900.0, 1300.0, 2000.0] { let _ = once(mut p, now, { mut p => what(mut p) }); seen.push(p.next >= 0.0) }
+    seen
+}
+
+test "both windows come to rest, and are still when nothing should move" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.letters.Gdi } {
+        let (d, e) = (abdm.state.sample(), abdm.state.sample())
+        e.status = .Error
+        e.failure = .Some(abdm.manager.Failure { kind: .ServerError, message: "the server answered 503" })
+        let (good, bad) = (completed(d), failed(e))
+        for how in [abdm.pane.Movement.Everything, .Short, .Nothing] {
+            let all = restless(how, (DONE_WIDTH, DONE_HEIGHT), { mut p => good.show(mut p) })
+            let other = restless(how, (FAILED_WIDTH, FAILED_HEIGHT), { mut p => bad.show(mut p) })
+            for seen in [all, other] {
+                assert !seen[3] && !seen[4] && seen[0] == (how == .Everything)
+                if how != .Everything { assert !seen[1] && !seen[2] }
+            }
         }
     }
 }

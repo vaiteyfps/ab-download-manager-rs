@@ -43,6 +43,13 @@ pub fn panel(t: abdm.theme.Theme, scale: f64) -> abdm.paint.Picture {
     paint(470.0, 198.0, scale, [light(k, t.accent, 0.0, 30.0, 440.0, 0.44), light(k, t.accent_2, 250.0, 260.0, 210.0, 0.2)], t.surface)
 }
 
+/// Of a small window around a download: it falls in from above. The picture is as large as the window, but not larger than the
+/// light.
+pub fn small(w: f64, h: f64, window: u32, accent: u32, accent_2: u32, dark: bool, scale: f64) -> abdm.paint.Picture {
+    let k = if dark { 1.0 } else { 0.55 }
+    paint(std.f64.min(w, 620.0), std.f64.min(h, 230.0), scale, [light(k, accent, 40.0, -70.0, 300.0, 0.34), light(k, accent_2, 330.0, -150.0, 290.0, 0.34)], window)
+}
+
 /// Paint lights in a picture of this size, on a surface or on nothing.
 priv fn paint(width: f64, height: f64, scale: f64, lights: Vec<Light>, surface: u32) -> abdm.paint.Picture {
     let (w, h) = (std.f64.ceil(width * scale).to_u64(), std.f64.ceil(height * scale).to_u64())

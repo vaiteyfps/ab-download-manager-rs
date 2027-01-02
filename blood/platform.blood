@@ -51,6 +51,19 @@ pub fn animations_are_on() -> bool needs { Platform } {
     on != 0
 }
 
+/// How much moves in the windows: as the user wants it, or else as Windows says.
+pub fn movement(choice: abdm.settings.Animations) -> abdm.pane.Movement needs { Platform } { movement_of(choice, animations_are_on()) }
+
+priv fn movement_of(choice: abdm.settings.Animations, are_on_in_windows: bool) -> abdm.pane.Movement {
+    match choice { .Full => .Everything, .Reduced => .Short, .Undecided | .Windows => if are_on_in_windows { .Everything } else { .Nothing } }
+}
+
+/// True while animations are off in Windows, and the user has not said yet whether that is meant for this app, too. Some people switch
+/// them off only for their games.
+pub fn offers_motion(choice: abdm.settings.Animations) -> bool needs { Platform } { is_open_question(choice, animations_are_on()) }
+
+priv fn is_open_question(choice: abdm.settings.Animations, are_on_in_windows: bool) -> bool { choice == .Undecided && !are_on_in_windows }
+
 pub fn prefers_dark() -> bool needs { Platform } {
     let path = std.sys.utf8_to_utf16_nul("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
     let name = std.sys.utf8_to_utf16_nul("AppsUseLightTheme")
@@ -64,10 +77,23 @@ test "only games and presentations suppress windows" {
     assert !suppress(true,2) && !suppress(true,5) && !suppress(false,3)
 }
 
+test "animations are offered only while they are off in Windows and the user has not decided" {
+    for choice in [abdm.settings.Animations.Undecided,abdm.settings.Animations.Windows,abdm.settings.Animations.Full,abdm.settings.Animations.Reduced] {
+        assert !is_open_question(choice,true) && is_open_question(choice,false) == (choice == .Undecided)
+    }
+}
+
+test "the user decides how much moves and otherwise Windows does" {
+    for in_windows in [true,false] {
+        for choice in [abdm.settings.Animations.Undecided,abdm.settings.Animations.Windows] { assert movement_of(choice,in_windows) == (if in_windows { abdm.pane.Movement.Everything } else { abdm.pane.Movement.Nothing }) }
+        assert movement_of(.Full,in_windows) == .Everything && movement_of(.Reduced,in_windows) == .Short
+    }
+}
+
 test "query Windows work area animation theme and notifications" {
     provide { Platform } {
         if screen_with_mouse() is .Some(s) { assert s.width > 0 && s.height > 0 && s.scale > 0.0 }
-        let _ = animations_are_on()
+        let _ = movement(.Undecided)
         let _ = prefers_dark()
         let _ = is_full_screen()
     }

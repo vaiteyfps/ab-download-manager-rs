@@ -1,0 +1,67 @@
+/// Where a download stands, as the Classic window shows it.
+namespace abdm.home
+
+/// From one colour above to another below.
+priv fn down(from: u32, to: u32) -> abdm.paint.Brush { .Linear { angle: 180.0, stops: [(0.0, from), (1.0, to)] } }
+/// A colour on white, `part` of it.
+priv fn soft(tint: u32, part: f64) -> u32 { abdm.paint.mix(0xFFFFFFFF, tint, part) }
+
+/// A bar like polished glass shows how much of it is there, with the number in it. Without anything to measure, it is a quiet label in
+/// the colour of its state. `value` is below 0 while nobody knows. `finishing`: it has just arrived, and light runs over the label once.
+fn gauge(mut p: abdm.pane.Pane, id: str, area: abdm.paint.Rect, value: f64, state: abdm.state.State, text: str, finishing: bool) needs { abdm.letters.Gdi } {
+    let (th, font) = (p.theme, abdm.letters.small().sized(11.0).weighing(600))
+    let moving = state == .Running || state == .Busy
+    let tint = match state { .Running => th.accent, .Paused => th.caution, _ => th.state(state) }
+    let flash = p.go("$id/flash", if finishing { 1.0 } else { 0.0 }, if finishing { 1100.0 } else { 0.0 }, .Curve { x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 })
+    if !moving && (value <= 0.0 || state == .Done) {
+        p.canvas.fill(area, 9.0, down(soft(tint, 0.06), soft(tint, 0.2)))
+        abdm.compact.edge(mut p, area, 9.0, soft(tint, 0.46))
+        p.canvas.fill(abdm.paint.rect(area.x + 1.0, area.y + 1.0, area.w - 2.0, 7.0), 7.0, down(0xB0FFFFFF, 0x30FFFFFF))
+        show_flash(mut p, area, flash, tint)
+        let mark: abdm.icons.Glyph = match state { .Done => .Check, .Failed => .Alert, _ => .None }
+        let ink = abdm.paint.mix(0xFF000000, tint, 0.88)
+        if mark == .None { p.line(text, font, abdm.paint.rect(area.x + 5.0, area.y, area.w - 10.0, area.h), .Middle, ink); return }
+        p.icon(mark, 11.0, area.x + 7.0, area.y + (area.h - 11.0) / 2.0, tint)
+        p.line(text, font, abdm.paint.rect(area.x + 21.0, area.y, area.w - 26.0, area.h), .Left, ink)
+        return
+    }
+    let unknown = moving && value < 0.0
+    let shown = p.go("$id/gauge", if unknown { 1.0 } else { std.f64.clamp(value, 0.0, 1.0) }, 480.0, .Out)
+    let front = if shown <= 0.0 { 0.0 } else { std.f64.min(area.w, std.f64.max(7.0, area.w * shown)) }
+    let filled = abdm.paint.rect(area.x, area.y, front, area.h)
+    let words = abdm.paint.rect(area.x + 5.0, area.y, area.w - 10.0, area.h)
+    // What the colour turns into along the bar.
+    let tip = if state == .Running { abdm.paint.mix(th.accent_2, th.accent, 0.3) } else { soft(tint, 0.86) }
+    // While nobody knows how much there is, it is all filled, and paler.
+    let pale = if unknown { 0.62 } else { 1.0 }
+    let phase = if moving { p.wave(2000.0) } else { 0.0 }
+    let light = phase * (front + 52.0) - 52.0
+    let has_end = moving && !unknown && front < area.w
+    // The groove, and what is there. That is polished: bright above, darker below. Light runs along it, and it is brightest where the
+    // next bytes arrive.
+    let groove = Run { first: 0xFFFFFFFF, last: 0xFFFFFFFF, span: 1.0, polish: [(0.0, 0xFFC3D0DE), (0.34, 0xFFE3EBF3), (0.72, 0xFFF3F7FB), (1.0, 0xFFFBFDFE)], light: 0.0, wide: 1.0, strength: 0.0, bright: 1.0, end: 0.0 }
+    let run = Run { first: abdm.paint.mix(0xFFEBF1F7, tint, pale), last: abdm.paint.mix(0xFFEBF1F7, tip, pale), span: std.f64.max(front, 1.0), polish: [(0.0, 0x75FFFFFF), (0.46, 0x24FFFFFF), (0.5, 0x00FFFFFF), (0.5, 0x00000000), (1.0, 0x30000000)], light, wide: 52.0, strength: if phase > 0.0 { 0.42 } else { 0.0 }, bright: std.f64.min(front, 16.0), end: if has_end { 0.35 } else { 0.0 } }
+    paint_run(mut p.canvas, area, abdm.paint.rect(area.x + front, area.y, area.w - front, area.h), area.w, groove)
+    if front > 0.0 {
+        if phase > 0.0 { note(mut p.canvas, filled.meet(abdm.paint.rect(area.x + light, area.y, 52.0, area.h)), std.f64.to_bits(light)) }
+        paint_run(mut p.canvas, area, filled, front, run)
+        if has_end { p.canvas.fill_part(area, 9.0, abdm.paint.rect(area.x + front - 1.5, area.y, 1.5, area.h), .Plain { colour: 0xD0FFFFFF }) }
+    }
+    abdm.compact.edge(mut p, area, 9.0, abdm.paint.mix(0xFF8FA3B8, tint, 0.45))
+    show_flash(mut p, area, flash, tint)
+    p.line(text, font, words, .Middle, 0xFF24405F)
+    // The same words in white, as far as the bar is behind them.
+    if front > 0.0 {
+        let old = p.canvas.clip_to(filled)
+        p.line(text, font, words, .Middle, 0xFFFFFFFF)
+        p.canvas.unclip(old)
+    }
+}
+
+/// A short light over something that is done, while `at` goes from 0 to 1.
+priv fn show_flash(mut p: abdm.pane.Pane, area: abdm.paint.Rect, at: f64, tint: u32) {
+    if at <= 0.0 || at >= 1.0 { return }
+    p.canvas.fill_plain(area, 9.0, abdm.paint.with_alpha(tint, 0.34 * (1.0 - at)))
+    p.canvas.fill_part(area, 9.0, abdm.paint.rect(area.x + at * (area.w + 46.0) - 46.0, area.y, 46.0, area.h), .Linear { angle: 100.0, stops: [(0.0, 0x00FFFFFF), (0.5, 0xE0FFFFFF), (1.0, 0x00FFFFFF)] })
+    abdm.compact.edge(mut p, area, 9.0, abdm.paint.with_alpha(tint, std.f64.sin(at * std.f64.PI)))
+}

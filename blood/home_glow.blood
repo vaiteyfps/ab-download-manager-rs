@@ -1,0 +1,75 @@
+/// The light in a card whose download runs. It moves all the time, for as long as that takes. So what hardly changes when something
+/// arrives has a part of its own, and is left alone.
+namespace abdm.home
+
+/// The light of what has arrived: it ends at `front`, from the left end of the card.
+@derive(Copy)
+struct Glow { accent: u32, shine: u32, front: f64, strength: f64 }
+
+/// Up to here the light is the same for a while.
+priv fn Glow.settled(g: Glow) -> f64 { std.f64.floor(g.front / 16.0) * 16.0 }
+/// How strong the accent is so far from the left end.
+priv fn Glow.at(g: Glow, x: f64) -> f64 {
+    if x <= g.front { return 0.03 + 0.146 * x / (g.settled() + 16.0) }
+    let (top, gone) = (0.03 + 0.146 * g.front / (g.settled() + 16.0), (x - g.front) / 90.0)
+    top * if gone < 0.45 { 1.0 - 0.68 * gone / 0.45 } else { 0.32 * std.f64.max(0.0, 1.0 - (gone - 0.45) / 0.55) }
+}
+priv fn Glow.tint(g: Glow, x: f64) -> u32 { abdm.paint.with_alpha(g.accent, g.at(x)) }
+
+priv fn glow_of(mut p: abdm.pane.Pane, front: f64, receiving: bool) -> Glow {
+    let th = p.theme
+    // On white, only a bright colour looks like light.
+    let shine = if !receiving { 0xFFC084FCu32 } else if th.dark { th.accent_2 } else if th.custom { th.accent } else { 0xFF22D3EE }
+    Glow { accent: th.accent, shine, front: std.f64.floor(front / 2.0) * 2.0, strength: (if th.dark { 0.6 } else { 0.42 }) * (0.85 + 0.15 * p.pulse(2400.0)) }
+}
+
+/// What has arrived lights up the card, brightest where the download is.
+priv fn light_up(mut p: abdm.pane.Pane, inner: abdm.paint.Rect, g: Glow) {
+    let (settled, old) = (g.settled(), p.canvas.clip_to(inner))
+    if settled > 0.0 { p.canvas.fill_part(inner, 15.0, abdm.paint.rect(inner.x, inner.y, settled, inner.h), .Linear { angle: 90.0, stops: [(0.0, g.tint(0.0)), (1.0, g.tint(settled))] }) }
+    p.canvas.fill_part(inner, 15.0, abdm.paint.rect(inner.x + settled, inner.y, g.front - settled, inner.h), .Linear { angle: 90.0, stops: [(0.0, g.tint(settled)), (1.0, g.tint(g.front))] })
+    p.canvas.fill_part(inner, 15.0, abdm.paint.rect(inner.x + g.front, inner.y, 90.0, inner.h), .Linear { angle: 90.0, stops: [(0.0, g.tint(g.front)), (0.45, g.tint(g.front + 40.5)), (1.0, g.tint(g.front + 90.0))] })
+    p.canvas.shadow(lamp_of(inner, g), 42.0, abdm.paint.with_alpha(g.shine, g.strength))
+    p.canvas.unclip(old)
+}
+priv fn lamp_of(inner: abdm.paint.Rect, g: Glow) -> abdm.paint.Rect { abdm.paint.rect(inner.x + g.front - 38.0, inner.y + 24.0, 76.0, 34.0) }
+
+/// How much of a lamp that is blurred reaches a pixel, along one side of it.
+priv fn reach_of(at: i64, from: i64, to: i64, sigma: f64) -> f64 {
+    let wide = sigma * 1.4142135623730951
+    0.5 * (std.f64.erf(((to - at).to_f64() - 0.5) / wide) - std.f64.erf(((from - at).to_f64() - 0.5) / wide))
+}
+
+/// The inside of a card with its light, in one go: `colours` are those of the card at its upper and at its lower edge. Nothing below it
+/// has to be there, and each pixel is painted once.
+priv fn paint_lit(mut c: abdm.paint.Canvas, card: abdm.paint.Rect, core: abdm.paint.Rect, colours: (u32, u32), g: Glow) {
+    let parts = c.parts(c.snapped(core), abdm.paint.tagged(abdm.paint.tagged(71, colours.0.to_u64()), colours.1.to_u64()))
+    if parts.is_empty() { return }
+    let inner = card.inset(1.0)
+    let (s, from, lamp, sigma) = (c.snapped(card), c.snapped(inner).0, c.snapped(lamp_of(inner, g)), 21.0 * c.scale)
+    for k in parts {
+        let (accents, lamps): (Vec<u32>, Vec<u32>) = (Vec.with_capacity<u32>((k.2 - k.0).to_u64()), Vec.with_capacity<u32>((k.2 - k.0).to_u64()))
+        for x in k.0..k.2 {
+            accents.push((g.at(std.f64.max(((x - from).to_f64() + 0.5) / c.scale, 0.0)) * 256.0 + 0.5).to_u32())
+            lamps.push((reach_of(x, lamp.0, lamp.2, sigma) * 4096.0 + 0.5).to_u32())
+        }
+        let (row, last): (Vec<u32>, u32) = (Vec.filled<u32>(accents.len(), 0), 0)
+        for y in k.1..k.3 {
+            let colour = abdm.paint.mix(colours.0, colours.1, ((y - s.1).to_f64() + 0.5) / (s.3 - s.1).to_f64())
+            if colour != last { last = colour; for i in 0..row.len() { row[i] = laid_on(colour, g.accent, accents[i]) } }
+            let (down, at) = ((reach_of(y, lamp.1, lamp.3, sigma) * g.strength * 256.0 + 0.5).to_u32(), y.to_u64() * c.w + k.0.to_u64())
+            for i in 0..row.len() {
+                let a = (lamps[i] * down + 2048) >> 12
+                c.px[at + i] = if a == 0 { row[i] } else { laid_on(row[i], g.shine, a) }
+            }
+        }
+    }
+}
+
+/// A card that is lit, without its corners: they stay as they were painted before. None of what was painted below is needed.
+fn Home.light_inside(mut h: Home, mut p: abdm.pane.Pane, card: abdm.paint.Rect, colours: (u32, u32), g: Glow) {
+    let inner = card.inset(1.0)
+    for part in [abdm.paint.rect(inner.x, card.y + 16.0, inner.w, card.h - 32.0), abdm.paint.rect(card.x + 16.0, inner.y, card.w - 32.0, 15.0), abdm.paint.rect(card.x + 16.0, card.bottom() - 16.0, card.w - 32.0, 15.0)] {
+        if h.cover(mut p, part) { paint_lit(mut p.canvas, card, part, colours, g) }
+    }
+}

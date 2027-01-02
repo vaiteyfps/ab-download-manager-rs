@@ -355,43 +355,54 @@ pub fn Adding.show(mut w: Adding, mut p: abdm.pane.Pane, is_maximized: bool) -> 
     let reply = abdm.compact.frame(mut p, "Add download", true, is_maximized)
     let c = abdm.compact.of(p)
     let room = p.w - 64.0
-    let news = p.field("link", abdm.paint.rect(32.0, 40.0, room, 32.0), w.link_text, abdm.pane.FieldLook { buttons: 32.0 })
+    // Its three parts rise into their places one after the other.
+    let a = abdm.compact.arriving(mut p, "line", 0.0)
+    let y = 40.0 + a.off(8.0)
+    let news = p.field("link", abdm.paint.rect(32.0, y, room, 32.0), w.link_text, abdm.pane.FieldLook { buttons: 32.0, busy: w.lookup == .Running })
     if news.edited { w.link_text = news.text.clone(); w.typing = p.now + TYPING_PAUSE; p.again(TYPING_PAUSE) }
     if news.accepted { w.download(p.now) }
-    if abdm.compact.field_button(mut p, "paste", 32.0 + room - 32.0, 40.0, .CompactClipboard) { w.wishes.push(.Paste) }
+    if abdm.compact.field_button(mut p, "paste", 32.0 + room - 32.0, y, .CompactClipboard) { w.wishes.push(.Paste) }
     p.hint("paste", "Paste the link")
+    abdm.compact.arrived(mut p, a)
 
     // The facts are level with the folder, the buttons with the name.
-    let facts = std.f64.max(62.0, w.facts_width(mut p))
+    let facts = std.f64.max(68.0, w.facts_width(mut p) + 20.0)
     let wide = room - 24.0 - facts
-    let news = p.field("folder", abdm.paint.rect(32.0, 81.0, wide, 32.0), w.folder_text, abdm.pane.FieldLook { buttons: 64.0 })
+    let middle = abdm.compact.arriving(mut p, "file", 45.0)
+    let lower = middle.off(8.0)
+    let news = p.field("folder", abdm.paint.rect(32.0, 81.0 + lower, wide, 32.0), w.folder_text, abdm.pane.FieldLook { buttons: 64.0 })
     if news.edited { w.folder_text = news.text.clone(); w.choose_folder() }
     if news.accepted { w.download(p.now) }
-    if abdm.compact.field_button(mut p, "browse", 32.0 + wide - 64.0, 81.0, .CompactFolder) { w.wishes.push(.Browse { start: w.folder_text.trim().clone() }) }
+    if abdm.compact.field_button(mut p, "browse", 32.0 + wide - 64.0, 81.0 + lower, .CompactFolder) { w.wishes.push(.Browse { start: w.folder_text.trim().clone() }) }
     p.hint("browse", "Choose a folder")
-    if abdm.compact.field_button(mut p, "recent", 32.0 + wide - 32.0, 81.0, .CompactChevronDown) { w.open_sheet(mut p, .Folders) }
+    if abdm.compact.field_button(mut p, "recent", 32.0 + wide - 32.0, 81.0 + lower, .CompactChevronDown) { w.open_sheet(mut p, .Folders) }
     p.hint("recent", "Recent folders")
-    let news = p.field("name", abdm.paint.rect(32.0, 122.0, wide, 32.0), w.name_text, abdm.pane.FieldLook {})
+    let news = p.field("name", abdm.paint.rect(32.0, 122.0 + lower, wide, 32.0), w.name_text, abdm.pane.FieldLook {})
     if news.edited { w.name_text = news.text.clone(); w.name.edit(news.text); w.follow_name(); w.problem = "" }
     if news.accepted { w.download(p.now) }
-    let y = 154.0 + w.show_note(mut p, 32.0, 154.0, wide)
+    let y = 154.0 + lower
+    y += w.show_note(mut p, 32.0, y, wide)
     if !w.category.is_empty() {
-        let a = abdm.compact.arriving(mut p, "category")
+        let a = abdm.compact.arriving(mut p, "category", 0.0)
         if abdm.compact.tick(mut p, "remember", 36.0, y + 3.0 + a.off(-4.0), wide - 4.0, "Remember this folder for ${w.category}", w.remember) { w.remember = !w.remember; p.again(0.0) }
         abdm.compact.arrived(mut p, a)
     }
 
     let x = 32.0 + wide + 24.0
-    w.show_facts(mut p, abdm.paint.rect(x, 72.0, facts, 42.0))
-    let left = x + (facts - 62.0) / 2.0
-    if abdm.compact.icon_button(mut p, "refresh", left, 122.0, .CompactRefresh, "Refresh", c.text, false) { w.look_now(); p.again(0.0) }
-    if abdm.compact.icon_button(mut p, "options", left + 34.0, 122.0, .CompactSettings, "Settings", c.text, !w.qualities.is_empty() || w.offers_setup) { w.open_sheet(mut p, .Options) }
+    w.show_facts(mut p, abdm.paint.rect(x, 79.0 + lower, facts, 36.0))
+    let left = x + (facts - 68.0) / 2.0
+    if abdm.compact.icon_button(mut p, "refresh", left, 124.0 + lower, .CompactRefresh, "Refresh", 0, false) { w.look_now(); p.again(0.0) }
+    if abdm.compact.icon_button(mut p, "options", left + 38.0, 124.0 + lower, .CompactSettings, "Settings", 0, !w.qualities.is_empty() || w.offers_setup) { w.open_sheet(mut p, .Options) }
+    abdm.compact.arrived(mut p, middle)
 
-    let below = p.h - 44.0
-    let next = 32.0 + abdm.compact.button_width(mut p, "Add", 24.0) + 8.0
-    if abdm.compact.button(mut p, "add", 32.0, below, "Add", abdm.compact.ButtonLook { disabled: !w.can_add }) { w.open_sheet(mut p, .Queues) }
-    if abdm.compact.button(mut p, "download", next, below, "Download", abdm.compact.ButtonLook { primary: true, disabled: !w.can_add }) { w.download(p.now); p.again(0.0) }
-    if abdm.compact.button(mut p, "cancel", p.w - 32.0 - abdm.compact.button_width(mut p, "Cancel", 24.0), below, "Cancel", abdm.compact.ButtonLook {}) { reply = .No }
+    let a = abdm.compact.arriving(mut p, "buttons", 90.0)
+    let (below, plain) = (p.h - 46.0 + a.off(8.0), abdm.compact.ButtonLook { disabled: !w.can_add })
+    let next = 32.0 + abdm.compact.button_width(mut p, "Add", plain) + 8.0
+    if abdm.compact.button(mut p, "add", 32.0, below, "Add", plain) { w.open_sheet(mut p, .Queues) }
+    if abdm.compact.button(mut p, "download", next, below, "Download", abdm.compact.ButtonLook { primary: true, glyph: .Download, disabled: !w.can_add }) { w.download(p.now); p.again(0.0) }
+    let no = abdm.compact.ButtonLook {}
+    if abdm.compact.button(mut p, "cancel", p.w - 32.0 - abdm.compact.button_width(mut p, "Cancel", no), below, "Cancel", no) { reply = .No }
+    abdm.compact.arrived(mut p, a)
 
     match w.open { .Nothing => (), .Folders => w.show_folders(mut p, wide), .Queues => w.show_queues(mut p), .Options => w.show_options(mut p) }
     w.above.end(mut p)
@@ -399,27 +410,37 @@ pub fn Adding.show(mut w: Adding, mut p: abdm.pane.Pane, is_maximized: bool) -> 
     reply
 }
 
-priv fn Adding.facts_width(w: Adding, mut p: abdm.pane.Pane) -> f64 needs { abdm.letters.Gdi } { 16.0 + if w.lookup == .Found { 8.0 + p.letters.width(w.size, abdm.compact.small()) } else { 0.0 } }
+/// How wide what is known about the link is.
+priv fn Adding.facts_width(w: Adding, mut p: abdm.pane.Pane) -> f64 needs { abdm.letters.Gdi } {
+    match w.lookup { .Running => 16.0, .Nothing => 18.0, .Found => 25.0 + abdm.compact.words(mut p, w.size, size_font()) }
+}
+priv fn size_font() -> abdm.letters.Font { abdm.compact.body().sized(11.0).weighing(600) }
 
-/// The type and the size of the file, and under them whether the server can go on with it.
+/// The type and the size of the file, in the colour of that type, and at the corner whether the server can go on with it.
 priv fn Adding.show_facts(w: Adding, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi } {
-    let c = abdm.compact.of(p)
-    let (x, y) = (area.x + (area.w - w.facts_width(mut p)) / 2.0, area.y + 17.0)
-    match w.lookup {
-        .Running => abdm.compact.spinner(mut p, x, y)
-        .Nothing => p.icon(.CompactQuestion, 16.0, x, y, c.text)
-        .Found => {
-            p.icon(abdm.compact.glyph(w.kind), 16.0, x, y, c.text)
-            p.line(w.size, abdm.compact.small(), abdm.paint.rect(x + 24.0, y, area.w, 16.0), .Left, c.text)
-        }
+    let (c, tint, is_found) = (abdm.compact.of(p), p.theme.kind(w.kind), w.lookup == .Found)
+    let (first, last): (f64, f64) = if is_found { (0.24, 0.09) } else { (0.05, 0.03) }
+    p.canvas.fill(area, c.radius, .Linear { angle: 150.0, stops: [(0.0, abdm.paint.with_alpha(tint, first)), (1.0, abdm.paint.with_alpha(tint, last))] })
+    let rim = abdm.shine.colour(mut p, "facts/edge", if is_found { abdm.paint.with_alpha(tint, 0.45) } else { c.line }, abdm.theme.SLOW)
+    abdm.compact.edge(mut p, area, c.radius, rim)
+    let x = area.x + (area.w - w.facts_width(mut p)) / 2.0
+    if w.lookup == .Running { abdm.compact.spinner(mut p, x, area.y + 10.0) } else {
+        let a = abdm.compact.arriving(mut p, "facts/icon", 0.0)
+        let (glyph, ink): (abdm.icons.Glyph, u32) = if is_found { (abdm.state.glyph(w.kind), tint) } else { (.CompactQuestion, c.text) }
+        p.icon(glyph, 18.0, x, area.y + 9.0 + a.off(6.0), ink)
+        abdm.compact.arrived(mut p, a)
     }
-    abdm.compact.line(mut p, area.x, area.y + 41.0, area.w)
+    if is_found {
+        let a = abdm.compact.arriving(mut p, "facts/size", 60.0)
+        p.line(w.size, size_font(), abdm.paint.rect(x + 25.0, area.y + a.off(6.0), area.w, area.h), .Left, c.strong)
+        abdm.compact.arrived(mut p, a)
+    }
     if w.resume == .Unknown { return }
-    let cell = abdm.paint.rect(area.x + (area.w - 18.0) / 2.0, area.y + 36.0, 18.0, 11.0)
-    p.canvas.fill_plain(cell, 0.0, c.background)
-    let a = abdm.compact.arriving(mut p, "resume")
-    if w.resume == .Yes { p.icon_in(.CompactCheck, 10.0, cell, c.good) } else { p.icon_in(.CompactCross, 10.0, cell, c.bad) }
-    abdm.compact.arrived(mut p, a)
+    // This small mark pops up, cut out of what is below it.
+    let (cell, can, here) = (abdm.paint.rect(area.right() - 11.0, area.y - 5.0, 16.0, 16.0), w.resume == .Yes, abdm.shine.landing(mut p, "resume", 140.0))
+    abdm.shine.round(mut p, cell.x + 8.0, cell.y + 8.0, 16.0 * here, c.background)
+    abdm.shine.round(mut p, cell.x + 8.0, cell.y + 8.0, 13.0 * here, if can { c.good } else { c.bad })
+    if here > 0.6 { p.icon_in(if can { .CompactCheck } else { .CompactCross }, 9.0, cell, if c.dark { 0xFF10131C } else { 0xFFFFFFFF }) }
 }
 
 /// The line under the name. What does not fit shows when the mouse rests on it. Returns how high it is.
@@ -427,36 +448,44 @@ priv fn Adding.show_note(mut w: Adding, mut p: abdm.pane.Pane, x: f64, y: f64, w
     let (tone, text) = w.shown_note()
     if text.is_empty() { return 0.0 }
     let (c, font, setup) = (abdm.compact.of(p), abdm.compact.small(), "Set up video downloads")
-    let a = abdm.compact.arriving(mut p, "note")
+    let a = abdm.compact.arriving(mut p, "note", 0.0)
     let top = y + 2.0 + a.off(-4.0)
-    let words = wide - 4.0 - if w.offers_setup { p.letters.width(setup, font) + 6.0 } else { 0.0 }
+    let words = wide - 4.0 - if w.offers_setup { abdm.compact.words(mut p, setup, font) + 6.0 } else { 0.0 }
     let line = abdm.paint.rect(x + 4.0, top, words, font.height())
-    p.line(text, font, line, .Left, if tone == .Plain { c.faded(0.7) } else { c.ink(tone) })
+    p.line(text, font, line, .Left, if tone == .Plain { c.faded(0.85) } else { c.ink(tone) })
     if p.letters.width(text, font) > words { p.region("note", line); p.hint("note", text) }
     if w.offers_setup { if abdm.compact.link(mut p, "set up", abdm.paint.rect(line.right() + 6.0, top, wide - words, font.height()), setup, c.link) { w.set_up(); p.again(0.0) } }
     abdm.compact.arrived(mut p, a)
     15.0
 }
 
-priv fn Adding.show_folders(mut w: Adding, mut p: abdm.pane.Pane, wide: f64) needs { abdm.letters.Gdi } {
+/// How high the rows of the two lists are.
+const FOLDER: f64 = 24.0
+const QUEUE: f64 = 28.0
+
+/// What lies behind a row while the mouse or the keyboard is on it. Returns whether the row can be seen.
+priv fn row_of_list(mut p: abdm.pane.Pane, id: str, row: abdm.paint.Rect) -> bool {
+    if p.canvas.is_hidden(row) { return false }
     let c = abdm.compact.of(p)
-    let area = abdm.paint.rect(32.0, 115.0, wide, std.f64.min(p.h - 119.0, w.folders.len().to_f64() * 21.0 + 2.0))
+    let lit = p.go("$id/lit", if p.hover(id) || abdm.compact.is_focused(p, id) { 1.0 } else { 0.0 }, abdm.theme.QUICK, .Linear)
+    p.canvas.fill_plain(row, c.radius - 4.0, abdm.paint.mix(abdm.paint.with_alpha(c.hover, 0.0), c.hover, lit))
+    true
+}
+
+priv fn Adding.show_folders(mut w: Adding, mut p: abdm.pane.Pane, wide: f64) needs { abdm.letters.Gdi } {
+    let (c, font) = (abdm.compact.of(p), abdm.compact.body().sized(11.0))
+    let area = abdm.paint.rect(32.0, 115.0, wide, std.f64.min(p.h - 119.0, w.folders.len().to_f64() * FOLDER + 8.0))
     if abdm.compact.outside(mut p, "folders/out", area) { w.close_sheet(mut p) }
     p.modal()
-    let here = p.go_from("folders/here", 0.0, 1.0, abdm.theme.QUICK, .Out)
-    let old = p.canvas.clip_to(abdm.paint.rect(area.x, area.y, area.w, area.h * here))
-    p.canvas.fill_plain(area, 6.0, c.background)
-    p.canvas.fill_plain(area, 6.0, c.surface)
-    let s = abdm.compact.scroll(mut p, "folders", area, w.folders.len().to_f64() * 21.0, 0.0)
+    let (inner, old) = abdm.compact.dropping(mut p, "folders", area, false)
+    let s = abdm.compact.scroll(mut p, "folders", inner, w.folders.len().to_f64() * FOLDER, 0.0)
     let picked: Option<str> = .None
     for i in 0..w.folders.len() {
-        let (id, row) = ("folder/$i", abdm.paint.rect(area.x, s.y + i.to_f64() * 21.0, area.w, 21.0))
+        let (id, row) = ("folder/$i", abdm.paint.rect(inner.x, s.y + i.to_f64() * FOLDER, inner.w, FOLDER))
         if p.press(id, row, true) { picked = .Some(w.folders[i].clone()) }
-        if p.canvas.is_hidden(row) { continue }
-        if p.hover(id) || abdm.compact.is_focused(p, id) { p.canvas.fill_plain(row, 0.0, c.hover) }
-        p.line(abdm.words.middle(w.folders[i], FOLDER_LENGTH), abdm.compact.small(), abdm.paint.rect(row.x + 4.0, row.y, row.w - 18.0, 21.0), .Left, c.text)
+        if row_of_list(mut p, id, row) { p.line(abdm.words.middle(w.folders[i], FOLDER_LENGTH), font, abdm.paint.rect(row.x + 8.0, row.y, row.w - 22.0, FOLDER), .Left, if p.hover(id) { c.strong } else { c.text }) }
     }
-    abdm.compact.scrolled(mut p, "folders", s, 6.0, 0.0)
+    abdm.compact.scrolled(mut p, "folders", s, 0.0)
     p.canvas.unclip(old)
     if picked is .Some(folder) { w.folder_text = folder; w.choose_folder(); w.close_sheet(mut p) }
 }
@@ -468,22 +497,22 @@ priv fn Adding.show_queues(mut w: Adding, mut p: abdm.pane.Pane) needs { abdm.le
     if abdm.compact.outside(mut p, "queues/out", area) { w.close_sheet(mut p) }
     p.modal()
     let (a, y) = abdm.compact.sheet(mut p, "queues", area, "Choose Queue to add", abdm.compact.heading())
-    let low = y + h - 37.0 - 8.0 - 28.0
+    let low = y + h - 75.0
     let list = abdm.paint.rect(area.x + 10.0, y + 8.0, 230.0, low - y - 16.0)
-    let s = abdm.compact.scroll(mut p, "queues", list, w.queues.len().to_f64() * 28.0, 0.0)
+    p.canvas.fill_plain(list, c.radius, c.field)
+    abdm.compact.edge(mut p, list, c.radius, c.line)
+    let s = abdm.compact.scroll(mut p, "queues", list.inset(4.0), w.queues.len().to_f64() * QUEUE, 0.0)
     let picked: Option<Finish> = .None
     for i in 0..w.queues.len() {
-        let (id, row) = ("queue/$i", abdm.paint.rect(list.x, s.y + i.to_f64() * 28.0, list.w, 28.0))
+        let (id, row) = ("queue/$i", abdm.paint.rect(s.area.x, s.y + i.to_f64() * QUEUE, s.area.w, QUEUE))
         if p.press(id, row, true) { picked = .Some(.Queue { id: w.queues[i].0 }) }
-        if p.canvas.is_hidden(row) { continue }
-        if p.hover(id) || abdm.compact.is_focused(p, id) { p.canvas.fill_plain(row, 0.0, c.hover) }
-        p.icon(.CompactQueue, 16.0, row.x + 8.0, row.y + 6.0, c.text)
-        p.line(w.queues[i].1, abdm.compact.body(), abdm.paint.rect(row.x + 32.0, row.y, row.w - 40.0, 28.0), .Left, c.text)
+        if !row_of_list(mut p, id, row) { continue }
+        p.icon(.CompactQueue, 16.0, row.x + 8.0, row.y + 6.0, c.link)
+        p.line(w.queues[i].1, abdm.compact.body(), abdm.paint.rect(row.x + 32.0, row.y, row.w - 40.0, QUEUE), .Left, c.strong)
     }
-    abdm.compact.scrolled(mut p, "queues", s, 6.0, 0.0)
-    p.canvas.border(list, 6.0, 1.0, c.faded(0.05))
-    let wide = abdm.compact.button_width(mut p, "Without Queue", 24.0)
-    if abdm.compact.button(mut p, "without", area.right() - 10.0 - wide, low, "Without Queue", abdm.compact.ButtonLook {}) { picked = .Some(.OnlyList) }
+    abdm.compact.scrolled(mut p, "queues", s, 0.0)
+    let plain = abdm.compact.ButtonLook {}
+    if abdm.compact.button(mut p, "without", area.right() - 10.0 - abdm.compact.button_width(mut p, "Without Queue", plain), low, "Without Queue", plain) { picked = .Some(.OnlyList) }
     abdm.compact.arrived(mut p, a)
     if picked is .Some(finish) { w.close_sheet(mut p); w.add(finish) }
 }
@@ -505,14 +534,16 @@ priv fn Adding.items(w: Adding) -> Vec<Item> {
     out
 }
 
+const SET_UP: abdm.compact.ButtonLook = abdm.compact.ButtonLook { side: 12.0 }
+
 /// Its title, a few words about it, and how large its control is.
 priv fn about(mut p: abdm.pane.Pane, item: Item) -> (str, str, (f64, f64)) needs { abdm.letters.Gdi } {
-    let (cell, field): ((f64, f64), (f64, f64)) = ((18.0, 18.0), (120.0, 26.0))
+    let (switch, field): ((f64, f64), (f64, f64)) = (abdm.compact.SWITCH, (120.0, 26.0))
     match item {
-        .Quality => ("Quality", "", (150.0, 24.0))
-        .Extract => ("Extract", "Extract the archive when it finishes", cell)
-        .Tools => ("Video downloads", "Needed to save videos from web pages", (abdm.compact.button_width(mut p, "Set up", 12.0), 28.0))
-        .Limit => ("Speed limit", "Speed limit for this download", cell)
+        .Quality => ("Quality", "", (150.0, abdm.compact.SELECT))
+        .Extract => ("Extract", "Extract the archive when it finishes", switch)
+        .Tools => ("Video downloads", "Needed to save videos from web pages", (abdm.compact.button_width(mut p, "Set up", SET_UP), abdm.compact.BUTTON))
+        .Limit => ("Speed limit", "Speed limit for this download", switch)
         .Connections => ("Connections", "How many connections download this file; empty for the default", (70.0, 26.0))
         .User => ("User name", "If the server asks for one", field)
         .Password => ("Password", "", field)
@@ -540,14 +571,14 @@ priv fn Adding.show_options(mut w: Adding, mut p: abdm.pane.Pane) needs { abdm.l
         y += row.h
         match item {
             .Quality => if w.above.select(mut p, "quality", row.x, row.y, 150.0, names_of(w.qualities), w.quality) is .Some(q) { w.quality = q; w.follow_quality() }
-            .Extract => if abdm.compact.tick(mut p, "extract", row.x, row.y, 18.0, "", w.extract) { w.extract = !w.extract; p.again(0.0) }
-            .Tools => if abdm.compact.button_in(mut p, "tools", place, "Set up", abdm.compact.ButtonLook { side: 12.0 }) { w.set_up(); w.close_sheet(mut p) }
+            .Extract => if abdm.compact.switch(mut p, "extract", row.x, row.y, w.extract) { w.extract = !w.extract; p.again(0.0) }
+            .Tools => if abdm.compact.button_in(mut p, "tools", place, "Set up", SET_UP) { w.set_up(); w.close_sheet(mut p) }
             .Limit => {
-                if abdm.compact.tick(mut p, "limited", row.x, row.y, 18.0, "", w.limited) { w.limited = !w.limited; p.again(0.0) }
+                if abdm.compact.switch(mut p, "limited", row.x, row.y, w.limited) { w.limited = !w.limited; p.again(0.0) }
                 if here > 0.0 {
-                    let (clip, before, unit) = (p.canvas.clip_to(abdm.paint.rect(x, y, room, 34.0 * here)), p.canvas.opacity, p.letters.width("KB/s", abdm.compact.body()))
+                    let (clip, before, unit) = (p.canvas.clip_to(abdm.paint.rect(x, y, room, 34.0 * here)), p.canvas.opacity, abdm.compact.words(mut p, "KB/s", abdm.compact.body()))
                     p.canvas.opacity = before * here
-                    p.line("KB/s", abdm.compact.body(), abdm.paint.rect(x + room - 16.0 - unit, y, unit + 0.5, 26.0), .Left, c.text)
+                    p.line("KB/s", abdm.compact.body(), abdm.paint.rect(x + room - 16.0 - unit, y, unit, 26.0), .Left, c.text)
                     let news = p.field("limit", abdm.paint.rect(x + room - 142.0 - unit, y, 120.0, 26.0), w.limit, abdm.pane.FieldLook { placeholder: "500", number: true })
                     if news.edited { w.limit = news.text.clone() }
                     p.canvas.opacity = before
@@ -561,7 +592,7 @@ priv fn Adding.show_options(mut w: Adding, mut p: abdm.pane.Pane) needs { abdm.l
             .Check => { let news = p.field("checksum", place, w.checksum, abdm.pane.FieldLook {}); if news.edited { w.checksum = news.text.clone() } }
         }
     }
-    abdm.compact.scrolled(mut p, "sheet", s, 6.0, 0.0)
+    abdm.compact.scrolled(mut p, "sheet", s, 0.0)
     abdm.compact.arrived(mut p, a)
 }
 

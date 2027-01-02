@@ -7,6 +7,8 @@ pub enum Command {
     // For the selected downloads:
     Activate, Open, OpenWith, ShowInFolder, ShowExtracted, CopyLink, Details, Resume, Pause, Toggle, Restart, Renew, DownloadAgain, MoveToQueue, MoveToFolder, SetLimit, SetConnections, CopyNames, CopyPlaces, Delete, DeleteWithFiles
     DeleteFinished, SelectAll, SelectNone, SelectSome, SortBy, WhenDone, Theme, ShowSchedule, ShowSettings, CheckForUpdates, InstallUpdate, DismissUpdate, ShowAbout, Quit
+    /// With 1 everything moves, and with 0 it is as Windows says.
+    Animations
 }
 
 @derive(Copy, Eq, std.Show)

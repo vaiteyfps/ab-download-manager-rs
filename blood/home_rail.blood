@@ -1,0 +1,58 @@
+/// The rail at the left: the ways to look at the downloads, and the other pages.
+namespace abdm.home
+
+fn Home.show_rail(mut h: Home, mut p: abdm.pane.Pane) needs { abdm.letters.Gdi, std.sys.Clock } {
+    let th = p.theme
+    p.canvas.fill_plain(abdm.paint.rect(0.0, 0.0, 84.0, p.h), 0.0, abdm.paint.with_alpha(th.panel, 0.72))
+    p.region("move", abdm.paint.rect(0.0, 0.0, 84.0, 84.0))
+    p.canvas.fill(abdm.paint.rect(83.0, 0.0, 1.0, p.h), 0.0, .Linear { angle: 180.0, stops: [(0.0, th.line), (0.5, th.line_2), (1.0, th.line)] })
+    let badge = abdm.paint.rect(20.0, 20.0, 44.0, 44.0)
+    p.canvas.shadow(abdm.paint.rect(20.0, 24.0, 44.0, 44.0), 18.0, abdm.paint.with_alpha(th.accent, 0.5))
+    p.icon_in(.Logo, 44.0, badge, 0)
+
+    let (top, step) = (92.0f64, 66.0f64)
+    let bottom = p.h - 3.0 * step - 10.0
+    let shelf: f64 = match h.list.view.shelf { .All => 0.0, .Active => 1.0, .Done => 2.0, .Queues => 3.0 }
+    let lit = match h.page { .Settings => bottom + step, .Schedule => bottom, .Downloads => top + step * shelf }
+    // The light glides to what was chosen like a drop: the edge in front is faster than the one behind. So it gets long on the way,
+    // and a little thinner.
+    let front = p.go("rail/front", lit, if p.calm { 0.0 } else { abdm.theme.NORMAL }, .Curve { x1: 0.2, y1: 0.8, x2: 0.2, y2: 1.0 })
+    let back = p.go("rail/back", lit, if p.calm { 0.0 } else { abdm.theme.SLOW }, .Curve { x1: 0.3, y1: 0.7, x2: 0.2, y2: 1.0 })
+    let (y, stretch) = (std.f64.min(front, back), std.f64.abs(front - back))
+    let wide = 50.0 - std.f64.min(8.0, stretch / 16.0)
+    let pill = abdm.paint.rect(42.0 - wide / 2.0, y + 5.0, wide, 32.0 + stretch)
+    let (first, last, edge, gloss): (f64, f64, f64, f64) = if th.dark { (0.34, 0.16, 0.34, 0.1) } else { (0.2, 0.12, 0.22, 0.5) }
+    p.canvas.fill(pill, 16.0, .Linear { angle: 130.0, stops: [(0.0, abdm.paint.with_alpha(th.accent, first)), (1.0, abdm.paint.with_alpha(th.accent_2, last))] })
+    abdm.compact.edge(mut p, pill, 16.0, abdm.paint.with_alpha(th.accent_ink, edge))
+    p.canvas.fill(pill.inset(1.0), 15.0, .Linear { angle: 180.0, stops: [(0.0, abdm.paint.with_alpha(0xFFFFFFFF, gloss)), (0.62, 0x00FFFFFF)] })
+    p.canvas.fill(abdm.paint.rect(0.0, y + 9.0, 4.0, 24.0 + stretch), 2.0, .Linear { angle: 180.0, stops: [(0.0, th.accent), (1.0, th.accent_2)] })
+
+    let here = h.page == .Downloads
+    let shelves: Vec<(str, abdm.icons.Glyph, abdm.listing.Shelf)> = [("All", .Inbox, .All), ("Active", .Download, .Active), ("Done", .CheckCircle, .Done), ("Queues", .Layers, .Queues)]
+    for i in 0..shelves.len() {
+        let shelf = shelves[i].2
+        if rail_item(mut p, top + step * i.to_f64(), shelves[i].0, shelves[i].1, here && h.list.view.shelf == shelf, false) { h.page = .Downloads; h.list.show_shelf(shelf); h.list_changed() }
+    }
+    if rail_item(mut p, bottom, "Schedule", .Calendar, h.page == .Schedule, false) { h.page = .Schedule }
+    if rail_item(mut p, bottom + step, "Settings", .Settings, h.page == .Settings, false) { h.page = .Settings }
+    if rail_item(mut p, bottom + 2.0 * step, "More", .More, false, h.menu.kind == .More) { h.open_menu(mut p, .More, 78.0, p.h - 12.0) }
+}
+
+/// `open`: its menu is open.
+priv fn rail_item(mut p: abdm.pane.Pane, y: f64, text: str, glyph: abdm.icons.Glyph, selected: bool, open: bool) -> bool needs { abdm.letters.Gdi } {
+    let (th, id, area) = (p.theme, "rail/$text", abdm.paint.rect(6.0, y, 72.0, 62.0))
+    let done = p.press(id, area, true)
+    let (hover, down) = (p.hover(id), p.is_down(id))
+    // The light of the mouse and that of a press only differ in their strength.
+    let plate = p.go("$id/plate", if selected { 0.0 } else if down || open { abdm.paint.alpha_of(th.press) } else if hover { abdm.paint.alpha_of(th.hover) } else { 0.0 }, abdm.theme.QUICK, .Linear)
+    p.canvas.fill_plain(abdm.paint.rect(17.0, y + 5.0, 50.0, 32.0), 16.0, abdm.paint.with_alpha(th.hover, plate))
+    // The icon comes up to the mouse, and it hops once when it is chosen.
+    let lift = p.go("$id/lift", if down { -1.0 } else if hover { 1.0 } else { 0.0 }, if p.calm { 0.0 } else { abdm.theme.QUICK }, .Out)
+    let since = p.go("$id/hop", if selected { 360.0 } else { 0.0 }, if selected && !p.calm { 360.0 } else { 0.0 }, .Linear)
+    let hop = std.f64.sin(abdm.theme.eased(.Out, (since - 90.0) / 270.0) * std.f64.PI)
+    p.icon(glyph, 20.0, 32.0, y + 11.0 - lift - 4.0 * hop, if selected { th.accent_ink } else if hover { th.text } else { th.muted })
+    let lit = p.go("$id/lit", if selected || hover { 1.0 } else { 0.0 }, abdm.theme.QUICK, .Linear)
+    p.line(text, abdm.letters.small().sized(11.0).weighing(if selected { 600 } else { 500 }), abdm.paint.rect(area.x, y + 40.0, area.w, 14.6), .Middle, abdm.paint.mix(th.muted, th.text, lit))
+    p.ring(id, area, 14.0)
+    done
+}

@@ -40,31 +40,55 @@ pub fn Pane.button_width(mut p: Pane, text: str, glyph: abdm.icons.Glyph, kind: 
     words + 18.0 + if glyph == .None { 18.0 } else { 38.0 }
 }
 
+/// The light from above on something that can be pressed: on a filled one, and on a plain one.
+pub fn filled_gloss() -> abdm.paint.Brush { .Linear { angle: 180.0, stops: [(0.0, 0x38FFFFFF), (0.46, 0x0AFFFFFF), (0.54, 0x00000000), (1.0, 0x1A000000)] } }
+pub fn Pane.plain_gloss(p: Pane) -> abdm.paint.Brush { .Linear { angle: 180.0, stops: [(0.0, p.theme.gloss()), (0.72, abdm.paint.with_alpha(p.theme.gloss(), 0.0))] } }
+
+/// Paint something with this part of its strength.
+pub fn Pane.fill_faded(mut p: Pane, area: abdm.paint.Rect, radius: f64, brush: abdm.paint.Brush, strength: f64) {
+    if strength <= 0.0 { return }
+    let old = p.canvas.opacity
+    p.canvas.opacity = old * strength
+    p.canvas.fill(area, radius, brush)
+    p.canvas.opacity = old
+}
+
+/// A pill with light on its upper half. It rises a little under the mouse; a filled one has a light that runs across it then.
 pub fn Pane.button(mut p: Pane, id: str, area: abdm.paint.Rect, text: str, glyph: abdm.icons.Glyph, kind: Kind, enabled: bool) -> bool needs { abdm.letters.Gdi } {
     let th = p.theme
     let done = p.press(id, area, enabled)
     let (hover, down, filled) = (enabled && p.hover(id), enabled && p.is_down(id), kind == .Primary || kind == .Danger)
-    let radius = area.h / 2.0
+    let radius = th.radius_of(area.h)
     let lit = p.fade("$id/lit", hover, abdm.theme.QUICK)
-    if filled {
+    if kind == .Quiet { p.canvas.fill_plain(area, radius, if down { th.press } else { abdm.paint.mix(abdm.paint.with_alpha(th.hover, 0.0), th.hover, lit) }) } else {
+        let (risen, shine) = (p.fade("$id/risen", hover && !down, abdm.theme.QUICK), p.fade("$id/shine", !down, abdm.theme.QUICK) * if enabled { 1.0 } else { 0.35 })
         if enabled {
-            let glow = p.fade("$id/glow", hover && !down, abdm.theme.QUICK)
-            p.canvas.shadow(abdm.paint.rect(area.x, area.y + if down { 1.0 } else { 4.0 }, area.w, area.h), 12.0 + 8.0 * glow, abdm.paint.with_alpha(if kind == .Danger { th.bad } else { th.accent }, 0.28 + 0.27 * glow))
-            if kind == .Danger { p.canvas.fill_plain(area, radius, th.fill_bad) } else { p.canvas.fill(area, radius, th.gradient_fill()) }
-            p.canvas.fill_plain(area, radius, if down { 0x30000000 } else { abdm.paint.with_alpha(0xFFFFFFFF, 0.141 * lit) })
-        } else { p.canvas.fill_plain(area, radius, th.surface_3) }
-    } else {
-        let rest = if kind == .Plain { abdm.paint.with_alpha(th.hover, 0.025) } else { abdm.paint.with_alpha(th.hover, 0.0) }
-        p.canvas.fill_plain(area, radius, if down { th.press } else { abdm.paint.mix(rest, th.hover, lit) })
-        if kind == .Plain { p.canvas.border(area, radius, 1.0, abdm.paint.mix(th.line_2, abdm.paint.with_alpha(th.accent, 0.7), lit)) }
+            let (blur, tint, low, high): (f64, u32, f64, f64) = if filled { (15.0, if kind == .Danger { th.bad } else { th.accent }, 0.26, 0.5) } else { (9.0, th.shadow, 0.1, 0.28) }
+            p.canvas.shadow(abdm.paint.rect(area.x, area.y + 3.0, area.w, area.h), blur, abdm.paint.with_alpha(tint, low + (high - low) * risen))
+        }
+        let inner = area.inset(1.0)
+        if filled {
+            if !enabled { p.canvas.fill_plain(area, radius, th.surface_3) }
+            else if kind == .Danger { p.canvas.fill(area, radius, .Linear { angle: 120.0, stops: [(0.0, 0xFFE11D48), (1.0, 0xFFBE123C)] }) }
+            else { p.canvas.fill(area, radius, th.gradient_fill()) }
+            p.fill_faded(inner, radius - 1.0, filled_gloss(), shine)
+            p.canvas.fill_plain(inner, radius - 1.0, if down { 0x33000000 } else { abdm.paint.with_alpha(0xFFFFFFFF, 0.102 * lit) })
+            if enabled { abdm.shine.sheen(mut p, id, area, radius, hover) }
+        } else {
+            p.canvas.fill_plain(area, radius, abdm.paint.mix(th.line_2, abdm.paint.with_alpha(th.accent, 0.75), lit))
+            p.canvas.fill_plain(inner, radius - 1.0, th.surface_2)
+            p.fill_faded(inner, radius - 1.0, p.plain_gloss(), shine)
+            p.canvas.fill_plain(inner, radius - 1.0, if down { th.press } else { abdm.paint.mix(abdm.paint.with_alpha(th.hover, 0.0), th.hover, lit) })
+        }
     }
     let ink = if !enabled { th.faint } else if filled { 0xFFFFFFFF } else if kind == .Quiet && !hover { th.muted } else { th.text }
     let font = abdm.letters.body().weighing(if filled { 600 } else { 500 })
     let has_glyph = glyph != .None
     let content = std.f64.min(p.letters.width(text, font), area.w - if has_glyph { 56.0 } else { 36.0 }) + if has_glyph { 24.0 } else { 0.0 }
-    let x = area.x + (if has_glyph { 14.0 } else { 18.0 }) + (area.w - (if has_glyph { 32.0 } else { 36.0 }) - content) / 2.0
-    if has_glyph { p.icon(glyph, 16.0, x, area.y + (area.h - 16.0) / 2.0, ink); x += 24.0 }
-    p.line(text, font, abdm.paint.rect(x, area.y, area.right() - x - 10.0, area.h), .Left, ink)
+    // It gives way a little under the finger.
+    let (x, y) = (area.x + (if has_glyph { 14.0 } else { 18.0 }) + (area.w - (if has_glyph { 32.0 } else { 36.0 }) - content) / 2.0, area.y + if down { 1.0 } else { 0.0 })
+    if has_glyph { p.icon(glyph, 16.0, x, y + (area.h - 16.0) / 2.0, ink); x += 24.0 }
+    p.line(text, font, abdm.paint.rect(x, y, area.right() - x - 10.0, area.h), .Left, ink)
     p.ring(id, area, radius)
     done
 }
@@ -86,14 +110,21 @@ pub fn Pane.icon_button(mut p: Pane, id: str, area: abdm.paint.Rect, glyph: abdm
     let th = p.theme
     let (tint, hover_tint) = (if look.tint == 0 { th.muted } else { look.tint }, if look.hover_tint == 0 { th.text } else { look.hover_tint })
     let done = if look.mouse_only { !look.disabled && p.press_by_mouse(id, area) } else { p.press(id, area, !look.disabled) }
-    let hover = !look.disabled && p.hover(id)
+    let (hover, down) = (!look.disabled && p.hover(id), !look.disabled && p.is_down(id))
     let lit = p.fade("$id/lit", hover, abdm.theme.QUICK)
-    let radius = area.w / 2.0
+    let radius = th.radius_of(area.w)
+    // A ring opens around a framed one.
+    let halo = if look.framed { p.fade("$id/halo", hover && !down, abdm.theme.NORMAL) } else { 0.0 }
+    if halo > 0.0 { p.canvas.fill_plain(area.inset(-3.5 * halo), radius + 3.5 * halo, abdm.paint.with_alpha(hover_tint, 0.13 * halo)) }
     let rest = if look.framed { th.surface_2 } else { abdm.paint.with_alpha(th.hover, 0.0) }
-    let over = if look.framed { abdm.paint.with_alpha(hover_tint, 0.16) } else { th.hover }
-    p.canvas.fill_plain(area, radius, if !look.disabled && p.is_down(id) { th.press } else { abdm.paint.mix(rest, over, lit) })
-    if look.framed { p.canvas.border(area, radius, 1.0, abdm.paint.mix(th.line, abdm.paint.with_alpha(hover_tint, 0.55), lit)) }
-    p.icon_in(glyph, look.glyph_size, area, if look.disabled { abdm.paint.with_alpha(th.faint, 0.5) } else if hover { hover_tint } else { tint })
+    let over = if look.framed { abdm.paint.mix(th.surface_2, hover_tint, 0.18) } else { th.hover }
+    p.canvas.fill_plain(area, radius, if down { th.press } else { abdm.paint.mix(rest, over, lit) })
+    if look.framed {
+        p.canvas.border(area, radius, 1.0, abdm.paint.mix(th.line, abdm.paint.with_alpha(hover_tint, 0.6), lit))
+        if !down { p.canvas.fill(area.inset(1.0), radius - 1.0, p.plain_gloss()) }
+    }
+    let room = abdm.paint.rect(area.x, area.y + if down { 1.0 } else { 0.0 }, area.w, area.h)
+    p.icon_in(glyph, look.glyph_size, room, if look.disabled { abdm.paint.with_alpha(th.faint, 0.5) } else if hover { hover_tint } else { tint })
     p.hint(id, label)
     p.ring(id, area, radius)
     done
@@ -106,16 +137,26 @@ pub fn Pane.link_in(mut p: Pane, id: str, x: f64, y: f64, text: str, tint: u32) 
     let area = abdm.paint.rect(x, y, p.letters.width(text, font), font.height())
     let done = p.press(id, area, true)
     p.write(text, font, x, y, if p.is_down(id) { abdm.paint.with_alpha(tint, 0.7) } else { tint })
-    let lit = p.fade("$id/lit", p.hover(id), abdm.theme.QUICK)
-    p.canvas.fill_plain(abdm.paint.rect(x, area.bottom() - 1.0, area.w, 1.0), 0.0, abdm.paint.with_alpha(tint, lit))
+    // The line under it is drawn from the left.
+    let drawn = p.fade("$id/lit", p.hover(id), abdm.theme.NORMAL)
+    p.canvas.fill_plain(abdm.paint.rect(x, area.bottom() - 1.0, area.w * drawn, 1.0), 0.0, tint)
     p.ring(id, area, 4.0)
     done
 }
 
 /// Holds what belongs together.
 pub fn Pane.panel(mut p: Pane, area: abdm.paint.Rect) {
-    p.canvas.fill_plain(area, 16.0, p.theme.surface)
-    p.canvas.border(area, 16.0, 1.0, p.theme.line)
+    let radius = p.theme.radius_card()
+    p.canvas.fill(area, radius, p.theme.raised())
+    p.canvas.border(area, radius, 1.0, p.theme.line)
+    p.edge(area, radius)
+}
+
+/// In the dark, the upper edge of what is raised catches the light.
+pub fn Pane.edge(mut p: Pane, area: abdm.paint.Rect, radius: f64) {
+    if !p.theme.dark { return }
+    let (edge, none) = (p.theme.edge(), abdm.paint.with_alpha(p.theme.edge(), 0.0))
+    p.canvas.fill(abdm.paint.rect(area.x + radius, area.y, std.f64.max(area.w - 2.0 * radius, 0.0), 1.0), 0.0, .Linear { angle: 90.0, stops: [(0.0, none), (0.22, edge), (0.78, edge), (1.0, none)] })
 }
 
 // ------------------------------------------------------------------ ways to choose
@@ -125,6 +166,8 @@ pub fn Pane.switch(mut p: Pane, id: str, x: f64, y: f64, on: bool, enabled: bool
     let (area, th) = (abdm.paint.rect(x, y, 42.0, 24.0), p.theme)
     let done = p.press(id, area, enabled)
     let lit = p.fade("$id/lit", enabled && p.hover(id), abdm.theme.QUICK)
+    let halo = p.fade("$id/halo", enabled && p.hover(id), abdm.theme.NORMAL)
+    if halo > 0.0 { p.canvas.fill_plain(area.inset(-3.0 * halo), 12.0 + 3.0 * halo, abdm.paint.with_alpha(if on { th.accent } else { th.faint }, 0.16 * halo)) }
     p.canvas.fill_plain(area, 12.0, abdm.paint.mix(th.surface_3, brighter(th.surface_3, 0.15), lit))
     p.canvas.border(area, 12.0, 1.0, th.line_2)
     let shown = p.go("$id/on", if on { if enabled { 1.0 } else { 0.4 } } else { 0.0 }, abdm.theme.NORMAL, .Out)
@@ -132,6 +175,7 @@ pub fn Pane.switch(mut p: Pane, id: str, x: f64, y: f64, on: bool, enabled: bool
         let old = p.canvas.opacity
         p.canvas.opacity = old * shown
         p.canvas.fill(area, 12.0, th.gradient())
+        p.canvas.fill(area, 12.0, .Linear { angle: 180.0, stops: [(0.0, 0x38FFFFFF), (0.55, 0x00FFFFFF), (1.0, 0x18000000)] })
         p.canvas.opacity = old
     }
     let w = p.go("$id/w", if enabled && p.is_down(id) { 20.0 } else { 16.0 }, abdm.theme.QUICK, .Out)
@@ -161,12 +205,19 @@ pub fn Pane.tick(mut p: Pane, id: str, x: f64, y: f64, w: f64, text: str, on: bo
     let done = p.press(id, area, enabled)
     let hover = enabled && p.hover(id)
     let cell = abdm.paint.rect(x, y + (h - 20.0) / 2.0, 20.0, 20.0)
-    if on { p.canvas.fill(cell, 6.0, th.gradient()) } else {
-        if hover { p.canvas.fill_plain(cell, 6.0, th.hover) }
-        p.canvas.border(cell, 6.0, 1.5, if hover { th.accent_ink } else { th.faint })
+    if hover { p.canvas.fill_plain(cell, 6.0, th.hover) }
+    p.canvas.border(cell, 6.0, 1.5, abdm.paint.mix(th.faint, th.accent_ink, p.fade("$id/edge", on || hover, abdm.theme.QUICK)))
+    // It fills from the middle, and the tick is drawn from its left end to its right one.
+    let here = p.fade("$id/on", on, abdm.theme.NORMAL)
+    if here > 0.0 {
+        let (full, old) = (cell.inset(5.0 * (1.0 - here)), p.canvas.opacity)
+        p.canvas.opacity = old * here
+        p.canvas.fill(full, 6.0, th.gradient_fill())
+        let clip = p.canvas.clip_to(abdm.paint.rect(full.x, full.y, full.w * std.f64.clamp(here * 1.4 - 0.4, 0.0, 1.0), full.h))
+        p.icon_in(.Check, 16.0, cell, 0xFFFFFFFF)
+        p.canvas.unclip(clip)
+        p.canvas.opacity = old
     }
-    let shown = p.fade("$id/on", on, abdm.theme.QUICK)
-    if shown > 0.0 { p.icon_in(.Check, 16.0, cell, abdm.paint.with_alpha(0xFFFFFFFF, shown)) }
     if text.len() > 0 { let high = p.lines_height(text, abdm.letters.body(), w - 30.0); let _ = p.lines(text, abdm.letters.body(), x + 30.0, y + (h - high) / 2.0, w - 30.0, if enabled { th.text } else { th.faint }) }
     p.ring(id, area, 6.0)
     done
@@ -176,12 +227,14 @@ pub fn Pane.tick(mut p: Pane, id: str, x: f64, y: f64, w: f64, text: str, on: bo
 pub fn Pane.segments(mut p: Pane, id: str, x: f64, y: f64, options: Vec<str>, current: u64, width: f64, enabled: bool) -> Option<u64> needs { abdm.letters.Gdi } {
     let th = p.theme
     let area = abdm.paint.rect(x, y, width * options.len().to_f64() + 6.0, 36.0)
-    p.canvas.fill_plain(area, 18.0, th.surface_2)
-    p.canvas.border(area, 18.0, 1.0, th.line)
+    let curve = if th.classic { 7.0 } else { 18.0 }
+    p.canvas.fill_plain(area, curve, th.surface_2)
+    p.canvas.border(area, curve, 1.0, th.line)
     let at = p.go("$id/x", current.to_f64() * width, 300.0, .Spring { bounce: 10 })
-    let old = p.canvas.opacity
-    if !enabled { p.canvas.opacity = old * 0.4 }
-    p.canvas.fill(abdm.paint.rect(x + 3.0 + at, y + 3.0, width, 30.0), 15.0, th.gradient())
+    let (light, old) = (abdm.paint.rect(x + 3.0 + at, y + 3.0, width, 30.0), p.canvas.opacity)
+    if enabled { p.canvas.shadow(abdm.paint.rect(light.x, light.y + 2.0, light.w, light.h), 10.0, abdm.paint.with_alpha(th.accent, 0.3)) } else { p.canvas.opacity = old * 0.4 }
+    p.canvas.fill(light, curve - 3.0, th.gradient_fill())
+    p.canvas.fill(light, curve - 3.0, filled_gloss())
     p.canvas.opacity = old
     let chosen: Option<u64> = .None
     for i in 0..options.len() {
@@ -191,7 +244,7 @@ pub fn Pane.segments(mut p: Pane, id: str, x: f64, y: f64, options: Vec<str>, cu
         let here = p.fade("$key/on", i == current, abdm.theme.NORMAL)
         let rest = if enabled && p.hover(key) { th.text } else { th.muted }
         p.line(options[i], abdm.letters.small().weighing(if i == current { 600 } else { 500 }), part, .Middle, abdm.paint.mix(rest, 0xFFFFFFFF, here))
-        p.ring(key, part, 15.0)
+        p.ring(key, part, curve - 3.0)
     }
     chosen
 }
@@ -205,8 +258,8 @@ pub fn Pane.stepper(mut p: Pane, id: str, x: f64, y: f64, value: u32, minimum: u
         if p.take(.Up).is_some() || p.take(.Right).is_some() || p.typed == "+" { by = 1 }
         if p.take(.Down).is_some() || p.take(.Left).is_some() || p.typed == "-" { by = -1 }
     }
-    p.canvas.fill_plain(area, 18.0, th.surface_2)
-    p.canvas.border(area, 18.0, 1.0, if focus { th.accent_ink } else { th.line_2 })
+    p.canvas.fill_plain(area, th.radius_of(36.0), th.surface_2)
+    p.canvas.border(area, th.radius_of(36.0), 1.0, if focus { th.accent_ink } else { th.line_2 })
     let less = abdm.paint.rect(x + 3.0, y + 3.0, 30.0, 30.0)
     let can_less = enabled && value > minimum
     if p.icon_button("$id/less", less, .None, "One less", IconLook { disabled: !can_less, mouse_only: true }) { by = -1 }
@@ -227,12 +280,21 @@ pub fn Pane.days(mut p: Pane, id: str, x: f64, y: f64, days: u8, enabled: bool) 
         let area = abdm.paint.rect(x + i.to_f64() * 50.0, y, 44.0, 32.0)
         let (key, on) = ("$id/$i", days >> i.to_u8() & 1 == 1)
         if p.press(key, area, enabled) { chosen = .Some(i) }
-        let lit = p.fade("$key/on", on, abdm.theme.QUICK)
-        let rest = if enabled && p.hover(key) { th.hover } else { th.surface_2 }
-        p.canvas.fill_plain(area, 16.0, abdm.paint.mix(rest, abdm.paint.with_alpha(th.accent, if enabled { 1.0 } else { 0.4 }), lit))
-        if !on { p.canvas.border(area, 16.0, 1.0, th.line_2) }
+        let (lit, radius) = (p.fade("$key/lit", enabled && p.hover(key), abdm.theme.QUICK), th.radius_of(32.0))
+        p.canvas.fill_plain(area, radius, abdm.paint.mix(th.surface_2, th.surface_3, lit))
+        p.canvas.border(area, radius, 1.0, abdm.paint.mix(th.line_2, abdm.paint.with_alpha(th.accent, 0.6), lit))
+        // It fills from the middle.
+        let here = p.fade("$key/on", on, abdm.theme.NORMAL)
+        if here > 0.0 {
+            let (w, h, old) = (area.w * (0.6 + 0.4 * here), area.h * (0.6 + 0.4 * here), p.canvas.opacity)
+            let full = abdm.paint.rect(area.x + (area.w - w) / 2.0, area.y + (area.h - h) / 2.0, w, h)
+            p.canvas.opacity = old * here * if enabled { 1.0 } else { 0.4 }
+            p.canvas.fill(full, std.f64.min(radius, h / 2.0), th.gradient_fill())
+            p.canvas.fill(full, std.f64.min(radius, h / 2.0), .Linear { angle: 180.0, stops: [(0.0, 0x38FFFFFF), (0.55, 0x00FFFFFF)] })
+            p.canvas.opacity = old
+        }
         p.line(names[i.to_u64()], abdm.letters.small().weighing(if on { 600 } else { 500 }), area, .Middle, if on { 0xFFFFFFFF } else if enabled { th.muted } else { th.faint })
-        p.ring(key, area, 16.0)
+        p.ring(key, area, radius)
     }
     chosen
 }
@@ -246,7 +308,9 @@ pub fn Pane.bar_with(mut p: Pane, id: str, area: abdm.paint.Rect, value: f64, st
     let th = p.theme
     let (unknown, moving, radius) = (value < 0.0, state == .Running || state == .Busy, area.h / 2.0)
     let shown = p.go("$id/shown", if unknown { 0.0 } else { std.f64.clamp(value, 0.0, 1.0) }, 480.0, .Out)
+    // The groove it runs in.
     p.canvas.fill_plain(area, radius, th.surface_3)
+    p.canvas.fill(area, radius, .Linear { angle: 180.0, stops: [(0.0, if th.dark { 0x4D000000 } else { 0x1A000000 }), (0.7, 0x00000000)] })
     if p.canvas.is_hidden(area) { return }
     let phase = if moving && (unknown || value > 0.01) { p.wave(1800.0) } else { 0.0 }
     let colour = match state { .Running | .Busy => th.busy, .Done => th.good, .Failed => th.bad, .Queued => abdm.paint.with_alpha(th.info, 0.8), .Waiting | .Paused => th.faint }
@@ -267,9 +331,7 @@ pub fn Pane.bar_with(mut p: Pane, id: str, area: abdm.paint.Rect, value: f64, st
         if state == .Running { p.canvas.shadow(fill, 12.0, abdm.paint.with_alpha(th.accent, if th.dark { 0.7 } else { 0.4 })) }
         p.canvas.fill(fill, radius, brush)
         // Light runs along what has arrived.
-        if moving && !unknown && phase > 0.0 {
-            p.canvas.fill_part(fill, radius, abdm.paint.rect(fill.x + phase * (fill.w + 80.0) - 80.0, fill.y, 80.0, fill.h), .Linear { angle: 90.0, stops: [(0.0, 0x00FFFFFF), (0.5, 0x73FFFFFF), (1.0, 0x00FFFFFF)] })
-        }
+        abdm.shine.current(mut p, fill, radius, phase, moving && !unknown)
         p.canvas.opacity = old
     }
     if has_lamp && moving && !unknown && value > 0.0 {
@@ -313,6 +375,8 @@ pub fn Pane.tile(mut p: Pane, kind: abdm.state.FileKind, x: f64, y: f64, size: f
     let (first, last, line): (f64, f64, f64) = if th.dark { (0.26, 0.1, 0.24) } else { (0.18, 0.08, 0.2) }
     p.canvas.fill(area, size * 0.28, .Linear { angle: 150.0, stops: [(0.0, abdm.paint.with_alpha(tint, first + 0.12 * glow)), (1.0, abdm.paint.with_alpha(tint, last + 0.08 * glow))] })
     p.canvas.border(area, size * 0.28, 1.0, abdm.paint.with_alpha(tint, line + 0.5 * glow))
+    // Light falls on its upper half.
+    p.canvas.fill(area.inset(1.0), size * 0.28 - 1.0, .Linear { angle: 180.0, stops: [(0.0, if th.dark { 0x21FFFFFF } else { 0x8CFFFFFF }), (0.52, 0x00FFFFFF)] })
     p.icon_in(abdm.state.glyph(kind), if size >= 56.0 { 28.0 } else if size >= 44.0 { 24.0 } else if size >= 36.0 { 20.0 } else { 16.0 }, area, tint)
 }
 
@@ -329,9 +393,9 @@ pub struct Scrolling {
 }
 
 /// Begin what scrolls. `content` is how high all of it is. What is described until `scrolled` is cut at the edges.
-pub fn Pane.scroll(mut p: Pane, id: str, area: abdm.paint.Rect, content: f64) -> Scrolling { p.scroll_with(id, area, content, 36.0, 0.0) }
-/// The same, with a bar whose thumb may be smaller, and which reaches up beside what is above.
-pub fn Pane.scroll_with(mut p: Pane, id: str, area: abdm.paint.Rect, content: f64, least: f64, above: f64) -> Scrolling {
+pub fn Pane.scroll(mut p: Pane, id: str, area: abdm.paint.Rect, content: f64) -> Scrolling { p.scroll_with(id, area, content, 36.0, 0.0, 0.0) }
+/// The same, with a bar whose thumb may be smaller, which reaches up beside what is above, and stays away from its ends.
+pub fn Pane.scroll_with(mut p: Pane, id: str, area: abdm.paint.Rect, content: f64, least: f64, above: f64, ends: f64) -> Scrolling {
     p.region_with(id, area, .Arrow, true)
     let beyond = std.f64.max(content - area.h, 0.0)
     let to = p.scrolls.lookup_str(id) ?? 0.0
@@ -339,13 +403,13 @@ pub fn Pane.scroll_with(mut p: Pane, id: str, area: abdm.paint.Rect, content: f6
     if wheel != 0.0 { to = std.f64.clamp(to - wheel * 60.0, 0.0, beyond); p.glide(id, 180.0) }
     // The thumb of the bar.
     let bar = "$id/bar"
-    let high = area.h + above
+    let high = area.h + above - 2.0 * ends
     let thumb = std.f64.max(least, high * area.h / std.f64.max(content, 1.0))
     let way = std.f64.max(high - thumb, 1.0)
     if beyond > 0.5 && p.held(bar) {
         if p.pressed(bar) {
             let at = way * to / std.f64.max(beyond, 1.0)
-            let y = p.press_at.1 - area.y + above
+            let y = p.press_at.1 - area.y + above - ends
             // A click beside the thumb goes there at once.
             if y < at || y > at + thumb { to = std.f64.clamp((y - thumb / 2.0) / way, 0.0, 1.0) * beyond }
             p.scrolls.insert(bar.clone(), to)
@@ -369,20 +433,33 @@ pub fn Pane.scroll_to(mut p: Pane, id: str, y: f64, time: f64) { p.scrolls.inser
 /// Where it is, or is going to.
 pub fn Pane.scroll_place(p: Pane, id: str) -> f64 { p.scrolls.lookup_str(id) ?? 0.0 }
 
-/// The end of what scrolls: its slim bar, if there is more to see.
+/// Whether nothing that comes later in this picture, such as a menu, is between the mouse and what was described so far.
+priv fn Pane.is_bare(p: Pane) -> bool { p.hot.len() == 0 || p.area_of(p.hot).w > 0.0 }
+
+/// The end of what scrolls: its slim bar, if there is more to see. It is faint until the mouse is near or something scrolls.
 pub fn Pane.scrolled(mut p: Pane, id: str, s: Scrolling) {
     p.canvas.unclip(s.old)
     let beyond = s.content - s.area.h
+    // Something has just scrolled.
+    let place = s.area.y - s.y
+    if (p.scrolls.lookup_str("$id/last") ?? place) != place { p.scrolls.insert("$id/moved", p.now) }
+    p.scrolls.insert("$id/last", place)
     if beyond <= 0.5 { return }
+    let rests = 900.0 - p.now + (p.scrolls.lookup_str("$id/moved") ?? -1.0e12)
+    if rests > 0.0 { p.again(rests) }
     let (th, bar) = (p.theme, "$id/bar")
     let thumb = std.f64.max(36.0, s.area.h * s.area.h / s.content)
     p.region(bar, abdm.paint.rect(s.area.right() - 12.0, s.area.y, 12.0, s.area.h))
     let (hover, down) = (p.hover(bar), p.held(bar))
-    let w = p.go("$bar/w", if hover || down { 6.0 } else { 4.0 }, abdm.theme.QUICK, .Out)
-    let near = s.area.has(p.mouse.0, p.mouse.1)
-    let strength = p.go("$bar/near", if near { 0.55 } else { 0.28 }, abdm.theme.QUICK, .Out)
-    let y = s.area.y + (s.area.h - thumb) * std.f64.clamp((s.area.y - s.y) / beyond, 0.0, 1.0)
-    p.canvas.fill_plain(abdm.paint.rect(s.area.right() - w - 3.0, y, w, thumb), w / 2.0, if down { th.accent_ink } else if hover { th.muted } else { abdm.paint.with_alpha(th.faint, strength) })
+    // The groove it runs in.
+    let groove = p.go("$bar/groove", if hover || down { 0.06 } else { 0.0 }, abdm.theme.NORMAL, .Linear)
+    p.canvas.fill_plain(abdm.paint.rect(s.area.right() - 11.0, s.area.y + 2.0, 9.0, s.area.h - 4.0), 4.5, abdm.paint.with_alpha(th.text, groove))
+    let w = p.go("$bar/w", if hover || down { 7.0 } else { 4.0 }, abdm.theme.NORMAL, .Out)
+    let strength: f64 = if rests > 0.0 { 0.7 } else if s.area.has(p.mouse.0, p.mouse.1) && p.is_bare() { 0.45 } else { 0.18 }
+    let (to, colour) = (if down { th.accent_ink } else if hover { th.muted } else { abdm.paint.with_alpha(th.faint, strength) }, 0u32)
+    for shift in [24u32, 16, 8, 0] { colour = colour << 8 | (p.go("$bar/$shift", (to >> shift & 255).to_f64(), abdm.theme.NORMAL, .Out) + 0.5).to_u32() }
+    let y = s.area.y + (s.area.h - thumb) * std.f64.clamp(place / beyond, 0.0, 1.0)
+    p.canvas.fill_plain(abdm.paint.rect(s.area.right() - w - 3.0, y, w, thumb), w / 2.0, colour)
 }
 
 // ------------------------------------------------------------------ hints
@@ -407,14 +484,14 @@ pub fn Pane.show_tip(mut p: Pane) needs { abdm.letters.Gdi } {
 priv fn Pane.show_compact_tip(mut p: Pane) needs { abdm.letters.Gdi } {
     let (c, font, text) = (abdm.compact.of(p), abdm.compact.small(), p.tip.clone())
     let room = std.f64.min(340.0, p.w) - 16.0
-    let (w, h) = (std.f64.min(p.letters.width(text, font) + 0.5, room) + 16.0, p.lines_height(text, font, room) + 8.0)
+    let (w, h) = (std.f64.min(abdm.compact.words(mut p, text, font), room) + 16.0, abdm.compact.high_in(mut p, text, font, room) + 10.0)
     let x = std.f64.clamp(p.tip_at.0, 0.0, std.f64.max(p.w - w, 0.0))
     let y = p.tip_at.1 + 8.0
     if y + h > p.h { y = std.f64.max(p.h - h, 0.0) }
     let area = abdm.paint.rect(x, y, w, h)
-    p.canvas.fill_plain(area, 6.0, c.surface)
-    p.canvas.border(area, 6.0, 1.0, c.line)
-    let _ = p.lines(text, font, x + 8.0, y + 4.0, room, c.text)
+    p.canvas.fill_plain(area, 7.0, c.surface)
+    abdm.compact.edge(mut p, area, 7.0, c.line)
+    let _ = p.lines(text, font, x + 8.0, y + 5.0, room, c.strong)
 }
 /// Remember a place without going there.
 pub fn Pane.set_scroll(mut p: Pane, id: str, y: f64) { p.scrolls.insert(id.clone(), y) }

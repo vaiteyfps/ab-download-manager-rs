@@ -186,15 +186,17 @@ pub fn Window.listen(mut win: Window, e: Packet, mut p: abdm.pane.Pane, mut h: a
         h.maximize_down = e.data & 2 != 0
         return true
     }
-    let heard = win.hear(e,mut p,h.prefs.settings.app.theme,now)
+    let heard = win.hear(e,mut p,h.prefs.settings.app,now)
+    if e.msg == 0x31A || e.msg == 0x1A { h.offers_motion = offers_motion(h.prefs.settings.app.animations) }
     h.is_maximized = win.maximized
     heard
 }
 
-/// The same for any window. The choice of the user is `theme`.
-pub fn Window.hear(mut win: Window, e: Packet, mut p: abdm.pane.Pane, theme: abdm.settings.Theme, now: f64) -> bool needs { Host } {
+/// The same for any window. What the user wants it to look like is in `app`.
+pub fn Window.hear(mut win: Window, e: Packet, mut p: abdm.pane.Pane, app: abdm.settings.Behavior, now: f64) -> bool needs { Host } {
     if e.hwnd != win.hwnd { return false }
-    let _ = win.pace.lets(if e.msg == 15 { .Occluded } else { .Input },now)
+    // The focus does not say that somebody uses the window: Windows also sends it, over and over, to one that flashes in the taskbar.
+    let _ = win.pace.lets(if e.msg == 15 || e.msg == 7 || e.msg == 8 { .Occluded } else { .Input },now)
     win.dirty = true
     match e.msg {
         2 => win.closed = true
@@ -210,10 +212,10 @@ pub fn Window.hear(mut win: Window, e: Packet, mut p: abdm.pane.Pane, theme: abd
             win.force = true
         }
         0x31A | 0x1A => {
-            let dark = is_dark(theme)
+            let dark = is_dark(app.theme)
             win.dress(dark)
-            p.theme = if dark { abdm.theme.dark() } else { abdm.theme.light() }
-            p.calm = !animations_are_on()
+            p.theme = abdm.theme.styled(dark,app)
+            p.let_move(movement(app.animations))
             p.canvas.forget_picture()
         }
         _ => return win.input.deliver(e,mut p)
@@ -225,10 +227,13 @@ fn picture(mut h: abdm.home.Home, mut p: abdm.pane.Pane, now: f64, input: bool) 
 
 priv fn picture_of(mut p: abdm.pane.Pane, now: f64, input: bool, show: (mut abdm.pane.Pane) -> ()) -> bool needs { abdm.letters.Gdi } {
     if input { p.canvas.look(); p.begin(now); show(mut p); p.end() }
+    let hot = p.hot.clone()
     p.canvas.look()
     p.begin(now)
     show(mut p)
     p.end()
+    // Something else is under the mouse now, so this was not yet what will be painted.
+    if p.hot != hot { p.canvas.look(); p.begin(now); show(mut p); p.end() }
     if !p.canvas.looked() { return false }
     p.begin(now)
     show(mut p)
@@ -257,6 +262,7 @@ pub fn Window.paint(mut win: Window, mut p: abdm.pane.Pane, now: f64, input: boo
     if !input && !due && win.timeout(now) != 0 { return true }
     win.dirty = false
     win.next = -1.0
+    win.pace.look_for_a_game(now)
     if !win.pace.lets(.Redraw,now) { return true }
     let changed = picture_of(mut p,now,input,show)
     if p.next >= 0.0 { win.next = now+std.f64.max(1.0,p.next) }

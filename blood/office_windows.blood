@@ -126,10 +126,10 @@ fn Windows.hear(mut ui: Windows, e: abdm.desktop.Packet) needs { Screen } {
         0x8106 => ui.leaving = true
         0x8107 => ui.hub.show_icon(ui.tip())
         _ => {
-            let (now, theme) = (now_ms(), abdm.manager.settings().app.theme)
+            let (now, app) = (now_ms(), abdm.manager.settings().app)
             for i in 0..ui.mains.len() { if ui.mains[i].win.hwnd == e.hwnd { ui.mains[i].hear(e, now) } }
             if ui.small.find_index({ s => s.win.hwnd == e.hwnd }) is .Some(i) {
-                ui.small[i].hear(e, theme, now)
+                ui.small[i].hear(e, app, now)
                 if e.msg == abdm.desktop.DRAGGED { ui.dropped(i) }
             }
         }
@@ -137,7 +137,7 @@ fn Windows.hear(mut ui: Windows, e: abdm.desktop.Packet) needs { Screen } {
 }
 
 fn MainWindow.hear(mut m: MainWindow, e: abdm.desktop.Packet, now: f64) needs { abdm.desktop.Host } { let _ = m.win.listen(e, mut m.pane, mut m.home, now) }
-fn SmallWindow.hear(mut s: SmallWindow, e: abdm.desktop.Packet, theme: abdm.settings.Theme, now: f64) needs { abdm.desktop.Host } { let _ = s.win.hear(e, mut s.pane, theme, now) }
+fn SmallWindow.hear(mut s: SmallWindow, e: abdm.desktop.Packet, app: abdm.settings.Behavior, now: f64) needs { abdm.desktop.Host } { let _ = s.win.hear(e, mut s.pane, app, now) }
 
 fn Windows.take_in(mut ui: Windows, news: News) needs { Screen } {
     match news {
@@ -218,7 +218,12 @@ fn Windows.settings_changed(mut ui: Windows) needs { Screen } {
     let s = abdm.manager.settings()
     let dark = abdm.desktop.is_dark(s.app.theme)
     for i in 0..ui.mains.len() { ui.mains[i].settings(s, dark) }
-    for i in 0..ui.small.len() { ui.small[i].dress(dark); ui.small[i].pane.theme = abdm.theme.styled(dark,s.app); ui.small[i].body.settings_changed(s) }
+    for i in 0..ui.small.len() {
+        ui.small[i].dress(dark)
+        ui.small[i].pane.theme = abdm.theme.styled(dark,s.app)
+        ui.small[i].pane.let_move(abdm.desktop.movement(s.app.animations))
+        ui.small[i].body.settings_changed(s)
+    }
     ui.tell_progress(.Some(s.app.complete_window), .None)
     if !s.app.clipboard_watch { ui.hide_offer() }
 }
@@ -226,6 +231,8 @@ fn Windows.settings_changed(mut ui: Windows) needs { Screen } {
 fn MainWindow.settings(mut m: MainWindow, s: abdm.settings.Settings, dark: bool) needs { Screen } {
     dress(m.win, mut m.pane, dark)
     m.pane.theme = abdm.theme.styled(dark,s.app)
+    m.pane.let_move(abdm.desktop.movement(s.app.animations))
+    m.home.offers_motion = abdm.desktop.offers_motion(s.app.animations)
     m.home.theme_choice = theme_index(s.app.theme)
     m.home.list.categories_changed(s.categories)
     m.home.list_changed()
@@ -326,12 +333,13 @@ fn Windows.show_main(mut ui: Windows) needs { Screen } {
     home.theme_choice = theme_index(s.app.theme)
     home.dismissed = ui.kept.dismissed.clone()
     home.show_update(update_state())
-    let palette = abdm.theme.styled(o.dark,s.app)
+    let (palette, movement) = (abdm.theme.styled(o.dark,s.app), abdm.desktop.movement(s.app.animations))
+    home.offers_motion = abdm.desktop.offers_motion(s.app.animations)
     home.prefs.keep(s)
     home.prefs.tools = abdm.manager.media_tools_status()
     home.prefs.changing = ui.changing.clone()
     let pane = abdm.pane.pane(1.0, 1.0, 1.0, palette)
-    pane.calm = !abdm.desktop.animations_are_on()
+    pane.let_move(movement)
     win.resize(mut pane)
     pane.set_focus("list")
     let m = MainWindow { win, pane, home }
@@ -393,8 +401,9 @@ fn Windows.open_compact(mut ui: Windows, move o: abdm.desktop.Options, move body
     let (o, body) = (move o, move body)
     o.dark = is_dark_now()
     o.port = ui.port
-    let pane = abdm.pane.pane(o.width, o.height, 1.0, abdm.theme.styled(o.dark,abdm.manager.settings().app))
-    pane.calm = !abdm.desktop.animations_are_on()
+    let app = abdm.manager.settings().app
+    let pane = abdm.pane.pane(o.width, o.height, 1.0, abdm.theme.styled(o.dark,app))
+    pane.let_move(abdm.desktop.movement(app.animations))
     pane.compact = o.kind.look() == .Compact
     pane.active = o.entrance == .InFront
     if body is .Message { m, .. } { o.height = m.height(mut pane) }

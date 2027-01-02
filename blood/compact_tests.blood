@@ -1,0 +1,28 @@
+/// Tests of what the small windows have in common.
+namespace abdm.compact
+
+test "words take as much room as in the other app" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        for scale in [1.0f64, 1.25, 1.5, 2.0] {
+            let p = abdm.pane.pane(100.0, 100.0, scale, abdm.theme.dark())
+            defer { p.letters.end() }
+            let (plain, primary) = (body(), body().weighing(600))
+            for (text, font, wide) in [("Cancel", plain, 36.0f64), ("Part Info", plain, 45.0), ("Resume", primary, 43.0), ("Try Again", primary, 52.0), ("Get New Address", primary, 94.0)] {
+                assert words(mut p, text, font) == wide
+            }
+        }
+    }
+}
+
+test "the space after a word must fit into the line too, but not after the last one" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        let p = abdm.pane.pane(100.0, 100.0, 1.5, abdm.theme.dark())
+        defer { p.letters.end() }
+        let text = "How many connections download this file;"
+        let (one, wide) = (high(small()), p.letters.width(text, small()))
+        assert high_in(mut p, text, small(), wide + 0.1) == one && high_in(mut p, text, small(), wide - 1.0) > one
+        // With more words behind it, its last word goes to the next line.
+        let longer = "$text empty"
+        assert wrapping(mut p, longer, small(), wide + 2.0) < wide && wrapping(mut p, longer, small(), wide + 4.0) > wide
+    }
+}

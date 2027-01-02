@@ -11,14 +11,19 @@ pub struct Speeds {
     samples: Vec<f64> = []
     /// Which second the newest sample is.
     pub now: u32 = 0
+    /// So many seconds are shown.
+    seconds: u64 = SECONDS
 }
+
+/// The last `seconds` of something that stood still until now: its curve begins at the left.
+pub fn from_rest(seconds: u64) -> Speeds { Speeds { samples: Vec.filled<f64>(seconds + 1, 0.0), now: seconds.to_u32(), seconds } }
 
 /// Add the speed of this second (in bytes).
 pub fn Speeds.add(mut s: Speeds, speed: u64) {
     s.now += 1
     s.samples.push(speed.to_f64() / 1024.0)
     // The curve glides out at the left, so there is a little more than is shown.
-    if s.samples.len() > SECONDS + 3 { s.samples = s.samples.slice(1, s.samples.len()) }
+    if s.samples.len() > s.seconds + 3 { s.samples = s.samples.slice(1, s.samples.len()) }
 }
 
 priv fn Speeds.highest(s: Speeds) -> f64 { let top: f64 = 0.0; for x in s.samples { top = std.f64.max(top, x) }; top }
@@ -136,9 +141,19 @@ test "the graph shows the last minute" {
     assert line[0] == (1.0, 0.0) && line[line.len() - 1] == (2.0, 100.0)
     assert s.newest() == 100.0 && s.peak() == 102_400 && s.now == 2
     for _ in 0..200u32 { s.add(10) }
-    assert s.samples.len() == SECONDS + 3 && s.peak() == 10 && s.now == 202
+    assert s.samples.len() == 63 && s.peak() == 10 && s.now == 202
     // A slow download stays at the bottom.
     assert s.top() > LOWEST_TOP
+}
+
+test "a graph from rest begins at the left" {
+    let s = from_rest(30)
+    let line = s.curve()
+    assert s.now == 30 && s.peak() == 0 && s.newest() == 0.0 && s.top() == LOWEST_TOP * 1.12
+    assert line[0] == (0.0, 0.0) && line[line.len() - 1] == (30.0, 0.0)
+    // It keeps what is shown, and a little more for gliding out.
+    for _ in 0..100u32 { s.add(2048) }
+    assert s.samples.len() == 33 && s.peak() == 2048 && s.now == 130
 }
 
 test "the curve stays between its points" {

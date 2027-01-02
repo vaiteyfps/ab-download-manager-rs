@@ -1,0 +1,111 @@
+/// How much of a download is there, in large numbers, and below them the speed of the last half minute.
+namespace abdm.progress
+
+/// The graph shows this many seconds.
+const SECONDS: f64 = 30.0
+/// How wide all of it is, and how much of that stays free at its right.
+const LIVE: f64 = 214.0
+const BESIDE: f64 = 16.0
+
+/// The speed as the window shows it. Each second a sample joins the curve, which glides to it until the next one comes.
+struct Curve {
+    speeds: abdm.totals.Speeds
+    line: Vec<(f64, f64)> = []
+    /// When the newest sample came. Below 0: nobody has asked for one yet.
+    since: f64 = -1.0
+    /// The second that it glides away from, and the speed there.
+    from: f64 = 0.0
+    level: f64 = 0.0
+}
+
+fn curve() -> Curve { Curve { speeds: abdm.totals.from_rest(SECONDS.to_u64()) } }
+
+priv fn Curve.add(mut c: Curve, speed: u64) {
+    c.from = c.speeds.now.to_f64()
+    c.level = c.speeds.newest()
+    c.speeds.add(speed)
+    c.line = c.speeds.curve()
+}
+
+/// Maybe another second is over. The curve stands still while nothing is being received.
+fn Curve.follow(mut c: Curve, now: f64, d: abdm.manager.Snapshot) {
+    if c.since < 0.0 {
+        c.since = now
+        // It has a beginning at once, and does not glide there.
+        if d.status == .Downloading { c.add(d.speed); c.from = c.speeds.now.to_f64(); c.level = c.speeds.newest() }
+    } else if is_receiving(d) && now >= c.since + 1000.0 {
+        // However long it has stood still: that is one second here.
+        c.since = if now < c.since + 2000.0 { c.since + 1000.0 } else { now }
+        c.add(d.speed)
+    }
+}
+
+/// How much of the way to the newest sample is done.
+priv fn Curve.gone(c: Curve, now: f64) -> f64 { std.f64.clamp((now - c.since) / 1000.0, 0.0, 1.0) }
+/// The curve moves a few pixels a second. More steps than these cannot be seen, unless it rises or falls a lot.
+priv fn Curve.steps(c: Curve) -> f64 { if std.f64.abs(c.speeds.newest() - c.level) * 4.0 > c.speeds.top() { 30.0 } else { 15.0 } }
+/// Which second is at the right end now.
+fn Curve.head(c: Curve, now: f64) -> f64 { let steps = c.steps(); std.f64.floor((c.from + (c.speeds.now.to_f64() - c.from) * c.gone(now)) * steps + 1e-6) / steps }
+
+/// The curve until this second. What comes later would stand above the dot at its end.
+fn until(line: Vec<(f64, f64)>, second: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for q in line {
+        if q.0 <= second { out.push(q); continue }
+        if out.is_empty() { break }
+        let last = out[out.len() - 1]
+        if last.0 < second { out.push((second, last.1 + (q.1 - last.1) * (second - last.0) / (q.0 - last.0))) }
+        break
+    }
+    out
+}
+
+/// Keep the curve going, also while the window is not painted. `now` is the time of its pane.
+pub fn Progress.tick(mut w: Progress, now: f64) { w.curve.follow(now, w.d) }
+
+/// So many percent: the whole ones in large, and one more digit in small. What is not done does not look done.
+fn in_percent(percent: f64) -> (str, str) {
+    let (whole, tenths) = (std.f64.floor(percent + 0.0001), std.f64.floor(percent * 10.0 + 0.001))
+    ("${whole.to_u32()}", if percent >= 99.95 { "%" } else { ".${tenths.to_u32() % 10}%" })
+}
+
+/// At the right end of `area`, and as high as that.
+fn Progress.show_live(w: Progress, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi } {
+    let (c, is_running) = (abdm.compact.of(p), abdm.state.of(w.d) == .Running)
+    let a = abdm.compact.arriving(mut p, "live", 90.0)
+    let x = area.right() - LIVE + a.off(10.0)
+    if !w.curve.line.is_empty() {
+        // When nothing should move at all, the newest sample is there at once.
+        let head = if p.still { w.curve.speeds.now.to_f64() } else { w.curve.head(p.now) }
+        if !p.still && w.curve.gone(p.now) < 1.0 { p.again(1000.0 / w.curve.steps()) }
+        let line = until(w.curve.line, head)
+        let top = p.go("live/top", w.curve.speeds.top(), 700.0, .Out)
+        // There is room for the line and its dot above it.
+        let plot = abdm.paint.rect(x, area.y + 70.0, LIVE - BESIDE, area.h - 70.0)
+        let (from, to): (u32, u32) = if is_running { (c.blue, c.violet) } else { (c.text, c.text) }
+        p.canvas.graph_area(plot, line, head - SECONDS, head, top, abdm.paint.mix(c.card, to, if is_running { 0.4 } else { 0.18 }), abdm.paint.mix(c.card, from, 0.03))
+        // The line lies inside of its room, also with its lower half.
+        let highest = (plot.h + 1.0) * plot.h / (plot.h + 3.0)
+        p.canvas.graph_line_in(abdm.paint.rect(x, plot.y - 3.0, plot.w, plot.h + 3.0), abdm.paint.rect(x + 1.0, plot.bottom() - 1.0 - highest, plot.w - 2.0, highest), line, head - SECONDS, head, top, 2.0, abdm.paint.mix(c.card, from, 0.8), abdm.paint.mix(c.card, to, if is_running { 1.0 } else { 0.5 }))
+        // It comes out of the dark at the left.
+        p.canvas.fill(abdm.paint.rect(x, plot.y - 6.0, LIVE / 2.0, plot.h + 6.0), 0.0, .Linear { angle: 90.0, stops: [(0.0, c.card), (1.0, abdm.paint.with_alpha(c.card, 0.0))] })
+        if is_running {
+            let level = if line.is_empty() { 0.0 } else { line[line.len() - 1].1 }
+            let y = plot.y + std.f64.floor(plot.h * (1.0 - std.f64.clamp(level / top, 0.0, 1.0)) * 2.0 + 0.5) / 2.0
+            let dot = abdm.paint.rect(plot.right() - 4.0, y - 4.0, 8.0, 8.0)
+            p.canvas.shadow(dot.inset(0.5), 8.0, abdm.paint.with_alpha(c.violet, 0.7))
+            p.canvas.fill_plain(dot, 4.0, 0xFFFFFFFF)
+            p.canvas.border(dot, 4.0, 2.0, c.violet)
+        }
+    }
+    if abdm.state.progress(w.d) is .Some(done) {
+        let (whole, rest) = in_percent(p.go("live/percent", std.f64.clamp(done, 0.0, 1.0) * 100.0, abdm.compact.GLIDE, .Out))
+        let (large, small) = (abdm.compact.body().sized(30.0).weighing(700), abdm.compact.heading().weighing(600))
+        let right = x + LIVE - BESIDE
+        let beside = abdm.compact.words(mut p, rest, small)
+        p.line(rest, small, abdm.paint.rect(right - beside, area.y + 54.0 - small.height(), beside, small.height()), .Left, c.text)
+        let wide = abdm.compact.words(mut p, whole, large)
+        p.line(whole, large, abdm.paint.rect(right - beside - 1.0 - wide, area.y + 24.0, wide, 36.0), .Left, c.strong)
+    }
+    abdm.compact.arrived(mut p, a)
+}

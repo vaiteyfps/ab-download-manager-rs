@@ -74,7 +74,7 @@ test "pieces have a state" {
     assert states(true) == going && states(false) == stopped
     // The table has only those that somebody works on.
     let all = rows(running(), states(true))
-    assert all.len() == 2 && all[0] == Row { number: 2, state: .Receiving, received: "512 B", size: "1 KB", rate: abdm.words.rate(1024), percent: 100 } && all[1].number == 3
+    assert all.len() == 2 && all[0] == Row { number: 2, state: .Receiving, received: "512 B", size: "1 KB", rate: abdm.words.rate(1024), share: 1.0 } && all[1].number == 3 && all[1].share == 1.0
 }
 
 test "a file of unknown size comes in one piece" {
@@ -92,6 +92,53 @@ test "a file of unknown size comes in one piece" {
 test "a limit is read as it is typed" {
     assert limit_of(.None) == .Some(0) && limit_of(.Some("500")) == .Some(512_000)
     for text in ["", "0", "fast"] { assert limit_of(.Some(text.clone())) is .None }
+}
+
+test "the percentage is told in large and in small" {
+    for (percent, whole, rest) in [(0.0f64, "0", ".0%"), (9.96, "9", ".9%"), (38.25, "38", ".2%"), (38.7, "38", ".7%"), (57.0, "57", ".0%"), (99.94, "99", ".9%"), (99.96, "99", "%"), (100.0, "100", "%")] { assert in_percent(percent) == (whole.clone(), rest.clone()) }
+}
+
+// -------------------------------------------------------------- the speed
+
+test "the curve begins at once, and then each second has one sample" {
+    let (c, d) = (curve(), running())
+    d.speed = 1024 * 100
+    c.follow(5000.0, d)
+    assert c.speeds.now == 31 && c.head(5000.0) == 31.0
+    // The same moment is described twice, and nothing happens between the seconds.
+    d.speed = 1024 * 200
+    for now in [5000.0f64, 5500.0, 5999.0] { c.follow(now, d); assert c.speeds.now == 31 && c.head(now) == 31.0 }
+    c.follow(6004.0, d)
+    c.follow(6004.0, d)
+    assert c.speeds.now == 32 && c.since == 6000.0 && c.line[c.line.len() - 1] == (32.0, 200.0)
+    // It glides there in small steps, and then waits.
+    let x = c.head(6500.0)
+    assert x > 31.4 && x <= 31.5 && c.head(7000.0) == 32.0 && c.head(9000.0) == 32.0
+}
+
+test "the curve ends at the dot" {
+    let line: Vec<(f64, f64)> = [(30.0, 0.0), (31.0, 0.0), (31.5, 80.0), (32.0, 100.0)]
+    assert until(line, 31.25) == [(30.0, 0.0), (31.0, 0.0), (31.25, 40.0)]
+    assert until(line, 31.5) == [(30.0, 0.0), (31.0, 0.0), (31.5, 80.0)] && until(line, 40.0) == line
+    assert until(line, 30.0) == [(30.0, 0.0)] && until(line, 1.0).is_empty() && until([], 1.0).is_empty()
+}
+
+test "the curve stands still while nothing is received" {
+    let (c, d) = (curve(), running())
+    d.status = .Paused
+    for now in [0.0f64, 1000.0, 2000.0] { c.follow(now, d) }
+    assert c.line.is_empty() && c.speeds.now == 30
+    d.status = .Downloading
+    c.follow(60_000.0, d)
+    // All that time is one second in the curve.
+    assert c.speeds.now == 31 && c.since == 60_000.0 && c.line[c.line.len() - 1] == (31.0, 1.0)
+    // Afterwards it is only converted.
+    d.activity = .Converting
+    c.follow(70_000.0, d)
+    assert c.speeds.now == 31
+    d.activity = .Receiving
+    c.follow(71_000.0, d)
+    assert c.speeds.now == 32
 }
 
 // -------------------------------------------------------------- the window
@@ -212,5 +259,26 @@ test "pausing what cannot go on needs a second press" {
         let _ = once(mut p, 16000.0, mut w)
         let _ = once(mut p, 17000.0, mut w)
         abdm.bitmap.keep("progress-unknown", p)
+    }
+}
+
+test "a download that waits costs nothing, and one that runs is drawn as often as it must be" {
+    provide { std.sys.Host, abdm.process.Processes, abdm.letters.Gdi } {
+        for how in [abdm.pane.Movement.Everything, .Short, .Nothing] {
+            let p = abdm.pane.pane(WIDTH, HEIGHT, 1.0, abdm.theme.dark())
+            p.compact = true
+            p.let_move(how)
+            defer { p.letters.end() }
+            let d = running()
+            d.status = .Paused
+            let w = progress(d, false, 0)
+            for now in [0.0f64, 500.0, 1500.0] { let _ = once(mut p, now, mut w) }
+            assert p.next < 0.0
+            // The light in the bar and the lamp move all the time, but only if they may. The curve is satisfied with seconds.
+            let w = progress(running(), false, 0)
+            let _ = once(mut p, 2000.0, mut w)
+            let _ = once(mut p, 3500.0, mut w)
+            if how == .Nothing { assert p.next < 0.0 || p.next > 100.0 } else { assert p.next >= 0.0 }
+        }
     }
 }

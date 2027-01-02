@@ -11,7 +11,7 @@ pub enum Look { Pulse, Compact }
 pub enum Kind { Main, Message, Clip, Power, Add, Batch, Progress, Completed, Failed }
 
 pub fn Kind.look(k: Kind) -> Look {
-    match k { .Main | .Message | .Clip | .Power => .Pulse, .Add | .Batch | .Progress | .Completed | .Failed => .Compact }
+    match k { .Main => .Pulse, .Message | .Clip | .Power | .Add | .Batch | .Progress | .Completed | .Failed => .Compact }
 }
 
 @derive(Copy)

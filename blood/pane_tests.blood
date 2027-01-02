@@ -200,3 +200,23 @@ test "a picture of all controls" {
         }
     }
 }
+
+test "how much moves" {
+    provide { std.sys.Host, abdm.letters.Gdi } {
+        for (how,half) in [(Movement.Everything,50.0f64),(Movement.Short,50.0f64),(Movement.Nothing,100.0f64)] {
+            let p = pane(200.0, 100.0, 1.0, abdm.theme.dark())
+            defer { p.letters.end() }
+            p.let_move(how)
+            p.now = 1000.0
+            assert p.go("a", 0.0, 100.0, .Linear) == 0.0
+            assert p.go("a", 100.0, 100.0, .Linear) == (if how == .Nothing { 100.0f64 } else { 0.0f64 })
+            p.now = 1050.0
+            p.next = -1.0
+            let at = p.go("a", 100.0, 100.0, .Linear)
+            assert std.f64.abs(at-half) < 0.01
+            assert (p.next < 0.0) == (how == .Nothing)
+            let _ = p.wave(1000.0)
+            assert (p.next >= 0.0) == (how != .Nothing)
+        }
+    }
+}

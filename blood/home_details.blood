@@ -5,6 +5,8 @@ struct Details {
     shown: Option<abdm.manager.Snapshot> = .None
     wrong: bool = false
     picking: bool = false
+    /// The light of the file's type on the upper part of the panel, while it is there.
+    wash: abdm.pieces.Wash = abdm.pieces.Wash {}
 }
 
 fn Home.open_details(mut h: Home, id: Option<u64>) {
@@ -63,22 +65,57 @@ priv fn facts(d: abdm.manager.Snapshot) -> Vec<Fact> needs { std.sys.Clock } {
     rows
 }
 
-priv fn show_parts(mut p: abdm.pane.Pane, d: abdm.manager.Snapshot, x: f64, y: f64) {
+/// How much of it is there, in large digits.
+priv fn show_figure(mut p: abdm.pane.Pane, progress: f64, x: f64, y: f64) needs { abdm.letters.Gdi } {
+    let percent = p.go("details/percent",std.f64.clamp(progress,0.0,1.0)*100.0,480.0,.Out)
+    let (big,rest) = (abdm.letters.display(36.0,700),abdm.letters.display(17.0,600))
+    let whole = "${std.f64.floor(percent+0.0001).to_u32()}"
+    p.write(whole,big,x,y,p.theme.text)
+    let tenths = percent*10.0+0.001
+    let text = if percent >= 99.95 { "%" } else { ".${(tenths-10.0*std.f64.floor(tenths/10.0)).to_u32()}%" }
+    p.write(text,rest,x+p.letters.width(whole,big)+1.0,y+big.height()-6.0-rest.height(),p.theme.muted)
+}
+
+/// The parts of the file, and how far each of them is. Light runs along those that grow.
+priv fn show_parts(mut p: abdm.pane.Pane, d: abdm.manager.Snapshot, x: f64, y: f64, moving: bool) {
     let (area,th) = (abdm.paint.rect(x,y,336.0,14.0),p.theme)
-    p.canvas.fill_plain(area,4.0,th.surface_3)
+    let phase = if moving && !p.canvas.is_hidden(area) { p.wave(1800.0) } else { 0.0 }
+    p.canvas.fill_plain(area,5.0,th.surface_3)
+    // The groove they lie in.
+    p.canvas.fill(area,5.0,.Linear { angle: 180.0, stops: [(0.0,if th.dark { 0x4D000000 } else { 0x1A000000 }),(0.7,0x00000000)] })
     for i in 0..d.parts.len() {
         let part = d.parts[i].clone()
         let w = std.f64.max(1.0,(part.to-part.from)*336.0-1.0)
         let left = x+part.from*336.0
         let ratio = if part.to > part.from { std.f64.clamp((part.current-part.from)/(part.to-part.from),0.0,1.0) } else { 0.0 }
-        if part.busy { p.canvas.fill_part(area,4.0,abdm.paint.rect(left,y,w,14.0),.Plain { colour: abdm.paint.with_alpha(th.accent,0.22) }) }
-        let shown = p.go("part/${d.id}/$i",w*ratio,480.0,.Out)
-        p.canvas.fill_part(area,4.0,abdm.paint.rect(left,y,shown,14.0),.Plain { colour: if part.busy { th.accent } else { abdm.paint.with_alpha(th.accent_2,0.75) } })
+        if part.busy { p.canvas.fill_part(area,5.0,abdm.paint.rect(left,y,w,14.0),abdm.paint.plain(abdm.paint.with_alpha(th.accent,0.18))) }
+        let fill = abdm.paint.rect(left,y,p.go("part/${d.id}/$i",w*ratio,480.0,.Out),14.0)
+        if fill.w <= 0.0 { continue }
+        p.canvas.fill_part(area,5.0,fill,if part.busy { th.gradient() } else { abdm.paint.plain(if part.current >= part.to { abdm.paint.with_alpha(th.good,0.85) } else { abdm.paint.with_alpha(th.muted,0.55) }) })
+        part_light(mut p,area,fill,phase,moving && part.busy)
     }
 }
 
+/// The same light as on a progress bar (`abdm.shine.current`), but only the ends of the whole are round, and not each part.
+priv fn part_light(mut p: abdm.pane.Pane, whole: abdm.paint.Rect, fill: abdm.paint.Rect, phase: f64, moving: bool) {
+    p.canvas.fill_part(whole,5.0,fill,.Linear { angle: 180.0, stops: [(0.0,0x4DFFFFFF),(0.45,0x12FFFFFF),(0.55,0x00000000),(1.0,0x24000000)] })
+    if !moving { return }
+    if phase > 0.0 {
+        let clip = p.canvas.clip_to(fill)
+        p.canvas.fill_part(whole,5.0,abdm.paint.rect(fill.x+phase*(fill.w+96.0)-96.0,fill.y,96.0,fill.h),.Linear { angle: 90.0, stops: [(0.0,0x00FFFFFF),(0.5,0x66FFFFFF),(1.0,0x00FFFFFF)] })
+        p.canvas.unclip(clip)
+    }
+    // On a short piece it would be all there is.
+    let head = std.f64.min(fill.w,34.0)
+    p.canvas.fill_part(whole,5.0,abdm.paint.rect(fill.right()-head,fill.y,head,fill.h),.Linear { angle: 90.0, stops: [(0.0,0x00FFFFFF),(1.0,abdm.paint.with_alpha(0xFFFFFFFF,0.45*std.f64.min(1.0,fill.w/90.0)))] })
+}
+
 priv fn Home.detail_buttons(mut h: Home, mut p: abdm.pane.Pane, d: abdm.manager.Snapshot, x: f64, y: f64) needs { abdm.letters.Gdi, std.sys.Clock } {
-    p.canvas.fill_plain(abdm.paint.rect(x,y,372.0,1.0),0.0,p.theme.line)
+    let (th,curve): (abdm.theme.Theme,f64) = (p.theme,if p.theme.classic { 7.0 } else { 19.0 })
+    // Only its lower corners are round.
+    p.canvas.fill_part(abdm.paint.rect(x+1.0,y-40.0,370.0,103.0),curve,abdm.paint.rect(x+1.0,y,370.0,63.0),abdm.paint.plain(if th.dark { 0x24000000 } else { abdm.paint.with_alpha(th.surface_2,0.7) }))
+    p.canvas.fill_plain(abdm.paint.rect(x,y,372.0,1.0),0.0,th.line)
+    abdm.pieces.edge_light(mut p,x+16.0,y,340.0,1.0,abdm.paint.with_alpha(th.accent,0.7),abdm.paint.with_alpha(th.accent_2,0.7))
     let state = abdm.state.of(d)
     let label = if state == .Failed { "Try again" } else if state == .Waiting { "Start" } else { "Resume" }
     let buttons: Vec<(bool,str,abdm.icons.Glyph,abdm.menus.Command,abdm.pane.Kind)> = [
@@ -115,21 +152,28 @@ priv fn Home.queue_popup(mut h: Home, mut p: abdm.pane.Pane, d: abdm.manager.Sna
     p.region("picker/out",screen)
     p.region_with("picker/out",screen,.Arrow,true)
     let height = 10.0+34.0*h.list.queues.len().to_f64()
-    let panel = abdm.paint.rect(x,if y+height > p.h { std.f64.max(0.0,y-height-44.0) } else { y },150.0,std.f64.min(p.h,height))
-    p.canvas.fill_plain(panel,12.0,th.floating)
-    p.canvas.border(panel,12.0,1.0,th.line_2)
+    let rises = y+height > p.h
+    let panel = abdm.paint.rect(x,if rises { std.f64.max(0.0,y-height-44.0) } else { y },150.0,std.f64.min(p.h,height))
+    // It rolls down from the field, or up from it.
+    let here = p.go_from("queue choices/here",0.0,1.0,abdm.theme.QUICK,.Out)
+    let clip = p.canvas.clip_to(abdm.paint.rect(x,if rises { panel.y+panel.h*(1.0-here) } else { panel.y },150.0,panel.h*here))
+    let (curve,row_curve): (f64,f64) = if th.classic { (6.0,4.0) } else { (12.0,8.0) }
+    p.canvas.fill(panel,curve,.Linear { angle: 180.0, stops: [(0.0,abdm.paint.mix(th.floating,th.accent,if th.dark { 0.05 } else { 0.0 })),(1.0,th.floating)] })
+    abdm.compact.edge(mut p,panel,curve,abdm.paint.with_alpha(th.accent,0.5))
     let s = p.scroll("queue choices",panel,height)
     for i in 0..h.list.queues.len() {
         let q = h.list.queues[i].clone()
-        let key = "pick/${q.id}"
+        let (key,current) = ("pick/${q.id}",q.id == d.queue_id)
         let r = abdm.paint.rect(x+5.0,s.y+5.0+34.0*i.to_f64(),140.0,34.0)
         if p.press(key,r,true) { h.asks.push(.SetQueue { id: d.id, queue: q.id }); h.details.picking = false; p.set_focus("picker") }
-        if p.hover(key) { p.canvas.fill_plain(r,8.0,th.hover) }
-        p.ring(key,r,8.0)
-        p.line(q.name,abdm.letters.body(),abdm.paint.rect(x+15.0,r.y,if q.id == d.queue_id { 104.0 } else { 120.0 },34.0),.Left,th.text)
-        if q.id == d.queue_id { p.icon(.Check,16.0,x+119.0,r.y+9.0,th.accent_ink) }
+        let lit = p.go("$key/lit",if p.hover(key) { 1.0 } else { 0.0 },abdm.theme.QUICK,.Linear)
+        p.canvas.fill_plain(r,row_curve,abdm.paint.with_alpha(th.accent,lit*if th.dark { 0.22 } else { 0.1 }))
+        p.ring(key,r,row_curve)
+        p.line(q.name,abdm.letters.body().weighing(if current { 600 } else { 400 }),abdm.paint.rect(x+15.0,r.y,if current { 104.0 } else { 120.0 },34.0),.Left,th.text)
+        if current { p.icon(.Check,16.0,x+119.0,r.y+9.0,th.accent_ink) }
     }
     p.scrolled("queue choices",s)
+    p.canvas.unclip(clip)
 }
 
 priv fn Home.edit_details(mut h: Home, mut p: abdm.pane.Pane, d: abdm.manager.Snapshot, x: f64, y: f64) needs { abdm.letters.Gdi } {
@@ -137,7 +181,7 @@ priv fn Home.edit_details(mut h: Home, mut p: abdm.pane.Pane, d: abdm.manager.Sn
     let labels = ["Connections","Speed limit","Queue"]
     for i in 0..labels.len() {
         if i == 2 && h.list.queues.len() < 2 { break }
-        p.write(labels[i],abdm.letters.small(),x,y+10.0+i.to_f64()*44.0,th.muted)
+        p.line(labels[i],abdm.letters.small(),abdm.paint.rect(x,y+i.to_f64()*44.0,180.0,36.0),.Left,th.muted)
     }
     if p.stepper("connections",x+220.0,y,d.connections,1,32,true) is .Some(count) { h.asks.push(.SetConnections { id,count }) }
     let kb = d.speed_limit/1024
@@ -151,82 +195,131 @@ priv fn Home.edit_details(mut h: Home, mut p: abdm.pane.Pane, d: abdm.manager.Sn
     if h.list.queues.len() > 1 {
         let r = abdm.paint.rect(x+186.0,y+88.0,150.0,36.0)
         if p.press("picker",r,true) { h.details.picking = true; p.set_focus("choices") }
-        p.canvas.fill_plain(r,10.0,th.surface_2)
-        p.canvas.border(r,10.0,1.0,if p.hover("picker") { abdm.paint.with_alpha(th.accent,0.5) } else { th.line_2 })
-        p.ring("picker",r,10.0)
+        let (hover,open,curve) = (p.hover("picker"),h.details.picking,th.radius())
+        p.canvas.fill_plain(r,curve,abdm.shine.colour(mut p,"picker/edge",if open { th.accent } else if hover { abdm.paint.with_alpha(th.accent,0.65) } else { th.line_2 },abdm.theme.QUICK))
+        p.canvas.fill_plain(r.inset(1.0),curve-1.0,th.surface_2)
+        if !p.is_down("picker") { p.canvas.fill(r.inset(1.0),curve-1.0,p.plain_gloss()) }
+        p.ring("picker",r,curve)
         let name = h.list.queues[0].name.clone()
         for q in h.list.queues { if q.id == d.queue_id { name = q.name.clone() } }
         p.line(name,abdm.letters.body(),abdm.paint.rect(r.x+12.0,r.y,104.0,36.0),.Left,th.text)
-        p.icon(.ChevronDown,16.0,r.x+124.0,r.y+10.0,th.muted)
+        p.icon(if open { .ChevronUp } else { .ChevronDown },16.0,r.x+124.0,r.y+10.0,if hover || open { th.accent_ink } else { th.muted })
     }
 }
 
+/// The panel itself: the light of the file's type falls on its upper part, strongest where the icon is.
+priv fn Home.details_panel(mut h: Home, mut p: abdm.pane.Pane, panel: abdm.paint.Rect, tint: u32) {
+    let (th,curve): (abdm.theme.Theme,f64) = (p.theme,if p.theme.classic { 8.0 } else { 20.0 })
+    p.canvas.shadow(abdm.paint.rect(panel.x-4.0,panel.y+10.0,panel.w,panel.h),36.0,th.shadow)
+    p.canvas.fill_plain(panel,curve,th.floating)
+    let light = abdm.pieces.Glow { x: 43.0, y: 43.0, reach: 148.5, strength: if th.dark { 0.2 } else { 0.15 } }
+    h.details.wash.show(mut p,abdm.paint.rect(panel.x+1.0,panel.y+1.0,panel.w-2.0,168.0),curve-1.0,false,0.09,light,tint)
+    abdm.compact.edge(mut p,panel,curve,th.line_2)
+    let edge = if th.dark { abdm.paint.mix(th.edge(),tint,0.5) } else { abdm.paint.with_alpha(tint,0.5) }
+    abdm.pieces.edge_light(mut p,panel.x+curve,panel.y,panel.w-2.0*curve,1.0,edge,edge)
+}
+
+/// The icon, the name and how it is going. Returns how high that is.
+priv fn details_head(mut p: abdm.pane.Pane, r: abdm.listing.Row, left: f64, top: f64, moving: bool) -> (f64,bool) needs { abdm.letters.Gdi } {
+    let (font,small,turn) = (abdm.letters.strong().weighing(600),abdm.letters.small().weighing(600),abdm.pieces.turn(mut p,"details/head",30.0))
+    let x = left+18.0+turn.off(22.0)
+    let lines = p.letters.wrapped(r.name,font,230.0)
+    let words = std.num.min(lines.len(),2).to_f64()*font.height()+3.0+small.height()
+    let high = std.f64.max(52.0,words)
+    p.tile(r.kind,x,top+18.0,52.0,if moving { p.pulse(2000.0) } else { 0.0 })
+    let y = top+18.0+(high-words)/2.0
+    for i in 0..std.num.min(lines.len(),2) {
+        p.line(if i == 1 && lines.len() > 2 { "${lines[1]}…" } else { lines[i].clone() },font,abdm.paint.rect(x+66.0,y,230.0,font.height()),.Left,p.theme.text)
+        y += font.height()
+    }
+    y += 3.0
+    abdm.shine.beat(mut p,"details/beat",x+66.0,y+(small.height()-7.0)/2.0,7.0,p.theme.state(r.state),moving)
+    p.write(r.status,small,x+81.0,y,p.theme.state(r.state))
+    let closed = p.icon_button("details/close",abdm.paint.rect(x+310.0,top+18.0,32.0,32.0),.Close,"Close",abdm.pane.IconLook { glyph_size: 12.0 })
+    abdm.pieces.turned(mut p,turn)
+    (high+30.0,closed)
+}
+
 fn Home.show_details(mut h: Home, mut p: abdm.pane.Pane, area: abdm.paint.Rect) needs { abdm.letters.Gdi, std.sys.Clock } {
-    let here = p.go_from("details",0.0,if h.detailed.is_some() { 1.0 } else { 0.0 },340.0,.Glide)
-    if here <= 0.0 { if h.detailed.is_none() { h.details.shown = .None }; return }
+    let open = h.detailed.is_some()
+    let here = p.go_from("details",0.0,if open { 1.0 } else { 0.0 },if p.calm { 0.0 } else if open { 340.0 } else { abdm.theme.NORMAL },.Glide)
+    if here <= 0.0 { if !open { h.details.shown = .None; h.details.wash = abdm.pieces.Wash {} }; return }
     let .Some(d) = h.details.shown.clone() else { return }
     let (r,th,small) = (abdm.listing.row(d),p.theme,abdm.letters.small())
     let (left,top,bottom) = (area.right()-386.0+(1.0-here)*416.0,area.y+10.0,area.bottom()-14.0)
     let panel = abdm.paint.rect(left,top,372.0,bottom-top)
     p.region("details",panel)
     p.region_with("details",panel,.Arrow,true)
-    p.canvas.shadow(abdm.paint.rect(left-4.0,top+10.0,372.0,panel.h),36.0,th.shadow)
-    p.canvas.fill_plain(panel,20.0,th.floating)
-    p.canvas.border(panel,20.0,1.0,th.line_2)
-    let x = left+18.0
-    p.tile(r.kind,x,top+18.0,52.0,0.0)
-    let font = abdm.letters.strong().weighing(600)
-    let lines = p.letters.wrapped(r.name,font,230.0)
-    let two = lines.len() > 1
-    let y = top+if two { 18.0 } else { 25.0 }
-    if !lines.is_empty() { p.write(lines[0],font,x+66.0,y,th.text) }
-    if two { p.line(if lines.len() > 2 { "${lines[1]}…" } else { lines[1].clone() },font,abdm.paint.rect(x+66.0,y+18.0,230.0,18.0),.Left,th.text); y += 18.0 }
-    p.write(r.status,small.weighing(600),x+66.0,y+21.0,th.state(r.state))
-    if p.icon_button("details/close",abdm.paint.rect(left+328.0,top+28.0,32.0,32.0),.Close,"Close",abdm.pane.IconLook { glyph_size: 12.0 }) {
-        h.open_details(.None)
-        p.set_focus("list")
-    }
+    // It fades to the colour of another type only while the panel is there.
+    let tint = abdm.shine.colour(mut p,"details/tint",th.kind(r.kind),if here < 1.0 { 0.0 } else { abdm.theme.SLOW })
+    h.details_panel(mut p,panel,tint)
+    let moving = open && (r.state == .Running || r.state == .Busy)
+    let (head,closed) = details_head(mut p,r,left,top,moving)
+    if closed { h.open_details(.None); p.set_focus("list") }
+
+    // What is in it comes a little later than the panel, one thing after the other.
     let rows = facts(d)
     let text = connections(d)
     let (problem,advice) = ("","")
     if d.status == .Error { let e = abdm.explain.why(d); problem = e.what_happened; advice = e.what_to_do }
+    let (known,title,x) = (r.percent.len() > 0,small.sized(11.0),left+18.0)
     let error_h = if problem.len() > 0 { 30.0+p.lines_height(problem,small,312.0)+p.lines_height(advice,small,312.0) } else { 0.0 }
+    let figure = if known { abdm.letters.display(36.0,700).height() } else { abdm.letters.body().height()+small.height()+5.0 }
     let height = 27.0+if error_h > 0.0 { error_h+12.0 } else { 0.0 }
-    if r.state != .Done { height += 62.0; if d.parts.len() > 1 { height += 23.0 }; if text.len() > 0 { height += 25.0 } }
+    if r.state != .Done { height += figure+27.0; if d.parts.len() > 1 { height += 23.0 }; if text.len() > 0 { height += 9.0+small.height() } }
     if d.status != .Completed { height += if h.list.queues.len() > 1 { 136.0 } else { 92.0 } }
-    for f in rows { height += 30.0+p.lines_height(f.text,small,if f.command == .None { 336.0 } else { 298.0 }) }
-    let s = p.scroll("facts",abdm.paint.rect(left,top+82.0,372.0,panel.h-146.0),height)
-    y = s.y
+    for f in rows { height += 15.0+title.height()+p.lines_height(f.text,small,if f.command == .None { 336.0 } else { 298.0 }) }
+    let s = p.scroll("facts",abdm.paint.rect(left,top+head,372.0,panel.h-head-64.0),height)
+    let y = s.y
     if r.state != .Done {
-        let known = r.percent.len() > 0
-        p.write(if known { r.percent.clone() } else { "Size unknown" },abdm.letters.display(if known { 28.0 } else { 18.0 },700),x,y,th.text)
-        p.line(r.rate,abdm.letters.body().weighing(600),abdm.paint.rect(x+160.0,y,176.0,18.0),.Right,th.accent_2)
-        if d.eta_seconds is .Some(seconds) { p.line(abdm.words.left(seconds),small,abdm.paint.rect(x+160.0,y+18.0,176.0,16.0),.Right,th.muted) }
-        p.bar("details/bar",abdm.paint.rect(x,y+44.0,336.0,6.0),r.progress,r.state)
-        y += 50.0
-        if d.parts.len() > 1 { show_parts(mut p,d,x,y+9.0); y += 23.0 }
-        if text.len() > 0 { p.write(text,small,x,y+9.0,th.faint); y += 25.0 }
+        let turn = abdm.pieces.turn(mut p,"details/progress",50.0)
+        let x = x+turn.off(22.0)
+        if known { show_figure(mut p,r.progress,x,y) } else { p.write("Size unknown",abdm.letters.display(18.0,700),x,y,th.text) }
+        y += figure
+        p.line(r.rate,abdm.letters.body().weighing(600),abdm.paint.rect(x+160.0,y-38.3,176.0,17.3),.Right,th.accent_2)
+        if d.eta_seconds is .Some(seconds) { p.line(abdm.words.left(seconds),small,abdm.paint.rect(x+160.0,y-21.0,176.0,16.0),.Right,th.muted) }
+        p.bar("details/bar",abdm.paint.rect(x,y+9.0,336.0,6.0),r.progress,r.state)
+        y += 15.0
+        if d.parts.len() > 1 { show_parts(mut p,d,x,y+9.0,open && r.state == .Running); y += 23.0 }
+        if text.len() > 0 { p.write(text,small,x,y+9.0,th.faint); y += 9.0+small.height() }
         y += 12.0
+        abdm.pieces.turned(mut p,turn)
     }
     if error_h > 0.0 {
-        let box = abdm.paint.rect(x,y,336.0,error_h)
-        p.canvas.fill_plain(box,12.0,abdm.paint.with_alpha(th.bad,0.1))
-        p.canvas.border(box,12.0,1.0,abdm.paint.with_alpha(th.bad,0.3))
-        let a = p.lines(problem,small,x+12.0,y+12.0,312.0,th.text)
-        let _ = p.lines(advice,small,x+12.0,y+18.0+a,312.0,th.muted)
+        let turn = abdm.pieces.turn(mut p,"details/problem",65.0)
+        let (box,curve): (abdm.paint.Rect,f64) = (abdm.paint.rect(x+turn.off(22.0),y,336.0,error_h),if th.classic { 4.0 } else { 12.0 })
+        p.canvas.fill(box,curve,.Linear { angle: 150.0, stops: [(0.0,abdm.paint.with_alpha(th.bad,0.17)),(1.0,abdm.paint.with_alpha(th.bad,0.06))] })
+        abdm.compact.edge(mut p,box,curve,abdm.paint.with_alpha(th.bad,0.34))
+        let a = p.lines(problem,small,box.x+12.0,y+12.0,312.0,th.text)
+        let _ = p.lines(advice,small,box.x+12.0,y+18.0+a,312.0,th.muted)
         y += error_h+12.0
+        abdm.pieces.turned(mut p,turn)
     }
     let popup = y+128.0
-    if d.status != .Completed { h.edit_details(mut p,d,x,y); y += if h.list.queues.len() > 1 { 136.0 } else { 92.0 } }
+    if d.status != .Completed {
+        let turn = abdm.pieces.turn(mut p,"details/editable",80.0)
+        h.edit_details(mut p,d,x+turn.off(22.0),y)
+        y += if h.list.queues.len() > 1 { 136.0 } else { 92.0 }
+        abdm.pieces.turned(mut p,turn)
+    }
     p.canvas.fill_plain(abdm.paint.rect(x,y,336.0,1.0),0.0,th.line)
     y += 13.0
-    for f in rows {
-        p.write(f.title,small.sized(11.0),x,y+7.0,th.faint)
-        let ink = if f.bad { th.bad } else if f.good { th.good } else { th.text }
-        let size = 30.0+p.lines(f.text,small,x,y+23.0,if f.command == .None { 336.0 } else { 298.0 },ink)
+    for i in 0..rows.len() {
+        let f = rows[i].clone()
+        let room = if f.command == .None { 336.0 } else { 298.0 }
+        let size = 15.0+title.height()+p.lines_height(f.text,small,room)
+        let turn = abdm.pieces.turn_in(mut p,"details/fact/$i",95.0+12.0*std.num.min(i,8).to_f64(),170.0)
+        let x = x+turn.off(18.0)
+        // The light of the mouse reaches a little beyond the words.
+        let line = abdm.paint.rect(x-10.0,y,356.0,size)
+        let lit = p.go("fact/$i/lit",if p.canvas.seen_of(line).has(p.mouse.0,p.mouse.1) && !h.is_covered() { 1.0 } else { 0.0 },abdm.theme.QUICK,.Linear)
+        p.canvas.fill_plain(line,if th.classic { 4.0 } else { 9.0 },abdm.paint.with_alpha(th.hover,abdm.paint.alpha_of(th.hover)*lit))
+        p.write(f.title,title,x,y+7.0,th.faint)
+        let _ = p.lines(f.text,small,x,y+8.0+title.height(),room,if f.bad { th.bad } else if f.good { th.good } else { th.text })
         if f.command != .None && p.icon_button("fact/${f.title}",abdm.paint.rect(x+306.0,y+size/2.0-15.0,30.0,30.0),f.glyph,f.hint,abdm.pane.IconLook {}) {
             h.run_for([d.id],f.command,0)
         }
+        abdm.pieces.turned(mut p,turn)
         y += size
     }
     p.scrolled("facts",s)

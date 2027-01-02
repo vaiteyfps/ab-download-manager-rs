@@ -5,7 +5,7 @@ namespace abdm.home
 pub enum Section { General, Folders, Downloads, Speed, Connection, Video, Browser, Updates }
 
 @derive(Copy, Eq, std.Show)
-pub enum Setting { Theme, Accent, Toolbar, CloseToTray, StartWithWindows, GoOnAtStart, ClipboardWatch, DeepLinks, ProgressWindow, CompleteWindow, NotifyOnComplete, NotifyOnError, SoundWhenDone, Folder, CategorySubfolders, DefaultConnections, DynamicPartCreation, Extract, DeleteArchive, ScanDownloads, MarkOfTheWeb, Preallocate, FreeSpace, PreventSleep, Limit, MaxRetries, Part, Agent, Proxy, Address, Username, Password, AutoUpdate, Integration, Port, ApiKeyEnforced, AutoCheck, Repo, Token }
+pub enum Setting { Theme, Accent, Animations, Toolbar, CloseToTray, StartWithWindows, GoOnAtStart, ClipboardWatch, DeepLinks, ProgressWindow, CompleteWindow, NotifyOnComplete, NotifyOnError, SoundWhenDone, Folder, CategorySubfolders, DefaultConnections, DynamicPartCreation, Extract, DeleteArchive, ScanDownloads, MarkOfTheWeb, Preallocate, FreeSpace, PreventSleep, Limit, MaxRetries, Part, Agent, Proxy, Address, Username, Password, AutoUpdate, Integration, Port, ApiKeyEnforced, AutoCheck, Repo, Token }
 
 @derive(Copy, Eq, std.Show)
 enum Control { Toggle, Choice, Stepper, Folder, Number, Entry, Secret }
@@ -27,6 +27,7 @@ fn items(section: Section, s: abdm.settings.Settings) -> Vec<Item> {
         .General => [
             Item { key: .Theme, title: "Theme", hint: "", kind: .Choice, group: "Look", options: ["Windows","Light","Dark","Blood","Classic","OLED"], value: match s.app.theme { .System => 0, .Light => 1, .Dark => 2, .Blood => 3, .Classic => 4, .Oled => 5 } },
             Item { key: .Accent, title: "Accent color", hint: "Use #RRGGBB or clear to restore the theme color.", kind: .Entry, text: s.app.accent.clone(), placeholder: "#00B8A9", unit: "" },
+            Item { key: .Animations, title: "Animations", hint: "Choose Full to see them here even if they are off in Windows.", kind: .Choice, options: ["Like Windows","Full","Reduced"], value: match s.app.animations { .Undecided | .Windows => 0, .Full => 1, .Reduced => 2 } },
             Item { key: .Toolbar, title: "Classic toolbar", hint: "Choose and order buttons from add resume stop all delete info schedule startq stopq options. Clear to reset.", kind: .Entry, text: s.app.toolbar.clone(), placeholder: "add resume stop options", unit: "" },
             Item { key: .CloseToTray, title: "Keep running when the window is closed", hint: "The app stays in the notification area, ready for your browser.", kind: .Toggle, group: "Start and close", value: if s.app.close_to_tray { 1 } else { 0 } },
             Item { key: .StartWithWindows, title: "Start with Windows", hint: "Quietly, in the notification area.", kind: .Toggle, value: if s.app.start_with_windows { 1 } else { 0 } },
@@ -149,6 +150,7 @@ pub fn apply_setting(mut s: abdm.settings.Settings, key: Setting, value: u32, te
     match key {
         .Theme => s.app.theme = match value { 1 => .Light, 2 => .Dark, 3 => .Blood, 4 => .Classic, 5 => .Oled, _ => .System }
         .Accent => s.app.accent = text.trim().clone()
+        .Animations => s.app.animations = match value { 1 => .Full, 2 => .Reduced, _ => .Windows }
         .Toolbar => s.app.toolbar = text.trim().clone()
         .CloseToTray => s.app.close_to_tray = value != 0
         .StartWithWindows => s.app.start_with_windows = value != 0
@@ -228,7 +230,7 @@ test "every setting changes only itself" {
             seen.push(s)
         }
     }
-    assert seen.len() == 39
+    assert seen.len() == 40
 }
 
 test "the browser page says that Firefox needs the key" {
